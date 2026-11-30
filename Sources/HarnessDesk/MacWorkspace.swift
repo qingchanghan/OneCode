@@ -53,14 +53,8 @@ struct WorkspaceView: View {
                         } else {
                             WorkspaceHeader(sidebarVisible: sidebar, toggleSidebar: { sidebar.toggle() }) { EmptyView() }
                             Spacer()
-                            if store.loading { ProgressView("正在读取会话").controlSize(.small) }
-                            else {
-                                VStack(spacing: 10) {
-                                    Image(systemName: "bubble.left.and.text.bubble.right").font(.system(size: 30, weight: .light)).foregroundStyle(.tertiary)
-                                    Text("选择一个会话，或开始新会话").foregroundStyle(.secondary)
-                                    Button("新会话") { creating = true }.buttonStyle(.borderedProminent).controlSize(.large)
-                                }
-                            }
+                            if store.loading && store.sessions.isEmpty { ProgressView("正在读取会话").controlSize(.small) }
+                            else { Welcome(store: store, newChat: { creating = true }, addHost: { adding = true }, pair: { pairing = true }) }
                             Spacer()
                         }
                     }.frame(minWidth: 380, maxWidth: .infinity, maxHeight: .infinity)
@@ -100,7 +94,9 @@ struct WorkspaceView: View {
                 await store.refresh()
             }
         }
+        .onChange(of: creating) { _, now in RunWatcher.shared.setVisible(now ? nil : store.selected?.key) }
         .onChange(of: store.selected?.key) { _, key in
+            RunWatcher.shared.setVisible(creating ? nil : key)
             guard let key else { return }
             lastConversation = key
             if trail.indices.contains(cursor), trail[cursor] == key { return }
@@ -122,11 +118,20 @@ struct WorkspaceView: View {
             case "search": store.search = argument
             case "dismiss": creating = false; pairing = false; adding = false
             case "focusSearch": sidebar = true; searching = true
+            case "deselect": creating = false; store.selected = nil
+            case "step":
+                let rows = store.sessions.filter { (hostFilter.isEmpty || $0.host == hostFilter) && (agentFilter.isEmpty || $0.agent == agentFilter) }
+                guard !rows.isEmpty else { break }
+                let current = rows.firstIndex { $0.key == store.selected?.key } ?? -1
+                let next = max(0, min(rows.count - 1, current + (Int(argument) ?? 1)))
+                creating = false; store.selected = rows[next]
             case "back": navigate(-1)
             case "forward": navigate(1)
             case "refresh": Task { await store.refresh() }
             case "addHostNamed": store.add(argument); Task { await store.refresh() }
             case "removeHost": store.remove(argument)
+            case "openKey":
+                if let session = store.sessions.first(where: { $0.key == argument }) { creating = false; store.selected = session }
             default: break
             }
         }
@@ -214,6 +219,7 @@ struct MacSidebar: View {
     let canBack: Bool
     let canForward: Bool
     @Environment(\.colorScheme) private var scheme
+    @ObservedObject private var runs = RunWatcher.shared
     @State private var recentLimit = 80
     @State private var collapsed = Set<String>()
     @State private var expandedProjects = Set<String>()
@@ -264,6 +270,7 @@ struct MacSidebar: View {
             if mode == .tree {
                 BrowseTabs(order: $order).controlSize(.small).padding(.horizontal, 10).padding(.bottom, 4)
             }
+            ScrollViewReader { reader in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 1) {
                     switch mode {
@@ -286,6 +293,10 @@ struct MacSidebar: View {
                             .font(.caption).foregroundStyle(.orange).textSelection(.enabled).padding(10)
                     }
                 }.padding(.horizontal, 8).padding(.bottom, 12)
+            }.onChange(of: store.selected?.key) { _, key in
+                guard let key else { return }
+                withAnimation(.easeOut(duration: 0.15)) { reader.scrollTo(key) }
+            }
             }
             Divider().opacity(0.6)
             footer
@@ -411,12 +422,17 @@ struct MacSidebar: View {
                     .foregroundStyle(session.archived == true ? .secondary : .primary)
                 Spacer(minLength: 4)
                 if session.host != "local" && hostFilter.isEmpty { HostTag(host: session.host) }
-                Text(RelativeStamp.short(session.updated)).font(.system(size: 11)).foregroundStyle(.tertiary)
-                    .monospacedDigit().fixedSize()
+                if runs.running.contains(session.key) {
+                    ProgressView().controlSize(.mini).help("正在回复")
+                } else {
+                    Text(RelativeStamp.short(session.updated)).font(.system(size: 11)).foregroundStyle(.tertiary)
+                        .monospacedDigit().fixedSize()
+                }
             }.padding(.leading, 8 + indent).padding(.trailing, 8).frame(height: 30)
                 .background(selected ? Color.primary.opacity(scheme == .dark ? 0.12 : 0.085) : .clear, in: RoundedRectangle(cornerRadius: 7))
                 .contentShape(Rectangle())
         }.buttonStyle(SidebarRowStyle())
+            .id(keyPrefix + session.key)
             .help([session.title, session.agent + " · " + session.machine, session.project].filter { !$0.isEmpty }.joined(separator: "\n"))
             .onHover { inside in
                 if inside {
@@ -532,5 +548,67 @@ struct SidebarRowStyle: ButtonStyle {
                 .background(Color.primary.opacity(configuration.isPressed ? 0.1 : hovering ? 0.05 : 0), in: RoundedRectangle(cornerRadius: 7))
                 .onHover { hovering = $0 }
         }
+    }
+}
+
+
+/// Shown when nothing is selected: what OneCode does and the three ways to start.
+private struct Welcome: View {
+    @ObservedObject var store: Desk
+    let newChat: () -> Void
+    let addHost: () -> Void
+    let pair: () -> Void
+    @Environment(\.colorScheme) private var scheme
+    var body: some View {
+        VStack(spacing: 22) {
+            VStack(spacing: 8) {
+                HStack(spacing: -6) {
+                    ForEach(Session.supportedAgents, id: \.self) { agent in
+                        AgentMark(agent: agent, size: 30).padding(5)
+                            .background(DeskInk.raised(scheme), in: Circle())
+                            .overlay { Circle().strokeBorder(MacChrome.outline.opacity(0.6)) }
+                    }
+                }
+                Text("一个窗口，接上所有 Agent 会话").font(.system(size: 22, weight: .semibold))
+                Text("Codex、DeepSeek Harness、Claude Code 与 Antigravity 的原生会话，本机和 SSH 开发机都在左侧。")
+                    .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 440)
+            }
+            HStack(spacing: 12) {
+                card("square.and.pencil", "新会话", "选 Agent、机器和项目", "⌘N", newChat)
+                card("server.rack", "连接开发机", "用 SSH 主机别名接入", nil, addHost)
+                card("iphone", "手机连接", "扫码在手机上继续", nil, pair)
+            }
+            if !store.sessions.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("最近").font(.caption.weight(.semibold)).foregroundStyle(.secondary).padding(.leading, 4)
+                    ForEach(store.sessions.prefix(4), id: \.key) { session in
+                        Button { store.selected = session } label: {
+                            HStack(spacing: 8) {
+                                AgentMark(agent: session.agent, size: 15)
+                                Text(verbatim: session.shortTitle).lineLimit(1)
+                                Spacer()
+                                Text(RelativeStamp.short(session.updated)).foregroundStyle(.tertiary)
+                            }.font(.system(size: 13)).padding(.horizontal, 8).frame(height: 30).contentShape(Rectangle())
+                        }.buttonStyle(SidebarRowStyle())
+                    }
+                }.frame(width: 460)
+            }
+        }.padding(30)
+    }
+    private func card(_ symbol: String, _ title: String, _ detail: String, _ shortcut: String?, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Image(systemName: symbol).font(.system(size: 17)).foregroundStyle(.secondary)
+                    Spacer()
+                    if let shortcut { Text(shortcut).font(.caption).foregroundStyle(.tertiary) }
+                }
+                Text(title).font(.system(size: 13, weight: .semibold))
+                Text(detail).font(.caption).foregroundStyle(.secondary)
+            }.padding(14).frame(width: 148, alignment: .leading)
+                .background(DeskInk.raised(scheme), in: RoundedRectangle(cornerRadius: 12))
+                .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(MacChrome.outline.opacity(0.7)) }
+                .contentShape(Rectangle())
+        }.buttonStyle(.plain)
     }
 }

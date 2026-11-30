@@ -23,8 +23,11 @@ struct OneCodeCommands: Commands {
             Button("分组浏览") { post("mode", SidebarMode.tree.rawValue) }.keyboardShortcut("3")
         }
         CommandMenu("会话") {
-            Button("上一个会话") { post("back") }.keyboardShortcut("[")
-            Button("下一个会话") { post("forward") }.keyboardShortcut("]")
+            Button("列表中的上一条") { post("step", "-1") }.keyboardShortcut(.upArrow, modifiers: [.command, .option])
+            Button("列表中的下一条") { post("step", "1") }.keyboardShortcut(.downArrow, modifiers: [.command, .option])
+            Divider()
+            Button("后退") { post("back") }.keyboardShortcut("[")
+            Button("前进") { post("forward") }.keyboardShortcut("]")
             Divider()
             Button("刷新会话列表") { post("refresh") }.keyboardShortcut("r")
             Divider()

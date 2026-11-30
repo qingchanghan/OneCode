@@ -389,6 +389,8 @@ struct Conversation: View {
             do {
                 let value: Owner = try await Worker.call(args + ["status", session.agent, session.id])
                 owner = value; ownerError = ""
+                RunWatcher.shared.observe(session, running: value.running,
+                                          lastReply: events.last { $0.kind == "assistant" && !$0.isActivity }?.text)
                 ConversationCache.shared.store(session.key, owner: value)
             } catch { owner = nil; ownerError = error.localizedDescription }
         }
