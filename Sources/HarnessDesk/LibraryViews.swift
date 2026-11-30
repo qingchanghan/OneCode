@@ -10,6 +10,9 @@ enum DeskInk {
     #endif
     static func paper(_ scheme: ColorScheme) -> Color { scheme == .dark ? Color(white: 0.105) : Color(white: 0.998) }
     static func raised(_ scheme: ColorScheme) -> Color { scheme == .dark ? Color(white: 0.18) : .white }
+    static func processSurface(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color(white: 0.15) : Color(.sRGB, red: 248/255, green: 249/255, blue: 250/255)
+    }
     static let edge = Color.primary.opacity(0.09)
 }
 

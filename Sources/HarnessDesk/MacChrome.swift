@@ -8,9 +8,6 @@ enum MacChrome {
     // AppKit positions the stoplights. Reserve their lane when the sidebar is closed.
     static let windowControlsInset: CGFloat = 84
     static let outline = Color.primary.opacity(0.18)
-    static func processSurface(_ scheme: ColorScheme) -> Color {
-        scheme == .dark ? Color(white: 0.15) : Color(.sRGB, red: 248/255, green: 249/255, blue: 250/255)
-    }
 }
 
 // Only the header's background receives window gestures. Buttons remain ordinary

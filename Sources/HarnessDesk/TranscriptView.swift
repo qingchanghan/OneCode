@@ -89,7 +89,7 @@ struct TranscriptView: View {
                 }.padding(.horizontal, 12).padding(.vertical, 8)
             }
         }.font(.system(size: 12, design: .monospaced))
-            .background(MacChrome.processSurface(scheme), in: RoundedRectangle(cornerRadius: 8))
+            .background(DeskInk.processSurface(scheme), in: RoundedRectangle(cornerRadius: 8))
             .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(Color.primary.opacity(0.12), lineWidth: 1).allowsHitTesting(false) }
             .frame(maxWidth: .infinity, alignment: .leading)
     }
