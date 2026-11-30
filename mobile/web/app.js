@@ -12,7 +12,15 @@ const storageKey = 'harnessdesk.pair.v1'
 const textarea = document.querySelector('textarea')
 let token, key, sessions = [], active, hostName = '', owner, pageStart = 0
 let cursor, latestSignature, submitting = false, notification, listBusy = false, loadingPage = false
-const drafts = new Map()
+// Unsent text per conversation, persisted so it survives reloads and app restarts.
+const drafts = (() => {
+  let saved = {}
+  try { saved = JSON.parse(localStorage.getItem('harnessdesk.drafts') || '{}') } catch {}
+  const map = new Map(Object.entries(saved))
+  const persist = () => { try { localStorage.setItem('harnessdesk.drafts', JSON.stringify(Object.fromEntries([...map].filter(([,v]) => v && v.trim())))) } catch {} }
+  return {get: k => map.get(k), has: k => !!(map.get(k) || '').trim(),
+    set(k, v) { map.set(k, v); persist() }, delete(k) { map.delete(k); persist() }}
+})()
 let pendingTexts = []
 // A sent message shows at once, dimmed, until the native record contains it.
 function pendingBubble(text) {
@@ -171,7 +179,11 @@ function renderList() {
         !grouped || !order.includes('project') ? (s.project.split('/').filter(Boolean).pop() || '无项目') : null,
         !grouped || !order.includes('host') ? s.machine : null].filter(Boolean)
       copy.append(node('strong',(s.title || s.id).trim().split('\n')[0]))
-      if (context.length) copy.append(node('small',context.join(' · ')))
+      if (context.length || drafts.has(draftKey(s))) {
+        const small=node('small',context.join(' · '))
+        if (drafts.has(draftKey(s))) small.prepend(node('b','草稿 ','draftTag'))
+        copy.append(small)
+      }
       row.append(agentMark(s.agent), copy)
       if (date) row.append(node('time', label === '今天' ? date.toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'}) : date.toLocaleDateString('zh-CN',{month:'numeric',day:'numeric'})))
       row.setAttribute('aria-label', [s.title || s.id,s.agent,s.machine].join('，'))
@@ -576,6 +588,7 @@ byId('createForm').onsubmit=async e=>{
     if(result.notice) notice(result.notice)
   } catch(e) {notice(e.message)} finally {submit.disabled=false}
 }
+textarea.addEventListener('input',()=>{if(active) drafts.set(draftKey(active),textarea.value)})
 textarea.oninput=()=>{
   textarea.style.height='auto'
   textarea.style.height=Math.min(textarea.scrollHeight,160)+'px'

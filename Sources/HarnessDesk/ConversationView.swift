@@ -13,6 +13,7 @@ struct Conversation: View {
          changesVisible: Bool = false, toggleChanges: @escaping () -> Void) {
         self.session = session; self.sidebarVisible = sidebarVisible
         self.toggleSidebar = toggleSidebar; self.changesVisible = changesVisible; self.toggleChanges = toggleChanges
+        _draft = State(initialValue: Drafts.load(session.key))
         if let cached = ConversationCache.shared.entry(session.key) {
             let h = cached.history
             _events = State(initialValue: h.items); _total = State(initialValue: h.total)
@@ -104,6 +105,7 @@ struct Conversation: View {
                 do { try await Task.sleep(nanoseconds: delay) } catch { return }
             }
         }
+        .onChange(of: draft) { _, text in Drafts.save(text, for: session.key) }
         .onReceive(NotificationCenter.default.publisher(for: .oneCodeTour)) { note in
             switch note.userInfo?["command"] as? String {
             case "settings": settingsOpen = true
@@ -664,5 +666,26 @@ private struct StopStyle: ButtonStyle {
             .frame(width: 30, height: 30)
             .background(Circle().strokeBorder(Color.primary.opacity(0.35), lineWidth: 1.5))
             .contentShape(Circle()).scaleEffect(configuration.isPressed ? 0.92 : 1)
+    }
+}
+
+/// Unsent text per conversation, kept across switching and relaunch.
+enum Drafts {
+    private static let key = "composer.drafts"
+    static func load(_ session: String) -> String {
+        (UserDefaults.standard.dictionary(forKey: key) as? [String: String])?[session] ?? ""
+    }
+    static func save(_ text: String, for session: String) {
+        var all = (UserDefaults.standard.dictionary(forKey: key) as? [String: String]) ?? [:]
+        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if clean.isEmpty { all[session] = nil } else { all[session] = text }
+        if all.count > 200 { all = Dictionary(uniqueKeysWithValues: all.prefix(200).map { ($0.key, $0.value) }) }
+        let before = keys
+        UserDefaults.standard.set(all, forKey: key)
+        if before != Set(all.keys) { NotificationCenter.default.post(name: changed, object: nil) }
+    }
+    static let changed = Notification.Name("OneCodeDraftsChanged")
+    static var keys: Set<String> {
+        Set(((UserDefaults.standard.dictionary(forKey: key) as? [String: String]) ?? [:]).keys)
     }
 }

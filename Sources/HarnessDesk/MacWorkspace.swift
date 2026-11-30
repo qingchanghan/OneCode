@@ -231,6 +231,7 @@ struct MacSidebar: View {
     @State private var prefetching: Task<Void, Never>?
     @State private var hovered: String?
     @State private var renaming: Session?
+    @State private var drafted = Drafts.keys
     @State private var newTitle = ""
     @State private var renameIssue = ""
 
@@ -321,6 +322,7 @@ struct MacSidebar: View {
             Divider().opacity(0.6)
             footer
         }.background(DeskInk.shelf(scheme))
+            .onReceive(NotificationCenter.default.publisher(for: Drafts.changed)) { _ in drafted = Drafts.keys }
             .onReceive(NotificationCenter.default.publisher(for: .oneCodeTour)) { note in
                 guard note.userInfo?["command"] as? String == "renameKey",
                       let session = store.sessions.first(where: { $0.key == note.userInfo?["argument"] as? String }) else { return }
@@ -477,6 +479,9 @@ struct MacSidebar: View {
                     .foregroundStyle(session.archived == true ? .secondary : .primary)
                 Spacer(minLength: 4)
                 if session.host != "local" && hostFilter.isEmpty { HostTag(host: session.host) }
+                if drafted.contains(session.key) && !selected {
+                    Image(systemName: "pencil.line").font(.system(size: 10)).foregroundStyle(Color.accentColor).help("有未发送的草稿")
+                }
                 if runs.running.contains(session.key) {
                     ProgressView().controlSize(.mini).help("正在回复")
                 } else {

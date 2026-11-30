@@ -12,7 +12,10 @@ final class WorkspaceModel: ObservableObject {
     @Published private(set) var machines: [MachineRoute] = []
     @Published private(set) var allMachines = UserDefaults.standard.object(forKey: "relay.allHosts") as? Bool ?? true
     @Published var issue: String?
-    @Published var drafts: [String: String] = [:]
+    /// Unsent text per conversation, kept across launches.
+    @Published var drafts: [String: String] = UserDefaults.standard.dictionary(forKey: "phone.drafts") as? [String: String] ?? [:] {
+        didSet { UserDefaults.standard.set(drafts.filter { !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }, forKey: "phone.drafts") }
+    }
     @Published private(set) var refreshing = false
     private var latestRead = UUID()
 
@@ -359,7 +362,8 @@ struct Workspace: View {
         VStack(spacing: 0) {
             ForEach(Array(rows.enumerated()), id: \.element.identity) { index, session in
                 Button { path.append(session) } label: {
-                    PhoneSessionRow(session: session, showsMachine: model.allMachines)
+                    PhoneSessionRow(session: session, showsMachine: model.allMachines,
+                                    drafted: !(model.drafts[session.identity] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }.buttonStyle(PhoneRowStyle())
                     .contextMenu {
                         Button("复制标题", systemImage: "doc.on.doc") { Clipboard.copy(session.shortTitle) }
@@ -401,6 +405,7 @@ enum PhoneDate {
 struct PhoneSessionRow: View {
     let session: PhoneSession
     var showsMachine = true
+    var drafted = false
     var body: some View {
         HStack(spacing: 11) {
             AgentMark(agent: session.agent, size: 26)
@@ -416,6 +421,7 @@ struct PhoneSessionRow: View {
                         Text(machine).lineLimit(1)
                     }
                     Spacer(minLength: 4)
+                    if drafted { Text("草稿").foregroundStyle(DeskInk.jade).fontWeight(.medium) }
                     Text(PhoneDate.stamp(session.updated)).monospacedDigit()
                 }.font(.caption).foregroundStyle(.secondary)
             }
