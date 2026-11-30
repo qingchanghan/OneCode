@@ -1,0 +1,238 @@
+import SwiftUI
+
+private enum Meter: String, CaseIterable, Identifiable {
+    case activity = "会话统计"
+    case tokens = "Token 用量"
+    case context = "上下文占用"
+    var id: Self { self }
+    var icon: String {
+        switch self {
+        case .activity: return "speedometer"
+        case .tokens: return "cylinder"
+        case .context: return "circle.dashed"
+        }
+    }
+}
+
+private enum MetricFormat {
+    static func number(_ value: Double, digits: Int = 1) -> String {
+        value.formatted(.number.precision(.fractionLength(0...digits)))
+    }
+    static func compact(_ n: Int) -> String {
+        for (scale, suffix) in [(1_000_000_000, "B"), (1_000_000, "M"), (1000, "K")] where n >= scale {
+            let value = Double(n) / Double(scale)
+            return number(value, digits: value < 10 ? 1 : 0) + suffix
+        }
+        return n.formatted()
+    }
+    static func money(_ value: Double, _ currency: String) -> String {
+        value.formatted(.currency(code: currency).locale(Locale(identifier: "zh_CN"))
+            .precision(.fractionLength(value > 0 && value < 0.01 ? 4 : 2)))
+    }
+    static func duration(_ ms: Int) -> String {
+        if ms < 60_000 { return number(Double(ms) / 1000) + " 秒" }
+        return "\(ms / 60_000) 分 \((ms / 1000) % 60) 秒"
+    }
+    static func percent(_ ratio: Double) -> String {
+        if ratio < 1 && ratio >= 0.995 { return ">99%" }
+        return number(ratio * 100, digits: 0) + "%"
+    }
+}
+
+struct ConversationStatusBar: View {
+    let metrics: SessionMetrics?
+    let loading: Bool
+    @Environment(\.colorScheme) private var scheme
+    @State private var opened: Meter?
+    @State private var hovering: Meter?
+
+    var body: some View {
+        GeometryReader { geometry in
+            HStack(spacing: geometry.size.width < 420 ? 4 : 10) {
+                ForEach(Meter.allCases) { meter in
+                    Button {
+                        opened = opened == meter ? nil : meter
+                    } label: {
+                        HStack(spacing: 5) {
+                            if meter == .context { contextRing }
+                            else { Image(systemName: meter.icon).font(.system(size: 11)) }
+                            Text(verbatim: summary(meter, width: geometry.size.width))
+                                .lineLimit(1).monospacedDigit()
+                        }
+                        .padding(.horizontal, 6).frame(height: 22)
+                        .background(Color.primary.opacity(opened == meter || hovering == meter ? 0.065 : 0),
+                                    in: RoundedRectangle(cornerRadius: 5))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .onHover { inside in
+                        if inside { hovering = meter } else if hovering == meter { hovering = nil }
+                    }
+                    .accessibilityLabel(meter.rawValue)
+                    .accessibilityValue(summary(meter, width: 1000))
+                    .help(meter.rawValue)
+                    .popover(isPresented: Binding(get: { opened == meter }, set: { if !$0 && opened == meter { opened = nil } }),
+                             arrowEdge: .top) {
+                        panel(meter)
+                    }
+                }
+            }.font(.system(size: 11)).foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }.frame(height: 24)
+    }
+
+    private var contextRing: some View {
+        ZStack {
+            Circle().stroke(Color.secondary.opacity(0.26), lineWidth: 2)
+            if let ratio = metrics?.context?.ratio {
+                Circle().trim(from: 0, to: ratio).stroke(.secondary, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+            }
+        }.frame(width: 11, height: 11)
+    }
+
+    private func summary(_ meter: Meter, width: CGFloat) -> String {
+        var parts = [String]()
+        switch meter {
+        case .activity:
+            if let n = metrics?.activity?.turns { parts.append("\(n) 轮") }
+            if let n = metrics?.activity?.steps, width >= 520 { parts.append("\(n) 步") }
+            if let tps = metrics?.activity?.throughput, width >= 410 {
+                parts.append(MetricFormat.number(tps, digits: 0) + " tok/s")
+            }
+        case .tokens:
+            if let tokens = metrics?.tokens {
+                if let n = tokens.total { parts.append(MetricFormat.compact(n) + " tok") }
+                if let ratio = tokens.hitRatio, width >= 520 { parts.append("缓存命中 " + MetricFormat.percent(ratio)) }
+                if let cost = tokens.cost, let currency = tokens.currency, width >= 640 {
+                    let partial = (tokens.unpriced ?? 0) > 0
+                    parts.append(MetricFormat.money(cost, currency) + (partial ? "（部分未计入）" : ""))
+                }
+            }
+        case .context:
+            if let ratio = metrics?.context?.ratio { parts.append(MetricFormat.percent(ratio)) }
+        }
+        return parts.isEmpty ? meter.rawValue : parts.joined(separator: " · ")
+    }
+
+    private func panel(_ meter: Meter) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label(meter.rawValue, systemImage: meter.icon).font(.system(size: 13, weight: .semibold))
+                Spacer(minLength: 12)
+                if meter == .tokens, let n = metrics?.tokens?.total { Text(n.formatted() + " tok").monospacedDigit() }
+                if meter == .context, let ratio = metrics?.context?.ratio { Text(MetricFormat.percent(ratio)).monospacedDigit() }
+            }
+            Divider()
+            switch meter {
+            case .activity: activityPanel
+            case .tokens: tokensPanel
+            case .context: contextPanel
+            }
+        }.font(.system(size: 12)).foregroundStyle(.primary).padding(16)
+            .frame(width: meter == .tokens ? 358 : 310, alignment: .leading)
+            .background(scheme == .dark ? Color(white: 0.18) : Color(white: 0.985))
+    }
+
+    private func row(_ name: String, _ value: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Text(name).foregroundStyle(.secondary)
+            Spacer(minLength: 4)
+            Text(verbatim: value).monospacedDigit().textSelection(.enabled)
+        }
+    }
+
+    private func empty(_ text: String) -> some View {
+        Text(loading ? "正在读取会话记录…" : text).foregroundStyle(.secondary)
+    }
+
+    @ViewBuilder private var activityPanel: some View {
+        if let a = metrics?.activity, a.turns != nil || a.steps != nil || a.llmMs != nil || a.toolMs != nil || a.turnMs != nil {
+            if a.turns != nil || a.steps != nil {
+                row("会话进度", [a.turns.map { "\($0) 轮" }, a.steps.map { "\($0) 步" }].compactMap { $0 }.joined(separator: " · "))
+            }
+            if let ms = a.llmMs { row("模型用时", MetricFormat.duration(ms)) }
+            if let ms = a.toolMs { row("工具调用用时", MetricFormat.duration(ms)) }
+            if a.llmMs == nil, let ms = a.turnMs { row("已记录轮次总用时", MetricFormat.duration(ms)) }
+            if let ttft = a.meanTTFT { row("平均首 Token 延迟（TTFT）", MetricFormat.number(ttft / 1000) + " 秒") }
+            if let tps = a.throughput { row("输出速度（TPS）", MetricFormat.number(tps) + " tok/s") }
+        } else { empty("原生记录暂未提供轮次或计时数据。") }
+    }
+
+    private static let tokenRows = [
+        ("input", "未缓存输入"), ("cacheRead", "缓存读取"), ("cacheWrite", "缓存写入"),
+        ("cacheWriteUnknown", "缓存写入 · 时长未知"), ("cacheWrite5m", "缓存写入 · 5 分钟"),
+        ("cacheWrite1h", "缓存写入 · 60 分钟"), ("output", "输出")
+    ]
+
+    @ViewBuilder private var tokensPanel: some View {
+        if let t = metrics?.tokens, t.total != nil || t.counts?.isEmpty == false {
+            if let ratio = t.hitRatio { row("缓存命中", MetricFormat.percent(ratio)) }
+            let availableRows = Self.tokenRows.filter { key, _ in
+                guard let n = t.counts?[key] else { return false }
+                return n > 0 || key == "input" || key == "output"
+            }
+            Grid(horizontalSpacing: 12, verticalSpacing: 8) {
+                ForEach(availableRows, id: \.0) { key, title in
+                    GridRow {
+                        Text(title).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
+                        Text((t.counts?[key] ?? 0).formatted() + " tok").gridColumnAlignment(.trailing)
+                        if let f = t.fees?[key], let currency = t.currency {
+                            Text(MetricFormat.money(f, currency) + (t.missing?.contains(key) == true ? "*" : "")).gridColumnAlignment(.trailing)
+                        } else if t.missing?.contains(key) == true {
+                            Text("未计价").foregroundStyle(.secondary).gridColumnAlignment(.trailing)
+                        }
+                    }
+                }
+            }.monospacedDigit().textSelection(.enabled)
+            if let cost = t.cost, let currency = t.currency {
+                Divider()
+                row("估算费用", MetricFormat.money(cost, currency) + ((t.unpriced ?? 0) > 0 ? "（部分未计入）" : ""))
+            }
+            if let count = t.unpriced, count > 0 {
+                Text("\(count) 次调用缺少完整计价数据。").font(.caption).foregroundStyle(.secondary)
+            }
+            if availableRows.isEmpty { Text("原生记录仅提供累计 Token 总数。").foregroundStyle(.secondary) }
+        } else { empty("原生记录暂未提供 Token 用量。") }
+    }
+
+    private var contextColors: [Color] { [.secondary, Color(red: 0.60, green: 0.49, blue: 0.87), Color(red: 0.34, green: 0.55, blue: 0.93)] }
+
+    @ViewBuilder private var contextPanel: some View {
+        if let c = metrics?.context, c.used != nil || c.window != nil {
+            let values = [c.systemTokens, c.toolsTokens, c.messageTokens]
+            let names = ["系统提示词", "工具定义", "对话消息"]
+            if let used = c.used {
+                let prefix = c.projected == true ? "≈ " : ""
+                row(c.projected == true ? "预计下次输入" : "最近一次输入",
+                    prefix + used.formatted() + (c.window.map { " / " + $0.formatted() } ?? "") + " tok")
+            } else if let window = c.window { row("上下文窗口", window.formatted() + " tok") }
+            if let ratio = c.ratio {
+                GeometryReader { geo in
+                    let sum = values.compactMap { $0 }.reduce(0, +)
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Color.secondary.opacity(0.16))
+                        HStack(spacing: 0) {
+                            if sum > 0 {
+                                ForEach(0..<3) { i in
+                                    contextColors[i].frame(width: geo.size.width * ratio * Double(values[i] ?? 0) / Double(sum))
+                                }
+                            } else { contextColors[2].frame(width: geo.size.width * ratio) }
+                        }
+                    }.clipShape(Capsule())
+                }.frame(height: 5)
+            }
+            ForEach(0..<3) { i in
+                if let value = values[i] {
+                    HStack(spacing: 7) {
+                        RoundedRectangle(cornerRadius: 2).fill(contextColors[i]).frame(width: 7, height: 7)
+                        row(names[i], "≈ " + value.formatted() + " tok")
+                    }
+                }
+            }
+            if values.contains(where: { $0 != nil }) {
+                Text("分项为原生估算值。").font(.caption).foregroundStyle(.secondary)
+            }
+        } else { empty("原生记录暂未提供上下文窗口或占用量。") }
+    }
+}

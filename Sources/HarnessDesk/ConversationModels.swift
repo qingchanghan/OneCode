@@ -84,6 +84,43 @@ struct Usage: Decodable {
         return parts.joined(separator:"  ·  ")
     }
 }
-struct History: Decodable { let revision: String?; let items: [Event]; let total, start: Int; let usage: Usage?; let goal: NativeGoal?; let quota: NativeQuota? }
+struct SessionMetrics: Decodable {
+    struct Activity: Decodable {
+        let turns, steps, llmMs, toolMs, turnMs, ttftMs, ttftSteps, decodeTokens, decodeMs: Int?
+        var meanTTFT: Double? {
+            guard let ttftMs, let ttftSteps, ttftSteps > 0 else { return nil }
+            return Double(ttftMs) / Double(ttftSteps)
+        }
+        var throughput: Double? {
+            guard let decodeTokens, let decodeMs, decodeMs > 0 else { return nil }
+            return 1000 * Double(decodeTokens) / Double(decodeMs)
+        }
+    }
+    struct Tokens: Decodable {
+        let total, prompt, unpriced: Int?
+        let counts: [String: Int]?
+        let fees: [String: Double]?
+        let missing: [String]?
+        let cost: Double?
+        let currency: String?
+        var hitRatio: Double? {
+            guard let read = counts?["cacheRead"], let prompt, prompt > 0, read <= prompt else { return nil }
+            return Double(read) / Double(prompt)
+        }
+    }
+    struct Context: Decodable {
+        let used, window, systemTokens, toolsTokens, messageTokens: Int?
+        let projected: Bool?
+        var ratio: Double? {
+            guard let used, let window, window > 0 else { return nil }
+            return min(1, Double(used) / Double(window))
+        }
+    }
+    let activity: Activity?
+    let tokens: Tokens?
+    let context: Context?
+}
+
+struct History: Decodable { let revision: String?; let items: [Event]; let total, start: Int; let usage: Usage?; let goal: NativeGoal?; let quota: NativeQuota?; var metrics: SessionMetrics? = nil }
 struct Owner: Decodable { let connected, running: Bool; let detail, turn: String?; var canQueue: Bool? = nil }
 struct Receipt: Decodable { let accepted: Bool }

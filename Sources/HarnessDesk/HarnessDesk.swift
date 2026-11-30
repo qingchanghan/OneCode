@@ -97,6 +97,7 @@ struct Conversation: View {
     @State private var pageStart=0
     @State private var owner: Owner?
     @State private var usage: Usage?
+    @State private var metrics: SessionMetrics?
     @State private var nativeInfo: NativeInfo?
     @State private var goal: NativeGoal?
     @State private var quota: NativeQuota?
@@ -208,8 +209,12 @@ struct Conversation: View {
                     .background(DeskInk.raised(scheme), in: RoundedRectangle(cornerRadius: 12))
                     .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(MacChrome.outline, lineWidth: 1).allowsHitTesting(false) }
                     .shadow(color: .black.opacity(scheme == .dark ? 0.20 : 0.075), radius: 6, y: 2)
-                    .padding(.horizontal, 24).padding(.top, 6).padding(.bottom, 18).frame(maxWidth: .infinity)
+                    .padding(.horizontal, 24).padding(.top, 6).frame(maxWidth: .infinity)
             }
+            ConversationStatusBar(metrics: metrics, loading: loading)
+                .frame(maxWidth: MacChrome.readingWidth)
+                .padding(.horizontal, 24).padding(.top, 4).padding(.bottom, 6)
+                .frame(maxWidth: .infinity)
         }.environment(\.sessionImage) { ref in
             if let native = ref.nativeId { return try await Worker.call(args+["attachment",session.agent,session.id,native]) }
             return try await Worker.call(args+["image",session.agent,session.id,String(ref.index),String(ref.part)])
@@ -248,7 +253,7 @@ struct Conversation: View {
             sourceRevision=h.revision
             pageStart=h.start
             if events != h.items { events=h.items;revision+=1 }
-            total=h.total;usage=h.usage;goal=h.goal;quota=h.quota;trouble=""
+            total=h.total;usage=h.usage;metrics=h.metrics;goal=h.goal;quota=h.quota;trouble=""
         } catch { if request==historyRequest && !Task.isCancelled {trouble=error.localizedDescription} }
     }
     private func loadInfo() async {

@@ -97,6 +97,7 @@ test('Codex database-only conversations can be opened and paged with public reas
   modern.close()
   const timed = run()
   assert.equal(timed.start,last.start)
+  assert.deepEqual(timed.metrics.activity,{turns:1,turnMs:16000})
   assert.deepEqual(timed.items.map(v=>[v.text,v.turnId,v.turnDurationMs]),last.items.map(v=>[v.text,'turn-1',16000]))
 })
 
@@ -123,10 +124,19 @@ test('provider-specific prices preserve context tiers, cache lifetimes and bille
   assert.deepEqual(full.goal,{objective:'finish review',status:'active'})
   assert.ok(Math.abs(full.usage.cost-(70+4+8+6)*2/1e6)<1e-12)
   assert.equal(full.usage.unpriced,undefined)
+  assert.deepEqual(full.metrics.tokens.counts,{input:14,output:4,cacheRead:0,cacheWrite5m:4,cacheWrite1h:2})
+  assert.equal(full.metrics.tokens.total,24)
+  assert.equal(full.metrics.tokens.prompt,20)
+  assert.equal(full.metrics.tokens.fees.cacheWrite5m,16/1e6)
   delete usage.cacheWrite1hTokens
   save()
   const partial=call(query).usage
   assert.equal(partial.unpriced,2)
+  const {tokens}=call(query).metrics
+  assert.equal(tokens.total,24)
+  assert.equal(tokens.counts.cacheWriteUnknown,6)
+  assert.deepEqual(tokens.missing,['cacheWriteUnknown'])
+  assert.equal(tokens.fees.cacheWriteUnknown,undefined)
   assert.ok(Math.abs(partial.cost-74*2/1e6)<1e-12)
 })
 
@@ -151,4 +161,72 @@ test('an append to a watched transcript wakes the reader and returns the new rev
   const changed=await update
   assert.notEqual(changed.revision,first.revision)
   assert.equal(changed.items.at(-1).text,'native append')
+})
+
+test('full-session statistics survive paging and distinguish average TTFT, weighted decode speed and context', t => {
+  const home=mkdtempSync(join(tmpdir(),'harnessdesk-meter-'))
+  t.after(()=>rmSync(home,{recursive:true,force:true}))
+  const dir=join(home,'sessions','p','meter')
+  mkdirSync(dir,{recursive:true})
+  const rows=[{type:'session',cwd:'/p'},{type:'request/context',data:{contextWindow:2000}}]
+  for (const [turn,start,first,end,out] of [[1,100,200,1200,100],[2,2000,2500,5500,900]]) {
+    const data={turn,step:1}
+    rows.push({type:'user/message',data:{content:'turn'}},{type:'step/start',time:start,data},
+      {type:'assistant/attempt',data:{...data,stream:[{type:'chunk',time:first,chunk:{type:'text-delta',text:'a'}},
+        {type:'chunk',time:end,chunk:{type:'usage',usage:{inputTokens:800,outputTokens:out,cacheReadTokens:100}}}]}},
+      {type:'assistant/message',time:end,data:{...data,usage:{inputTokens:800,outputTokens:out,cacheReadTokens:100}}},
+      {type:'tool/call',time:end,data:{callId:'call'}},
+      {type:'tool/result',time:end+10,data:{message:{source:{callId:'call'}}}},
+      {type:'step/end',time:end+10,data})
+  }
+  writeFileSync(join(dir,'session.v4.jsonl'),rows.map((r,i)=>JSON.stringify({...r,seq:i})).join('\n'))
+  const query=(extra={})=>JSON.parse(execFileSync(process.execPath,['--no-warnings',worker,Buffer.from(JSON.stringify(
+    {op:'history',agent:'DeepSeek Harness',id:'meter',limit:1,...extra})).toString('base64')],{env:{...process.env,DSH_HOME:home}})).metrics
+  const expected=query()
+  assert.deepEqual(query({before:1}),expected)
+  assert.deepEqual(expected.activity,{turns:2,steps:2,llmMs:4600,toolMs:20,ttftMs:600,ttftSteps:2,decodeMs:4000,decodeTokens:1000})
+  assert.equal(expected.tokens.total,2800)
+  assert.equal(expected.tokens.unpriced,2)
+  assert.equal(expected.tokens.cost,undefined)
+  assert.deepEqual(expected.context,{used:900,window:2000})
+  const cache=join(home,'storages','session_projcache','sessions')
+  mkdirSync(cache,{recursive:true})
+  const snapshot=seq=>writeFileSync(join(cache,'meter.json'),JSON.stringify({record:{rows:{
+    contextPressure:{seq,val:{contextWindow:2000,pressureTokens:900,sampledSurfaceTokens:100,surfaceTokens:121}},
+    contextBreakdown:{seq,val:{breakdown:{systemTokens:80,toolsTokens:40,messageTokens:801}}}}}}))
+  snapshot(0)
+  assert.deepEqual(query().context,expected.context)
+  snapshot(rows.length-1)
+  assert.deepEqual(query().context,{used:921,projected:true,window:2000,systemTokens:80,toolsTokens:40,messageTokens:801})
+})
+
+test('Claude settlements replace chunks of the same response; Codex uses the native cumulative token counter', async t => {
+  const home=mkdtempSync(join(tmpdir(),'harnessdesk-native-meter-'))
+  t.after(()=>rmSync(home,{recursive:true,force:true}))
+  const run=agent=>JSON.parse(execFileSync(process.execPath,['--no-warnings',worker,Buffer.from(JSON.stringify({
+    op:'history',agent,id:'session',limit:1})).toString('base64')],{env:{...process.env,CODEX_HOME:home,CLAUDE_CONFIG_DIR:home}})).metrics
+  const save=(file,events)=>writeFileSync(file,events.map(e=>JSON.stringify(e)).join('\n'))
+  const dir=join(home,'projects','example')
+  mkdirSync(dir,{recursive:true})
+  const msg=(id,output)=>({type:'assistant',message:{id,content:'reply',usage:{
+    input_tokens:1,cache_read_input_tokens:7,cache_creation_input_tokens:2,output_tokens:output}}})
+  save(join(dir,'session.jsonl'),[{type:'user',cwd:'/project',uuid:'u',message:{content:'start'}},
+    msg('one',1),msg('one',6),msg('two',3),{type:'system',subtype:'turn_duration',durationMs:3000}])
+  const claude=run('Claude Code')
+  assert.deepEqual(claude.activity,{turns:1,steps:2,turnMs:3000})
+  assert.deepEqual(claude.tokens,{counts:{input:2,cacheRead:14,cacheWrite:4,output:9},prompt:20,total:29})
+  const {DatabaseSync}=await import('node:sqlite')
+  const db=new DatabaseSync(join(home,'state_1.sqlite'))
+  const file=join(home,'test.jsonl')
+  db.exec('CREATE TABLE threads(id,title,cwd,updated_at,rollout_path,archived)')
+  db.prepare('INSERT INTO threads VALUES(?,?,?,?,?,?)').run('session','session','/project',0,file,0)
+  db.close()
+  const info={model_context_window:1000,last_token_usage:{input_tokens:20,output_tokens:5,cached_input_tokens:10},
+    total_token_usage:{input_tokens:105,output_tokens:25,cached_input_tokens:50,total_tokens:130}}
+  const sample={type:'event_msg',payload:{type:'token_count',info}}
+  save(file,[{type:'turn_context',payload:{turn_id:'t'}},sample,sample])
+  const codex=run('Codex')
+  assert.equal(codex.tokens.total,130)
+  assert.equal(codex.tokens.counts.input,55)
+  assert.deepEqual(codex.context,{used:20,window:1000})
 })

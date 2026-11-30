@@ -20,6 +20,7 @@ const gemini = root('ANTIGRAVITY_GEMINI_DIR', '.gemini')
 const warnings = []
 const catalog = []
 const locations = new Map()
+const storedTokenTotals = new Map()
 
 function entries(dir) {
   try { return fs.readdirSync(dir, { withFileTypes: true }) }
@@ -110,9 +111,10 @@ function scanCodex() {
   if (!db) return
   const location = path.join(codex,db)
   const columns = new Set(rows(location, 'PRAGMA table_info(threads)').map(row => row.name))
-  const extra = ['source','agent_nickname','first_user_message','preview'].filter(name => columns.has(name))
+  const extra = ['source','agent_nickname','first_user_message','preview','tokens_used'].filter(name => columns.has(name))
   const fields = ['id','title','cwd','updated_at','rollout_path','archived',...extra].join(',')
   for (const r of rows(location,'SELECT '+fields+' FROM threads')) {
+    if (validCount(r.tokens_used) && r.tokens_used>0) storedTokenTotals.set(r.id,r.tokens_used)
     let subagent = false
     try { const source = JSON.parse(r.source); subagent = source === 'subagent' || !!source?.subagent } catch { subagent = r.source === 'subagent' }
     const title = r.title || (subagent && r.agent_nickname) || r.first_user_message || r.preview
@@ -191,13 +193,13 @@ function reportedUsage(agent, record) {
     }
   }
   if (agent === 'DeepSeek Harness' && record.type === 'assistant/message') {
-    const u = record.data?.usage
+    const u = settlementUsage(record.data)
     if (u) {
       const total = count(u.totalTokens), output = count(u.outputTokens), cached = count(u.cacheReadTokens)
       const fresh = count(u.inputTokens), write = count(u.cacheWriteTokens)
       let prompt
       if (total !== undefined && output !== undefined && total >= output) prompt = total-output
-      else if ([fresh, cached, write].every(n => n !== undefined)) prompt = fresh+cached+write
+      else if (fresh!=null && (cached!=null || u.cacheReadTokens==null) && (write!=null || u.cacheWriteTokens==null)) prompt = fresh+(cached ?? 0)+(write ?? 0)
       return {prompt, output, cached, fresh}
     }
   }
@@ -237,31 +239,86 @@ function nativePrice(provider,model) {
 }
 
 const resolvedPrices=new Map()
-function pricedAttempt(u,route) {
-  if (!route?.provider || !route?.model) return {partial:true}
-  const key=JSON.stringify([route.provider,route.model])
-  if (!resolvedPrices.has(key)) resolvedPrices.set(key,readJSON(priceFile(route.provider,route.model)) ?? nativePrice(route.provider,route.model))
-  const p=resolvedPrices.get(key)
-  if (!p) return {partial:true}
-  const valid=n=>Number.isSafeInteger(n) && n>=0
-  if (![u.inputTokens,u.outputTokens].every(valid)) return {partial:true}
-  const reads=u.cacheReadTokens ?? 0, writes=u.cacheWriteTokens ?? 0
-  if (!valid(reads) || !valid(writes)) return {partial:true}
-  const prompt=u.inputTokens + reads + writes
-  const tier=(p.tiers || []).filter(t=>prompt>t.abovePromptTokens).sort((a,b)=>b.abovePromptTokens-a.abovePromptTokens)[0] || p
-  const timed=tier.cacheWrite5m!=null || tier.cacheWrite1h!=null
-  const hour=u.cacheWrite1hTokens
-  const split=timed && valid(hour) && hour<=writes
-  const counts={input:u.inputTokens, output:u.outputTokens, cacheRead:reads, cacheWrite:timed?0:writes,
-    cacheWrite5m:split?writes-hour:0, cacheWrite1h:split?hour:0}
-  let cost=0,known=Object.values(counts).every(n=>n===0),partial=!!(p.requireCacheWriteUsage && u.cacheWriteTokens==null) || (timed && writes>0 && !split)
-  if (u.totalTokens!=null && u.totalTokens!==prompt+u.outputTokens) partial=true
-  for (const [k,n] of Object.entries(counts)) {
-    if (!n) continue
-    if (!Number.isFinite(tier[k]) || tier[k]<0) { partial=true;continue }
-    cost+=n*tier[k]/1e6; known=true
+const validCount = n => Number.isSafeInteger(n) && n>=0
+function settlementUsage(data) {
+  if (data?.usage) return data.usage
+  const stream=data?.stream
+  if (!Array.isArray(stream)) return
+  for (let i=stream.length-1;i>=0;i--) {
+    const chunk=stream[i].chunk
+    if (chunk?.type==='usage' && chunk.usage) return chunk.usage
   }
-  return {cost,currency:p.currency,known,partial}
+}
+
+function pricedAttempt(u,route) {
+  let p
+  if (route?.provider && route.model) {
+    const key=JSON.stringify([route.provider,route.model])
+    if (!resolvedPrices.has(key)) resolvedPrices.set(key,readJSON(priceFile(route.provider,route.model)) ?? nativePrice(route.provider,route.model))
+    p=resolvedPrices.get(key)
+  }
+  const reads=u.cacheReadTokens ?? 0, writes=u.cacheWriteTokens ?? 0
+  if (![u.inputTokens,u.outputTokens,reads,writes].every(validCount)) return {partial:true}
+  const prompt=u.inputTokens+reads+writes
+  const tier=(p?.tiers || []).filter(t=>prompt>t.abovePromptTokens).sort((a,b)=>b.abovePromptTokens-a.abovePromptTokens)[0] || p
+  const timed=tier?.cacheWrite5m!=null || tier?.cacheWrite1h!=null
+  const five=u.cacheWrite5mTokens
+  const hour=u.cacheWrite1hTokens ?? (validCount(five)?writes-five:undefined)
+  const split=validCount(hour) && hour<=writes && (five==null || validCount(five) && five+hour===writes)
+  const counts={input:u.inputTokens,output:u.outputTokens,cacheRead:reads}
+  if (split) { counts.cacheWrite5m=writes-hour; counts.cacheWrite1h=hour }
+  else counts[timed?'cacheWriteUnknown':'cacheWrite']=writes
+  const fees={}
+  let partial=!tier || !!(p?.requireCacheWriteUsage && u.cacheWriteTokens==null)
+  if (u.totalTokens!=null && u.totalTokens!==prompt+u.outputTokens) partial=true
+  for (const [key,n] of Object.entries(counts)) {
+    if (!n) continue
+    const rate=tier?.[!timed && ['cacheWrite5m','cacheWrite1h'].includes(key)?'cacheWrite':key]
+    if (!Number.isFinite(rate) || rate<0) { partial=true;continue }
+    fees[key]=n*rate/1e6
+  }
+  const cost=Object.values(fees).reduce((a,b)=>a+b,0)
+  return {counts,fees,cost,currency:p?.currency,known:!!p && (Object.keys(fees).length>0 || prompt+u.outputTokens===0),partial}
+}
+
+// Token counts survive missing rates and mixed currencies. Monetary subtotals
+// use one currency and explicitly mark rows with incomplete pricing.
+function billingTotals(entries) {
+  const counts={},fees={},missing=new Set()
+  let currency, cost, unpriced=0
+  for (const entry of entries) {
+    if (entry.known && currency==null) currency=entry.currency
+    const compatible=entry.known && currency===entry.currency
+    if (entry.partial || !compatible) unpriced++
+    if (compatible) cost=(cost ?? 0)+entry.cost
+    for (const [k,n] of Object.entries(entry.counts || {})) {
+      counts[k]=(counts[k] ?? 0)+n
+      if (compatible && entry.fees[k]!=null) fees[k]=(fees[k] ?? 0)+entry.fees[k]
+      else if (n>0) missing.add(k)
+    }
+  }
+  const total=Object.keys(counts).length?Object.values(counts).reduce((a,b)=>a+b,0):undefined
+  return {total,prompt:total==null?undefined:total-counts.output,counts,fees,missing:[...missing],currency,cost,unpriced:unpriced || undefined}
+}
+
+// Native projection rows carry their own event cursors; a lagging cache
+// must never replace a newer reading obtained directly from the transcript.
+function deepseekProjection(id,seq) {
+  const rows=readJSON(path.join(dsh,'storages','session_projcache','sessions',id+'.json'))?.record?.rows
+  const atHead=k=>seq>=0 && rows?.[k]?.seq===seq ? rows[k].val:undefined
+  const raw=atHead('sessionStats')
+  const activity=raw && Object.fromEntries(['turns','steps','llmMs','toolMs','ttftMs','ttftSteps','decodeMs','decodeTokens']
+    .filter(k=>validCount(raw[k])).map(k=>[k,raw[k]]))
+  const cp=atHead('contextPressure'), cb=atHead('contextBreakdown')
+  let context
+  if (cp) {
+    const used=cp.pressureTokens, projected=[used,cp.surfaceTokens,cp.sampledSurfaceTokens].every(validCount)
+      ? Math.max(0,used+cp.surfaceTokens-cp.sampledSurfaceTokens):undefined
+    const composition=cb?.breakdown ?? cb ?? {}
+    context={used:projected ?? used,projected:projected!=null,window:cp.contextWindow}
+    for (const k of ['systemTokens','toolsTokens','messageTokens']) if (validCount(composition[k])) context[k]=composition[k]
+  }
+  return {activity,context,usage:atHead('tokenUsage')?.totals}
 }
 function quotaSnapshot(agent) {
   const provider = {'Claude Code':'claude',Antigravity:'antigravity'}[agent]
@@ -433,7 +490,12 @@ function codexStoredHistory(id, limit, before, request) {
       if (items[0]?.data) return items[0]
       throw new Error('原生记录未包含图片数据')
     }
-    return {items,total,start,warnings}
+    const time=turnColumns.includes('duration_ms')?',sum(duration_ms) AS ms':''
+    const turns=turnColumns.includes('thread_id')
+      ? db.prepare('SELECT count(*) AS n'+time+' FROM thread_turns WHERE thread_id=?').get(id)
+      : {}
+    const used=storedTokenTotals.get(id)
+    return {items,total,start,warnings,metrics:{activity:{turns:turns.n || undefined,turnMs:turns.ms ?? undefined},tokens:used==null?undefined:{total:used}}}
   })
 }
 function codexStoredItem(item) {
@@ -547,20 +609,38 @@ async function main() {
     }
     throw new Error('原生索引中有此会话，当前找不到可读取的正文文件')
   }
-  let total=0, usage, timing, route, lastStep, currency, quota, goal, dshWindow, ownedFrom=0
+  let total=0, usage, timing, route, lastStep, quota, goal, dshWindow, ownedFrom=0
   let activeTurn, turnStart
   const durations=new Map()
-  const costs=new Map()
+  const costs=new Map(), turns=new Set(), calls=new Map(), claudeUsage=new Map()
+  let tokens, maxSeq=-1
+  const activity={}
+  const addTime=(k,n)=>{ if (Number.isFinite(n) && n>=0) activity[k]=(activity[k] ?? 0)+n }
   for await (const r of records(file,file.endsWith('.zstd'))) {
+    if (validCount(r.seq)) maxSeq=Math.max(maxSeq,r.seq)
     if (request.agent==='Codex') {
+      const all=r.type==='event_msg' && r.payload?.type==='token_count' && r.payload.info?.total_token_usage
+      if (all && validCount(all.total_tokens)) {
+        const counts={output:all.output_tokens,cacheRead:all.cached_input_tokens}
+        if ([all.input_tokens,all.cached_input_tokens].every(validCount) && all.input_tokens>=all.cached_input_tokens)
+          counts.input=all.input_tokens-all.cached_input_tokens
+        tokens={total:all.total_tokens,prompt:all.input_tokens,counts}
+      }
       if (r.type==='turn_context' || (r.type==='event_msg' && r.payload?.type==='task_started')) {
-        if (r.payload?.turn_id!=null) activeTurn=r.payload.turn_id
+        if (r.payload?.turn_id!=null) { activeTurn=r.payload.turn_id; turns.add(activeTurn) }
       } else if (r.type==='event_msg' && r.payload?.type==='task_complete') {
         const id=r.payload.turn_id, ms=r.payload.duration_ms
         if (id!=null && Number.isSafeInteger(ms) && ms>=0) durations.set(String(id),ms)
         if (activeTurn===id) activeTurn=undefined
       }
     } else if (request.agent==='DeepSeek Harness') {
+      if (r.type==='step/end') { addTime('steps',1); if (r.data?.turn!=null) turns.add(r.data.turn) }
+      if (r.type==='tool/call' && r.data?.callId && validCount(r.time)) calls.set(r.data.callId,r.time)
+      if (r.type==='tool/result') {
+        const callId=r.data?.message?.source?.callId
+        if (calls.has(callId)) { addTime('toolMs',r.time-calls.get(callId)); calls.delete(callId) }
+      }
+      if (r.type==='turn/end') calls.clear()
       if (r.type==='turn/start') { activeTurn=r.data?.turn; turnStart=r.time }
       if (r.type==='turn/end' && activeTurn!=null && activeTurn===r.data?.turn) {
         if (Number.isSafeInteger(turnStart) && Number.isSafeInteger(r.time) && r.time>=turnStart) {
@@ -570,13 +650,17 @@ async function main() {
       }
     } else if (request.agent==='Claude Code') {
       const content=r.message?.content
-      if (r.type==='user' && !r.isMeta && (typeof content==='string' || Array.isArray(content) && content.some(b=>b?.type==='text' || b?.type==='image'))) activeTurn=r.uuid
+      if (r.type==='user' && !r.isMeta && (typeof content==='string' || Array.isArray(content) && content.some(b=>b?.type==='text' || b?.type==='image'))) { activeTurn=r.uuid; if (r.uuid) turns.add(r.uuid) }
       if (r.type==='system' && r.subtype==='turn_duration' && activeTurn!=null) {
         if (Number.isSafeInteger(r.durationMs) && r.durationMs>=0) durations.set(String(activeTurn),r.durationMs)
         activeTurn=undefined
       }
     }
+    if (request.agent==='Antigravity' && r.type==='USER_INPUT') addTime('turns',1)
     const sample = reportedUsage(request.agent,r)
+    if (request.agent==='Claude Code' && sample && (r.message?.id || r.uuid)) {
+      claudeUsage.set(r.message?.id || r.uuid,r.message.usage)
+    }
     if (r.type==='request/context') dshWindow=Number.isSafeInteger(r.data?.contextWindow) && r.data.contextWindow>0?r.data.contextWindow:undefined
     if (r.type==='step/start') timing={turn:r.data?.turn,step:r.data?.step,start:r.time}
     if (r.type==='session') ownedFrom=r.inheritedEventCount ?? 0
@@ -586,23 +670,30 @@ async function main() {
       timing.first ??= firstToken(r.data?.stream)
     if (sample && Object.values(sample).some(n => n !== undefined)) {
       usage = sample
-      if (r.type==='assistant/message' && timing && timing.turn===r.data?.turn && timing.step===r.data?.step) {
-        const first=timing.first ?? firstToken(r.data?.stream)
-        if (Number.isFinite(first) && first>=timing.start && r.time>=first) {
-          usage.ttftMs=first-timing.start
-          if (sample.output!=null && r.time>first) usage.tokensPerSecond=sample.output*1000/(r.time-first)
+    }
+    if (r.type==='assistant/message' && timing && timing.turn===r.data?.turn && timing.step===r.data?.step) {
+      const first=timing.first ?? firstToken(r.data?.stream)
+      addTime('llmMs',r.time-timing.start)
+      if (Number.isFinite(first) && first>=timing.start && r.time>=first) {
+        addTime('ttftMs',first-timing.start); addTime('ttftSteps',1)
+        if (sample) usage.ttftMs=first-timing.start
+        if (sample?.output!=null && r.time>first) {
+          addTime('decodeMs',r.time-first); addTime('decodeTokens',sample.output)
+          usage.tokensPerSecond=sample.output*1000/(r.time-first)
         }
-        timing=undefined
       }
-
+      timing=undefined
     }
     if (request.agent==='DeepSeek Harness' && ['assistant/attempt','assistant/message'].includes(r.type) &&
-        r.data?.usage && (r.seq==null || r.seq>=ownedFrom)) {
-      const step=JSON.stringify([r.data.turn,r.data.step])
-      const source=r.data.message?.source
-      const entry=pricedAttempt(r.data.usage,source?.kind==='model'?source:route)
-      const slot=lastStep?.step===step ? lastStep.slot : costs.size
-      costs.set(slot,entry); lastStep={step,slot}
+        (r.seq==null || r.seq>=ownedFrom)) {
+      const u=settlementUsage(r.data)
+      if (u) {
+        const step=JSON.stringify([r.data.turn,r.data.step]), source=r.data.message?.source
+        const entry=pricedAttempt(u,source?.kind==='model'?source:route)
+        const same=lastStep?.step===step && r.data.step!=null
+        const slot=same?lastStep.slot:costs.size
+        costs.set(slot,entry); lastStep={step,slot}
+      }
     }
     if (r.type==='goal/change') goal=r.data?.goal ? {objective:r.data.goal.objective,status:r.data.goal.phase} : null
     if (r.type==='event_msg' && r.payload?.type==='token_count' && r.payload.rate_limits) {
@@ -635,17 +726,43 @@ async function main() {
     if (durations.has(item.turnId)) item.turnDurationMs=durations.get(item.turnId)
   }
   if (usage && dshWindow) usage.window=dshWindow
-  if (usage && costs.size) {
-    let cost=0, unpriced=0, known=false
-    for (const entry of costs.values()) {
-      if (entry.currency && currency && entry.currency!==currency) { unpriced++; continue }
-      if (entry.currency && entry.known) { currency=entry.currency;cost+=entry.cost;known=true }
-      if (entry.partial) unpriced++
+  if (durations.size) activity.turnMs=Array.from(durations.values()).reduce((a,b)=>a+b,0)
+  if (turns.size) activity.turns=turns.size
+  let context=usage && {used:usage.prompt,window:usage.window}
+  if (claudeUsage.size) {
+    activity.steps=claudeUsage.size
+    const counts={}
+    for (const u of claudeUsage.values()) {
+      for (const [k,v] of Object.entries({input:u.input_tokens,output:u.output_tokens,cacheRead:u.cache_read_input_tokens,cacheWrite:u.cache_creation_input_tokens})) {
+        if (validCount(v)) counts[k]=(counts[k] ?? 0)+v
+      }
     }
-    if (known) Object.assign(usage,{cost,currency})
-    if (unpriced) usage.unpriced=unpriced
+    const prompt=counts.input!=null?counts.input+(counts.cacheRead ?? 0)+(counts.cacheWrite ?? 0):undefined
+    tokens={counts,prompt,total:prompt!=null && counts.output!=null?prompt+counts.output:undefined}
   }
-  return {items,total,start:Math.max(0,Math.min(total,before)-items.length),usage,warnings,goal,quota,revision}
+  if (request.agent==='DeepSeek Harness') {
+    const native=deepseekProjection(request.id,maxSeq)
+    Object.assign(activity,native.activity)
+    if (native.context) context=native.context
+    if (costs.size) {
+      tokens=billingTotals(costs.values())
+      usage ??= {}
+      if (tokens.cost!=null) Object.assign(usage,{cost:tokens.cost,currency:tokens.currency})
+      if (tokens.unpriced) usage.unpriced=tokens.unpriced
+    }
+    // Forks may inherit context; billing only covers newly incurred calls.
+    if (!ownedFrom && native.usage) {
+      const u=native.usage
+      if ([u.uncachedInputTokens,u.outputTokens,u.cacheReadTokens,u.cacheWriteTokens].every(validCount)) {
+        const prompt=u.uncachedInputTokens+u.cacheReadTokens+u.cacheWriteTokens
+        tokens ??= {counts:{input:u.uncachedInputTokens,cacheRead:u.cacheReadTokens,cacheWrite:u.cacheWriteTokens,output:u.outputTokens}}
+        tokens.prompt=prompt;tokens.total=prompt+u.outputTokens
+      }
+    }
+  }
+  return {items,total,start:Math.max(0,Math.min(total,before)-items.length),usage,warnings,goal,quota,revision,
+    metrics:{activity,tokens,context}}
+
 }
 try { console.log(JSON.stringify(await main())) }
 catch(e) { console.error(e.message); process.exitCode=1 }
