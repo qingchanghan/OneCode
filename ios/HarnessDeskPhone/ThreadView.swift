@@ -71,11 +71,17 @@ struct ThreadView: View {
                 }.padding(.horizontal, 14).padding(.vertical, 16)
             }
             .defaultScrollAnchor(before == nil ? .bottom : .top, for: .initialOffset)
+            // Keep the newest message in view while it grows, unless the reader scrolled up.
+            .defaultScrollAnchor(before == nil && following ? .bottom : nil, for: .sizeChanges)
             .onScrollGeometryChange(for: Bool.self) { geometry in
-                geometry.contentSize.height - geometry.visibleRect.maxY < 120
+                // visibleRect spans the area under the composer, which is the bottom content inset.
+                geometry.contentSize.height + geometry.contentInsets.bottom - geometry.visibleRect.maxY < 120
             } action: { _, nearEnd in following = nearEnd }
             .onChange(of: page?.items) { old, _ in
-                if before == nil && (following || old == nil) { proxy.scrollTo("end", anchor: .bottom) }
+                guard before == nil && (following || old == nil) else { return }
+                proxy.scrollTo("end", anchor: .bottom)
+                // Lazy rows settle their heights after the first pass; land on the real bottom.
+                Task { try? await Task.sleep(for: .milliseconds(120)); proxy.scrollTo("end", anchor: .bottom) }
             }
             .scrollDismissesKeyboard(.interactively)
             .overlay(alignment: .bottomTrailing) {
@@ -136,10 +142,17 @@ struct ThreadView: View {
         .safeAreaInset(edge: .bottom, spacing: 0) { composer }
         .task(id: session.identity) {
             info = try? await relay.call(Command(op: "info", agent: session.agent, id: session.id), as: NativeInfo.self)
-            switch ProcessInfo.processInfo.environment["ONECODE_SCREEN"] {
+            let env = ProcessInfo.processInfo.environment
+            switch env["ONECODE_SCREEN"] {
             case "details": details = true
             case "settings": settings = true
             default: break
+            }
+            // Development aid: type and send a message once connected.
+            if let text = env["ONECODE_SEND"], !text.isEmpty {
+                for _ in 0..<40 where owner?.connected != true { try? await Task.sleep(for: .milliseconds(250)) }
+                draft = text
+                if canSubmit { submit("send") }
             }
         }
         .onChange(of: phase) { _, next in if next != .active { owner = nil } }
