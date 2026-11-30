@@ -11,6 +11,10 @@ import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
+import android.webkit.WebResourceResponse;
+import java.io.IOException;
+import java.util.HashMap;
+import java.util.Map;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.EditText;
@@ -72,6 +76,33 @@ public final class DeskActivity extends Activity {
         settings.setAllowContentAccess(false);
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         web.setWebViewClient(new WebViewClient() {
+            @Override public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                Uri uri = request.getUrl();
+                if (!"GET".equals(request.getMethod()) || !"https".equals(uri.getScheme()) ||
+                    !server.getRawAuthority().equalsIgnoreCase(uri.getEncodedAuthority())) return null;
+                String path = uri.getEncodedPath();
+                if ("/".equals(path)) path = "/index.html";
+                String mime;
+                switch (path) {
+                    case "/index.html": mime = "text/html"; break;
+                    case "/app.js": case "/transport.mjs": case "/conversation.mjs": mime = "text/javascript"; break;
+                    case "/style.css": mime = "text/css"; break;
+                    case "/onecode-192.png": case "/onecode-512.png": case "/agent-marks.png": mime = "image/png"; break;
+                    case "/manifest.webmanifest": mime = "application/manifest+json"; break;
+                    default: return null;
+                }
+                Map<String,String> headers = new HashMap<>();
+                headers.put("Cache-Control", "no-store");
+                headers.put("X-Content-Type-Options", "nosniff");
+                headers.put("Referrer-Policy", "no-referrer");
+                headers.put("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; frame-src 'self'; connect-src 'self'; manifest-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'");
+                try {
+                    return new WebResourceResponse(mime, mime.startsWith("image/") ? null : "UTF-8",
+                        200, "OK", headers, getAssets().open(path.substring(1)));
+                } catch (IOException missing) {
+                    return new WebResourceResponse(mime, "UTF-8", 404, "Not found", headers, null);
+                }
+            }
             @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 Uri u=request.getUrl();
                 return !"https".equals(u.getScheme()) || !server.getRawAuthority().equalsIgnoreCase(u.getEncodedAuthority());
@@ -101,9 +132,13 @@ public final class DeskActivity extends Activity {
 
     @Override public void onBackPressed() {
         if (web==null) {super.onBackPressed();return;}
-        web.evaluateJavascript("document.body.classList.contains('open')", result -> {
-            if ("true".equals(result)) web.evaluateJavascript("document.getElementById('back').click()",null);
-            else new AlertDialog.Builder(this).setItems(new String[]{"退出","连接其他中转"},(d,i)->{
+        web.evaluateJavascript("(function(){var d=document.querySelector('dialog[open]');" +
+            "if(d && d.id!=='pair'){d.close();return 'handled'};" +
+            "if(!d && document.body.classList.contains('open')){document.getElementById('back').click();return 'handled'};" +
+            "if(!d && document.querySelector('[data-view=groups][aria-pressed=true]')){document.querySelector('[data-view=recent]').click();return 'handled'};" +
+            "return 'exit'})()", result -> {
+            if ("\"handled\"".equals(result)) return;
+            new AlertDialog.Builder(this).setItems(new String[]{"退出","连接其他中转"},(d,i)->{
                 if (i==0) finish();
                 else {web.destroy();web=null;getPreferences(MODE_PRIVATE).edit().remove("relay").apply();pair();}
             }).show();

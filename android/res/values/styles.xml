@@ -1,0 +1,9 @@
+<resources>
+    <style name="OneCodeTheme" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#fafaf9</item>
+        <item name="android:statusBarColor">#fafaf9</item>
+        <item name="android:navigationBarColor">#fafaf9</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+    </style>
+</resources>

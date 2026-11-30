@@ -120,11 +120,11 @@ struct Workspace: View {
     @Environment(\.scenePhase) private var phase
     @StateObject private var model = WorkspaceModel()
     @State private var search = ""
-    @AppStorage("library.mode") private var order = BrowseOrder(.machine)
+    @AppStorage("library.mode") private var order = BrowseOrder(rawValue: "机器|Agent")!
     @Environment(\.colorScheme) private var scheme
     @State private var repairing = false
     @State private var creating = false
-    @AppStorage("phone.groups") private var grouped=false
+    @State private var grouped = false
     @State private var path = [PhoneSession]()
 
     var body: some View {
@@ -169,52 +169,92 @@ struct Workspace: View {
 
     private var library: some View {
         let host: (PhoneSession)->String = { $0.machine ?? "" }
-        let groups = LibraryGroup<PhoneSession>.make(model.catalog?.sessions ?? [], order: order, search: search, host: host)
+        return sessionList(grouped: grouped, host: host)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                VStack(spacing: 0) {
+                    Divider()
+                    HStack(spacing: 12) {
+                        libraryTab("最近", icon: "clock", isGroup: false)
+                        libraryTab("分组", icon: "square.stack.3d.up", isGroup: true)
+                    }.padding(.horizontal, 16).padding(.vertical, 3)
+                }.background(.bar)
+            }
+        .navigationTitle(grouped ? "分组浏览" : "最近会话")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                Menu {
+                    Button("全部机器", systemImage: model.allMachines ? "checkmark" : "desktopcomputer") {
+                        model.selectMachine("*")
+                    }
+                    ForEach(model.machines) { machine in
+                        Button(machine.name + (machine.online ? "" : " · 离线"),
+                               systemImage: !model.allMachines && model.relay?.target == machine.id ? "checkmark" : "desktopcomputer") {
+                            model.selectMachine(machine.id)
+                        }
+                    }
+                    Divider()
+                    Button("连接设置", systemImage: "key") { repairing = true }
+                } label: {
+                    Image(systemName: "server.rack").accessibilityLabel("选择机器与连接设置")
+                }
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("新建会话", systemImage: "square.and.pencil") { creating = true }
+                    .disabled(!model.machines.contains(where: \.online))
+            }
+        }
+    }
+
+    private func libraryTab(_ title: String, icon: String, isGroup: Bool) -> some View {
+        Button { grouped = isGroup } label: {
+            Label(title, systemImage: icon).font(.subheadline.weight(grouped == isGroup ? .semibold : .regular))
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .foregroundStyle(grouped == isGroup ? Color.primary : .secondary)
+                .contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityAddTraits(grouped == isGroup ? .isSelected : [])
+    }
+
+    private func sessionList(grouped: Bool, host: @escaping (PhoneSession) -> String) -> some View {
+        let sessions = model.catalog?.sessions ?? []
+        let groups = grouped ? LibraryGroup.make(sessions, order: order, search: search, host: host) : []
         return VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    Text("会话").font(.largeTitle.weight(.semibold))
+                HStack(spacing: 7) {
+                    Circle().fill(model.issue != nil ? Color.orange : model.catalog == nil ? .secondary : .green)
+                        .frame(width: 6, height: 6)
+                    Text(model.allMachines ? "\(model.machines.filter(\.online).count) 台机器在线" : model.catalog?.host ?? "正在连接")
                     Spacer()
-                    Button { creating=true } label: { Image(systemName:"square.and.pencil").frame(width:36,height:40) }.accessibilityLabel("新建会话")
-                    Button { repairing = true } label: { Image(systemName: "key").frame(width: 40, height: 40) }
-                        .accessibilityLabel("连接设置")
-                }
-                if let relay=model.relay, !model.machines.isEmpty {
-                    Picker("开发机",selection:Binding(get:{model.allMachines ? "*" : relay.target},set:{model.selectMachine($0)})) {
-                        Text("全部机器").tag("*")
-                        ForEach(model.machines) { host in Text(host.name + (host.online ? "" : " · 离线")).tag(host.id) }
-                    }.pickerStyle(.menu)
-                }
-                if let catalog = model.catalog {
-                    HStack(spacing: 6) {
-                        Circle().fill(model.issue == nil ? DeskInk.jade : .orange).frame(width: 7, height: 7)
-                        Text(verbatim: catalog.host)
-                        Spacer()
-                        Text("\(catalog.sessions.count) 条会话").monospacedDigit()
-                    }.font(.caption).foregroundStyle(.secondary)
-                }
-                Picker("会话视图",selection:$grouped) { Text("最近").tag(false);Text("分组浏览").tag(true) }.pickerStyle(.segmented)
+                    if model.catalog != nil { Text("\(sessions.count) 条会话").monospacedDigit() }
+                }.font(.caption).foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                    TextField("搜索会话、项目或 Agent", text: $search)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    if !search.isEmpty {
+                        Button("清除搜索", systemImage: "xmark.circle.fill") { search = "" }.labelStyle(.iconOnly)
+                    }
+                }.font(.subheadline).padding(11)
+                 .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 11))
                 if grouped { BrowseTabs(order: $order) }
-                HStack {
-                    Image(systemName: "magnifyingglass")
-                    TextField("搜索会话、项目或 Agent", text: $search).textInputAutocapitalization(.never)
-                    if !search.isEmpty { Button { search = "" } label: { Image(systemName: "xmark.circle.fill") }.accessibilityLabel("清除搜索") }
-                }.font(.subheadline).foregroundStyle(.secondary).padding(10)
-                    .background(DeskInk.raised(scheme), in: RoundedRectangle(cornerRadius: 10))
-            }.padding(.horizontal, 18).padding(.bottom, 12).background(DeskInk.shelf(scheme))
-            Divider()
+            }.padding(.horizontal, 18).padding(.vertical, 10)
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
-                    if let issue = model.issue { Label(issue, systemImage: "exclamationmark.circle").font(.callout).foregroundStyle(.secondary).padding(10) }
-                    if grouped { LibraryGroups(groups: groups, order: order, searching: !search.isEmpty, machine: host,
-                                  selected: { _ in false }, open: { path.append($0) }) } else {
-                        RecentSessions(sessions:model.catalog?.sessions ?? [],search:search,machine:host,selected:{_ in false},open:{path.append($0)})
+                    if let issue = model.issue {
+                        Label(issue, systemImage: "exclamationmark.circle").font(.callout).foregroundStyle(.secondary).padding(10)
                     }
-                    if model.catalog != nil && groups.isEmpty {
-                        ContentUnavailableView("没有匹配的会话", systemImage: "bubble.left.and.text.bubble.right")
+                    if grouped {
+                        LibraryGroups(groups: groups, order: order, searching: !search.isEmpty, machine: host,
+                                      selected: { _ in false }, open: { path.append($0) })
+                    } else {
+                        RecentSessions(sessions: sessions, search: search, machine: host,
+                                       selected: { _ in false }, open: { path.append($0) })
+                    }
+                    if model.catalog != nil && !sessions.contains(where: { $0.matches(search.trimmingCharacters(in: .whitespacesAndNewlines), host: host($0)) }) {
+                        ContentUnavailableView(search.isEmpty ? "暂无会话" : "没有匹配的会话", systemImage: "bubble.left.and.text.bubble.right")
                     } else if model.catalog == nil && model.issue == nil { ProgressView("正在读取开发机会话").padding() }
                 }.padding(.horizontal, 12).padding(.bottom)
             }.scrollDismissesKeyboard(.interactively).refreshable { await model.refresh() }
-        }.background(DeskInk.paper(scheme)).toolbar(.hidden, for: .navigationBar)
+        }.background(DeskInk.paper(scheme))
     }
 }

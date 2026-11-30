@@ -42,30 +42,14 @@ struct AgentMark: View {
         }.frame(width: size, height: size).foregroundStyle(.secondary).accessibilityHidden(true)
     }
     #else
-    private var symbol: String {
-        switch agent {
-        case "Codex": return "chevron.left.forwardslash.chevron.right"
-        case "DeepSeek Harness": return "water.waves"
-        case "Claude Code": return "sun.max"
-        case "Antigravity": return "sparkles"
-        default: return "terminal"
-        }
-    }
-    private var color: Color {
-        switch agent {
-        case "Codex": return .indigo
-        case "DeepSeek Harness": return .blue
-        case "Claude Code": return .orange
-        case "Antigravity": return .purple
-        default: return DeskInk.jade
-        }
-    }
+    private static let assets = ["Codex": "MarkCodex", "DeepSeek Harness": "MarkDeepSeek",
+                                 "Claude Code": "MarkClaude", "Antigravity": "MarkAntigravity"]
     var body: some View {
-        Image(systemName: agent == "Claude Code" ? "sun.max.fill" : symbol)
-            .font(.system(size: size * 0.45, weight: .semibold)).foregroundStyle(color)
-            .frame(width: size, height: size)
-            .background(color.opacity(0.12), in: RoundedRectangle(cornerRadius: size * 0.30))
-            .accessibilityHidden(true)
+        Group {
+            if let asset = Self.assets[agent] {
+                Image(asset).renderingMode(.original).resizable().scaledToFit()
+            } else { Image(systemName: "terminal").foregroundStyle(.secondary) }
+        }.frame(width: size, height: size).accessibilityHidden(true)
     }
     #endif
 }
@@ -214,12 +198,8 @@ struct LibraryGroups<Item: LibrarySession>: View {
                     if searching { searchExpansion[group.id] = !expanded } else { opened[group.id] = !expanded }
                 } label: {
                     HStack(spacing: 9) {
-                        #if os(macOS)
                         if group.mode == .agent { AgentMark(agent: group.title, size: 16) }
                         else { Image(systemName: group.mode.symbol).symbolRenderingMode(.monochrome).foregroundStyle(DeskInk.jade) }
-                        #else
-                        Image(systemName: group.mode.symbol).symbolRenderingMode(.monochrome).foregroundStyle(DeskInk.jade)
-                        #endif
                         VStack(alignment: .leading, spacing: 3) {
                             Text(verbatim: group.title).font(.subheadline.weight(.semibold)).lineLimit(1)
                             if !group.detail.isEmpty { Text(verbatim: group.detail).font(.caption2).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle) }

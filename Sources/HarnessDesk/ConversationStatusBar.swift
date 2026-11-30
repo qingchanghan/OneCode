@@ -48,6 +48,25 @@ struct ConversationStatusBar: View {
     @State private var hovering: Meter?
 
     var body: some View {
+        #if os(iOS)
+        HStack(spacing: 3) {
+            ForEach(Meter.allCases) { meter in
+                Button { opened = meter } label: {
+                    HStack(spacing: 5) {
+                        if meter == .context { contextRing }
+                        else { Image(systemName: meter.icon) }
+                        Text(verbatim: summary(meter, width: 320)).lineLimit(1).monospacedDigit()
+                    }.font(.caption).padding(.horizontal, 8).frame(minHeight: 40)
+                        .contentShape(Rectangle())
+                }.buttonStyle(.plain).accessibilityLabel(meter.rawValue)
+                    .accessibilityValue(summary(meter, width: 1000))
+            }
+        }.foregroundStyle(.secondary)
+         .sheet(item: $opened) { meter in
+             ScrollView { panel(meter) }
+                 .presentationDetents([.medium, .large]).presentationDragIndicator(.visible)
+         }
+        #else
         GeometryReader { geometry in
             HStack(spacing: geometry.size.width < 420 ? 4 : 10) {
                 ForEach(Meter.allCases) { meter in
@@ -80,6 +99,7 @@ struct ConversationStatusBar: View {
             }.font(.system(size: 11)).foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }.frame(height: 24)
+        #endif
     }
 
     private var contextRing: some View {
@@ -130,9 +150,14 @@ struct ConversationStatusBar: View {
             case .tokens: tokensPanel
             case .context: contextPanel
             }
-        }.font(.system(size: 12)).foregroundStyle(.primary).padding(16)
+        }
+        #if os(iOS)
+        .font(.subheadline).foregroundStyle(.primary).padding(22).padding(.top, 10)
+        #else
+        .font(.system(size: 12)).foregroundStyle(.primary).padding(16)
             .frame(width: meter == .tokens ? 358 : 310, alignment: .leading)
             .background(scheme == .dark ? Color(white: 0.18) : Color(white: 0.985))
+        #endif
     }
 
     private func row(_ name: String, _ value: String) -> some View {

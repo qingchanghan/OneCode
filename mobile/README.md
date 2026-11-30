@@ -38,4 +38,10 @@ VPS 的 8443 从 Mac 可完成 TLS 并加载页面。H20 出口代理连接同�
 
 要在已有配对目录增加一台机器，可运行 `python3 mobile/pair.py 私有目录 --add-host mac --name Mac`，把更新的 relay.json 部署到中转并重启，再将生成的 host-mac.json 作为新机器独占的 host.json 启动 mobile/host.py。原来手机的令牌及 H20 配置继续有效。手机读取 /hosts 查看每台主机的在线状态。每台主机有独立连接凭据；手机与被授权的主机共享内容密钥。中转能见到主机名、在线状态和请求大小。
 
-Android 8 及以上可安装个人开发签名 APK。启动后粘贴个人令牌，下次打开会恢复。Android 页面由已配对 HTTPS 中转提供，使用系统 WebView。返回键可退出或更换中转。构建需要 JDK 17、Android SDK platform 34 与 Build Tools 34.0.0。运行 `android/build.sh`，产物位于 .build/android/OneCode.apk。iOS 和 Android 真机的 0.4 验收状态见[逐项验收](../docs/requirements-status.md)。
+Android 8 及以上可安装个人开发签名 APK。启动后粘贴个人令牌，下次打开会恢复。APK 内置聊天界面，通过系统 WebView 显示。会话数据经配对的 HTTPS 中转实时读取。返回键依次关闭详情、回到列表或退出应用。连接其他中转也可从退出菜单进入。构建需要 JDK 17、Android SDK platform 34 与 Build Tools 34.0.0。运行 `android/build.sh`，产物位于 .build/android/OneCode.apk。iOS 和 Android 真机的 0.4 验收状态见[逐项验收](../docs/requirements-status.md)。
+
+## 手机会话界面
+
+iPhone 和 Android 默认打开「最近」，按今天、昨天和更早排列。点底部「分组」可按机器、Agent 和项目逐层展开；点分组维度可以调整参与层级及顺序。会话旁的彩色图标标识实际 Agent，列表搜索支持会话标题、机器、Agent 和项目。
+
+进入会话后，工具步骤默认折叠。点「执行过程」可以继续查看单个调用或修改。会话菜单中的「本页变更」汇集当前历史页记录的补丁。输入区可以添加图片、调整当前模型支持的思考强度及速度。运行中的 Codex 和 DeepSeek 会话会显示引导入口。输入区下方的会话统计、Token 用量和上下文占用可分别点开；字段由开发机上的原生记录决定。

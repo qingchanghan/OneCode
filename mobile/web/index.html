@@ -1,19 +1,43 @@
-<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#151616"><meta name="apple-mobile-web-app-capable" content="yes"><link rel="manifest" href="/manifest.webmanifest"><link rel="icon" href="/onecode-192.png"><link rel="apple-touch-icon" href="/onecode-192.png"><link rel="stylesheet" href="/style.css"><title>OneCode</title></head><body>
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" media="(prefers-color-scheme: light)" content="#fafaf9">
+<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#18191b">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<link rel="manifest" href="/manifest.webmanifest"><link rel="icon" href="/onecode-192.png">
+<link rel="apple-touch-icon" href="/onecode-192.png"><link rel="stylesheet" href="/style.css">
+<title>OneCode</title>
+</head><body>
 <main id="shell">
-<aside id="sidebar"><header class="brand"><img src="/onecode-192.png" alt=""><strong>OneCode</strong><span class="led" id="led"></span></header>
-<div class="listhead"><h1>会话</h1><button id="newchat" aria-label="新建会话">新建</button><button id="reload" class="icon" aria-label="刷新会话">↻</button></div>
-<label>开发机 <select id="machine" aria-label="选择开发机"><option value="default">默认开发机</option></select></label>
-<p class="location" id="location">尚未连接</p>
-<label class="search"><span aria-hidden="true">⌕</span><input id="search" type="search" placeholder="搜索会话、项目" aria-label="搜索会话、项目"></label>
-<nav id="groups" aria-label="会话浏览方式"><button data-group="recent">最近</button><button data-group="host">机器</button><button data-group="agent">Agent</button><button data-group="project">项目</button></nav>
-<div id="sessions" aria-label="会话列表"></div></aside>
-<section id="chat"><div class="empty" id="empty"><img src="/onecode-192.png" alt=""><h2>选择一条会话</h2></div>
-<header id="chathead" hidden><button class="icon back" id="back" aria-label="返回会话列表">‹</button><div><span id="breadcrumb"></span><h2 id="title"></h2></div><button id="details">详情</button></header>
-<div id="timeline" tabindex="0"><button id="older" hidden>更早的消息</button><button id="latest" hidden>回到最新消息</button><div id="events"></div></div>
-<div id="foot" hidden><div id="meter"></div><form id="composer"><textarea aria-label="消息" placeholder="给当前会话发消息…" rows="2" maxlength="20000"></textarea><div class="tools"><label id="photoPick">图片<input id="photo" type="file" accept="image/png,image/jpeg,image/webp,image/gif"></label><button type="button" id="removePhoto" hidden>移除图片</button><button type="button" id="turnOptions">下一轮设置</button><span id="owner"></span><select id="action" aria-label="发送方式"><option value="send">发送消息</option></select><button id="send" aria-label="提交消息">↑</button></div></form></div></section>
-</main><div id="notice" role="status" hidden></div>
-<dialog id="pair"><img src="/onecode-192.png" alt=""><h2>配对这台设备</h2><p>粘贴 Mac 上复制的连接令牌，或扫描配对二维码。</p><form id="pairform"><input id="pairurl" type="password" placeholder="连接令牌或配对链接" autocomplete="off" required><button>连接开发机</button></form></dialog>
-<dialog id="create"><h2>新建会话</h2><form id="createForm"><label>机器<select id="createHost"></select></label><label>Agent<select id="createAgent"><option>Codex</option><option>DeepSeek Harness</option><option>Claude Code</option><option>Antigravity</option></select></label><label>项目路径<input id="projectPath" list="paths" required placeholder="/path/to/project"></label><datalist id="paths"></datalist><label id="firstLabel">首条消息<input id="firstMessage"></label><button>创建</button><button type="button" data-close>取消</button></form></dialog>
+  <aside id="sidebar">
+    <header class="brand"><img src="/onecode-192.png" alt=""><strong>OneCode</strong>
+      <select id="machine" aria-label="选择开发机"><option value="*">全部机器</option></select>
+    </header>
+    <div class="listhead"><h1 id="listTitle">最近会话</h1><button id="reload" class="icon" aria-label="刷新会话">↻</button><button id="newchat" class="composeIcon" aria-label="新建会话">＋</button></div>
+    <div class="connection"><span class="led" id="led"></span><span id="location">尚未连接</span></div>
+    <label class="search"><span class="glass" aria-hidden="true"></span><input id="search" type="search" placeholder="搜索会话、项目或 Agent" aria-label="搜索会话、项目或 Agent"></label>
+    <nav id="groups" aria-label="分组层级" hidden><button data-group="host">机器</button><button data-group="agent">Agent</button><button data-group="project">项目</button></nav>
+    <div id="sessions" aria-label="会话列表"></div>
+    <nav id="libraryTabs" aria-label="浏览方式"><button data-view="recent"><span class="clock" aria-hidden="true"></span>最近</button><button data-view="groups"><span class="stack" aria-hidden="true"></span>分组</button></nav>
+  </aside>
+  <section id="chat"><div class="empty" id="empty"><img src="/onecode-192.png" alt=""><h2>选择一条会话</h2></div>
+    <header id="chathead" hidden><button class="icon back" id="back" aria-label="返回会话列表">‹</button><div><h2 id="title"></h2><span id="breadcrumb"></span></div><button class="icon" id="details" aria-label="会话详情">···</button></header>
+    <div id="timeline" tabindex="0"><button id="older" hidden>更早的消息</button><button id="latest" hidden>回到最新消息</button><div id="events"></div></div>
+    <div id="foot" hidden><span id="owner" role="status"></span><form id="composer">
+      <textarea aria-label="消息" placeholder="写消息…" rows="2" maxlength="20000"></textarea>
+      <div class="tools"><label id="photoPick"><span>图片</span><input id="photo" aria-label="添加图片" type="file" accept="image/png,image/jpeg,image/webp,image/gif"></label><button type="button" id="removePhoto" hidden>移除图片</button><button type="button" id="turnOptions">模型设置</button><select id="action" aria-label="发送方式"><option value="send">发送消息</option></select><button id="send" aria-label="发送消息">↑</button></div>
+    </form><div id="meter" aria-label="会话统计"></div></div>
+  </section>
+</main>
+<div id="notice" role="status" hidden></div>
+<dialog id="pair"><img src="/onecode-192.png" alt=""><h2>连接 OneCode</h2><p>粘贴 Mac 上复制的连接令牌或配对链接。</p><form id="pairform"><input id="pairurl" type="password" aria-label="连接令牌或配对链接" placeholder="连接令牌或配对链接" autocomplete="off" required><button>连接开发机</button></form></dialog>
+<dialog id="create"><h2>新建会话</h2><form id="createForm"><label>机器<select id="createHost"></select></label><label>Agent<select id="createAgent"><option>Codex</option><option>DeepSeek Harness</option><option>Claude Code</option><option>Antigravity</option></select></label><label>项目路径<input id="projectPath" list="paths" required placeholder="/path/to/project"></label><datalist id="paths"></datalist><label id="firstLabel">首条消息<input id="firstMessage"></label><button>创建会话</button><button type="button" data-close>取消</button></form></dialog>
 <dialog id="options"><h2>下一轮设置</h2><label>模型<select id="model"></select></label><label>思考强度<select id="effort"></select></label><label>速度<select id="tier"></select></label><button data-close>完成</button></dialog>
-<dialog id="detailsPanel"><h2>会话详情</h2><pre id="detailsText"></pre><button data-close>关闭</button></dialog>
-<script src="/app.js" type="module"></script></body></html>
+<dialog id="detailsPanel"><h2>会话详情</h2><pre id="detailsText"></pre><button type="button" id="viewChanges" hidden>查看本页变更</button><button data-close>完成</button></dialog>
+<dialog id="changes"><h2>本页变更</h2><div id="patches"></div><button data-close>完成</button></dialog>
+<dialog id="metricPanel"><h2 id="metricTitle"></h2><dl id="metricRows"></dl><button data-close>完成</button></dialog>
+<script src="/app.js" type="module"></script>
+</body></html>

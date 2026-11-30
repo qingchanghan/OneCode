@@ -1,3 +1,4 @@
+import {meters,activityRuns,activitySteps} from './conversation.mjs'
 import {exchange, importKey, PairingError} from './transport.mjs'
 const byId = id => document.getElementById(id)
 const node = (tag, text, cls) => {
@@ -13,22 +14,43 @@ let cursor, latestSignature, submitting = false, notification, listBusy = false,
 const drafts = new Map()
 const attachments = new Map()
 const choicesByChat = new Map()
-const expandedGroups = new Set()
-let order = (localStorage.getItem('harnessdesk.groupOrder') || '').split(',').filter(k=>['host','agent','project'].includes(k))
-let lastHistory, catalogModels=[]
-const groupLabels={host:'机器',agent:'Agent',project:'项目'}
-function buttons() {
+const expandedGroups = new Map()
+const visibleDetails = new Set()
+const axes = ['host','agent','project']
+const storedOrder = (localStorage.getItem('harnessdesk.groupOrder') || '').split(',').filter(axis => axes.includes(axis))
+let order = storedOrder.length ? [...new Set(storedOrder)] : ['host','agent']
+let grouped = false
+let lastHistory, nativeInfo, catalogModels = []
+const groupLabels = {host:'机器', agent:'Agent', project:'项目'}
+function updateNavigation() {
+  byId('groups').hidden = !grouped
+  byId('listTitle').textContent = grouped ? '分组浏览' : '最近会话'
+  for (const b of byId('libraryTabs').children) {
+    b.setAttribute('aria-pressed', String((b.dataset.view === 'groups') === grouped))
+  }
   for (const b of byId('groups').children) {
-    const k=b.dataset.group, i=order.indexOf(k)
-    b.setAttribute('aria-pressed',String(k==='recent'?!order.length:i>=0))
-    b.textContent=k==='recent'?'最近':(i>=0?(i+1)+' · ':'')+groupLabels[k]
+    const i = order.indexOf(b.dataset.group)
+    b.setAttribute('aria-pressed', String(i >= 0))
+    b.textContent = (i < 0 ? '' : (i + 1) + ' · ') + groupLabels[b.dataset.group]
   }
 }
-buttons()
-for(const b of byId('groups').children) b.onclick=()=>{
-  const k=b.dataset.group
-  order=k==='recent'?[]:order.includes(k)?order.filter(x=>x!==k):[...order,k]
-  localStorage.setItem('harnessdesk.groupOrder',order.join(','));buttons();renderList()
+updateNavigation()
+for (const b of byId('libraryTabs').children) b.onclick = () => {
+  grouped = b.dataset.view === 'groups'
+  updateNavigation(); renderList()
+  byId('sessions').scrollTop = 0
+}
+for (const b of byId('groups').children) b.onclick = () => {
+  const axis = b.dataset.group
+  if (!order.includes(axis)) order.push(axis)
+  else if (order.length > 1) order = order.filter(x => x !== axis)
+  localStorage.setItem('harnessdesk.groupOrder', order.join(','))
+  updateNavigation(); renderList()
+}
+function agentMark(agent) {
+  const icon = node('span', null, 'mark '+({'Codex':'codex','DeepSeek Harness':'dsh','Claude Code':'claude','Antigravity':'agy'}[agent] || 'unknown'))
+  icon.setAttribute('aria-hidden','true')
+  return icon
 }
 let machines=[], followTimer
 let machine=localStorage.getItem('harnessdesk.host') || '*'
@@ -51,6 +73,8 @@ byId('machine').onchange=()=>{
 }
 function notice(message) {
   clearTimeout(notification)
+  const surface = document.querySelector('dialog[open]') || document.body
+  surface.append(byId('notice'))
   byId('notice').textContent = message
   byId('notice').hidden = false
   notification = setTimeout(() => byId('notice').hidden = true, 5500)
@@ -75,30 +99,51 @@ function renderList() {
   const q = byId('search').value.trim().toLowerCase()
   const matches=sessions.filter(s=>!q || [s.title,s.project,s.agent,s.machine].join(' ').toLowerCase().includes(q))
   function append(parent, rows, level, path) {
-    if (level < order.length) {
+    if (grouped && level < order.length) {
       const groups=new Map(), axis=order[level]
       for (const s of rows) {
         const name=(axis==='host'?s.machine:axis==='project'?s.machine+' · '+(s.project || '无项目'):s[axis]) || '无项目'
         if (!groups.has(name)) groups.set(name,[])
         groups.get(name).push(s)
       }
+      let groupIndex = 0
       for (const [name,items] of groups) {
         const key=JSON.stringify([machine,...path,[axis,name]]), d=node('details')
-        d.open=!!q || expandedGroups.has(key)
-        d.append(node('summary',name+' · '+items.length))
-        d.ontoggle=()=>{if (!q) { if(d.open) expandedGroups.add(key); else expandedGroups.delete(key) }}
+        d.open = !!q || (expandedGroups.get(key) ?? (groupIndex === 0))
+        groupIndex++
+        const heading = node('summary')
+        if (axis === 'agent') heading.append(agentMark(name))
+        const label = axis === 'project' ? (items[0].project || '无项目') : name
+        heading.append(document.createTextNode(label + ' · ' + items.length))
+        d.append(heading)
+        d.ontoggle = () => { if (!q && d.isConnected) expandedGroups.set(key, d.open) }
         append(d,items,level+1,[...path,[axis,name]]);parent.append(d)
       }
       return
     }
+    let day = ''
+    const today = new Date(), yesterday = new Date()
+    yesterday.setDate(today.getDate() - 1)
     for (const s of rows) {
+      const date = s.updated > 0 ? new Date(s.updated) : null
+      const label = date?.toDateString() === today.toDateString() ? '今天' :
+        date?.toDateString() === yesterday.toDateString() ? '昨天' : '更早'
+      if (!grouped && day !== label) { parent.append(node('h3',label,'day')); day = label }
       const row=node('button',null,'row'+(active && draftKey(active)===draftKey(s)?' selected':''))
-      row.append(node('strong',s.title || s.id),node('small',s.agent+'  ·  '+(s.project.split('/').filter(Boolean).pop() || '无项目')+'  ·  '+s.machine))
+      const copy = node('span', null, 'rowCopy')
+      const context = [!grouped || !order.includes('agent') ? s.agent : null,
+        !grouped || !order.includes('project') ? (s.project.split('/').filter(Boolean).pop() || '无项目') : null,
+        !grouped || !order.includes('host') ? s.machine : null].filter(Boolean)
+      copy.append(node('strong',(s.title || s.id).trim().split('\n')[0]))
+      if (context.length) copy.append(node('small',context.join(' · ')))
+      row.append(agentMark(s.agent), copy)
+      if (date) row.append(node('time', label === '今天' ? date.toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'}) : date.toLocaleDateString('zh-CN',{month:'numeric',day:'numeric'})))
+      row.setAttribute('aria-label', [s.title || s.id,s.agent,s.machine].join('，'))
       row.onclick=()=>select(s); parent.append(row)
     }
   }
   append(list,matches,0,[])
-  if (!list.childNodes.length) list.append(node('p','没有匹配的会话','location'))
+  if (!list.childNodes.length) list.append(node('p',q ? '没有匹配的会话' : '暂无会话','day'))
   byId('sessions').replaceChildren(list)
 }
 async function loadList() {
@@ -118,7 +163,7 @@ async function loadList() {
     hostName=selected==='*'?'全部机器':targets[0].name
     const unavailable=targets.filter((_,i)=>lists[i].status==='rejected').map(h=>h.name)
     byId('location').textContent = [hostName,sessions.length+' 条会话',unavailable.length?unavailable.join('、')+' 暂不可用':''].filter(Boolean).join('  ·  ')
-    byId('led').classList.add('on')
+    byId('led').classList.toggle('on', unavailable.length < targets.length)
     renderList()
   } catch (e) {
     byId('location').textContent = e.message
@@ -128,21 +173,35 @@ async function loadList() {
 function controls() {
   const selector = byId('action'), old = selector.value
   const choices = []
-  if (active && owner?.connected) {
+  if (active && owner?.connected && cursor === undefined) {
     if (owner.running && (active.agent !== 'Codex' || owner.turn)) choices.push(['steer','引导当前轮'])
     if (!owner.running || active.agent === 'DeepSeek Harness') choices.push(['send',owner.running?'排到下一轮':'发送消息'])
   }
   selector.replaceChildren(...choices.map(([value,text]) => new Option(text,value)))
-  if (choices.some(([val]) => val===old)) selector.value=old
-  selector.hidden = !choices.length
+  const mode = owner?.running ? 'running' : 'idle'
+  if (selector.dataset.mode === mode && choices.some(([val]) => val===old)) selector.value=old
+  selector.dataset.mode = mode
+  selector.hidden = choices.length < 2
   const photo=active && attachments.get(draftKey(active))
   byId('send').disabled = !choices.length || submitting || (!textarea.value.trim() && !photo)
   textarea.hidden=byId('send').hidden=byId('turnOptions').hidden=byId('photoPick').hidden=!choices.length
   byId('turnOptions').disabled=submitting || owner?.running
-  byId('photoPick').firstChild.textContent=photo?photo.name:'图片'
+  byId('photoPick').firstElementChild.textContent=photo?'已选图片':'＋ 图片'
   byId('removePhoto').hidden=!choices.length || !photo
-  byId('owner').textContent = owner?.detail || (owner?.connected ? (owner.running?'正在工作':'就绪'):'正在连接…')
+  const saved = active && choicesByChat.get(draftKey(active))
+  const name = nativeInfo?.models?.find(m => m.model === (saved?.model || nativeInfo?.model))?.label || saved?.model || nativeInfo?.model
+  byId('turnOptions').textContent = [name || '模型设置', optionLabel(saved?.effort || nativeInfo?.effort)].filter(Boolean).join(' · ') + ' ⌄'
+  byId('send').textContent = selector.value === 'steer' ? '↱' : '↑'
+  byId('send').setAttribute('aria-label',selector.selectedOptions[0]?.text || '发送消息')
+  byId('composer').hidden = !choices.length
+  byId('owner').textContent = cursor !== undefined ? '正在浏览历史页' : owner?.connected ? (owner.running ? '当前轮正在执行' : '') : owner?.detail || '正在连接…'
+  textarea.placeholder = owner?.running && selector.value === 'steer' ? '引导当前轮…' : '发消息给 ' + (active?.agent || 'Agent')
+
 }
+function optionLabel(value) {
+  return {minimal:'最小',low:'低',medium:'中',high:'高',xhigh:'极高',max:'最大',priority:'快速',fast:'快速',ultrafast:'超快'}[value] || value
+}
+byId('action').onchange = controls
 function markdown(parent,text) {
   for (const line of text.split('\n')) {
     if (!line.trim()) continue
@@ -181,18 +240,78 @@ function htmlPreview(html) {
   return frame
 }
 
-function renderEvent(event) {
-  if (!event.images?.length && (event.activityType || ['tool','activity','summary','attachment'].includes(event.kind))) {
-    const d = node('details')
-    d.append(node('summary',(({diff:'文件修改',goal:'目标',tool:'工具',summary:'思考摘要',attachment:'附件'})[event.activityType || event.kind] || '执行过程')+' · '+event.text.split('\n')[0].slice(0,60)),node('pre',event.text))
-    return d
+function disclosure(id,title,cls) {
+  const d=node('details',null,cls)
+  d.open=visibleDetails.has(id)
+  d.append(node('summary',title))
+  d.ontoggle=()=>{
+    if (!d.isConnected) return
+    if (d.open) visibleDetails.add(id)
+    else visibleDetails.delete(id)
   }
+  return d
+}
+function timelineItems(events,start) {
+  return activityRuns(events,start).map(run=>{
+    if (!run.process) return renderEvent(run.items[0])
+    const steps=activitySteps(run)
+    const ms=run.items[0].turnDurationMs
+    const card=disclosure('run'+run.id,'执行过程 · '+steps.length+' 项'+(ms!=null ? ' · '+Math.round(ms/1000)+' 秒' : ''),'process')
+    for (const {id,event,results} of steps) {
+      const label=({diff:'文件修改',goal:'目标',clock:'时间上下文',tool:'工具调用',summary:'思考摘要',result:'工具结果'})[event.activityType || event.kind] || '步骤'
+      const title=(event.command || event.text || label).split('\n')[0]
+      const detail=disclosure('step'+id,label+' · '+title.slice(0,90))
+      const body=[event.command && event.command !== event.text ? '$ '+event.command : null,event.text,...results.map(r=>r.text)].filter(Boolean).join('\n')
+      detail.append(event.activityType === 'diff' ? patch(body) : node('pre',body))
+      const status=results[results.length-1]?.toolStatus || event.toolStatus
+      if (status) detail.append(node('small',({completed:'成功',success:'成功',succeeded:'成功',failed:'失败',inProgress:'进行中'})[status] || status))
+      card.append(detail)
+    }
+    return card
+  })
+}
+function drawMeters() {
+  const panels=meters(lastHistory,nativeInfo)
+  const meter=byId('meter'), signature=JSON.stringify(panels)
+  if (meter.dataset.signature===signature) return
+  meter.dataset.signature=signature
+  meter.replaceChildren(...panels.map(p=>{
+    const button=node('button',p.summary)
+    button.setAttribute('aria-label',p.title+'，'+p.summary)
+    button.onclick=()=>{
+      byId('metricTitle').textContent=p.title
+      byId('metricRows').replaceChildren(...p.rows.map(([key,value])=>{
+        const row=node('div');row.append(node('dt',key),node('dd',value));return row
+      }))
+      byId('metricPanel').showModal()
+    }
+    return button
+  }))
+}
+function patch(text) {
+  const pre=node('pre',null,'patch')
+  for (const line of text.split('\n')) {
+    const type=line.startsWith('+') && !line.startsWith('+++') ? 'added' :
+      line.startsWith('-') && !line.startsWith('---') ? 'removed' : ''
+    pre.append(node('span',line+'\n',type))
+  }
+  return pre
+}
+byId('viewChanges').onclick=()=>{
+  byId('patches').replaceChildren(...(lastHistory?.items || []).filter(e=>e.activityType==='diff').map(e=>patch(e.text)))
+  byId('detailsPanel').close()
+  byId('changes').showModal()
+}
+function renderEvent(event) {
   const el = node('div',null,'message '+(event.kind==='user'?'user':'assistant'))
+  if (event.kind === 'assistant') {
+    const author = node('div',null,'byline'); author.append(agentMark(active.agent),document.createTextNode(active.agent)); el.append(author)
+  }
   const fences=/\x60{3}([^\n\x60]*)\n([\s\S]*?)\x60{3}/g
   let pos=0
   for (const match of event.text.matchAll(fences)) {
     markdown(el,event.text.slice(pos,match.index))
-    el.append(node('pre',match[2]))
+    el.append(['diff','patch'].includes(match[1].trim().toLowerCase()) ? patch(match[2]) : node('pre',match[2]))
     if(match[1].trim().toLowerCase()==='html') {
       const more=node('details');more.append(node('summary','HTML 预览'))
       more.ontoggle=()=>{if(more.open && !more.querySelector('iframe')) more.append(htmlPreview(match[2]))}
@@ -232,15 +351,14 @@ async function refresh(s = active) {
     const timeline=byId('timeline'), sig=JSON.stringify(data.items)
     const follow = !latestSignature || timeline.scrollHeight-timeline.scrollTop-timeline.clientHeight<90
     if (sig!==latestSignature) {
-      byId('events').replaceChildren(...data.items.map(renderEvent))
+      byId('events').replaceChildren(...timelineItems(data.items, data.start))
       if (requested===undefined && follow) timeline.scrollTop=timeline.scrollHeight
       latestSignature=sig
     }
     lastHistory=data;pageStart=data.start
     byId('older').hidden=!data.start
     byId('latest').hidden=requested===undefined
-    const u=data.usage || {}
-    byId('meter').textContent=[['输入',u.prompt],['输出',u.output],['上下文窗口',u.window]].filter(([,v])=>v!=null).map(([k,v])=>k+' '+v.toLocaleString()).join('  ·  ')
+    drawMeters()
   } catch(e) {if(active===s) notice(e.message)}
   finally {await status;loadingPage=false;clearTimeout(followTimer)
     if(active && !document.hidden) followTimer=setTimeout(()=>refresh(),active!==s || requested!==cursor?0:!requested && lastHistory?.revision?300:3000)
@@ -248,21 +366,24 @@ async function refresh(s = active) {
 }
 function select(s) {
   if(active) drafts.set(draftKey(active),textarea.value)
-  active=s;owner=null;cursor=undefined;latestSignature='';lastHistory=null;byId('photo').value=''
+  active=s;owner=null;nativeInfo=null;visibleDetails.clear();cursor=undefined;latestSignature='';lastHistory=null;byId('photo').value=''
   textarea.value=drafts.get(draftKey(s))||''
   byId('events').replaceChildren()
-  byId('older').hidden=true;byId('latest').hidden=true;byId('meter').textContent=''
+  byId('older').hidden=true;byId('latest').hidden=true;byId('meter').textContent='';delete byId('meter').dataset.signature
   for(const id of ['chathead','foot']) byId(id).hidden=false
   byId('empty').hidden=true
   byId('title').textContent=s.title||s.id
   byId('breadcrumb').textContent=s.machine+'  /  '+s.agent
   document.body.classList.add('open')
   renderList();controls();void refresh()
+  rpc({op:'info',agent:s.agent,id:s.id,target:s.target}).then(info => {
+    if (active === s) { nativeInfo = info; controls(); drawMeters() }
+  }).catch(() => {})
 }
 byId('back').onclick=()=>{document.body.classList.remove('open');if(active) drafts.set(draftKey(active),textarea.value);active=null;void loadList()}
 byId('reload').onclick=loadList
-byId('older').onclick=()=>{cursor=pageStart;latestSignature='';void refresh()}
-byId('latest').onclick=()=>{cursor=undefined;latestSignature='';void refresh()}
+byId('older').onclick=()=>{cursor=pageStart;latestSignature='';controls();void refresh()}
+byId('latest').onclick=()=>{cursor=undefined;latestSignature='';controls();void refresh()}
 byId('search').oninput=renderList
 for(const b of document.querySelectorAll('[data-close]')) b.onclick=()=>b.closest('dialog').close()
 byId('photo').onchange=e=>{
@@ -279,13 +400,18 @@ byId('removePhoto').onclick=()=>{if(active) attachments.delete(draftKey(active))
 const withDefault=(el,items,defaultLabel)=>{
   el.replaceChildren(new Option(defaultLabel,''),...items.map(([label,id])=>new Option(label,id)))
 }
+function effectiveModel() {
+  const value = byId('model').value
+  if (value !== '') return catalogModels[Number(value)]
+  return catalogModels.find(m => m.model === nativeInfo?.model && (!nativeInfo.provider || m.provider === nativeInfo.provider))
+    || catalogModels.find(m => m.isDefault)
+}
 function choicesForModel(saved={}) {
-  const model=catalogModels[Number(byId('model').value)]
-  const selected=byId('model').value!==''
-  const efforts=selected?model?.efforts || []:[], tiers=selected?model?.tiers || []:[]
-  withDefault(byId('effort'),efforts.map(e=>[e,e]),'沿用')
-  withDefault(byId('tier'),tiers.length?[['标准','__standard'],...tiers.map(e=>[e,e])]:[],'沿用')
-  byId('effort').disabled=!efforts.length;byId('tier').disabled=!tiers.length
+  const model=effectiveModel()
+  const efforts=model?.efforts || [], tiers=model?.tiers || []
+  withDefault(byId('effort'),efforts.map(e=>[optionLabel(e),e]),'沿用')
+  withDefault(byId('tier'),tiers.length?[['标准','__standard'],...tiers.map(e=>[optionLabel(e),e])]:[],'沿用')
+  byId('effort').parentElement.hidden=!efforts.length;byId('tier').parentElement.hidden=!tiers.length
   byId('effort').value=saved.effort || '';byId('tier').value=saved.serviceTier || ''
 }
 byId('turnOptions').onclick=async()=>{
@@ -294,7 +420,7 @@ byId('turnOptions').onclick=async()=>{
   try {
     const info=await rpc({op:'info',target:s.target,agent:s.agent,id:s.id})
     if(active!==s) return
-    catalogModels=info.models
+    nativeInfo=info; catalogModels=info.models || []
     const saved=choicesByChat.get(draftKey(s)) || {}
     withDefault(byId('model'),catalogModels.map((m,i)=>[(m.provider?m.provider+' / ':'')+m.label,String(i)]),'沿用原生模型')
     const i=catalogModels.findIndex(m=>m.model===saved.model && m.provider===saved.provider)
@@ -305,13 +431,14 @@ byId('model').onchange=()=>choicesForModel()
 byId('options').onclose=()=>{
   if(!active) return
   const k=draftKey(active)
-  if(byId('model').value==='') {choicesByChat.delete(k);return}
-  const m=catalogModels[Number(byId('model').value)]
-  choicesByChat.set(k,{model:m.model,provider:m.provider,effort:byId('effort').value || undefined,serviceTier:byId('tier').value || undefined})
+  const m=effectiveModel()
+  if(!m || ![byId('model'),byId('effort'),byId('tier')].some(el=>el.value)) {choicesByChat.delete(k);controls();return}
+  choicesByChat.set(k,{model:m.model,provider:m.provider,effort:byId('effort').value || undefined,serviceTier:byId('tier').value || undefined});controls()
 }
 byId('details').onclick=async()=>{
   const s=active,h=lastHistory || {}, usage=h.usage || {}
   if(!s) return
+  byId('viewChanges').hidden=!h.items?.some(e=>e.activityType==='diff')
   const lines=[s.machine,s.agent,s.project]
   for(const [k,label] of Object.entries({prompt:'输入 token',output:'输出 token',window:'上下文窗口',cached:'缓存读取',ttftMs:'TTFT (ms)',tokensPerSecond:'解码 (tok/s)',cost:'估算费用 '+(usage.currency || ''),unpriced:'未计价调用'})) {
     if(usage[k]!=null) lines.push(label+'  '+Number(usage[k]).toLocaleString(undefined,{maximumFractionDigits:8}))
