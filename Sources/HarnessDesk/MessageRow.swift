@@ -166,6 +166,7 @@ struct CopyButton: View {
 
 struct MessageRow: View {
     let event: Event
+    @Environment(\.compose) private var compose
     /// Attachments sent by the user sit on the user's side of the column.
     var fromUser = false
     @State private var hovering = false
@@ -221,6 +222,15 @@ struct MessageRow: View {
     @ViewBuilder private var copyItems: some View {
         Button("复制 Markdown 原文", systemImage: "doc.on.doc") { Clipboard.copy(copyText) }
         Button("复制纯文本", systemImage: "text.alignleft") { Clipboard.copy(Markdown.plainText(copyText)) }
+        if let compose {
+            Divider()
+            if event.kind == "user" {
+                Button("重新编辑", systemImage: "pencil") { compose(copyText) }
+            }
+            Button("引用到输入框", systemImage: "text.quote") {
+                compose(copyText.split(separator: "\n", omittingEmptySubsequences: false).map { "> " + $0 }.joined(separator: "\n") + "\n\n")
+            }
+        }
     }
 
     private var copy: some View {
@@ -314,6 +324,15 @@ extension Markdown {
     }
 }
 
+
+private struct ComposeKey: EnvironmentKey { static let defaultValue: ((String) -> Void)? = nil }
+extension EnvironmentValues {
+    /// Puts text into the conversation's input box (quote or edit-and-resend).
+    var compose: ((String) -> Void)? {
+        get { self[ComposeKey.self] }
+        set { self[ComposeKey.self] = newValue }
+    }
+}
 
 private struct LocalFilesKey: EnvironmentKey { static let defaultValue = false }
 extension EnvironmentValues {

@@ -93,6 +93,10 @@ struct Conversation: View {
             }
         }
         .environment(\.localFiles, session.host == "local")
+        .environment(\.compose, canWrite ? { text in
+            draft = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? text : draft + "\n" + text
+            focusToken += 1
+        } : nil)
         .environment(\.sessionImage) { ref in
             if let native = ref.nativeId { return try await Worker.call(args + ["attachment", session.agent, session.id, native]) }
             return try await Worker.call(args + ["image", session.agent, session.id, String(ref.index), String(ref.part)])
@@ -117,6 +121,10 @@ struct Conversation: View {
             case "toggleDetails": withAnimation(.easeOut(duration: 0.18)) { inspector.toggle() }
             case "draft": draft = note.userInfo?["argument"] as? String ?? ""
             case "stop": Task { await interrupt() }
+            case "quoteLast":
+                if canWrite, let last = events.last(where: { $0.kind == "assistant" && !$0.isActivity }) {
+                    draft = last.text.split(separator: "\n", omittingEmptySubsequences: false).prefix(3).map { "> " + $0 }.joined(separator: "\n") + "\n\n"
+                }
             case "send": if canSend { Task { await send(operation, turn: operation == "steer" ? owner?.turn : nil) } }
             case "close": settingsOpen = false; inspector = false
             default: break

@@ -143,6 +143,10 @@ struct ThreadView: View {
             cmd.index = ref.index; cmd.part = ref.part; cmd.attachmentId = ref.nativeId
             return try await relay.call(cmd, as: ImageBytes.self)
         }
+        .environment(\.compose, owner?.connected == true ? { text in
+            draft = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? text : draft + "\n" + text
+            editing = true
+        } : nil)
         .background(DeskInk.paper(scheme))
         .toolbar(.visible, for: .navigationBar)
         .navigationTitle("")
