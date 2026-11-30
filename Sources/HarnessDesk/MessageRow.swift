@@ -1,9 +1,91 @@
 import SwiftUI
+import WebKit
+import ImageIO
 #if os(macOS)
 import AppKit
 #else
 import UIKit
 #endif
+
+private struct ImageLoaderKey: EnvironmentKey {
+    static let defaultValue: ((ImageReference) async throws -> ImageBytes)? = nil
+}
+extension EnvironmentValues {
+    var sessionImage: ((ImageReference) async throws -> ImageBytes)? {
+        get { self[ImageLoaderKey.self] }
+        set { self[ImageLoaderKey.self] = newValue }
+    }
+}
+private struct InlineImage: View {
+    let reference: ImageReference
+    @Environment(\.sessionImage) private var load
+    @State private var image: CGImage?
+    @State private var issue: String?
+    @State private var retry = 0
+    var body: some View {
+        Group {
+            if let image {
+                Image(decorative: image, scale: 1).resizable().scaledToFit()
+                    .frame(maxWidth: 420, maxHeight: 280).accessibilityLabel(reference.name)
+            } else if let issue {
+                Button("重新加载图片") { self.issue = nil; retry += 1 }.help(issue)
+            } else if load != nil { ProgressView().controlSize(.small) }
+        }.task(id: retry) {
+            guard let load, image == nil else { return }
+            do {
+                let value = try await load(reference)
+                guard let data = Data(base64Encoded: value.data), data.count <= 6 * 1024 * 1024,
+                      let src = CGImageSourceCreateWithData(data as CFData, nil),
+                      let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, [
+                        kCGImageSourceCreateThumbnailFromImageAlways: true,
+                        kCGImageSourceCreateThumbnailWithTransform: true,
+                        kCGImageSourceThumbnailMaxPixelSize: 1024] as CFDictionary)
+                else { throw CocoaError(.fileReadCorruptFile) }
+                if !Task.isCancelled { image = cg }
+            } catch { if !Task.isCancelled { issue = error.localizedDescription } }
+        }
+    }
+}
+
+private final class PreviewPolicy: NSObject, WKNavigationDelegate {
+    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        let url = action.request.url?.absoluteString
+        decisionHandler(url == "about:blank" || url == "about:srcdoc" ? .allow : .cancel)
+    }
+}
+#if os(macOS)
+private typealias NativeHTMLView = NSViewRepresentable
+#else
+private typealias NativeHTMLView = UIViewRepresentable
+#endif
+private struct StaticHTMLPage: NativeHTMLView {
+    let html: String
+    func makeCoordinator() -> PreviewPolicy { PreviewPolicy() }
+    private func make(_ policy: PreviewPolicy) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        config.defaultWebpagePreferences.allowsContentJavaScript = false
+        let web = WKWebView(frame: .zero, configuration: config)
+        web.navigationDelegate = policy
+        let escaped = html.replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "\"", with: "&quot;").replacingOccurrences(of: "<", with: "&lt;")
+        let page = """
+        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; frame-src about:; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+        <style>body{margin:0}iframe{display:block;width:100vw;height:100vh;border:0}</style>
+        <iframe sandbox="" referrerpolicy="no-referrer" srcdoc="\(escaped)"></iframe>
+        """
+        web.loadHTMLString(page, baseURL: nil)
+        return web
+    }
+    #if os(macOS)
+    func makeNSView(context: Context) -> WKWebView { make(context.coordinator) }
+    func updateNSView(_ view: WKWebView, context: Context) {}
+    #else
+    func makeUIView(context: Context) -> WKWebView { make(context.coordinator) }
+    func updateUIView(_ view: WKWebView, context: Context) {}
+    #endif
+}
 
 struct MessageRow: View {
     let event: Event
@@ -39,6 +121,9 @@ struct MessageRow: View {
             .environment(\.openURL, OpenURLAction { url in
                 ["https", "http"].contains(url.scheme?.lowercased() ?? "") ? .systemAction : .discarded
             })
+        }
+        if let images = event.images {
+            ForEach(images, id: \.self) { InlineImage(reference: $0) }
         }
         if event.truncated { Text("内容已截断").font(.caption).foregroundStyle(.secondary) }
     }
@@ -109,6 +194,7 @@ private struct MessageTable: View {
 
 struct CodePanel: View {
     let fenced: String
+    @State private var preview = false
     var body: some View {
         let pieces = fenced.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
         let tag = pieces.count > 1 ? String(pieces[0]).trimmingCharacters(in: .whitespaces) : ""
@@ -117,6 +203,9 @@ struct CodePanel: View {
             HStack {
                 Text(tag.isEmpty ? "代码" : tag).font(.caption.monospaced())
                 Spacer()
+                if ["html","htm"].contains(tag.lowercased()) {
+                    Button(preview ? "源码" : "预览") { preview.toggle() }.buttonStyle(.borderless)
+                }
                 Button {
                     #if os(macOS)
                     NSPasteboard.general.clearContents()
@@ -127,6 +216,7 @@ struct CodePanel: View {
                 } label: { Image(systemName: "doc.on.doc") }.buttonStyle(.plain).accessibilityLabel("复制代码")
             }.foregroundStyle(.secondary).padding(.horizontal, 12).padding(.vertical, 7)
             Divider()
+            if preview { StaticHTMLPage(html: code).id(code).frame(height: 260) } else {
             ScrollView(.horizontal) {
                 Group {
                     if ["diff", "patch"].contains(tag.lowercased()) {
@@ -138,6 +228,7 @@ struct CodePanel: View {
                     } else { Text(verbatim: code) }
                 }.font(.system(.callout, design: .monospaced))
                     .fixedSize(horizontal: true, vertical: false).textSelection(.enabled).padding(12)
+            }
             }
         }.background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10))
             .overlay(RoundedRectangle(cornerRadius: 10).stroke(DeskInk.edge))

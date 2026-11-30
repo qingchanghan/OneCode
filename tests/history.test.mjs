@@ -26,7 +26,7 @@ test('DeepSeek multi-frame histories and pagination preserve native message orde
   const last=run(req)
   assert.equal(last.start,4)
   assert.equal(last.total,304)
-  assert.deepEqual(last.usage,{prompt:100,output:10,cached:90,fresh:4})
+  assert.deepEqual(last.usage,{prompt:100,output:10,cached:90,fresh:4,unpriced:1})
   assert.equal(last.items.at(-1).text,'item 303')
   assert.deepEqual(run({...req,before:last.start}).items.map(x=>x.text),['item 0','item 1','item 2','item 3'])
 })
@@ -84,4 +84,57 @@ test('Codex database-only conversations can be opened and paged with public reas
   assert.deepEqual(run(2).items.map(v=>v.activityType), ['instructions','environment'])
   assert.deepEqual(last.items.map(v=>v.text),['pwd\n/repo','finished'])
   assert.deepEqual(run(last.start).items.map(v=>v.text),['start','visible'])
+})
+
+test('provider-specific prices preserve context tiers, cache lifetimes and billed retries', t => {
+  const home=mkdtempSync(join(tmpdir(),'harnessdesk-prices-'))
+  t.after(()=>rmSync(home,{recursive:true,force:true}))
+  const dir=join(home,'sessions','project','example')
+  mkdirSync(dir,{recursive:true})
+  const call=req=>JSON.parse(execFileSync(process.execPath,['--no-warnings',worker,Buffer.from(JSON.stringify(req)).toString('base64')],
+    {env:{...process.env,DSH_HOME:home,HARNESSDESK_HOME:home}}))
+  const model={provider:'test',model:'demo'}
+  const price={currency:'CNY',input:1,output:2,cacheRead:0.1,cacheWrite:3,cacheWrite5m:4,cacheWrite1h:6}
+  call({op:'priceSave',...model,price:{...price,tiers:[{...price,abovePromptTokens:8,input:10}]}})
+  const usage={inputTokens:7,outputTokens:2,cacheWriteTokens:3,cacheWrite1hTokens:1}
+  const attempt={type:'assistant/attempt',data:{turn:'t',step:1,usage}}
+  const rows=[{type:'session',cwd:'/project'}, {type:'request/header',data:{header:{config:model}}},
+    attempt,{type:'llm/retry-started',data:{turn:'t',step:1}},attempt,{...attempt,type:'assistant/message'},
+    {type:'goal/change',data:{goal:{objective:'finish review',phase:'active'}}}]
+  const file=join(dir,'session.v4.jsonl')
+  const query={op:'history',agent:'DeepSeek Harness',id:'example'}
+  const save=()=>writeFileSync(file,rows.map(r=>JSON.stringify(r)).join('\n'))
+  save()
+  const full=call(query)
+  assert.deepEqual(full.goal,{objective:'finish review',status:'active'})
+  assert.ok(Math.abs(full.usage.cost-(70+4+8+6)*2/1e6)<1e-12)
+  assert.equal(full.usage.unpriced,undefined)
+  delete usage.cacheWrite1hTokens
+  save()
+  const partial=call(query).usage
+  assert.equal(partial.unpriced,2)
+  assert.ok(Math.abs(partial.cost-74*2/1e6)<1e-12)
+})
+
+test('an append to a watched transcript wakes the reader and returns the new revision', async t => {
+  const {execFile}=await import('node:child_process')
+  const {promisify}=await import('node:util')
+  const {appendFileSync}=await import('node:fs')
+  const run=promisify(execFile)
+  const home=mkdtempSync(join(tmpdir(),'harnessdesk-watch-'))
+  t.after(()=>rmSync(home,{recursive:true,force:true}))
+  const dir=join(home,'sessions','p','live')
+  mkdirSync(dir,{recursive:true})
+  const file=join(dir,'session.v4.jsonl')
+  writeFileSync(file,JSON.stringify({type:'session',cwd:'/work'})+'\n')
+  const read=async after=>JSON.parse((await run(process.execPath,['--no-warnings',worker,
+    Buffer.from(JSON.stringify({op:'history',id:'live',agent:'DeepSeek Harness',after})).toString('base64')],
+    {env:{...process.env,DSH_HOME:home}})).stdout)
+  const first=await read()
+  const update=read(first.revision)
+  await new Promise(resolve=>setTimeout(resolve,250))
+  appendFileSync(file,JSON.stringify({type:'user/message',data:{content:'native append'}})+'\n')
+  const changed=await update
+  assert.notEqual(changed.revision,first.revision)
+  assert.equal(changed.items.at(-1).text,'native append')
 })

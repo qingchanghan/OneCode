@@ -96,6 +96,13 @@ struct Conversation: View {
     @State private var pageStart=0
     @State private var owner: Owner?
     @State private var usage: Usage?
+    @State private var nativeInfo: NativeInfo?
+    @State private var goal: NativeGoal?
+    @State private var quota: NativeQuota?
+    @State private var settingsOpen = false
+    @State private var infoIssue = ""
+    @State private var options = TurnOptions()
+    @State private var images = [DraftImage]()
     @State private var showingUsage = false
     @State private var loading=true
     @State private var draft=""
@@ -103,6 +110,8 @@ struct Conversation: View {
     @State private var feedback=""
     @State private var trouble=""
     @State private var ownerError=""
+    @State private var historyRequest = 0
+    @State private var sourceRevision: String?
     @State private var revision=0
     @State private var following=true
     private var args:[String] { ["--host",session.host] }
@@ -122,7 +131,8 @@ struct Conversation: View {
                     .help("会话详情").accessibilityLabel("会话详情")
                     .popover(isPresented: $showingUsage) {
                         SessionDetails(machine: session.machine, project: session.project, agent: session.agent,
-                                       status: connectionStatus, usage: usage).frame(width: 330)
+                                       status: connectionStatus, usage: usage, info: nativeInfo, goal: goal, quota: quota, issue: infoIssue)
+                            .frame(width: 350).task { await loadInfo() }
                     }
             }.buttonStyle(.plain).padding(.horizontal, 20).padding(.vertical, 11)
             Divider()
@@ -159,15 +169,32 @@ struct Conversation: View {
             }
             if session.canControl {
                 VStack(alignment: .leading, spacing: 9) {
+                    if !images.isEmpty {
+                        HStack { ForEach(images) { image in Button { images.removeAll { $0.id == image.id } } label: {
+                            Label(image.name, systemImage: "xmark.circle").lineLimit(1)
+                        }.disabled(sending) } }
+                    }
                     if let owner, owner.connected || owner.canQueue == true && session.archived != true && session.subagent != true {
                         TextField("发消息给 " + session.agent, text: $draft, axis: .vertical)
                             .textFieldStyle(.plain).font(.body).lineLimit(1...6).padding(.top, 3)
                         HStack(spacing: 8) {
+                            if owner.connected {
+                                Button { chooseImages() } label: { Image(systemName:"paperclip") }.help("添加图片").accessibilityLabel("添加图片").disabled(sending)
+                                Button { settingsOpen = true } label: { Image(systemName:"slider.horizontal.3") }
+                                    .help("下一轮模型、思考强度和速度").accessibilityLabel("下一轮设置").disabled(owner.running || sending)
+                                    .popover(isPresented: $settingsOpen) {
+                                        Group {
+                                            if let nativeInfo { TurnSettings(info: nativeInfo, host: session.host, options: $options) }
+                                            else if !infoIssue.isEmpty { Text(infoIssue).padding() }
+                                            else { ProgressView("读取原生模型目录").padding() }
+                                        }.task { await loadInfo() }
+                                    }
+                            }
                             AgentMark(agent: session.agent, size: 18)
-                            Text(session.agent).font(.caption.weight(.semibold))
+                            Text(options.model ?? session.agent).font(.caption.weight(.semibold)).lineLimit(1)
                             Text(connectionStatus).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                             Spacer()
-                            let available = !sending && !draft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty
+                            let available = !sending && (!draft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty || (owner.connected && !images.isEmpty))
                             if owner.running && session.agent == "DeepSeek Harness" {
                                 Button("排到下一轮") { Task { await send("send") } }.disabled(!available)
                             }
@@ -189,10 +216,14 @@ struct Conversation: View {
                     .shadow(color: .black.opacity(0.045), radius: 7, y: 2)
                     .padding(.horizontal, 25).padding(.vertical, 13).frame(maxWidth: 790).frame(maxWidth: .infinity)
             }
+        }.environment(\.sessionImage) { ref in
+            if let native = ref.nativeId { return try await Worker.call(args+["attachment",session.agent,session.id,native]) }
+            return try await Worker.call(args+["image",session.agent,session.id,String(ref.index),String(ref.part)])
         }.task {
             while !Task.isCancelled {
-                await refresh()
-                do {try await Task.sleep(nanoseconds:3_000_000_000)} catch {return}
+                await refresh(waitForChange: true)
+                let delay:UInt64 = sourceRevision != nil && before == nil && trouble.isEmpty ? 100_000_000 : 3_000_000_000
+                do {try await Task.sleep(nanoseconds:delay)} catch {return}
             }
         }
     }
@@ -202,25 +233,44 @@ struct Conversation: View {
         if let owner, owner.connected { return owner.running ? "正在回复" : "已连接" }
         return owner?.detail ?? "正在检查实时连接"
     }
-    func refresh() async {
-        async let history: Void = loadHistory()
+    func refresh(waitForChange: Bool = false) async {
+        async let history: Void = loadHistory(waitForChange: waitForChange)
         if session.canControl {
             do { let value:Owner = try await Worker.call(args+["status",session.agent,session.id]); owner=value;ownerError="" }
             catch { owner=nil;ownerError=error.localizedDescription }
         }
         await history
     }
-    func loadHistory() async {
-        defer {loading=false}
+    func loadHistory(waitForChange: Bool = false) async {
+        historyRequest+=1
+        let request=historyRequest
+        defer {if request==historyRequest {loading=false}}
         do {
             let cursor=before
             let paging=cursor.map { ["--before",String($0)] } ?? []
-            let h:History=try await Worker.call(args+["history",session.agent,session.id]+paging)
-            guard cursor==before else { return }
+            let watch=waitForChange && cursor==nil ? (sourceRevision.map { ["--after",$0] } ?? []) : []
+            let h:History=try await Worker.call(args+["history",session.agent,session.id]+paging+watch)
+            guard request==historyRequest, cursor==before, !Task.isCancelled else { return }
+            sourceRevision=h.revision
             pageStart=h.start
             if events != h.items { events=h.items;revision+=1 }
-            total=h.total;usage=h.usage;trouble=""
-        } catch { trouble=error.localizedDescription }
+            total=h.total;usage=h.usage;goal=h.goal;quota=h.quota;trouble=""
+        } catch { if request==historyRequest && !Task.isCancelled {trouble=error.localizedDescription} }
+    }
+    private func loadInfo() async {
+        do { let value: NativeInfo = try await Worker.call(args+["info",session.agent,session.id])
+            if !Task.isCancelled { nativeInfo=value; infoIssue="" }
+        } catch { if !Task.isCancelled { infoIssue=error.localizedDescription } }
+    }
+    private func chooseImages() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes=[.png,.jpeg,.gif,.webP]; panel.allowsMultipleSelection=true
+        guard panel.runModal() == .OK else { return }
+        do {
+            let next = images + (try panel.urls.map(DraftImage.read))
+            guard next.count <= 4, next.reduce(0,{ $0 + $1.data.count }) <= 8*1024*1024 else { throw ClientError.message("最多四张图片，合计 6 MiB") }
+            images=next
+        } catch { feedback=error.localizedDescription }
     }
     func send(_ op:String, turn:String? = nil) async {
         guard !sending else { return }
@@ -228,7 +278,12 @@ struct Conversation: View {
         sending=true;defer {sending=false}
         do {
             let target = turn.map { ["--turn-id",$0] } ?? []
-            let r:Receipt=try await Worker.call(args+[op,session.agent,session.id]+target,input:text)
+            let structured = op != "queue"
+            guard structured || images.isEmpty && options == TurnOptions() else { throw ClientError.message("队列仅接收文本") }
+            let opts = op == "send" && options != TurnOptions() && owner?.running != true ? options : nil
+            let input = structured ? String(decoding: try JSONEncoder().encode(TurnInput(text:text,images:images,options:opts)),as:UTF8.self) : text
+            let r:Receipt=try await Worker.call(args+[op,session.agent,session.id]+target+(structured ? ["--structured"] : []),input:input)
+            if r.accepted { images.removeAll(); if opts != nil { options=TurnOptions(); nativeInfo=nil } }
             if r.accepted { if draft==text { draft="" };feedback=op=="queue" ? "已加入 Codex 原生队列" : (op=="steer" ? "原生服务已接收引导":"原生服务已接收消息") }
         } catch {feedback=error.localizedDescription}
     }

@@ -38,21 +38,36 @@ struct PhoneSession: Decodable, Hashable, LibrarySession {
     let id, agent, title, project: String
     let updated: Double
     let archived, subagent: Bool?
-    var identity: String { agent + "/" + id }
+    var target: String? = nil
+    var machine: String? = nil
+    var identity: String { [target ?? "default",agent,id].joined(separator:"/") }
 }
 
 struct PhoneCatalog: Decodable {
     let host: String
     let sessions: [PhoneSession]
+    func routed(_ target:String) -> [PhoneSession] {
+        sessions.map { row in var copy=row; copy.target=target; copy.machine=host; return copy }
+    }
 }
 
+struct MachineRoute: Decodable, Identifiable { let id, name: String; let online: Bool }
+private struct Routes: Decodable { let hosts: [MachineRoute] }
+struct PhoneImage: Encodable { let name, mediaType, data: String }
 struct Command: Encodable {
     let op: String
     var agent: String?
     var id: String?
     var before: Int?
+    var after: String?
     var text: String?
     var expectedTurnId: String?
+    var target: String?
+    var images: [PhoneImage]?
+    var options: [String:String]?
+    var project: String?
+    var attachmentId: String?
+    var index, part: Int?
     var ts = Int(Date().timeIntervalSince1970)
 }
 
@@ -72,22 +87,38 @@ private final class DirectRequest: NSObject, URLSessionTaskDelegate {
 
 struct PhoneRelay {
     let pairing: Pairing
+    var target = "default"
+    func routed(_ id:String?) -> Self { var copy=self; copy.target=id ?? target; return copy }
     private static let network: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.httpShouldSetCookies = false
         config.urlCredentialStorage = nil
         config.urlCache = nil
         config.timeoutIntervalForRequest = 65
-        config.timeoutIntervalForResource = 70
+        config.timeoutIntervalForResource = 200
         return URLSession(configuration: config, delegate: DirectRequest(), delegateQueue: nil)
     }()
 
+    func machines() async throws -> [MachineRoute] {
+        var req=URLRequest(url:pairing.endpoint.deletingLastPathComponent().appendingPathComponent("hosts"))
+        req.setValue("Bearer "+pairing.token,forHTTPHeaderField:"Authorization")
+        let (data,response)=try await Self.network.data(for:req)
+        guard let http=response as? HTTPURLResponse else { throw RelayError("中转没有返回主机列表") }
+        if http.statusCode==404 { return [MachineRoute(id:"default",name:"默认开发机",online:true)] }
+        guard http.statusCode==200 else { throw RelayError("无法读取中转主机列表") }
+        return try JSONDecoder().decode(Routes.self,from:data).hosts
+    }
     func call<T: Decodable>(_ command: Command, as type: T.Type) async throws -> T {
         let id = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        var command=command
+        command.target=target
         let plaintext = try JSONEncoder().encode(command)
         let seal = try AES.GCM.seal(plaintext, using: pairing.key, authenticating: Data(("request." + id).utf8))
         guard let bytes = seal.combined else { throw RelayError("加密请求失败") }
-        var req = URLRequest(url: pairing.endpoint)
+        var components=URLComponents(url:pairing.endpoint,resolvingAgainstBaseURL:false)!
+        components.queryItems=[URLQueryItem(name:"target",value:target)]
+        var req = URLRequest(url: components.url!)
+        req.timeoutInterval=command.op=="create" ? 195 : 65
         req.httpMethod = "POST"
         req.setValue("Bearer " + pairing.token, forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")

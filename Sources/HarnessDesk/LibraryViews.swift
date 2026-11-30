@@ -214,6 +214,10 @@ struct RecentSessions<Item: LibrarySession>: View {
 struct SessionDetails: View {
     let machine, project, agent, status: String
     let usage: Usage?
+    var info: NativeInfo? = nil
+    var goal: NativeGoal? = nil
+    var quota: NativeQuota? = nil
+    var issue = ""
     private func line(_ label: String, _ value: String) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 12) {
             Text(label).foregroundStyle(.secondary)
@@ -229,6 +233,23 @@ struct SessionDetails: View {
             line("Agent", agent)
             line("项目", project.isEmpty ? "无项目" : project)
             line("连接", status)
+            if let model = info?.model { line("模型", model) }
+            if let effort = info?.effort { line("思考强度", effort) }
+            if let goal = info?.goal ?? goal {
+                Divider()
+                line("目标", goal.objective); line("目标状态", goal.status)
+                if let used = goal.tokensUsed { line("目标 token", used.formatted() + (goal.tokenBudget.map { " / " + $0.formatted() } ?? "")) }
+            }
+            if let plan = info?.plan ?? quota?.plan { line("订阅",plan) }
+            if let detail = quota?.detail { line("订阅状态",detail) }
+            let windows = info?.limits ?? quota?.limits ?? []
+            ForEach(windows.indices,id:\.self) { i in
+                let item=windows[i]
+                line(item.label ?? item.windowDurationMins.map { "额度 · \($0) 分钟" } ?? "额度", "\(item.usedPercent.formatted())% 已用")
+                if let reset=item.resetsAt { line("重置时间",Date(timeIntervalSince1970:Double(reset)).formatted()) }
+            }
+            if !issue.isEmpty { Text(issue).font(.caption).foregroundStyle(.secondary) }
+            if let notes=info?.notes, !notes.isEmpty { Text(notes.joined(separator:" · ")).font(.caption).foregroundStyle(.secondary) }
             if let usage, !usage.description.isEmpty {
                 Divider()
                 Text("最近一次用量").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
@@ -238,7 +259,16 @@ struct SessionDetails: View {
                 if let cached = usage.cached, let prompt = usage.prompt, prompt > 0, cached <= prompt {
                     line("缓存命中", (Double(cached)/Double(prompt)).formatted(.percent.precision(.fractionLength(1))))
                 } else if let cached = usage.cached { line("缓存读取", cached.formatted()) }
-                if let window = usage.window { line("上下文窗口", window.formatted()) }
+                if let window = info?.context?.contextWindow ?? usage.window {
+                    line("上下文窗口", window.formatted())
+                    if let tokens=info?.context?.pressureTokens { line("最近上下文用量",tokens.formatted()) }
+                    if let estimate=info?.context?.projectedTokens { line("下次输入预计",estimate.formatted()) }
+                    if info?.context?.pressureTokens == nil, let prompt=usage.prompt, window>0 { line("本次输入 / 窗口", (Double(prompt)/Double(window)).formatted(.percent.precision(.fractionLength(1)))) }
+                }
+                if let ttft=usage.ttftMs { line("首 token 耗时", "\(ttft.formatted()) ms") }
+                if let tps=usage.tokensPerSecond { line("解码吞吐", "\(tps.formatted(.number.precision(.fractionLength(1)))) tok/s") }
+                if let cost=usage.cost, let currency=usage.currency { line("会话费用（按当前单价）", "\(cost.formatted(.number.precision(.fractionLength(0...8)))) \(currency)") }
+                if let unpriced=usage.unpriced, unpriced>0 { line("未计价调用",String(unpriced)) }
             }
         }.padding(22).frame(maxWidth: .infinity, alignment: .leading)
     }

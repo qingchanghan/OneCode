@@ -1,0 +1,22 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-"$HOME/Library/Android/sdk"}}
+bt="$sdk/build-tools/${ANDROID_BUILD_TOOLS:-34.0.0}"
+platform="$sdk/platforms/android-34/android.jar"
+out=".build/android"
+mkdir -p "$out/classes" "$out/dex"
+"$bt/aapt2" link -I "$platform" --manifest android/AndroidManifest.xml -o "$out/base.apk"
+javac -source 8 -target 8 -encoding UTF-8 -classpath "$platform" -d "$out/classes" android/src/com/qingchanghan/harnessdesk/DeskActivity.java
+jar cf "$out/classes.jar" -C "$out/classes" .
+"$bt/d8" --min-api 26 --lib "$platform" --output "$out/dex" "$out/classes.jar"
+cp "$out/base.apk" "$out/unsigned.apk"
+(cd "$out/dex" && zip -q -0 ../unsigned.apk classes.dex)
+"$bt/zipalign" -f 4 "$out/unsigned.apk" "$out/aligned.apk"
+key=${ANDROID_DEBUG_KEYSTORE:-"$HOME/.android/debug.keystore"}
+if [ ! -f "$key" ]; then
+    mkdir -p "$(dirname "$key")"
+    keytool -genkeypair -keystore "$key" -storepass android -keypass android -alias androiddebugkey -keyalg RSA -dname "CN=Android Debug" -validity 10000
+fi
+"$bt/apksigner" sign --ks "$key" --ks-key-alias androiddebugkey --ks-pass pass:android --out "$out/HarnessDesk.apk" "$out/aligned.apk"
+"$bt/apksigner" verify "$out/HarnessDesk.apk"

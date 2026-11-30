@@ -1,4 +1,4 @@
-"""Single-host HTTPS rendezvous. Only ciphertext and delivery metadata cross the relay."""
+"""Multi-host HTTPS rendezvous. Only ciphertext and delivery metadata cross the relay."""
 import argparse
 import asyncio
 import hashlib
@@ -13,7 +13,7 @@ from aiohttp import web, WSMsgType
 
 ASSETS = Path(__file__).with_name("web")
 REQUEST_ID = re.compile(r"[0-9a-f]{32}\Z")
-MAX_PACKET = 8 * 1024 * 1024
+MAX_PACKET = 13 * 1024 * 1024
 
 
 @web.middleware
@@ -23,7 +23,7 @@ async def headers(request, handler):
         "Cache-Control": "no-store",
         "X-Content-Type-Options": "nosniff",
         "Referrer-Policy": "no-referrer",
-        "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; manifest-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+        "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; frame-src 'self'; connect-src 'self'; manifest-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
         "Strict-Transport-Security": "max-age=86400",
     })
     return response
@@ -32,22 +32,25 @@ async def headers(request, handler):
 class Relay:
     def __init__(self, config):
         self.keys = config
-        self.host = None
+        self.hosts = {}
+        self.routes = {"default":{"digest":config["host"],"name":config.get("name","devbox")}, **config.get("hosts",{})}
         self.pending = {}
 
-    def authorize(self, req, role):
+    def authorize(self, req, expected):
         value = req.headers.get("Authorization", "")
         scheme, _, token = value.partition(" ")
         digest = hashlib.sha256(token.encode()).hexdigest()
-        if scheme != "Bearer" or not hmac.compare_digest(digest, self.keys[role]):
+        if scheme != "Bearer" or not hmac.compare_digest(digest, expected):
             raise web.HTTPUnauthorized()
 
     async def connect(self, req):
-        self.authorize(req, "host")
+        target=req.query.get("target","default")
+        if target not in self.routes: raise web.HTTPUnauthorized()
+        self.authorize(req,self.routes[target]["digest"])
         ws = web.WebSocketResponse(heartbeat=20, max_msg_size=MAX_PACKET, compress=False)
         await ws.prepare(req)
-        previous = self.host
-        self.host = ws
+        previous = self.hosts.get(target)
+        self.hosts[target] = ws
         if previous is not None:
             await previous.close()
         try:
@@ -59,16 +62,21 @@ class Relay:
                 if entry and entry[0] is ws and not entry[1].done():
                     entry[1].set_result(packet)
         finally:
-            if self.host is ws:
-                self.host = None
+            if self.hosts.get(target) is ws:
+                del self.hosts[target]
             for socket, fut in list(self.pending.values()):
                 if socket is ws and not fut.done():
                     fut.cancel()
         return ws
 
+    async def machines(self,req):
+        self.authorize(req,self.keys["phone"])
+        return web.json_response({"hosts":[{"id":k,"name":v.get("name",k),"online":k in self.hosts}
+            for k,v in self.routes.items()]})
+
     async def exchange(self, req):
-        self.authorize(req, "phone")
-        ws = self.host
+        self.authorize(req, self.keys["phone"])
+        ws = self.hosts.get(req.query.get("target","default"))
         if ws is None or ws.closed:
             raise web.HTTPServiceUnavailable(text="开发机离线")
         data = await req.json()
@@ -81,7 +89,7 @@ class Relay:
         self.pending[rid] = (ws, fut)
         try:
             await ws.send_json(data)
-            result = await asyncio.wait_for(fut, timeout=60)
+            result = await asyncio.wait_for(fut, timeout=195)
             return web.json_response(result)
         except (asyncio.TimeoutError, asyncio.CancelledError, ConnectionError):
             raise web.HTTPBadGateway(text="连接中断，请核对会话记录")
@@ -91,7 +99,8 @@ class Relay:
 
 def make_app(config):
     relay = Relay(config)
-    app = web.Application(client_max_size=192 * 1024, middlewares=[headers])
+    app = web.Application(client_max_size=MAX_PACKET, middlewares=[headers])
+    app.router.add_get("/hosts", relay.machines)
     app.router.add_get("/host", relay.connect)
     app.router.add_post("/rpc", relay.exchange)
     async def static(req):

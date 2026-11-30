@@ -1,5 +1,9 @@
 const bytes = value => Uint8Array.from(atob(value.replace(/-/g,'+').replace(/_/g,'/')), c => c.charCodeAt(0))
-const encode = value => btoa(Array.from(value, b => String.fromCharCode(b)).join('')).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'')
+const encode = value => {
+  const chunks=[]
+  for(let i=0;i<value.length;i+=32768) chunks.push(String.fromCharCode(...value.subarray(i,i+32768)))
+  return btoa(chunks.join('')).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'')
+}
 const utf8 = new TextEncoder()
 export class PairingError extends Error {}
 export const importKey = value => crypto.subtle.importKey('raw',bytes(value),'AES-GCM',false,['encrypt','decrypt'])
@@ -10,7 +14,9 @@ export async function exchange(origin, token, key, command) {
     utf8.encode(JSON.stringify({...command,ts:Math.floor(Date.now()/1000)}))))
   const box = new Uint8Array(iv.length + cipher.length)
   box.set(iv); box.set(cipher,iv.length)
-  const response = await fetch(new URL('/rpc',origin),{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify({id,box:encode(box)})})
+  const endpoint=new URL('/rpc',origin)
+  if (command.target) endpoint.searchParams.set('target',command.target)
+  const response = await fetch(endpoint,{method:'POST',redirect:'error',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify({id,box:encode(box)})})
   if (!response.ok) {
     if (response.status === 401) { throw new PairingError('配对凭据已失效') }
     if (response.status === 503) throw Error('开发机离线')

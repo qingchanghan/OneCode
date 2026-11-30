@@ -1,6 +1,6 @@
 # HarnessDesk
 
-一个在 Mac 上查看本机和 SSH 开发机会话的原型。侧栏顶部可按点选顺序叠加机器、Agent、项目分组，搜索会话标题或目录。初版使用用户现有的 OpenSSH 配置。主机直接读取其本地原生记录，无需安装 Kiteline。
+Mac、iPhone 与 Android 上的原生开发会话管理工具。侧栏顶部可按点选顺序叠加机器、Agent、项目分组，搜索会话标题或目录。初版使用用户现有的 OpenSSH 配置。主机直接读取其本地原生记录，无需安装 Kiteline。
 
 ## 打开 Mac 客户端
 
@@ -30,12 +30,16 @@ open .build/HarnessDesk.app --args --ssh devbox
 ## 当前可用
 
 - 搜索 Claude Code、Codex、DeepSeek Harness、Antigravity 在两类主机上的历史索引，包含已结束会话。侧栏始终展示主机和 Agent。项目按设备及完整目录分组。
-- 浏览对话。客户端选中一条会话后约每三秒轮询，SSH 耗时另计。只提取受支持的原生消息类型，包括文本、部分工具事件和 Codex 公开的思考摘要。
+- 浏览对话。选中的会话通过文件变更通知与短时重读更新，SSH 和中转耗时另计。只提取受支持的原生消息类型，包括文本、部分工具事件和 Codex 公开的思考摘要。
 - Mac 的会话详情显示最近一次原生用量。Codex、Claude Code、DeepSeek 可显示输入和输出 token，以及字段足够时的缓存命中率。Codex 上报窗口容量时也会显示。用量对应最近一次原生报告。
-- 向原生服务已经接入的 Codex、DeepSeek 对话发文本。在原生服务报告运行中时可以选择「引导当前轮」。DeepSeek 还支持「排到下一轮」。使用原生服务自身的权限决策。
+- 向原生服务已经接入的 Codex、DeepSeek 对话发送文字和图片，按原生目录设置模型、思考强度与 Codex 速度。在原生服务报告运行中时可以选择「引导当前轮」。DeepSeek 还支持「排到下一轮」。使用原生服务自身的权限决策。
 - Mac 客户端中的本机 Codex 会话仅供阅读，实时回复和引导在原生 Codex Desktop 中操作。
 - Codex 使用已有 app-server Unix socket；DeepSeek 使用运行中 Web Host 发布给当前用户的实例描述和原生登录流程。实时命令在会话所在的主机执行。
 - 索引由各产品能访问的数据决定。Codex 读取原生 state 数据库，旧 JSONL 缺失时从分页历史数据库读取正文，Claude 读取项目 JSONL，DeepSeek 读取已落盘的会话及标题投影，Antigravity 读取各产品的 summaries 数据库。正文文件缺失时界面会显示原因。
+
+Mac 的 DSH 会话支持按 provider 和模型维护价格。「下一轮设置 → 自接模型单价」可通过本机 maas CLI 按服务 ID 导入常规在线价格及上下文阶梯。币种和计量单位在入库前归一化，适用的 5 分钟、60 分钟缓存价可从 RTH 网页补全。会话详情显示费用估算、未完整计价的调用及可用的原生性能指标。
+
+Claude Code 可选用其官方 statusLine 数据源采集额度。在已有的 statusLine 命令前用 `python3 /绝对路径/claude_meter.py --pass-through |` 串接，沿用后面的原命令；独立使用时省略 `--pass-through`。脚本只存当前窗口的百分比和重置时间。应用还支持本机 OpenUsage 的新鲜额度快照。[Claude Code 状态栏字段](https://code.claude.com/docs/en/statusline)
 
 ## 命令行
 

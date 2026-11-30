@@ -1,8 +1,30 @@
 import Foundation
 
+struct ImageReference: Decodable, Hashable { let name: String; let index, part: Int; let nativeId: String? }
+struct ImageBytes: Decodable { let data, mediaType: String }
+struct NativeGoal: Decodable { let objective, status: String; let tokensUsed, tokenBudget: Int? }
+struct LimitWindow: Decodable { let label: String?; let usedPercent: Double; let windowDurationMins, resetsAt: Int? }
+struct NativeQuota: Decodable { let plan, detail: String?; let limits: [LimitWindow]? }
+struct ModelChoice: Decodable, Identifiable {
+    let model, label: String
+    let provider: String?
+    let efforts, tiers: [String]
+    var id: String { (provider ?? "") + "/" + model }
+}
+struct NativeContext: Decodable { let contextWindow, pressureTokens, projectedTokens: Int? }
+struct NativeInfo: Decodable {
+    let context: NativeContext?
+    let models: [ModelChoice]
+    let model, provider, effort, plan: String?
+    let limits: [LimitWindow]?
+    let goal: NativeGoal?
+    let notes: [String]?
+}
+
 struct Event: Decodable, Hashable {
     let kind, text: String
     let truncated: Bool
+    var images: [ImageReference]? = nil
     var activityType: String? = nil
     var displayText: String {
         guard kind == "user" else { return text }
@@ -28,6 +50,7 @@ struct Event: Decodable, Hashable {
     }
     var activityLabel: String {
         switch activityType {
+        case "goal": return "目标"
         case "instructions": return "项目说明"
         case "environment": return "运行环境"
         case "diff": return "文件修改"
@@ -44,6 +67,9 @@ struct Event: Decodable, Hashable {
 }
 struct Usage: Decodable {
     let prompt, output, cached, window, fresh: Int?
+    let ttftMs, tokensPerSecond, cost: Double?
+    let currency: String?
+    let unpriced: Int?
     var description: String {
         var parts = [String]()
         if let prompt { parts.append("输入 " + prompt.formatted()) }
@@ -56,6 +82,6 @@ struct Usage: Decodable {
         return parts.joined(separator:"  ·  ")
     }
 }
-struct History: Decodable { let items: [Event]; let total, start: Int; let usage: Usage? }
+struct History: Decodable { let revision: String?; let items: [Event]; let total, start: Int; let usage: Usage?; let goal: NativeGoal?; let quota: NativeQuota? }
 struct Owner: Decodable { let connected, running: Bool; let detail, turn: String?; var canQueue: Bool? = nil }
 struct Receipt: Decodable { let accepted: Bool }

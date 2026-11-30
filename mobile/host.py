@@ -19,7 +19,7 @@ sys.path.insert(0, str(ENGINE))
 from hdesk import query
 from live import dispatch
 
-AGENTS = {"Codex","DeepSeek Harness"}
+AGENTS = {"Codex","DeepSeek Harness","Claude Code","Antigravity"}
 RID = re.compile(r"[0-9a-f]{32}\Z")
 
 
@@ -54,9 +54,19 @@ class Host:
         self.index = None
         self.index_time = 0
 
+    def register_write(self,rid):
+        try:
+            with self.db:
+                self.db.execute("DELETE FROM commands WHERE ts<?",(int(time.time())-86400,))
+                self.db.execute("INSERT INTO commands VALUES (?,?)",(rid,int(time.time())))
+        except sqlite3.IntegrityError:
+            raise ValueError("已处理过该指令，请核对会话")
+
     async def run(self, rid, data):
         if abs(time.time()-int(data["ts"])) > 90:
             raise ValueError("请求已过期，请检查设备时间")
+        if data.get("target","default") != self.config.get("target","default"):
+            raise ValueError("请求不属于这台主机")
         op = data.get("op")
         if op == "list":
             if self.index is None or time.monotonic()-self.index_time>12:
@@ -64,6 +74,16 @@ class Host:
                 self.index = [s for s in result["sessions"] if s["agent"] in AGENTS]
                 self.index_time = time.monotonic()
             return {"host":self.config["name"], "sessions":self.index}
+        if op=="folders":
+            return await asyncio.to_thread(query,"local",{"op":"folders","path":data.get("project") or "~"})
+        if op=="create":
+            agent=data.get("agent")
+            if agent not in AGENTS: raise ValueError("请选择 Agent")
+            self.register_write(rid)
+            result=await asyncio.wait_for(dispatch(dict(op=op,agent=agent,project=data.get("project"),
+                text=data.get("text") or "",localDesktop=sys.platform=="darwin")),180)
+            self.index=None
+            return result
         agent, sid = data.get("agent"), data.get("id")
         if agent not in AGENTS or not isinstance(sid,str) or len(sid)>180 or not sid:
             raise ValueError("会话无效")
@@ -72,16 +92,32 @@ class Host:
             before = data.get("before")
             if isinstance(before,int) and before>=0:
                 request["before"] = before
+            after=data.get("after")
+            if isinstance(after,str) and re.fullmatch(r"[a-f0-9]{64}",after): request["after"]=after
             request["limit"] = 60
             return await asyncio.to_thread(query, "local", request)
+        if op=="image":
+            return await asyncio.to_thread(query,"local",dict(request,index=data.get("index"),part=data.get("part")))
+        if op=="attachment":
+            request["attachmentId"]=data.get("attachmentId")
+            return await asyncio.wait_for(dispatch(request),25)
+        if op=="info":
+            if agent in ("Claude Code","Antigravity"):
+                return await asyncio.to_thread(query,"local",dict(op="quota",agent=agent))
+            request["localDesktop"]=sys.platform=="darwin"
+            return await asyncio.wait_for(dispatch(request),30)
+        if agent not in ("Codex","DeepSeek Harness") or (agent=="Codex" and sys.platform=="darwin"):
+            if op=="status": return {"connected":False,"running":False,"detail":"仅查看历史"}
+            raise ValueError("这条会话仅支持阅读")
         if op == "status":
             return await asyncio.wait_for(dispatch(request), 25)
         if op not in ("send","steer"):
             raise ValueError("未知操作")
         text = data.get("text")
-        if not isinstance(text,str) or not text.strip() or len(text.encode())>60000:
+        images=data.get("images",[])
+        if not isinstance(text,str) or (not text.strip() and not images) or len(text.encode())>60000:
             raise ValueError("请输入 60 KB 以内的消息")
-        request["text"] = text
+        request.update(text=text,images=images,options=data.get("options"))
         if op=="steer" and agent=="Codex":
             if not isinstance(data.get("expectedTurnId"),str) or not data["expectedTurnId"]:
                 raise ValueError("请刷新活动轮次")
@@ -89,12 +125,7 @@ class Host:
         target = (agent,sid)
         if target in self.writing:
             raise ValueError("当前会话正在处理另一条指令")
-        try:
-            with self.db:
-                self.db.execute("DELETE FROM commands WHERE ts<?",(int(time.time())-86400,))
-                self.db.execute("INSERT INTO commands VALUES (?,?)",(rid,int(time.time())))
-        except sqlite3.IntegrityError:
-            raise ValueError("已处理过该指令，请核对会话")
+        self.register_write(rid)
         self.writing.add(target)
         try:
             return await asyncio.wait_for(dispatch(request), 30)
@@ -126,8 +157,8 @@ class Host:
             tasks = set()
             try:
                 async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None,sock_connect=12)) as session:
-                    async with session.ws_connect(config["relay"]+"/host", headers={"Authorization":"Bearer "+config["hostToken"]},
-                                                  proxy=config.get("proxy"),heartbeat=20,max_msg_size=200000,compress=0) as ws:
+                    async with session.ws_connect(config["relay"]+"/host", params={"target":config.get("target","default")}, headers={"Authorization":"Bearer "+config["hostToken"]},
+                                                  proxy=config.get("proxy"),heartbeat=20,max_msg_size=13*1024*1024,compress=0) as ws:
                         logging.info("connected")
                         delay=1
                         async for msg in ws:

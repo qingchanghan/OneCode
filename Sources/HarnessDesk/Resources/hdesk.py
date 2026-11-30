@@ -52,23 +52,37 @@ def main():
     ap.add_argument("--host", action="append", help="local 或 SSH 主机别名，可以重复")
     sub = ap.add_subparsers(dest="op", required=True)
     sub.add_parser("list")
+    sub.add_parser("priceLookup").add_argument("service_id")
     history = sub.add_parser("history")
     history.add_argument("agent")
     history.add_argument("id")
     history.add_argument("--before",type=int)
+    history.add_argument("--after",help="等待原生记录变更的版本标记")
+    for name in ("priceRead","priceSave"):
+        price=sub.add_parser(name)
+        price.add_argument("provider"); price.add_argument("model")
+    image = sub.add_parser("image")
+    image.add_argument("agent"); image.add_argument("id")
+    image.add_argument("index",type=int); image.add_argument("part",type=int)
     folders = sub.add_parser("folders")
     folders.add_argument("path",nargs="?",default="")
     create = sub.add_parser("create")
     create.add_argument("agent")
     create.add_argument("project")
-    for op in ("status","send","steer","queue"):
+    for op in ("status","send","steer","queue","info","attachment"):
         command = sub.add_parser(op)
         command.add_argument("agent")
         command.add_argument("id")
+        if op in ("send","steer"): command.add_argument("--structured",action="store_true")
+        if op=="attachment": command.add_argument("attachment_id")
         if op == "steer":
             command.add_argument("--turn-id", help="Codex 界面所显示的活动轮次 ID")
     args = ap.parse_args()
     hosts = list(dict.fromkeys(args.host or ["local"]))
+    if args.op == "priceLookup":
+        from rthprice import lookup
+        print(json.dumps(lookup(args.service_id),ensure_ascii=False))
+        return
     if args.op == "folders":
         if len(hosts)!=1: ap.error("浏览目录需要一台主机")
         print(json.dumps(query(hosts[0],{"op":"folders","path":args.path})))
@@ -78,18 +92,38 @@ def main():
         result = live(hosts[0],dict(op="create",agent=args.agent,project=args.project,text=sys.stdin.read(),localDesktop=hosts[0]=="local"))
         print(json.dumps(result))
         return
-    if args.op in ("status","send","steer","queue"):
+    if args.op in ("status","send","steer","queue","attachment","info"):
         if len(hosts)!=1: ap.error("实时操作需要指定一台主机")
-        text = sys.stdin.read() if args.op!="status" else ""
+        if hosts[0]=="local" and sys.platform=="darwin" and args.agent=="Codex" and args.op in ("send","steer","queue"):
+            raise ValueError("本机 Codex Desktop 会话仅供阅读，请在原生窗口发送或引导")
+        text = sys.stdin.read() if args.op in ("send","steer","queue") else ""
         request = dict(op=args.op, agent=args.agent, id=args.id, text=text)
+        if getattr(args,"structured",False):
+            payload=json.loads(text)
+            request.update({k:payload[k] for k in ("text","images","options") if k in payload})
+        if args.op=="info": request["localDesktop"]=hosts[0]=="local"
+        if args.op=="attachment": request["attachmentId"]=args.attachment_id
         if getattr(args, "turn_id", None):
             request["expectedTurnId"] = args.turn_id
-        print(json.dumps(live(hosts[0],request),ensure_ascii=False))
+        if args.op=="info" and args.agent in ("Claude Code","Antigravity"):
+            print(json.dumps(query(hosts[0],dict(op="quota",agent=args.agent)),ensure_ascii=False))
+        else:
+            print(json.dumps(live(hosts[0],request),ensure_ascii=False))
+        return
+    if args.op in ("priceRead","priceSave"):
+        if len(hosts)!=1: ap.error("请选择一台机器")
+        payload=dict(op=args.op,provider=args.provider,model=args.model)
+        if args.op=="priceSave": payload["price"]=json.load(sys.stdin)
+        print(json.dumps(query(hosts[0],payload)))
+        return
+    if args.op == "image":
+        if len(hosts)!=1: ap.error("读取附件需要一台主机")
+        print(json.dumps(query(hosts[0],dict(op="image",agent=args.agent,id=args.id,index=args.index,part=args.part))))
         return
     if args.op == "history":
         if len(hosts) != 1:
             ap.error("读取会话正文时需选择一台主机")
-        print(json.dumps(query(hosts[0], {"op":"history", "agent":args.agent, "id":args.id, "before":args.before}), ensure_ascii=False))
+        print(json.dumps(query(hosts[0], {"op":"history", "agent":args.agent, "id":args.id, "before":args.before,"after":args.after}), ensure_ascii=False))
         return
     sessions, warnings, online = [], [], []
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(4,len(hosts))) as pool:

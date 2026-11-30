@@ -1,5 +1,8 @@
 // This file also runs on SSH hosts through stdin. Keep it self-contained.
 import fs from 'node:fs'
+import { createRequire } from 'node:module'
+import { spawnSync } from 'node:child_process'
+import {createHash,randomUUID} from 'node:crypto'
 import path from 'node:path'
 import os from 'node:os'
 import { createInterface } from 'node:readline'
@@ -210,6 +213,132 @@ function codexContextKind(text) {
       value.endsWith(instructionsEnd) && value.indexOf(instructionsEnd) === value.length - instructionsEnd.length) return 'instructions'
 }
 
+let nativePrices
+function nativePrice(provider,model) {
+  if (nativePrices === undefined) {
+    nativePrices={}
+    const profile=path.join(dsh,'profiles',process.platform==='darwin'?'desktop':'web','cordis.patch.yml')
+    if (fs.existsSync(profile)) {
+      try {
+        const parser=createRequire(profile)('yaml')
+        const doc=parser.parse(fs.readFileSync(profile,'utf8'))
+        nativePrices=doc.find(v=>v?.id==='ui-chat')?.config?.modelPricing || {}
+      } catch {
+        const script="import json,sys,yaml; doc=yaml.safe_load(open(sys.argv[1])); print(json.dumps(next((x.get('config',{}).get('modelPricing',{}) for x in doc if isinstance(x,dict) and x.get('id')=='ui-chat'),{})))"
+        for (const py of ['python3.9','python3']) {
+          const run=spawnSync(py,['-c',script,profile],{encoding:'utf8',timeout:3000,maxBuffer:262144})
+          if (run.status===0) { try { nativePrices=JSON.parse(run.stdout) } catch {} break }
+        }
+      }
+    }
+  }
+  const p=nativePrices?.rates?.[provider]?.[model]
+  return p ? {...p,currency:nativePrices.currency} : null
+}
+
+const resolvedPrices=new Map()
+function pricedAttempt(u,route) {
+  if (!route?.provider || !route?.model) return {partial:true}
+  const key=JSON.stringify([route.provider,route.model])
+  if (!resolvedPrices.has(key)) resolvedPrices.set(key,readJSON(priceFile(route.provider,route.model)) ?? nativePrice(route.provider,route.model))
+  const p=resolvedPrices.get(key)
+  if (!p) return {partial:true}
+  const valid=n=>Number.isSafeInteger(n) && n>=0
+  if (![u.inputTokens,u.outputTokens].every(valid)) return {partial:true}
+  const reads=u.cacheReadTokens ?? 0, writes=u.cacheWriteTokens ?? 0
+  if (!valid(reads) || !valid(writes)) return {partial:true}
+  const prompt=u.inputTokens + reads + writes
+  const tier=(p.tiers || []).filter(t=>prompt>t.abovePromptTokens).sort((a,b)=>b.abovePromptTokens-a.abovePromptTokens)[0] || p
+  const timed=tier.cacheWrite5m!=null || tier.cacheWrite1h!=null
+  const hour=u.cacheWrite1hTokens
+  const split=timed && valid(hour) && hour<=writes
+  const counts={input:u.inputTokens, output:u.outputTokens, cacheRead:reads, cacheWrite:timed?0:writes,
+    cacheWrite5m:split?writes-hour:0, cacheWrite1h:split?hour:0}
+  let cost=0,known=Object.values(counts).every(n=>n===0),partial=!!(p.requireCacheWriteUsage && u.cacheWriteTokens==null) || (timed && writes>0 && !split)
+  if (u.totalTokens!=null && u.totalTokens!==prompt+u.outputTokens) partial=true
+  for (const [k,n] of Object.entries(counts)) {
+    if (!n) continue
+    if (!Number.isFinite(tier[k]) || tier[k]<0) { partial=true;continue }
+    cost+=n*tier[k]/1e6; known=true
+  }
+  return {cost,currency:p.currency,known,partial}
+}
+function quotaSnapshot(agent) {
+  const provider = {'Claude Code':'claude',Antigravity:'antigravity'}[agent]
+  if (!provider) throw new Error('不支持的订阅来源')
+  if (agent==='Claude Code') {
+    const snapshot=readJSON(path.join(settingsDir(),'claude-quota.json'))
+    if (Number.isSafeInteger(snapshot?.fetchedAt) && Array.isArray(snapshot.limits)) {
+      const now=Date.now()/1000,age=now-snapshot.fetchedAt
+      const limits=snapshot.limits.filter(w=>Number.isFinite(w.usedPercent) && w.resetsAt>now)
+      if (age>=-60 && age<=3600 && limits.length)
+        return {models:[],limits,notes:['Claude Code statusLine · '+new Date(snapshot.fetchedAt*1000).toISOString()]}
+    }
+  }
+  const directory = process.platform==='darwin'
+    ? path.join(home,'Library','Application Support','com.sunstory.openusage')
+    : path.join(process.env.XDG_DATA_HOME || path.join(home,'.local','share'),'com.sunstory.openusage')
+  const row = readJSON(path.join(directory,'usage-api-cache.json'))?.snapshots?.[provider]
+  const fetched = Date.parse(row?.fetchedAt)
+  if (!Number.isFinite(fetched)) return {models:[],notes:['这台机器还没有此 Agent 的订阅额度快照']}
+  const age = Date.now()-fetched, asOf=new Date(fetched).toISOString()
+  if (age < -60000 || age > 3600000) return {models:[],notes:['最近一次额度同步 '+asOf+'，等待新的 OpenUsage 数据']}
+  const limits=(row.lines || []).filter(x=>x.type==='progress' && Number.isFinite(x.used) && x.used>=0 && Number.isFinite(x.limit) && x.limit>0
+    && (!x.resetsAt || Date.parse(x.resetsAt)>Date.now()))
+    .map(x=>({label:typeof x.label==='string'?x.label.slice(0,64):undefined,usedPercent:100*x.used/x.limit,
+      windowDurationMins:Number.isFinite(x.periodDurationMs)?Math.round(x.periodDurationMs/60000):undefined,
+      resetsAt:x.resetsAt?Math.floor(Date.parse(x.resetsAt)/1000):undefined}))
+  return {models:[],plan:typeof row.plan==='string'?row.plan.slice(0,80):undefined,limits,notes:['OpenUsage · '+asOf]}
+}
+
+function settingsDir() { return process.env.HARNESSDESK_HOME || path.join(process.env.XDG_STATE_HOME || path.join(home,'.local','state'),'harnessdesk') }
+function priceFile(provider,model) {
+  if (![provider,model].every(v=>typeof v==='string' && v.length && v.length<=256)) throw new Error('模型标识无效')
+  const key=createHash('sha256').update(JSON.stringify([provider,model])).digest('hex')
+  return path.join(settingsDir(),'prices',key+'.json')
+}
+function imageBlock(block) {
+  const ref = block.attachment
+  if (ref?.attachmentId && /^image\/(png|jpeg|webp|gif)$/.test(ref.mediaType))
+    return {name:ref.name || '图片', nativeId:ref.attachmentId}
+  const src = block.source
+  const uri = typeof block.image_url === 'string' ? block.image_url : block.image_url?.url || block.url
+  const data = typeof uri === 'string' ? uri.match(/^data:(image\/(?:png|jpeg|webp|gif));base64,([A-Za-z0-9+/=]+)$/) : null
+  const mediaType = data?.[1] || src?.media_type
+  const bytes = data?.[2] || (src?.type === 'base64' && src.data)
+  if (typeof bytes === 'string' && bytes.length <= 8*1024*1024 && /^image\/(png|jpeg|webp|gif)$/.test(mediaType))
+    return {name:'图片', mediaType, data:bytes}
+}
+
+function firstToken(stream) {
+  for (const record of Array.isArray(stream) ? stream : []) {
+    if (record.type === 'chunk') {
+      const c = record.chunk
+      if ((['text-delta','reasoning-delta'].includes(c?.type) && c.text) ||
+          (c?.type === 'tool-call-delta' && (c.argumentsDelta || c.name != null))) return record.time
+    } else {
+      let time = record.time0
+      if (record.type === 'tool-call-chunks' && record.name != null) return time
+      const parts = record.texts || record.args || []
+      for (let i=0;i<parts.length;i++) {
+        if (i) time += record.dt?.[i-1]
+        if (parts[i]) return time
+      }
+    }
+  }
+}
+
+function imagePage(event, index, request) {
+  const {images, ...rest} = event
+  if (!images?.length) return rest
+  if (request.op==='image' && index===request.index) {
+    const img = images[request.part]
+    if (img?.data) return {data:img.data,mediaType:img.mediaType}
+    throw new Error('此图片字节未保存在原生记录中')
+  }
+  return {...rest, images:images.map((img,part)=>({name:img.name,nativeId:img.nativeId,index,part}))}
+}
+
 function publicItems(agent,r) {
   const items = []
   const push = (kind,text,activityType) => {
@@ -221,7 +350,10 @@ function publicItems(agent,r) {
     if (typeof content === 'string') { push(role,content,activityType); return }
     for (const b of Array.isArray(content) ? content : []) {
       if (['text','input_text','output_text'].includes(b.type)) push(role,b.text,activityType)
-      if (['image','input_image','image_url'].includes(b.type)) push('attachment','图片附件')
+      if (['image','input_image','image_url'].includes(b.type)) {
+        const image=imageBlock(b)
+        items.push({kind:'attachment',text:image?.name || '图片附件', images:image ? [image] : []})
+      }
       if (['tool_use','toolCall','tool_call'].includes(b.type)) push('tool',b.name)
       if (b.type === 'tool_result') push('tool',visibleText(b.content),'result')
       if (agent === 'DeepSeek Harness' && role === 'assistant' && b.type === 'reasoning') push('summary',b.text,'reasoning')
@@ -229,6 +361,10 @@ function publicItems(agent,r) {
   }
   if (agent==='Codex') {
     const p = r.payload || {}
+    if (r.type==='event_msg' && p.type==='patch_apply_end' && p.success !== false) {
+      for (const [file,change] of Object.entries(p.changes || {}))
+        push('tool', [file,change.unified_diff || change.content].filter(Boolean).join('\n'),'diff')
+    }
     if (r.type==='response_item') {
       if (p.type==='message' && ['user','assistant'].includes(p.role)) blocks(p.role,p.content,p.role === 'assistant' && p.phase === 'commentary' ? 'commentary' : undefined)
       if (p.type==='reasoning') for (const s of p.summary || []) push('summary',s.text)
@@ -238,6 +374,10 @@ function publicItems(agent,r) {
   } else if (agent==='Claude Code') {
     if (['user','assistant'].includes(r.type) && !r.isMeta) blocks(r.type,r.message?.content)
   } else if (agent==='DeepSeek Harness') {
+    if (r.type==='goal/change') {
+      const g=r.data?.goal
+      push('activity',[r.data?.operation,g?.objective,g?.phase].filter(Boolean).join(' · '),'goal')
+    }
     if (r.type==='user/message') blocks('user',r.data?.content)
     if (r.type==='assistant/message') {
       const content = r.data?.message?.content
@@ -256,7 +396,7 @@ function publicItems(agent,r) {
 
 // Newer Codex versions retain completed conversations in the paginated store
 // after retiring their JSONL. Only read fields shown in the native transcript.
-function codexStoredHistory(id, limit, before) {
+function codexStoredHistory(id, limit, before, request) {
   const versions = entries(codex).map(e => e.name).filter(n => /^thread_history_\d+\.sqlite$/.test(n))
     .sort((a,b) => Number(b.match(/\d+/)[0]) - Number(a.match(/\d+/)[0]))
   if (!versions.length) return null
@@ -278,17 +418,22 @@ function codexStoredHistory(id, limit, before) {
     const page = db.prepare("SELECT CASE WHEN item_type='reasoning' THEN json_object('type',item_type,'summary',json_extract(item_json,'$.summary')) " +
       "WHEN item_type IN ('imageView','imageGeneration') THEN json_object('type',item_type) " +
       "ELSE item_json END AS item FROM thread_items WHERE "+where+" ORDER BY rollout_ordinal LIMIT ? OFFSET ?")
-    const items = page.all(...params,end-start,start).map(row => codexStoredItem(JSON.parse(row.item)))
+    const items = page.all(...params,end-start,start).map((row,i) => imagePage(codexStoredItem(JSON.parse(row.item)),start+i,request))
+    if (request.op==='image') {
+      if (items[0]?.data) return items[0]
+      throw new Error('原生记录未包含图片数据')
+    }
     return {items,total,start,warnings}
   })
 }
 function codexStoredItem(item) {
   const textOf = content => (Array.isArray(content) ? content : []).map(block =>
     ['image','localImage'].includes(block?.type) ? '图片附件' : block?.text).filter(t => typeof t === 'string').join('\n')
-  let kind = 'tool', text, activityType
+  let kind = 'tool', text, activityType, images
   switch (item.type) {
     case 'userMessage':
       kind='user'; text=textOf(item.content)
+      images=(item.content || []).map(imageBlock).filter(Boolean)
       activityType=codexContextKind(text)
       break
     case 'agentMessage': kind='assistant'; text=item.text; if (item.phase==='commentary') activityType='commentary'; break
@@ -305,11 +450,60 @@ function codexStoredItem(item) {
     case 'contextCompaction': text='压缩上下文'; break
   }
   if (typeof text!=='string' || !text.trim()) text = item.type
-  return {kind,text:text.slice(0,12000),truncated:text.length>12000,...(activityType ? {activityType} : {})}
+  return {kind,text:text.slice(0,12000),truncated:text.length>12000,images,...(activityType ? {activityType} : {})}
+}
+
+async function sourceRevision(file, agent, after) {
+  // SQLite may publish a new turn in the WAL before checkpointing the database.
+  const files = file && fs.existsSync(file) ? [file] : agent==='Codex'
+    ? entries(codex).map(e=>e.name).filter(n=>/^thread_history_\d+\.sqlite$/.test(n))
+      .flatMap(n=>[path.join(codex,n),path.join(codex,n)+'-wal'])
+    : []
+  const revision = () => createHash('sha256').update(JSON.stringify(files.map(f=>{
+    try {const s=fs.statSync(f,{bigint:true});return [s.ino,s.size,s.mtimeNs].map(String)}
+    catch {return null}
+  }))).digest('hex')
+  const initial=revision()
+  if (!files.length || after!==initial) return initial
+  return await new Promise(resolve=>{
+    const watchers=[]
+    let done=false
+    const finish=()=>{
+      if (done) return
+      done=true;clearTimeout(timer);for(const w of watchers) w.close()
+      resolve(revision())
+    }
+    const timer=setTimeout(finish,2800)
+    for (const f of files) {
+      try {watchers.push(fs.watch(f,finish).on('error',finish))} catch {}
+    }
+    if(revision()!==initial) finish()
+  })
 }
 
 async function main() {
   const request = JSON.parse(Buffer.from(process.argv.at(-1),'base64').toString())
+  if (request.op==='quota') return quotaSnapshot(request.agent)
+  if (request.op==='priceRead' || request.op==='priceSave') {
+    const file=priceFile(request.provider,request.model)
+    if (request.op==='priceSave') {
+      const p=request.price
+      if (!/^[A-Z]{3}$/.test(p?.currency) ||
+          !['input','output','cacheRead','cacheWrite'].every(k=>Number.isFinite(p[k]) && p[k]>=0)) throw new Error('单价须为非负数，币种使用三位代码')
+      const optionalRates=['cacheWrite5m','cacheWrite1h']
+      if (!optionalRates.every(k=>p[k]==null || Number.isFinite(p[k]) && p[k]>=0)) throw new Error('缓存时长单价无效')
+      if (p.tiers!=null && (!Array.isArray(p.tiers) || p.tiers.some(t=>
+        !Number.isSafeInteger(t?.abovePromptTokens) || t.abovePromptTokens<0 ||
+        !['input','output','cacheRead','cacheWrite',...optionalRates].every(k=>t[k]==null || Number.isFinite(t[k]) && t[k]>=0)))) throw new Error('上下文阶梯价格无效')
+      const next={...nativePrice(request.provider,request.model),...readJSON(file),...p}
+      for (const k of optionalRates) if (p[k]===null) delete next[k]
+      fs.mkdirSync(path.dirname(file),{recursive:true,mode:0o700})
+      const tmp=file+'.'+randomUUID()
+      try { fs.writeFileSync(tmp,JSON.stringify(next),{mode:0o600,flag:'wx'}); fs.renameSync(tmp,file) }
+      finally { fs.rmSync(tmp,{force:true}) }
+    }
+    return {price:readJSON(file) ?? nativePrice(request.provider,request.model)}
+  }
   if (request.op==='folders') {
     let dir = request.path || home
     if (dir==='~' || dir.startsWith('~/')) dir = path.join(home,dir.slice(1))
@@ -319,7 +513,8 @@ async function main() {
       .map(e => e.name).sort((a,b) => a.localeCompare(b))
     return {path:dir,parent:path.dirname(dir),folders}
   }
-  const viewing = request.op==='history'
+  const viewing = ['image','history'].includes(request.op)
+  if (request.op==='image' && (!Number.isSafeInteger(request.index) || request.index<0 || !Number.isSafeInteger(request.part) || request.part<0)) throw new Error('附件序号无效')
   if (!viewing && request.op!=='list') throw new Error('Unknown operation')
   if (viewing && !Object.hasOwn(scanners,request.agent)) throw new Error('Unknown agent')
   for (const [agent,scan] of Object.entries(scanners)) {
@@ -329,29 +524,88 @@ async function main() {
   if (!viewing) return {sessions:catalog.sort((a,b)=>b.updated-a.updated),warnings}
   const file = locations.get(request.agent+'/'+request.id)
   if (!locations.has(request.agent+'/'+request.id)) throw new Error('会话不在这台主机的索引中')
+  const revision=request.op==='history'?await sourceRevision(file,request.agent,request.after):undefined
   // Keep the newest page; only public display fields leave the host.
   const limit = Number.isInteger(request.limit) ? Math.max(1, Math.min(request.limit, 300)) : 300
   const items = []
   const before = Number.isSafeInteger(request.before) && request.before >= 0 ? request.before : Infinity
   if (!file || !fs.existsSync(file)) {
     if (request.agent === 'Codex') {
-      const stored = codexStoredHistory(request.id,limit,before)
-      if (stored) return stored
+      const stored = codexStoredHistory(request.id,request.op==='image'?1:limit,request.op==='image'?request.index+1:before,request)
+      if (stored) return request.op==='history'?{...stored,revision}:stored
       throw new Error('Codex 有此会话的索引，但当前主机没有保存可读取的正文。')
     }
     throw new Error('原生索引中有此会话，当前找不到可读取的正文文件')
   }
-  let total = 0, usage
+  let total=0, usage, timing, route, lastStep, currency, quota, goal, dshWindow, ownedFrom=0
+  const costs=new Map()
   for await (const r of records(file,file.endsWith('.zstd'))) {
     const sample = reportedUsage(request.agent,r)
-    if (sample && Object.values(sample).some(n => n !== undefined)) usage = sample
+    if (r.type==='request/context') dshWindow=Number.isSafeInteger(r.data?.contextWindow) && r.data.contextWindow>0?r.data.contextWindow:undefined
+    if (r.type==='step/start') timing={turn:r.data?.turn,step:r.data?.step,start:r.time}
+    if (r.type==='session') ownedFrom=r.inheritedEventCount ?? 0
+    if (r.type==='request/header') route=r.data?.header?.config ?? r.data?.config
+    if (r.type==='llm/retry-started' && lastStep?.step===JSON.stringify([r.data?.turn,r.data?.step])) lastStep=null
+    if (r.type==='assistant/attempt' && timing && timing.turn===r.data?.turn && timing.step===r.data?.step)
+      timing.first ??= firstToken(r.data?.stream)
+    if (sample && Object.values(sample).some(n => n !== undefined)) {
+      usage = sample
+      if (r.type==='assistant/message' && timing && timing.turn===r.data?.turn && timing.step===r.data?.step) {
+        const first=timing.first ?? firstToken(r.data?.stream)
+        if (Number.isFinite(first) && first>=timing.start && r.time>=first) {
+          usage.ttftMs=first-timing.start
+          if (sample.output!=null && r.time>first) usage.tokensPerSecond=sample.output*1000/(r.time-first)
+        }
+        timing=undefined
+      }
+
+    }
+    if (request.agent==='DeepSeek Harness' && ['assistant/attempt','assistant/message'].includes(r.type) &&
+        r.data?.usage && (r.seq==null || r.seq>=ownedFrom)) {
+      const step=JSON.stringify([r.data.turn,r.data.step])
+      const source=r.data.message?.source
+      const entry=pricedAttempt(r.data.usage,source?.kind==='model'?source:route)
+      const slot=lastStep?.step===step ? lastStep.slot : costs.size
+      costs.set(slot,entry); lastStep={step,slot}
+    }
+    if (r.type==='goal/change') goal=r.data?.goal ? {objective:r.data.goal.objective,status:r.data.goal.phase} : null
+    if (r.type==='event_msg' && r.payload?.type==='token_count' && r.payload.rate_limits) {
+      const rl=r.payload.rate_limits
+      quota={plan:rl.plan_type,detail:r.timestamp?'历史快照 · '+r.timestamp:undefined,limits:[rl.primary,rl.secondary].filter(x=>Number.isFinite(x?.used_percent))
+        .map(x=>({usedPercent:x.used_percent,windowDurationMins:x.window_minutes,resetsAt:x.resets_at}))}
+    }
+    if (r.type==='rate_limit_event' && r.rate_limit_info) {
+      const x=r.rate_limit_info
+      quota={plan:'Claude Code',detail:[x.rateLimitType,x.status].filter(Boolean).join(' · ')}
+    }
     for (const item of publicItems(request.agent,r)) {
-      if (total++ >= before) continue
+      const index=total++
+      if (request.op==='image') {
+        if (index===request.index) {
+          const result=imagePage(item,index,request)
+          if (result.data) return result
+          throw new Error('此事件没有内嵌图片')
+        }
+        continue
+      }
+      if (index>=before) continue
       if (items.length===limit) items.shift()
-      items.push({...item,text:item.text.slice(0,12000),truncated:item.text.length>12000})
+      items.push({...imagePage(item,index,request),text:item.text.slice(0,12000),truncated:item.text.length>12000})
     }
   }
-  return {items,total,start:Math.max(0,Math.min(total,before)-items.length),usage,warnings}
+  if (request.op==='image') throw new Error('找不到图片事件')
+  if (usage && dshWindow) usage.window=dshWindow
+  if (usage && costs.size) {
+    let cost=0, unpriced=0, known=false
+    for (const entry of costs.values()) {
+      if (entry.currency && currency && entry.currency!==currency) { unpriced++; continue }
+      if (entry.currency && entry.known) { currency=entry.currency;cost+=entry.cost;known=true }
+      if (entry.partial) unpriced++
+    }
+    if (known) Object.assign(usage,{cost,currency})
+    if (unpriced) usage.unpriced=unpriced
+  }
+  return {items,total,start:Math.max(0,Math.min(total,before)-items.length),usage,warnings,goal,quota,revision}
 }
 try { console.log(JSON.stringify(await main())) }
 catch(e) { console.error(e.message); process.exitCode=1 }

@@ -1,5 +1,7 @@
 """Commands for an existing native owner. This worker runs on the owning host."""
 import asyncio
+import base64
+import binascii
 import errno
 import json
 import os
@@ -23,6 +25,64 @@ def installed_mac_codex():
         "/Applications/Codex.app/Contents/Resources/codex",
         "/opt/homebrew/bin/codex", "/usr/local/bin/codex"]
     return next((p for p in candidates if p and os.path.isfile(p) and os.access(p, os.X_OK)), None)
+
+def message_parts(req):
+    text = req.get("text", "")
+    parts = [{"type":"text", "text":text}] if isinstance(text,str) and text.strip() else []
+    images = req.get("images", [])
+    if not isinstance(images, list) or len(images) > 4:
+        raise NativeError("每条消息最多附加四张图片")
+    total = 0
+    for image in images:
+        if not isinstance(image,dict): raise NativeError("图片格式无效")
+        content, mime = image.get("data"), image.get("mediaType")
+        if not isinstance(content,str) or len(content)>8*1024*1024: raise NativeError("图片过大")
+        try: raw = base64.b64decode(content, validate=True)
+        except (ValueError,binascii.Error): raise NativeError("图片数据无效")
+        total += len(raw)
+        if total>6*1024*1024: raise NativeError("图片合计超过 6 MiB")
+        valid = ((mime=="image/png" and raw.startswith(b"\x89PNG\r\n\x1a\n")) or
+                 (mime=="image/jpeg" and raw.startswith(b"\xff\xd8\xff")) or
+                 (mime=="image/webp" and raw.startswith(b"RIFF") and raw[8:12]==b"WEBP") or
+                 (mime=="image/gif" and raw[:6] in (b"GIF87a",b"GIF89a")))
+        if not valid: raise NativeError("图片内容与格式不符")
+        if req["agent"]=="Codex": parts.append({"type":"image","url":"data:"+mime+";base64,"+content})
+        else: parts.append({"type":"image","mediaType":mime,"data":content,"name":str(image.get("name") or "image")[:160]})
+    if not parts: raise NativeError("请输入消息或选择图片")
+    return parts
+
+async def codex_info(rpc, req):
+    sid = req["id"]
+    info = {"models":[], "notes":[]}
+    for method, params in (("thread/read", {"threadId":sid,"includeTurns":False}),
+                           ("thread/goal/get", {"threadId":sid}),
+                           ("account/rateLimits/read", {}), ("model/list", {"limit":100})):
+        try:
+            result = await rpc(method, params)
+            if method=="thread/read":
+                thread=result["thread"]
+                info.update(model=thread.get("model"),effort=thread.get("reasoningEffort"))
+            elif method=="thread/goal/get":
+                goal=result.get("goal")
+                if goal: info["goal"] = {k:goal.get(k) for k in ("objective","status","tokensUsed","tokenBudget")}
+            elif method=="account/rateLimits/read":
+                bucket=result.get("rateLimits") or {}
+                info["plan"]=bucket.get("planType")
+                info["limits"]=[{k:v.get(k) for k in ("usedPercent","windowDurationMins","resetsAt")}
+                    for v in (bucket.get("primary"),bucket.get("secondary")) if v]
+            else:
+                while True:
+                    for model in result["data"]:
+                        if model.get("hidden"): continue
+                        info["models"].append({"model":model["model"],"label":model.get("displayName") or model["model"],
+                            "efforts":[x["reasoningEffort"] for x in model["supportedReasoningEfforts"]],
+                            "tiers":[t["id"] for t in model.get("serviceTiers",[])] or model.get("additionalSpeedTiers",[]),
+                            "isDefault":bool(model.get("isDefault"))})
+                    if not result.get("nextCursor"): break
+                    result=await rpc(method, {"limit":100,"cursor":result["nextCursor"]})
+        except (NativeError,KeyError,TypeError):
+            info["notes"].append({"thread/read":"会话设置","thread/goal/get":"目标","account/rateLimits/read":"订阅额度","model/list":"模型目录"}[method]+"未返回")
+    return info
 
 async def offline_status(detail, probe_queue=False):
     status = {"connected":False, "running":False, "detail":detail}
@@ -67,6 +127,7 @@ async def stdio_codex(req):
         await rpc("initialize", {"clientInfo":{"name":"harnessdesk","version":"0.3.0"},
             "capabilities":{"experimentalApi":True}})
         await write({"method":"initialized"})
+        if req["op"] == "info": return await codex_info(rpc,req)
         if req["op"] == "create":
             return await new_codex_thread(rpc, req["project"])
         client_id = str(uuid.uuid4())
@@ -134,7 +195,7 @@ async def connected_codex(req):
                     if "error" in data:
                         raise NativeError(data["error"].get("message","Codex 请求失败")[:450])
                     return data["result"]
-            await rpc("initialize", {"clientInfo":{"name":"harnessdesk","version":"0.3.0"},"capabilities":{}})
+            await rpc("initialize", {"clientInfo":{"name":"harnessdesk","version":"0.4.0"},"capabilities":{"experimentalApi":True}})
             await ws.send_json({"method":"initialized"})
             if req["op"] == "create":
                 result = await new_codex_thread(rpc, req["project"])
@@ -145,6 +206,7 @@ async def connected_codex(req):
                 except OSError:
                     result["notice"] = "会话已创建。请在原生 Codex 中打开它后再发送。"
                 return result
+            if req["op"]=="info": return await codex_info(rpc,req)
             loaded = set()
             cursor = None
             while True:
@@ -173,7 +235,7 @@ async def connected_codex(req):
                                  if turn.get("status") == "inProgress"), None)
             if req["op"] == "status":
                 return {"connected":True, "running":running, "turn":expected}
-            args={"threadId":sid,"input":[{"type":"text","text":req["text"]}]}
+            args={"threadId":sid,"input":message_parts(req)}
             if req["op"]=="steer":
                 if not running: raise NativeError("这轮已经结束，引导未发送")
                 if not expected:raise NativeError("没有可引导的活动轮次")
@@ -181,6 +243,9 @@ async def connected_codex(req):
                 result=await rpc("turn/steer",args)
                 return {"accepted":True,"turn":result.get("turnId",expected)}
             if running:raise NativeError("当前轮正在运行，可选择引导当前轮")
+            options = req.get("options") or {}
+            for field in ("model","effort","serviceTier"):
+                if field in options: args[field]=None if field=="serviceTier" and options[field]=="__standard" else options[field]
             result=await rpc("turn/start",args)
             return {"accepted":True,"turn":result["turn"]["id"]}
 
@@ -224,11 +289,36 @@ async def deepseek(req):
             row=next((s for s in page.get("items",[]) if s.get("sessionId")==sid),None)
             if not row:continue
             running=bool(row.get("running"))
+            if req["op"]=="info":
+                catalog=await rpc("session/modelCatalog",{})
+                projections=(row.get("projections") or {}).get("values") or {}
+                selection=projections.get("modelSelection") or {}
+                pressure=projections.get("contextPressure") or {}
+                selected=selection.get("next") or selection.get("lastUsed") or catalog.get("default") or {}
+                models=[{"model":m["id"],"provider":g["id"],"label":m.get("name") or m["id"],
+                         "efforts":[e["id"] for e in (m.get("reasoning") or {}).get("efforts",[])],"tiers":[]}
+                        for g in catalog["groups"] for m in g["models"]]
+                return {"models":models, "model":selected.get("model"),"provider":selected.get("provider"),
+                        "effort":selected.get("reasoningEffort"),
+                        "context":{k:pressure[k] for k in ("contextWindow","pressureTokens","projectedTokens")
+                                   if type(pressure.get(k)) is int and pressure[k]>=0}}
+            if req["op"]=="attachment":
+                result=await rpc("session/attachment",{"request":{"sessionId":sid,"attachmentId":req["attachmentId"]}})
+                return {"data":result["data"],"mediaType":result["attachment"]["mediaType"]}
             if req["op"]=="status":return {"connected":True,"running":running}
             if req["op"]=="steer" and not running:raise NativeError("这轮已经结束，引导未发送")
             mode="steer" if req["op"]=="steer" else "queue"
+            parts=message_parts(req)
+            options=req.get("options") or {}
+            if options:
+                if running: raise NativeError("请在会话空闲时修改下一轮模型")
+                selection={"sessionId":sid,"provider":options["provider"],"model":options["model"]}
+                if options.get("effort"): selection["reasoningEffort"]=options["effort"]
+                value=await rpc("session/selectModel",{"request":selection})
+                if any(value.get("selected",{}).get(k)!=v for k,v in selection.items() if k!="sessionId"):
+                    raise NativeError("原生模型选择与请求不一致，请核对模型")
             await rpc("session/prompt",{"request":{"sessionId":sid,"requestId":str(uuid.uuid4()),
-                "mode":mode,"content":[{"type":"text","text":req["text"]}]}})
+                "mode":mode,"content":parts}})
             return {"accepted":True,"mode":mode}
     if req["op"] == "create":
         raise NativeError("这台主机没有可用的 DeepSeek Web Host，请先启动原生 DeepSeek Harness")
@@ -296,8 +386,11 @@ async def dispatch(req):
         elif req["agent"] in ("Claude Code","Antigravity"): result = await new_cli_session(req)
         else: raise NativeError("未知 Agent")
         return dict(result, project=req["project"])
-    if req.get("op") not in ("status","send","steer","queue"):raise NativeError("未知操作")
-    if req["op"]!="status" and not req.get("text","").strip():raise NativeError("请输入文本")
+    if req["op"]=="info" and req["agent"]=="Codex" and req.get("localDesktop"): return await stdio_codex(req)
+    if req.get("op") not in ("status","send","steer","queue","info","attachment"):raise NativeError("未知操作")
+    if req["op"] in ("send","steer","queue") and not req.get("images") and not req.get("text","").strip():raise NativeError("请输入消息或图片")
+    if req["op"]=="steer" and req.get("options"): raise NativeError("当前轮不能修改模型设置")
+    if req["op"]=="attachment" and req["agent"]!="DeepSeek Harness": raise NativeError("此来源没有原生附件读取接口")
     if req["op"]=="queue":
         if req["agent"]!="Codex":raise NativeError("仅 Codex 支持此队列")
         return await stdio_codex(req)
