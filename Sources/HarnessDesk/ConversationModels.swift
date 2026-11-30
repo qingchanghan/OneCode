@@ -1,6 +1,11 @@
 import Foundation
 
-struct Event: Decodable, Hashable { let kind, text: String; let truncated: Bool }
+struct Event: Decodable, Hashable {
+    let kind, text: String
+    let truncated: Bool
+    var activityType: String? = nil
+    var isActivity: Bool { ["tool", "summary", "activity"].contains(kind) || activityType != nil }
+}
 struct Usage: Decodable {
     let prompt, output, cached, window, fresh: Int?
     var description: String {

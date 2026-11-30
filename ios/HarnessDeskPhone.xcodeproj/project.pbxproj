@@ -4,6 +4,14 @@
 	classes = {};
 	objectVersion = 77;
 	objects = {
+		B00000000000000000000006 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnectionToken.swift; sourceTree = "<group>"; };
+		B00000000000000000000007 = { isa = PBXBuildFile; fileRef = B00000000000000000000006; };
+		B00000000000000000000004 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptView.swift; sourceTree = "<group>"; };
+		B00000000000000000000005 = { isa = PBXBuildFile; fileRef = B00000000000000000000004; };
+		B00000000000000000000002 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryViews.swift; sourceTree = "<group>"; };
+		B00000000000000000000003 = { isa = PBXBuildFile; fileRef = B00000000000000000000002; };
+		B00000000000000000000000 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConversationBrowser.swift; sourceTree = "<group>"; };
+		B00000000000000000000001 = { isa = PBXBuildFile; fileRef = B00000000000000000000000; };
 		A00000000000000000000001 = {
 			isa = PBXProject;
 			attributes = { LastSwiftUpdateCheck = 2720; LastUpgradeCheck = 2720; };
@@ -34,10 +42,10 @@
 			productType = "com.apple.product-type.application";
 		};
 		A00000000000000000000006 = { isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = HarnessDesk.app; sourceTree = BUILT_PRODUCTS_DIR; };
-		A00000000000000000000007 = { isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A0000000000000000000000D, A0000000000000000000000E); runOnlyForDeploymentPostprocessing = 0; };
+		A00000000000000000000007 = { isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (B00000000000000000000003, B00000000000000000000005, B00000000000000000000001, A0000000000000000000000D, A0000000000000000000000E, B00000000000000000000007); runOnlyForDeploymentPostprocessing = 0; };
 		A00000000000000000000008 = { isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
 		A00000000000000000000009 = { isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
-		A0000000000000000000000A = { isa = PBXGroup; children = (A0000000000000000000000B, A0000000000000000000000C); name = "Shared conversation UI"; path = ../Sources/HarnessDesk; sourceTree = "<group>"; };
+		A0000000000000000000000A = { isa = PBXGroup; children = (B00000000000000000000002, B00000000000000000000004, B00000000000000000000000, A0000000000000000000000B, A0000000000000000000000C, B00000000000000000000006); name = "Shared conversation UI"; path = ../Sources/HarnessDesk; sourceTree = "<group>"; };
 		A0000000000000000000000B = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConversationModels.swift; sourceTree = "<group>"; };
 		A0000000000000000000000C = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MessageRow.swift; sourceTree = "<group>"; };
 		A0000000000000000000000D = {isa = PBXBuildFile; fileRef = A0000000000000000000000B; };

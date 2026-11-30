@@ -26,32 +26,18 @@ struct Pairing {
     let key: SymmetricKey
 
     init(link: String) throws {
-        let invalid = RelayError("请扫描或粘贴完整的 HTTPS 配对链接")
-        guard var parts = URLComponents(string: link.trimmingCharacters(in: .whitespacesAndNewlines)),
-              parts.scheme?.lowercased() == "https", let host = parts.host, !host.isEmpty,
-              parts.user == nil, parts.password == nil, parts.query == nil,
-              ["", "/"].contains(parts.path), let fragment = parts.percentEncodedFragment else { throw invalid }
-        var fields = URLComponents()
-        fields.percentEncodedQuery = fragment
-        func field(_ name: String) throws -> String {
-            let items = fields.queryItems?.filter { $0.name == name } ?? []
-            guard items.count == 1, let value = items[0].value, value.utf8.count == 43,
-                  value.range(of: "^[A-Za-z0-9_-]{43}$", options: .regularExpression) != nil else { throw invalid }
-            return value
-        }
-        token = try field("t")
-        guard let material = Data(base64URL: try field("k")), material.count == 32 else { throw invalid }
+        guard let value = ConnectionToken(link), let material = ConnectionToken.decode(value.secret),
+              let url = URL(string: value.origin + "/rpc") else { throw RelayError("请输入完整连接令牌或配对链接") }
+        token = value.token
         key = SymmetricKey(data: material)
-        parts.fragment = nil
-        parts.path = "/rpc"
-        guard let url = parts.url else { throw invalid }
         endpoint = url
     }
 }
 
-struct PhoneSession: Decodable, Hashable {
+struct PhoneSession: Decodable, Hashable, LibrarySession {
     let id, agent, title, project: String
     let updated: Double
+    let archived, subagent: Bool?
     var identity: String { agent + "/" + id }
 }
 

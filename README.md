@@ -1,6 +1,6 @@
 # HarnessDesk
 
-一个在 Mac 上查看本机和 SSH 开发机会话的原型。侧栏可按主机、项目或 Agent 分组，搜索会话标题或目录。初版使用用户现有的 OpenSSH 配置。主机直接读取其本地原生记录，无需安装 Kiteline。
+一个在 Mac 上查看本机和 SSH 开发机会话的原型。侧栏顶部可切换机器、Agent、项目三种视图，搜索会话标题或目录。初版使用用户现有的 OpenSSH 配置。主机直接读取其本地原生记录，无需安装 Kiteline。
 
 ## 打开 Mac 客户端
 
@@ -45,3 +45,5 @@ printf %s '补充约束：仅运行单元测试' | python3 "$H" --host devbox st
 手机网页、中转部署、配对步骤及 H20 网络实测见 [手机远控](mobile/README.md)。
 
 原生 iPhone 客户端位于 [HarnessDeskPhone.xcodeproj](ios/HarnessDeskPhone.xcodeproj)，支持 iOS 18 及以上。连接自己的 iPhone 时，按[真机运行说明](mobile/README.md#在自己的-iphone-上运行)完成签名与配对。
+
+Mac 和 iPhone 的会话页支持切换机器、Agent、项目，按最近活动排列分组。聊天中的工具事件、公开的思考内容和已标注的中间进展合并为可展开的执行过程。Mac 侧栏底部的手机按钮可导入配对文件并复制连接令牌。

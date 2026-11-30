@@ -1,22 +1,16 @@
 import SwiftUI
 import AppKit
 
-private let accent = Color(red: 0.40, green: 0.85, blue: 0.74)
-private let base = Color(red: 0.065, green: 0.078, blue: 0.086)
-private let surface = Color(red: 0.093, green: 0.11, blue: 0.12)
-private let line = Color.white.opacity(0.09)
-
-struct Session: Decodable, Hashable {
+struct Session: Decodable, Hashable, LibrarySession {
     let host, agent, id, title, project: String
     let updated: Double
-    let archived: Bool?
+    let archived, subagent: Bool?
     var key: String { [host, agent, id].joined(separator: "\u{1f}") }
     var machine: String { host == "local" ? "本机" : host }
     var folder: String { project.isEmpty ? "无项目" : URL(fileURLWithPath: project).lastPathComponent }
     var canControl: Bool { agent == "Codex" || agent == "DeepSeek Harness" }
 }
 struct Index: Decodable { let sessions: [Session]; let warnings, online: [String] }
-enum GroupBy: String, CaseIterable { case machine = "开发机", project = "项目", agent = "Agent" }
 enum ClientError: LocalizedError {
     case message(String)
     var errorDescription: String? { if case .message(let m) = self { return m }; return nil }
@@ -54,8 +48,6 @@ enum Worker {
     @Published var online: [String] = []
     @Published var loading = false
     @Published var selected: Session?
-    @Published var grouping: GroupBy = .machine
-    @Published var filter: String?
     @Published var search = ""
 
     init() {
@@ -79,119 +71,18 @@ enum Worker {
         } catch { warnings = [error.localizedDescription] }
         if currentHosts != hosts { Task { await Task.yield(); await refresh() } }
     }
-    func group(_ session: Session) -> String {
-        switch grouping {
-        case .machine: return session.machine
-        case .agent: return session.agent
-        case .project: return session.machine + " · " + (session.project.isEmpty ? "无项目" : session.project)
-        }
-    }
-    var shown: [Session] {
-        sessions.filter { s in (filter == nil || group(s)==filter) &&
-            (search.isEmpty || [s.title,s.project,s.agent,s.machine].contains { $0.localizedCaseInsensitiveContains(search) }) }
-    }
-}
-
-private func glyph(_ agent: String) -> String {
-    switch agent { case "Codex": return "terminal"; case "DeepSeek Harness": return "water.waves"
-    case "Claude Code": return "sun.max"; default: return "sparkles" }
-}
-struct WorkspaceView: View {
-    @StateObject private var store = Desk()
-    @State private var adding = false
-    @State private var alias = ""
-    var body: some View {
-        HSplitView {
-            VStack(alignment:.leading, spacing:18) {
-                HStack(spacing:9) {
-                    Image(systemName:"square.stack.3d.up.fill").foregroundStyle(accent)
-                    Text("HarnessDesk").font(.system(size:19,weight:.semibold))
-                }.padding(.top,14)
-                Picker("分组",selection:$store.grouping) {
-                    ForEach(GroupBy.allCases,id:\.self) { Text($0.rawValue).tag($0) }
-                }.pickerStyle(.segmented).labelsHidden().onChange(of:store.grouping) { _ in store.filter=nil }
-                let groups = Dictionary(grouping:store.sessions,by:store.group)
-                ScrollView {
-                    VStack(alignment:.leading,spacing:3) {
-                        groupButton("全部会话",key:nil,count:store.sessions.count)
-                        ForEach(groups.keys.sorted(),id:\.self) { key in groupButton(key,key:key,count:groups[key]?.count ?? 0) }
-                    }
-                }
-                Spacer()
-                Divider()
-                Button { adding = true } label: { Label("连接 SSH 主机",systemImage:"plus") }
-                    .buttonStyle(.plain)
-                Text("已连接 \(store.online.count) / \(store.hosts.count) 台").font(.caption).foregroundStyle(.secondary)
-            }.padding(14).frame(minWidth:185,idealWidth:212,maxWidth:320).background(base)
-            VStack(alignment:.leading,spacing:0) {
-                HStack {
-                    Text(store.grouping == .project && store.filter != nil ? "项目会话" : store.filter ?? "全部会话").lineLimit(1)
-                        .font(.headline)
-                    Spacer()
-                    Button { Task { await store.refresh() } } label: { Image(systemName:"arrow.clockwise") }
-                        .disabled(store.loading).buttonStyle(.plain).help("刷新主机索引")
-                }.padding(14)
-                TextField("搜索标题、项目或 Agent",text:$store.search).textFieldStyle(.roundedBorder).padding(.horizontal,12).padding(.bottom,10)
-                Divider()
-                if store.loading { ProgressView().controlSize(.small).padding(8) }
-                if !store.warnings.isEmpty { Text(store.warnings.joined(separator:"\n")).font(.caption).foregroundStyle(.orange).padding(8).textSelection(.enabled) }
-                ScrollView {
-                    LazyVStack(alignment:.leading,spacing:0) {
-                        ForEach(store.shown,id:\.key) { s in
-                            Button { store.selected=s } label: {
-                                VStack(alignment:.leading,spacing:6) {
-                                    HStack {
-                                        Image(systemName:glyph(s.agent)).foregroundStyle(accent)
-                                        Text(s.agent).font(.caption.weight(.semibold))
-                                        Spacer()
-                                        if s.archived == true { Image(systemName:"archivebox").help("已归档") }
-                                    }.foregroundStyle(.secondary)
-                                    Text(s.title).font(.system(size:13,weight:.medium)).lineLimit(2).multilineTextAlignment(.leading)
-                                    Text(s.machine+"  ·  "+s.folder).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                                }.frame(maxWidth:.infinity,alignment:.leading).padding(12)
-                                    .background(store.selected?.key==s.key ? accent.opacity(0.12):Color.clear)
-                            }.buttonStyle(.plain)
-                            Divider()
-                        }
-                    }
-                }
-            }.frame(minWidth:225,idealWidth:290,maxWidth:480).background(surface)
-            Group {
-                if let s = store.selected { Conversation(session:s).id(s.key) }
-                else {
-                    VStack(spacing:12) {
-                        Image(systemName:"text.bubble").font(.system(size:32,weight:.light)).foregroundStyle(accent)
-                        Text("选择一条会话").font(.title3)
-                    }.frame(maxWidth:.infinity,maxHeight:.infinity)
-                }
-            }.frame(minWidth:360).background(base)
-        }.frame(minWidth:800,minHeight:480).preferredColorScheme(.dark).tint(accent)
-        .task { await store.refresh() }
-        .sheet(isPresented:$adding) {
-            VStack(alignment:.leading,spacing:16) {
-                Text("连接 SSH 主机").font(.title2.bold())
-                TextField("SSH 配置中的主机别名",text:$alias)
-                HStack { Spacer(); Button("取消"){adding=false};Button("连接"){store.add(alias);adding=false;alias="";Task{await store.refresh()}}.disabled(alias.isEmpty) }
-            }.padding(24).frame(width:380)
-        }
-    }
-    func groupButton(_ title:String,key:String?,count:Int) -> some View {
-        Button { store.filter=key } label: {
-            HStack { Text(title).lineLimit(2).truncationMode(.middle);Spacer();Text("\(count)").monospacedDigit().foregroundStyle(.secondary) }
-                .font(.callout).padding(8).contentShape(Rectangle()).background(store.filter==key ? accent.opacity(0.14):Color.clear)
-                .cornerRadius(5)
-        }.buttonStyle(.plain).help(title)
-    }
 }
 
 struct Conversation: View {
     let session: Session
+    @Environment(\.colorScheme) private var scheme
     @State private var events: [Event] = []
     @State private var total=0
     @State private var before: Int?
     @State private var pageStart=0
     @State private var owner: Owner?
     @State private var usage: Usage?
+    @State private var showingUsage = false
     @State private var loading=true
     @State private var draft=""
     @State private var sending=false
@@ -199,18 +90,29 @@ struct Conversation: View {
     @State private var trouble=""
     @State private var ownerError=""
     @State private var revision=0
+    @State private var following=true
     private var args:[String] { ["--host",session.host] }
     var body: some View {
         VStack(alignment:.leading,spacing:0) {
-            VStack(alignment:.leading,spacing:6) {
-                Label(session.agent+"   /   "+session.machine,systemImage:glyph(session.agent)).font(.caption.monospaced()).foregroundStyle(accent)
-                Text(session.title).font(.title3.weight(.semibold)).lineLimit(2)
-                Text(session.project).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-                if let usage {
-                    Text("最近一次用量  ·  " + usage.description).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                        .help("原生记录最近一次上报的 token 用量，缓存命中率按已缓存输入除以总输入计算。")
+            HStack(spacing: 12) {
+                AgentMark(agent: session.agent, size: 36)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(verbatim: session.shortTitle).font(.title3.weight(.semibold)).lineLimit(1)
+                    Text([session.machine, session.agent, session.folder].joined(separator: "  /  "))
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(1).help(session.project)
                 }
-            }.padding(16)
+                Spacer()
+                if let usage, !usage.description.isEmpty {
+                    Button { showingUsage.toggle() } label: { Label("用量", systemImage: "chart.bar") }
+                        .buttonStyle(.borderless).help(usage.description)
+                        .popover(isPresented: $showingUsage) {
+                            VStack(alignment: .leading, spacing: 7) {
+                                Text("最近一次用量").font(.headline)
+                                Text(usage.description).font(.callout.monospacedDigit()).textSelection(.enabled)
+                            }.padding(16).frame(maxWidth: 360)
+                        }
+                }
+            }.padding(.horizontal, 22).padding(.vertical, 14)
             Divider()
             if loading { ProgressView().padding() }
             if !trouble.isEmpty { Text(trouble).foregroundStyle(.orange).font(.caption).padding(8) }
@@ -222,16 +124,17 @@ struct Conversation: View {
                                 if pageStart>0 { Button("更早的消息"){before=pageStart;Task{await loadHistory()}} }
                                 Text("\(pageStart+1)–\(pageStart+events.count) / \(total)").font(.caption.monospacedDigit())
                                 if before != nil { Button("回到最新"){before=nil;Task{await loadHistory()}} }
-                            }.buttonStyle(.borderless).foregroundStyle(accent)
+                            }.buttonStyle(.borderless).foregroundStyle(DeskInk.jade)
                         }
-                        ForEach(events.indices,id:\.self) { i in
-                            MessageRow(event: events[i]).id(pageStart + i)
-                        }
+                        TranscriptView(events: events, start: pageStart, agent: session.agent)
                         if !loading && events.isEmpty && trouble.isEmpty { Text("此记录中暂无可展示的消息").foregroundStyle(.secondary) }
                         Color.clear.frame(height:1).id("bottom")
+                            .onAppear { following = true }.onDisappear { following = false }
                     }.padding(.horizontal, 22).padding(.vertical, 16).frame(maxWidth: 820)
                         .frame(maxWidth: .infinity)
-                }.onChange(of:revision) { _ in scroll.scrollTo("bottom",anchor:.bottom) }
+                }.onChange(of:revision) { _ in
+                    if before == nil && (following || revision == 1) { scroll.scrollTo("bottom",anchor:.bottom) }
+                }
             }
             if session.canControl {
                 Divider()
@@ -239,7 +142,7 @@ struct Conversation: View {
                     if let o=owner, o.connected {
                         TextField("发消息给 "+session.agent,text:$draft,axis:.vertical).lineLimit(2...6).textFieldStyle(.plain)
                         HStack {
-                            Circle().fill(accent).frame(width:6,height:6)
+                            Circle().fill(DeskInk.jade).frame(width:6,height:6)
                             Text(o.running ? "原生会话正在工作" : "已连接原生会话").font(.caption).foregroundStyle(.secondary)
                             Spacer()
                             if o.running && (session.agent != "Codex" || o.turn != nil) {
@@ -252,8 +155,8 @@ struct Conversation: View {
                     } else { Text(ownerError.isEmpty ? (owner?.detail ?? "正在检查原生连接…"):ownerError).font(.caption).foregroundStyle(.secondary) }
                     if !feedback.isEmpty { Text(feedback).font(.caption).foregroundStyle(.secondary).textSelection(.enabled) }
                 }.padding(14)
-                    .background(surface, in: RoundedRectangle(cornerRadius: 16))
-                    .overlay(RoundedRectangle(cornerRadius: 16).stroke(line))
+                    .background(DeskInk.raised(scheme), in: RoundedRectangle(cornerRadius: 16))
+                    .overlay(RoundedRectangle(cornerRadius: 16).stroke(DeskInk.edge))
                     .padding(.horizontal, 15).padding(.vertical, 10)
                     .frame(maxWidth: 820).frame(maxWidth: .infinity)
             }
@@ -297,7 +200,14 @@ struct Conversation: View {
 }
 
 @main struct HarnessDeskApp: App {
-    init() { NSApplication.shared.setActivationPolicy(.regular) }
+    init() {
+        NSApplication.shared.setActivationPolicy(.regular)
+        let args = CommandLine.arguments
+        if let index = args.firstIndex(of: "--import-phone-pairing"), index + 1 < args.count {
+            do { try MacPairing.save(String(contentsOfFile: args[index + 1], encoding: .utf8)) }
+            catch { NSLog("无法导入手机配对文件：%@", error.localizedDescription) }
+        }
+    }
     var body: some Scene {
         WindowGroup("HarnessDesk") { WorkspaceView() }.defaultSize(width:1180,height:740)
     }

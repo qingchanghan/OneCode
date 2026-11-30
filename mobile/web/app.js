@@ -151,7 +151,16 @@ byId('composer').onsubmit=async e=>{
 byId('pairform').onsubmit=async e=>{
   e.preventDefault()
   try {
-    const u=new URL(byId('pairurl').value.trim())
+    const input=byId('pairurl').value.trim()
+    let u
+    if(input.startsWith('HD1.')) {
+      const parts=input.split('.')
+      if(parts.length!==4 || !/^[A-Za-z0-9_-]+$/.test(parts[1])) throw Error('连接令牌格式有误')
+      const address=new TextDecoder('utf-8',{fatal:true}).decode(Uint8Array.from(atob(parts[1].replace(/-/g,'+').replace(/_/g,'/')),c=>c.charCodeAt(0)))
+      u=new URL(address)
+      if(u.protocol!=='https:' || u.pathname!=='/' || u.search || u.hash || u.username || u.password) throw Error('中转地址无效')
+      u.hash=new URLSearchParams({t:parts[2],k:parts[3]}).toString()
+    } else { u=new URL(input) }
     if(u.origin!==location.origin) throw Error('请选择这台中转的配对链接')
     await configure(u.hash.slice(1));byId('pairurl').value='';byId('pair').close();await loadList()
   } catch(e){notice(e.message)}

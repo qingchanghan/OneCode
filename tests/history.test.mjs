@@ -30,3 +30,24 @@ test('DeepSeek multi-frame histories and pagination preserve native message orde
   assert.equal(last.items.at(-1).text,'item 303')
   assert.deepEqual(run({...req,before:last.start}).items.map(x=>x.text),['item 0','item 1','item 2','item 3'])
 })
+
+test('DeepSeek progress and tool output remain distinct from the final reply', t => {
+  const home = mkdtempSync(join(tmpdir(), 'harnessdesk-steps-'))
+  t.after(() => rmSync(home, {recursive:true, force:true}))
+  const dir = join(home, 'sessions', 'repo', 'test')
+  mkdirSync(dir, {recursive:true})
+  const rows = [
+    {type:'session',cwd:'/repo'},
+    {type:'user/message',data:{content:'start'}},
+    {type:'assistant/message',data:{message:{content:[{type:'text',text:'looking'},{type:'tool-call',name:'read'}]}}},
+    {type:'tool/call',data:{name:'read'}},
+    {type:'tool/result',data:{message:{content:[{type:'text',text:'result'}]}}},
+    {type:'assistant/message',data:{message:{content:[{type:'reasoning',text:'shown summary'},{type:'text',text:'finished'}]}}}
+  ]
+  writeFileSync(join(dir,'session.v4.jsonl'), rows.map(x=>JSON.stringify(x)).join('\n'))
+  const req = {op:'history',agent:'DeepSeek Harness',id:'test'}
+  const {items} = JSON.parse(execFileSync(process.execPath,['--no-warnings',worker,Buffer.from(JSON.stringify(req)).toString('base64')],{env:{...process.env,DSH_HOME:home}}))
+  assert.deepEqual(items.map(e=>[e.kind,e.activityType||'',e.text]),[
+    ['user','','start'],['assistant','commentary','looking'],['tool','','read'],['tool','result','result'],['summary','reasoning','shown summary'],['assistant','','finished']
+  ])
+})

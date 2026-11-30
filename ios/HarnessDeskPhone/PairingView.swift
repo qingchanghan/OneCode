@@ -15,7 +15,7 @@ struct PairingView: View {
         Form {
             Section {
                 Label("HarnessDesk", systemImage: "terminal.fill").font(.title2.bold())
-                Text("扫描 Mac 上的手机配对二维码，或粘贴完整配对链接。")
+                Text("在 Mac 的 HarnessDesk 点侧栏底部的手机按钮，复制连接令牌。首次连接后将存入这部 iPhone 的钥匙串。")
                     .foregroundStyle(.secondary)
             }
             Section("开发机配对") {
@@ -30,8 +30,8 @@ struct PairingView: View {
                         }
                     }
                 }
-                SecureField("HTTPS 配对链接", text: $link)
-                    .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
+                SecureField("连接令牌或配对链接", text: $link)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.asciiCapable)
                 if let pairing = try? Pairing(link: link), let host = pairing.endpoint.host {
                     LabeledContent("中转", value: host)
                 }
@@ -51,7 +51,7 @@ struct PairingView: View {
                 Text(message).foregroundStyle(.secondary)
             }
         }
-        .navigationTitle("配对")
+        .navigationTitle("连接开发机")
         .onDisappear { attempt?.cancel() }
         .sheet(isPresented: $scanning) {
             NavigationStack {

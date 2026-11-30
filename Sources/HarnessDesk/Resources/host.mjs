@@ -22,13 +22,13 @@ function entries(dir) {
   try { return fs.readdirSync(dir, { withFileTypes: true }) }
   catch (e) { if (e.code === 'ENOENT') return []; throw e }
 }
-function add(agent, id, title, project, time, file, archived = null) {
+function add(agent, id, title, project, time, file, archived = null, subagent = false) {
   if (!id) return
   const key = [agent, id].join('/')
   if (locations.has(key)) return
   locations.set(key, file)
   catalog.push({ agent, id, title: String(title || id).slice(0, 180),
-    project: project || '', updated: Number(time) || 0, archived })
+    project: project || '', updated: Number(time) || 0, archived, subagent })
 }
 function rows(file, query) {
   if (!fs.existsSync(file)) return []
@@ -103,8 +103,15 @@ function scanCodex() {
   const db = entries(codex).map(e => e.name).filter(x => /^state_\d+\.sqlite$/.test(x))
     .sort((a,b) => Number(b.match(/\d+/)[0])-Number(a.match(/\d+/)[0]))[0]
   if (!db) return
-  for (const r of rows(path.join(codex,db),'SELECT id,title,cwd,updated_at,rollout_path,archived FROM threads')) {
-    add('Codex',r.id,r.title,r.cwd,r.updated_at*1000,r.rollout_path,!!r.archived)
+  const location = path.join(codex,db)
+  const columns = new Set(rows(location, 'PRAGMA table_info(threads)').map(row => row.name))
+  const extra = ['source','agent_nickname','first_user_message','preview'].filter(name => columns.has(name))
+  const fields = ['id','title','cwd','updated_at','rollout_path','archived',...extra].join(',')
+  for (const r of rows(location,'SELECT '+fields+' FROM threads')) {
+    let subagent = false
+    try { const source = JSON.parse(r.source); subagent = source === 'subagent' || !!source?.subagent } catch { subagent = r.source === 'subagent' }
+    const title = r.title || (subagent && r.agent_nickname) || r.first_user_message || r.preview
+    add('Codex',r.id,title,r.cwd,r.updated_at*1000,r.rollout_path,!!r.archived,subagent)
   }
 }
 async function scanClaude() {
@@ -193,29 +200,36 @@ function reportedUsage(agent, record) {
 
 function publicItems(agent,r) {
   const items = []
-  const push = (kind,text) => { if (typeof text === 'string' && text.trim()) items.push({kind,text}) }
-  function blocks(role,content) {
-    if (typeof content === 'string') { push(role,content); return }
+  const push = (kind,text,activityType) => { if (typeof text === 'string' && text.trim()) items.push({kind,text,...(activityType ? {activityType} : {})}) }
+  function blocks(role,content,activityType) {
+    if (typeof content === 'string') { push(role,content,activityType); return }
     for (const b of Array.isArray(content) ? content : []) {
-      if (['text','input_text','output_text'].includes(b.type)) push(role,b.text)
+      if (['text','input_text','output_text'].includes(b.type)) push(role,b.text,activityType)
       if (['image','input_image','image_url'].includes(b.type)) push('attachment','图片附件')
       if (['tool_use','toolCall','tool_call'].includes(b.type)) push('tool',b.name)
-      if (b.type === 'tool_result') push('tool',visibleText(b.content))
+      if (b.type === 'tool_result') push('tool',visibleText(b.content),'result')
+      if (agent === 'DeepSeek Harness' && role === 'assistant' && b.type === 'reasoning') push('summary',b.text,'reasoning')
     }
   }
   if (agent==='Codex') {
     const p = r.payload || {}
     if (r.type==='response_item') {
-      if (p.type==='message' && ['user','assistant'].includes(p.role)) blocks(p.role,p.content)
+      if (p.type==='message' && ['user','assistant'].includes(p.role)) blocks(p.role,p.content,p.role === 'assistant' && p.phase === 'commentary' ? 'commentary' : undefined)
       if (p.type==='reasoning') for (const s of p.summary || []) push('summary',s.text)
       if (['function_call','custom_tool_call'].includes(p.type)) push('tool',p.name)
-      if (['function_call_output','custom_tool_call_output'].includes(p.type)) push('tool',typeof p.output==='string' ? p.output : visibleText(p.output))
+      if (['function_call_output','custom_tool_call_output'].includes(p.type)) push('tool',typeof p.output==='string' ? p.output : visibleText(p.output),'result')
     }
   } else if (agent==='Claude Code') {
     if (['user','assistant'].includes(r.type) && !r.isMeta) blocks(r.type,r.message?.content)
   } else if (agent==='DeepSeek Harness') {
     if (r.type==='user/message') blocks('user',r.data?.content)
-    if (r.type==='assistant/message') blocks('assistant',r.data?.message?.content)
+    if (r.type==='assistant/message') {
+      const content = r.data?.message?.content
+      const doingWork = Array.isArray(content) && content.some(b => b.type === 'tool-call')
+      blocks('assistant',content,doingWork ? 'commentary' : undefined)
+    }
+    if (r.type==='tool/call') push('tool',r.data?.name)
+    if (r.type==='tool/result') push('tool',visibleText(r.data?.message?.content),'result')
   } else {
     if (r.type==='USER_INPUT') push('user',r.content?.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/)?.[1] || r.content)
     if (r.type==='PLANNER_RESPONSE') { push('assistant',r.content); for (const call of r.tool_calls || []) push('tool',call.name) }

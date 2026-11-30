@@ -7,6 +7,7 @@ struct ThreadView: View {
     @Binding var draft: String
 
     @Environment(\.scenePhase) private var phase
+    @Environment(\.colorScheme) private var scheme
     @State private var page: History?
     @State private var before: Int?
     @State private var owner: Owner?
@@ -27,20 +28,12 @@ struct ThreadView: View {
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 16) {
-                    HStack {
-                        Label(host, systemImage: "server.rack")
-                        Spacer()
-                        Text(session.agent)
-                    }.font(.caption).foregroundStyle(.secondary)
+                LazyVStack(alignment: .leading, spacing: 20) {
                     if let page {
                         if page.start > 0 {
                             Button("更早的消息") { selectPage(page.start) }
                         }
-                        ForEach(page.items.indices, id: \.self) { index in
-                            MessageRow(event: page.items[index])
-                                .id(page.start + index)
-                        }
+                        TranscriptView(events: page.items, start: page.start, agent: session.agent)
                         if page.items.isEmpty {
                             ContentUnavailableView("暂无消息", systemImage: "bubble.left")
                         }
@@ -61,12 +54,18 @@ struct ThreadView: View {
             }
             .scrollDismissesKeyboard(.interactively)
         }
-        .navigationTitle(session.title.isEmpty ? session.id : session.title)
+        .background(DeskInk.paper(scheme))
+        .toolbar(.visible, for: .navigationBar)
+        .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            if before != nil {
-                Button("回到最新") { selectPage(nil) }
+            ToolbarItem(placement: .principal) {
+                VStack(spacing: 2) {
+                    Text(verbatim: session.shortTitle).font(.subheadline.weight(.semibold)).lineLimit(1)
+                    Text([host, session.agent].joined(separator: "  /  ")).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                }
             }
+            if before != nil { ToolbarItem(placement: .topBarTrailing) { Button("最新") { selectPage(nil) } } }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) { composer }
         .onChange(of: phase) { _, next in
@@ -131,7 +130,7 @@ struct ThreadView: View {
             HStack(alignment: .bottom, spacing: 10) {
                 TextField("写消息…", text: $draft, axis: .vertical).lineLimit(1...5)
                     .focused($editing).padding(10)
-                    .background(.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 16))
+
                 if owner?.running == true {
                     Button("引导", systemImage: "arrow.turn.up.right") { submit("steer") }
                         .disabled(!canSubmit || (session.agent == "Codex" && owner?.turn == nil))
@@ -147,8 +146,11 @@ struct ThreadView: View {
                         Image(systemName: "arrow.up.circle.fill").font(.title)
                     }.disabled(!canSubmit).accessibilityLabel("发送消息")
                 }
-            }.padding(.horizontal)
-        }.padding(.bottom, 6).background(.regularMaterial)
+            }.padding(.horizontal, 12).padding(.bottom, 10)
+        }.padding(.top, 9)
+            .background(DeskInk.raised(scheme), in: RoundedRectangle(cornerRadius: 19))
+            .overlay(RoundedRectangle(cornerRadius: 19).stroke(DeskInk.edge))
+            .padding(.horizontal, 10).padding(.vertical, 5)
     }
 
     private func submit(_ op: String) {
