@@ -147,6 +147,12 @@ struct Conversation: View {
                     if let last = events.last(where: { $0.kind == "assistant" && !$0.isActivity }) { Clipboard.copy(last.text) }
                 }.disabled(!events.contains { $0.kind == "assistant" && !$0.isActivity })
                 Divider()
+                if session.canControl && !(session.host == "local" && session.agent == "Codex") {
+                    Button("重命名…") {
+                        NotificationCenter.default.post(name: .oneCodeTour, object: nil, userInfo: ["command": "renameKey", "argument": session.key])
+                    }
+                    Divider()
+                }
                 Button("复制会话 ID") { Clipboard.copy(session.id) }
                 Button("复制会话标题") { Clipboard.copy(session.shortTitle) }
                 if !session.project.isEmpty {

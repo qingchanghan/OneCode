@@ -134,13 +134,14 @@ async function scanCodex() {
   if (!db) return
   const location = path.join(codex,db)
   const columns = new Set(rows(location, 'PRAGMA table_info(threads)').map(row => row.name))
-  const extra = ['source','agent_nickname','first_user_message','preview','tokens_used'].filter(name => columns.has(name))
+  const extra = ['source','agent_nickname','first_user_message','preview','tokens_used','name'].filter(name => columns.has(name))
   const fields = ['id','title','cwd','updated_at','rollout_path','archived',...extra].join(',')
   for (const r of rows(location,'SELECT '+fields+' FROM threads')) {
     if (validCount(r.tokens_used) && r.tokens_used>0) storedTokenTotals.set(r.id,r.tokens_used)
     let subagent = false
     try { const source = JSON.parse(r.source); subagent = source === 'subagent' || !!source?.subagent } catch { subagent = r.source === 'subagent' }
-    let title = r.title || (subagent && r.agent_nickname) || r.first_user_message || r.preview
+    // `name` is the user's rename (thread/name/set); `title` is the generated one.
+    let title = r.name || r.title || (subagent && r.agent_nickname) || r.first_user_message || r.preview
     if (!title || title === r.id) title = await firstUserLine('Codex', r.rollout_path, String(r.rollout_path || '').endsWith('.zst')) || '新会话（尚无消息）'
     add('Codex',r.id,title,r.cwd,r.updated_at*1000,r.rollout_path,!!r.archived,subagent)
   }

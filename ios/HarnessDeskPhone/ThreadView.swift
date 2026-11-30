@@ -32,6 +32,10 @@ struct ThreadView: View {
     @State private var following = true
     @State private var pending = [String]()
     @State private var stopping = false
+    @State private var renaming = false
+    @State private var newTitle = ""
+    @State private var renamedTo: String?
+    private var displayTitle: String { renamedTo ?? session.shortTitle }
     @State private var finding = false
     @State private var findText = ""
     @State private var hitIndex = 0
@@ -147,7 +151,7 @@ struct ThreadView: View {
             ToolbarItem(placement: .principal) {
                 Button { details = true } label: {
                     VStack(spacing: 1) {
-                        Text(verbatim: session.shortTitle).font(.subheadline.weight(.semibold)).lineLimit(1)
+                        Text(verbatim: displayTitle).font(.subheadline.weight(.semibold)).lineLimit(1)
                             .foregroundStyle(.primary)
                         HStack(spacing: 4) {
                             Circle().fill(statusColor).frame(width: 5, height: 5)
@@ -161,6 +165,9 @@ struct ThreadView: View {
                 Menu {
                     Button("会话详情", systemImage: "info.circle") { details = true }
                     Button("在会话中查找", systemImage: "magnifyingglass") { finding = true }
+                    if owner?.connected == true {
+                        Button("重命名", systemImage: "pencil") { newTitle = displayTitle; renaming = true }
+                    }
                     if page?.items.contains(where: { $0.activityType == "diff" }) == true {
                         Button("本页变更", systemImage: "plus.forwardslash.minus") { showingChanges = true }
                     }
@@ -178,6 +185,22 @@ struct ThreadView: View {
             }
         }
         .sheet(isPresented: $showingChanges) { changesSheet }
+        .alert("重命名会话", isPresented: $renaming) {
+            TextField("标题", text: $newTitle)
+            Button("取消", role: .cancel) {}
+            Button("重命名") {
+                let title = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !title.isEmpty else { return }
+                Task {
+                    do {
+                        var command = Command(op: "rename", agent: session.agent, id: session.id, text: title)
+                        command.project = nil
+                        _ = try await relay.call(command, as: Receipt.self)
+                        renamedTo = title
+                    } catch { delivery = Delivery(text: error.localizedDescription, error: true) }
+                }
+            }
+        } message: { Text("新标题会写回原生会话。") }
         .sheet(isPresented: $details) { detailsSheet }
         .safeAreaInset(edge: .bottom, spacing: 0) { composer }
         .task(id: session.identity) {

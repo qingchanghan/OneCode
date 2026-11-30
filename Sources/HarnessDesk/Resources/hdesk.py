@@ -85,7 +85,7 @@ def main():
     create = sub.add_parser("create")
     create.add_argument("agent")
     create.add_argument("project")
-    for op in ("status","send","steer","queue","info","attachment","interrupt"):
+    for op in ("status","send","steer","queue","info","attachment","interrupt","rename"):
         command = sub.add_parser(op)
         command.add_argument("agent")
         command.add_argument("id")
@@ -112,16 +112,17 @@ def main():
         result = live(hosts[0],dict(op="create",agent=args.agent,project=args.project,text=sys.stdin.read(),localDesktop=hosts[0]=="local"))
         print(json.dumps(result))
         return
-    if args.op in ("status","send","steer","queue","attachment","info","interrupt"):
+    if args.op in ("status","send","steer","queue","attachment","info","interrupt","rename"):
         if len(hosts)!=1: ap.error("实时操作需要指定一台主机")
-        if hosts[0]=="local" and sys.platform=="darwin" and args.agent=="Codex" and args.op in ("send","steer","queue","interrupt"):
+        if hosts[0]=="local" and sys.platform=="darwin" and args.agent=="Codex" and args.op in ("send","steer","queue","interrupt","rename"):
             raise ValueError("本机 Codex Desktop 会话仅供阅读，请在原生窗口发送或引导")
-        text = sys.stdin.read() if args.op in ("send","steer","queue") else ""
+        text = sys.stdin.read() if args.op in ("send","steer","queue","rename") else ""
         request = dict(op=args.op, agent=args.agent, id=args.id, text=text)
         if getattr(args,"structured",False):
             payload=json.loads(text)
             request.update({k:payload[k] for k in ("text","images","options") if k in payload})
         if args.op=="info": request["localDesktop"]=hosts[0]=="local"
+        if args.op=="rename": request["title"]=text
         if args.op=="attachment": request["attachmentId"]=args.attachment_id
         if getattr(args, "turn_id", None):
             request["expectedTurnId"] = args.turn_id

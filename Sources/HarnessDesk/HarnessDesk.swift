@@ -77,6 +77,16 @@ enum Worker {
         }
         if !hosts.contains(name) { hosts.append(name); UserDefaults.standard.set(hosts,forKey:"hosts") }
     }
+    /// Renames through the native service, then updates the row in place.
+    func rename(_ session: Session, to title: String) async throws {
+        let clean = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, clean != session.title else { return }
+        let _: Receipt = try await Worker.call(["--host", session.host, "rename", session.agent, session.id], input: clean)
+        let renamed = Session(host: session.host, agent: session.agent, id: session.id, title: clean, project: session.project,
+                              updated: session.updated, archived: session.archived, subagent: session.subagent)
+        if let i = sessions.firstIndex(where: { $0.key == session.key }) { sessions[i] = renamed }
+        if selected?.key == session.key { selected = renamed }
+    }
     func remove(_ host: String) {
         guard host != "local" else { return }
         hosts.removeAll { $0 == host }; UserDefaults.standard.set(hosts, forKey: "hosts")

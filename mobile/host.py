@@ -116,6 +116,10 @@ class Host:
             return await asyncio.wait_for(dispatch(request), 25)
         if op == "interrupt":
             return await asyncio.wait_for(dispatch(request), 25)
+        if op == "rename":
+            request["title"]=data.get("text")
+            self.index=None
+            return await asyncio.wait_for(dispatch(request), 25)
         if op not in ("send","steer"):
             raise ValueError("未知操作")
         text = data.get("text")

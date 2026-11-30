@@ -207,6 +207,9 @@ async def connected_codex(req):
                     result["notice"] = "会话已创建。请在原生 Codex 中打开它后再发送。"
                 return result
             if req["op"]=="info": return await codex_info(rpc,req)
+            if req["op"]=="rename":
+                await rpc("thread/name/set", {"threadId":req["id"], "name":req["title"]})
+                return {"accepted":True,"title":req["title"]}
             loaded = set()
             cursor = None
             while True:
@@ -295,6 +298,11 @@ async def deepseek(req):
             if req["op"] == "create":
                 result = await rpc("session/create", {"request":{"cwd":req["project"]}})
                 return {"id":result["sessionId"]}
+            if req["op"]=="rename":
+                try:
+                    value=await rpc("session/rename",{"request":{"sessionId":sid,"title":req["title"]}})
+                except NativeError: continue
+                return {"accepted":True,"title":(value or {}).get("title",req["title"])}
             page=await rpc("session/list",{"_request":{}})
             row=next((s for s in page.get("items",[]) if s.get("sessionId")==sid),None)
             if not row:continue
@@ -401,7 +409,11 @@ async def dispatch(req):
         else: raise NativeError("未知 Agent")
         return dict(result, project=req["project"])
     if req["op"]=="info" and req["agent"]=="Codex" and req.get("localDesktop"): return await stdio_codex(req)
-    if req.get("op") not in ("status","send","steer","queue","info","attachment","interrupt"):raise NativeError("未知操作")
+    if req.get("op") not in ("status","send","steer","queue","info","attachment","interrupt","rename"):raise NativeError("未知操作")
+    if req["op"]=="rename":
+        title=req.get("title")
+        if not isinstance(title,str) or not title.strip() or len(title)>200: raise NativeError("请输入 200 字以内的标题")
+        req["title"]=title.strip()
     if req["op"] in ("send","steer","queue") and not req.get("images") and not req.get("text","").strip():raise NativeError("请输入消息或图片")
     if req["op"]=="steer" and req.get("options"): raise NativeError("当前轮不能修改模型设置")
     if req["op"]=="attachment" and req["agent"]!="DeepSeek Harness": raise NativeError("此来源没有原生附件读取接口")

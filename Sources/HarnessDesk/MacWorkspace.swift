@@ -230,6 +230,9 @@ struct MacSidebar: View {
     @State private var hostsOpen = false
     @State private var prefetching: Task<Void, Never>?
     @State private var hovered: String?
+    @State private var renaming: Session?
+    @State private var newTitle = ""
+    @State private var renameIssue = ""
 
     @AppStorage("sidebar.showEmpty") private var showEmpty = false
     private var filtered: [Session] {
@@ -318,6 +321,40 @@ struct MacSidebar: View {
             Divider().opacity(0.6)
             footer
         }.background(DeskInk.shelf(scheme))
+            .onReceive(NotificationCenter.default.publisher(for: .oneCodeTour)) { note in
+                guard note.userInfo?["command"] as? String == "renameKey",
+                      let session = store.sessions.first(where: { $0.key == note.userInfo?["argument"] as? String }) else { return }
+                renaming = session; newTitle = session.shortTitle
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .oneCodeTour)) { note in
+                // Tours: type a title into the open sheet and commit it.
+                guard note.userInfo?["command"] as? String == "renameTo", let session = renaming else { return }
+                newTitle = note.userInfo?["argument"] as? String ?? newTitle
+                commitRename(session)
+            }
+            .sheet(item: Binding(get: { renaming.map { RenameTarget(session: $0) } }, set: { if $0 == nil { renaming = nil } })) { target in
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("重命名会话").font(.headline)
+                    Text("新标题会写回 \(target.session.agent) 的原生会话，在原生客户端和手机上同样可见。")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    TextField("标题", text: $newTitle).textFieldStyle(.roundedBorder).onSubmit { commitRename(target.session) }
+                    if !renameIssue.isEmpty { Text(renameIssue).font(.caption).foregroundStyle(.orange) }
+                    HStack {
+                        Spacer()
+                        Button("取消") { renaming = nil; renameIssue = "" }.keyboardShortcut(.cancelAction)
+                        Button("重命名") { commitRename(target.session) }.keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent)
+                            .disabled(newTitle.trimmingCharacters(in: .whitespaces).isEmpty)
+                    }
+                }.padding(20).frame(width: 380)
+            }
+    }
+
+    private struct RenameTarget: Identifiable { let session: Session; var id: String { session.key } }
+    private func commitRename(_ session: Session) {
+        Task {
+            do { try await store.rename(session, to: newTitle); renaming = nil; renameIssue = "" }
+            catch { renameIssue = error.localizedDescription }
+        }
     }
 
     private var filterMenu: some View {
@@ -465,6 +502,9 @@ struct MacSidebar: View {
                 } else if hovered == session.key { hovered = nil; prefetching?.cancel() }
             }
             .contextMenu {
+                if session.canControl && !(session.host == "local" && session.agent == "Codex") {
+                    Button("重命名…") { renaming = session; newTitle = session.shortTitle }
+                }
                 Button(pins.contains(session.key) ? "取消置顶" : "置顶") { togglePin(session) }
                 Divider()
                 Button("复制会话标题") { Clipboard.copy(session.shortTitle) }
