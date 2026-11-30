@@ -201,6 +201,7 @@ async function loadList() {
     byId('location').textContent = [hostName,sessions.length+' 条会话',unavailable.length?unavailable.join('、')+' 暂不可用':''].filter(Boolean).join('  ·  ')
     byId('led').classList.toggle('on', unavailable.length < targets.length)
     renderList()
+    if(!unavailable.length) try {localStorage.setItem('harnessdesk.catalog',JSON.stringify({machine:selected,sessions}))} catch {}
   } catch (e) {
     byId('location').textContent = e.message
     byId('led').classList.remove('on')
@@ -620,6 +621,7 @@ byId('pairform').onsubmit=async e=>{
       u.hash=new URLSearchParams({t:parts[2],k:parts[3]}).toString()
     } else { u=new URL(input) }
     if(u.origin!==location.origin) throw Error('请选择这台中转的配对链接')
+    localStorage.removeItem('harnessdesk.catalog')
     await configure(u.hash.slice(1));byId('pairurl').value='';byId('pair').close();await loadList()
   } catch(e){notice(e.message)}
 }
@@ -627,6 +629,11 @@ let fragment=location.hash.slice(1)
 if(fragment) history.replaceState(null,'',location.pathname)
 try {
   await configure(fragment || localStorage.getItem(storageKey) || '')
+  // Show the last list at once; the relay answer replaces it.
+  try {
+    const saved=JSON.parse(localStorage.getItem('harnessdesk.catalog') || 'null')
+    if(saved?.machine===machine && Array.isArray(saved.sessions)) {sessions=saved.sessions;renderList()}
+  } catch {}
   await loadList()
 } catch {byId('pair').showModal()}
 setInterval(()=>{if(!document.hidden && key && !byId('pair').open){if(active) void refresh();else void loadList()}},4500)
