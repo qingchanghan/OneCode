@@ -97,6 +97,7 @@ struct Conversation: View {
             switch note.userInfo?["command"] as? String {
             case "settings": settingsOpen = true
             case "details": inspector = true
+            case "toggleDetails": withAnimation(.easeOut(duration: 0.18)) { inspector.toggle() }
             case "draft": draft = note.userInfo?["argument"] as? String ?? ""
             case "close": settingsOpen = false; inspector = false
             default: break
@@ -123,7 +124,6 @@ struct Conversation: View {
                 .disabled(session.project.isEmpty)
             Button { withAnimation(.easeOut(duration: 0.18)) { inspector.toggle() } } label: { Image(systemName: "sidebar.right") }
                 .buttonStyle(ChromeIconStyle(active: inspector)).help("会话详情 (⌥⌘I)").accessibilityLabel("会话详情")
-                .keyboardShortcut("i", modifiers: [.command, .option])
             Menu {
                 Button("复制本页对话（Markdown）") { Clipboard.copy(transcriptMarkdown) }.disabled(events.isEmpty)
                 Button("复制最后一条回复") {

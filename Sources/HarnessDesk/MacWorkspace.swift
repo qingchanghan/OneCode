@@ -77,13 +77,8 @@ struct WorkspaceView: View {
         .ignoresSafeArea(.container, edges: .top)
         .background {
             VStack {
-                Button("搜索会话") { sidebar = true; searching = true }.keyboardShortcut("f")
-                Button("新会话") { creating = true }.keyboardShortcut("n")
-                Button("新会话") { creating = true }.keyboardShortcut("n", modifiers: [.command, .shift])
                 Button("切换侧栏") { sidebar.toggle() }.keyboardShortcut("s", modifiers: [.command, .control])
-                Button("上一个会话") { navigate(-1) }.keyboardShortcut("[")
-                Button("下一个会话") { navigate(1) }.keyboardShortcut("]")
-                Button("查看变更") { if store.selected != nil { showChanges.toggle() } }.keyboardShortcut("d", modifiers: [.command, .shift])
+                Button("新会话") { creating = true }.keyboardShortcut("n", modifiers: [.command, .shift])
             }.hidden()
         }
         .task {
@@ -122,10 +117,16 @@ struct WorkspaceView: View {
             case "new": creating = true
             case "pair": pairing = true
             case "addHost": adding = true
-            case "changes": showChanges.toggle()
+            case "changes": if store.selected != nil { showChanges.toggle(); expandedChanges = false }
             case "sidebar": sidebar = argument != "off"
             case "search": store.search = argument
             case "dismiss": creating = false; pairing = false; adding = false
+            case "focusSearch": sidebar = true; searching = true
+            case "back": navigate(-1)
+            case "forward": navigate(1)
+            case "refresh": Task { await store.refresh() }
+            case "addHostNamed": store.add(argument); Task { await store.refresh() }
+            case "removeHost": store.remove(argument)
             default: break
             }
         }

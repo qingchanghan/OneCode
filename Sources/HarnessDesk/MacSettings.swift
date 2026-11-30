@@ -1,0 +1,169 @@
+import SwiftUI
+import AppKit
+import CoreImage.CIFilterBuiltins
+
+/// Menu bar commands. They post to the same command bus the views already
+/// listen on, so menus, shortcuts and scripted tours share one code path.
+struct OneCodeCommands: Commands {
+    private func post(_ command: String, _ argument: String = "") {
+        NotificationCenter.default.post(name: .oneCodeTour, object: nil, userInfo: ["command": command, "argument": argument])
+    }
+    var body: some Commands {
+        CommandGroup(replacing: .newItem) {
+            Button("新会话") { post("new") }.keyboardShortcut("n")
+        }
+        CommandGroup(after: .sidebar) {
+            Button("搜索会话") { post("focusSearch") }.keyboardShortcut("f")
+            Divider()
+            Button("显示或隐藏会话详情") { post("toggleDetails") }.keyboardShortcut("i", modifiers: [.command, .option])
+            Button("显示或隐藏 Git 变更") { post("changes") }.keyboardShortcut("d", modifiers: [.command, .shift])
+            Divider()
+            Button("按时间浏览") { post("mode", SidebarMode.recent.rawValue) }.keyboardShortcut("1")
+            Button("按项目浏览") { post("mode", SidebarMode.projects.rawValue) }.keyboardShortcut("2")
+            Button("分组浏览") { post("mode", SidebarMode.tree.rawValue) }.keyboardShortcut("3")
+        }
+        CommandMenu("会话") {
+            Button("上一个会话") { post("back") }.keyboardShortcut("[")
+            Button("下一个会话") { post("forward") }.keyboardShortcut("]")
+            Divider()
+            Button("刷新会话列表") { post("refresh") }.keyboardShortcut("r")
+            Divider()
+            Button("连接 SSH 开发机…") { post("addHost") }
+            Button("手机连接…") { post("pair") }
+        }
+    }
+}
+
+struct OneCodeSettings: View {
+    var body: some View {
+        TabView {
+            MachinesSettings().tabItem { Label("机器", systemImage: "server.rack") }
+            PhoneSettings().tabItem { Label("手机", systemImage: "iphone") }
+        }.frame(width: 520, height: 420)
+    }
+}
+
+private struct MachinesSettings: View {
+    @State private var hosts = UserDefaults.standard.stringArray(forKey: "hosts") ?? ["local"]
+    @State private var alias = ""
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("OneCode 通过 SSH 读取开发机上的原生会话。在下面加入 ~/.ssh/config 中已能免密登录的主机别名。")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            List {
+                ForEach(hosts, id: \.self) { host in
+                    HStack {
+                        Image(systemName: host == "local" ? "laptopcomputer" : "server.rack").foregroundStyle(.secondary).frame(width: 20)
+                        Text(host == "local" ? "本机" : host)
+                        Spacer()
+                        if host != "local" {
+                            Button("移除") { post("removeHost", host); hosts.removeAll { $0 == host } }.buttonStyle(.borderless)
+                        }
+                    }.padding(.vertical, 2)
+                }
+            }.listStyle(.bordered(alternatesRowBackgrounds: true)).frame(minHeight: 180)
+            HStack {
+                TextField("SSH 主机别名，例如 devbox", text: $alias).textFieldStyle(.roundedBorder).onSubmit(add)
+                Button("添加", action: add).disabled(alias.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+        }.padding(20)
+    }
+    private func add() {
+        let name = alias.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        post("addHostNamed", name)
+        if !hosts.contains(name) { hosts.append(name) }
+        alias = ""
+    }
+    private func post(_ command: String, _ argument: String) {
+        NotificationCenter.default.post(name: .oneCodeTour, object: nil, userInfo: ["command": command, "argument": argument])
+    }
+}
+
+private struct PhoneSettings: View {
+    var body: some View { PairingPanel(compact: true).padding(20) }
+}
+
+/// Phone pairing: shows a QR code the iPhone app can scan, plus copy and import.
+struct PairingPanel: View {
+    var compact = false
+    @State private var token: ConnectionToken?
+    @State private var notice = ""
+    @State private var reveal = false
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            if !compact {
+                HStack(spacing: 10) {
+                    Image(systemName: "iphone.radiowaves.left.and.right").font(.system(size: 20)).foregroundStyle(.secondary)
+                        .frame(width: 38, height: 38).background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 9))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("手机连接").font(.headline)
+                        Text("用 iPhone 或 Android 上的 OneCode 继续这些会话").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            if let token {
+                HStack(alignment: .top, spacing: 18) {
+                    ZStack {
+                        if let image = Self.qr(token.portable) {
+                            Image(nsImage: image).interpolation(.none).resizable().frame(width: 150, height: 150)
+                                .blur(radius: reveal ? 0 : 7)
+                        }
+                        if !reveal {
+                            Button { reveal = true } label: {
+                                Label("显示二维码", systemImage: "eye").font(.callout.weight(.medium))
+                                    .padding(.horizontal, 10).padding(.vertical, 6)
+                                    .background(.regularMaterial, in: Capsule())
+                            }.buttonStyle(.plain)
+                        }
+                    }.frame(width: 166, height: 166)
+                        .background(Color.white, in: RoundedRectangle(cornerRadius: 12))
+                        .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(MacChrome.outline) }
+                    VStack(alignment: .leading, spacing: 8) {
+                        Label("1. 在手机上打开 OneCode", systemImage: "iphone")
+                        Label("2. 点「扫描配对二维码」", systemImage: "qrcode.viewfinder")
+                        Label("3. 对准左侧二维码", systemImage: "checkmark.circle")
+                        Text("中转：" + token.origin).font(.caption.monospaced()).foregroundStyle(.secondary).padding(.top, 4)
+                        Button("复制连接令牌") {
+                            Clipboard.copy(token.portable); notice = "令牌已复制，可在手机上粘贴。"
+                        }.padding(.top, 2)
+                    }.font(.callout)
+                }
+                Text("二维码和令牌等同于访问这些会话的钥匙，只给自己的设备使用。").font(.caption).foregroundStyle(.secondary)
+            } else {
+                Text("先在中转服务器上用 mobile/pair.py 生成配对，再导入其中的 phone.url。导入后这里会显示二维码。")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            if !notice.isEmpty { Text(notice).font(.caption).foregroundStyle(.secondary) }
+            HStack {
+                Button(token == nil ? "导入配对文件…" : "更换配对文件…") {
+                    let panel = NSOpenPanel()
+                    panel.canChooseDirectories = false
+                    guard panel.runModal() == .OK, let url = panel.url else { return }
+                    do { try MacPairing.save(String(contentsOf: url, encoding: .utf8)); token = try MacPairing.read(); notice = "" }
+                    catch { notice = error.localizedDescription }
+                }
+                Spacer()
+            }
+        }.onAppear {
+            // Scripted tours must never trigger a keychain prompt; preview with a sample token.
+            if SnapshotTour.requested {
+                token = ConnectionToken("HD1." + ConnectionToken.encode(Data("https://relay.example.com".utf8)) + "." +
+                                        String(repeating: "A", count: 43) + "." + String(repeating: "B", count: 43))
+                return
+            }
+            do { token = try MacPairing.read() } catch { notice = error.localizedDescription }
+        }
+    }
+
+    static func qr(_ text: String) -> NSImage? {
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = Data(text.utf8)
+        filter.correctionLevel = "M"
+        guard let output = filter.outputImage?.transformed(by: CGAffineTransform(scaleX: 8, y: 8)) else { return nil }
+        let rep = NSCIImageRep(ciImage: output)
+        let image = NSImage(size: rep.size)
+        image.addRepresentation(rep)
+        return image
+    }
+}

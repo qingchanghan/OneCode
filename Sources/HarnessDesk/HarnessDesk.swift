@@ -151,5 +151,7 @@ final class ConversationCache: @unchecked Sendable {
             .windowStyle(.hiddenTitleBar)
             .windowToolbarStyle(.unified(showsTitle: false))
             .defaultSize(width: 1180, height: 740)
+            .commands { OneCodeCommands() }
+        Settings { OneCodeSettings() }
     }
 }
