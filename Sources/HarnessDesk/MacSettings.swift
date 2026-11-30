@@ -13,7 +13,8 @@ struct OneCodeCommands: Commands {
             Button("新会话") { post("new") }.keyboardShortcut("n")
         }
         CommandGroup(after: .sidebar) {
-            Button("搜索会话") { post("focusSearch") }.keyboardShortcut("f")
+            Button("搜索会话") { post("focusSearch") }.keyboardShortcut("f", modifiers: [.command, .shift])
+            Button("在会话中查找") { post("find") }.keyboardShortcut("f")
             Divider()
             Button("显示或隐藏会话详情") { post("toggleDetails") }.keyboardShortcut("i", modifiers: [.command, .option])
             Button("显示或隐藏 Git 变更") { post("changes") }.keyboardShortcut("d", modifiers: [.command, .shift])

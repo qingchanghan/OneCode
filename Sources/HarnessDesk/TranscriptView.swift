@@ -4,12 +4,14 @@ struct TranscriptView: View {
     let events: [Event]
     let start: Int
     let agent: String
+    /// Message block that matches the find bar, highlighted.
+    var highlight: Int? = nil
     @State private var expanded = Set<Int>()
     @State private var details = Set<Int>()
     @Environment(\.colorScheme) private var scheme
 
-    init(events: [Event], start: Int, agent: String, expandAll: Bool = false) {
-        self.events = events; self.start = start; self.agent = agent
+    init(events: [Event], start: Int, agent: String, expandAll: Bool = false, highlight: Int? = nil) {
+        self.events = events; self.start = start; self.agent = agent; self.highlight = highlight
         if expandAll {
             let all = Set(start..<(start + events.count))
             _expanded = State(initialValue: all); _details = State(initialValue: all)
@@ -33,7 +35,23 @@ struct TranscriptView: View {
                     }
                     MessageRow(event: event, fromUser: event.kind == "attachment" && userSide.contains(block.id))
                 }.frame(maxWidth: .infinity, alignment: .leading)
+                    .background {
+                        if highlight == block.id {
+                            RoundedRectangle(cornerRadius: 10).fill(Color.yellow.opacity(0.16)).padding(-8)
+                        }
+                    }
+                    .id("block-\(block.id)")
             }
+        }
+    }
+
+    /// Blocks whose message text contains `query`, in order.
+    static func matches(_ events: [Event], start: Int, query: String) -> [Int] {
+        let q = query.trimmingCharacters(in: .whitespaces)
+        guard !q.isEmpty else { return [] }
+        return ActivityBlock.timeline(events, start: start).compactMap { block in
+            guard !block.isProcess, let e = block.events.first else { return nil }
+            return (e.kind == "user" ? e.displayText : e.text).localizedCaseInsensitiveContains(q) ? block.id : nil
         }
     }
 

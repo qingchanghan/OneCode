@@ -157,6 +157,11 @@ struct Workspace: View {
                     .toolbar { Button("关闭") { repairing = false } }
             }
         }
+        .onAppear {
+            // The cached list is already present on launch, so onChange would not fire for it.
+            openRequestedSession()
+            if requestedScreen == "create" && !creating && path.isEmpty && model.catalog != nil { creating = true }
+        }
         .onChange(of: model.catalog?.sessions.count) { _, _ in
             openRequestedSession()
             if requestedScreen == "create" && !creating && path.isEmpty { creating = true }

@@ -52,6 +52,11 @@ struct Conversation: View {
     @State private var revision = 0
     @State private var following = true
     @State private var pending = [String]()
+    @State private var finding = false
+    @State private var findText = ""
+    @State private var hitIndex = 0
+    @FocusState private var findFocused: Bool
+    private var hits: [Int] { TranscriptView.matches(events, start: pageStart, query: findText) }
     @State private var scrollRequest = 0
     @State private var viewport: CGFloat = 600
     @State private var dropping = false
@@ -69,6 +74,7 @@ struct Conversation: View {
             }
             HStack(spacing: 0) {
                 VStack(spacing: 0) {
+                    if finding { findBar }
                     transcript
                     composer
                 }
@@ -101,6 +107,10 @@ struct Conversation: View {
             switch note.userInfo?["command"] as? String {
             case "settings": settingsOpen = true
             case "details": inspector = true
+            case "find":
+                withAnimation(.easeOut(duration: 0.12)) { finding = true }
+                findFocused = true
+                if let text = note.userInfo?["argument"] as? String, !text.isEmpty { findText = text }
             case "toggleDetails": withAnimation(.easeOut(duration: 0.18)) { inspector.toggle() }
             case "draft": draft = note.userInfo?["argument"] as? String ?? ""
             case "send": if canSend { Task { await send(operation, turn: operation == "steer" ? owner?.turn : nil) } }
@@ -160,6 +170,35 @@ struct Conversation: View {
         return owner.running ? "正在回复" : owner.connected ? "已连接" : "未连接"
     }
 
+    // MARK: find
+
+    private func jump(_ scroll: ScrollViewProxy) {
+        guard finding, !hits.isEmpty else { return }
+        let id = hits[min(hitIndex, hits.count - 1)]
+        withAnimation(.easeOut(duration: 0.2)) { scroll.scrollTo("block-\(id)", anchor: .center) }
+    }
+
+    private var findBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+            TextField("在此会话中查找", text: $findText).textFieldStyle(.plain).focused($findFocused)
+                .onSubmit { if !hits.isEmpty { hitIndex = (hitIndex - 1 + hits.count) % hits.count } }
+            if !findText.isEmpty {
+                Text(hits.isEmpty ? "无结果" : "\(min(hitIndex, hits.count - 1) + 1)/\(hits.count)")
+                    .font(.system(size: 11)).foregroundStyle(.secondary).monospacedDigit()
+            }
+            Button { if !hits.isEmpty { hitIndex = (hitIndex - 1 + hits.count) % hits.count } } label: { Image(systemName: "chevron.up") }
+                .buttonStyle(ChromeIconStyle()).disabled(hits.isEmpty).help("上一个 (⏎)")
+            Button { if !hits.isEmpty { hitIndex = (hitIndex + 1) % hits.count } } label: { Image(systemName: "chevron.down") }
+                .buttonStyle(ChromeIconStyle()).disabled(hits.isEmpty).help("下一个")
+            Button { finding = false; findText = "" } label: { Image(systemName: "xmark") }
+                .buttonStyle(ChromeIconStyle()).help("关闭 (Esc)").keyboardShortcut(.cancelAction)
+        }.font(.system(size: 13)).padding(.horizontal, 14).frame(height: 38)
+            .background(DeskInk.shelf(scheme))
+            .overlay(alignment: .bottom) { Divider().opacity(0.6) }
+            .transition(.move(edge: .top).combined(with: .opacity))
+    }
+
     // MARK: transcript
 
     private var transcript: some View {
@@ -180,7 +219,8 @@ struct Conversation: View {
                             }
                         }.font(.system(size: 12)).buttonStyle(.borderless).frame(maxWidth: .infinity)
                     }
-                    TranscriptView(events: events, start: pageStart, agent: session.agent)
+                    TranscriptView(events: events, start: pageStart, agent: session.agent,
+                                   highlight: finding && !hits.isEmpty ? hits[min(hitIndex, hits.count - 1)] : nil)
                     if before == nil {
                         // Sent messages show at once; the native record replaces them when it lands.
                         ForEach(pending, id: \.self) { text in
@@ -239,6 +279,9 @@ struct Conversation: View {
                     scroll.scrollTo("bottom", anchor: .bottom)
                 }
             }
+            .onChange(of: hitIndex) { _, _ in jump(scroll) }
+            .onChange(of: hits.count) { old, new in if old == 0 && new > 0 { hitIndex = new - 1; jump(scroll) } }
+            .onChange(of: findText) { _, _ in hitIndex = max(0, hits.count - 1); jump(scroll) }
             .onChange(of: scrollRequest) { _, _ in
                 Task { @MainActor in
                     scroll.scrollTo("bottom", anchor: .bottom)

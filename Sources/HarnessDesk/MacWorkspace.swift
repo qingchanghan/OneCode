@@ -263,7 +263,7 @@ struct MacSidebar: View {
                         Button { store.search = "" } label: { Image(systemName: "xmark.circle.fill") }
                             .buttonStyle(.plain).foregroundStyle(.tertiary)
                     } else {
-                        Text("⌘F").font(.system(size: 11)).foregroundStyle(.tertiary)
+                        Text("⇧⌘F").font(.system(size: 11)).foregroundStyle(.tertiary)
                     }
                 }.padding(.horizontal, 10).frame(height: 30)
                     .background(Color.primary.opacity(scheme == .dark ? 0.08 : 0.05), in: RoundedRectangle(cornerRadius: 7))

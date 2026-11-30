@@ -31,6 +31,10 @@ struct ThreadView: View {
     @State private var revision = 0
     @State private var following = true
     @State private var pending = [String]()
+    @State private var finding = false
+    @State private var findText = ""
+    @State private var hitIndex = 0
+    private var hits: [Int] { page.map { TranscriptView.matches($0.items, start: $0.start, query: findText) } ?? [] }
     @FocusState private var editing: Bool
 
     private struct Delivery: Equatable { let text: String; let error: Bool }
@@ -46,7 +50,8 @@ struct ThreadView: View {
                                 Label("加载更早的消息", systemImage: "arrow.up").font(.footnote)
                             }.frame(maxWidth: .infinity).padding(.bottom, 4)
                         }
-                        TranscriptView(events: page.items, start: page.start, agent: session.agent)
+                        TranscriptView(events: page.items, start: page.start, agent: session.agent,
+                                       highlight: finding && !hits.isEmpty ? hits[min(hitIndex, hits.count - 1)] : nil)
                         if before == nil {
                             ForEach(pending, id: \.self) { text in
                                 HStack(alignment: .bottom, spacing: 6) {
@@ -96,6 +101,27 @@ struct ThreadView: View {
                 Task { try? await Task.sleep(for: .milliseconds(120)); proxy.scrollTo("end", anchor: .bottom) }
             }
             .scrollDismissesKeyboard(.interactively)
+            .onChange(of: findText) { _, _ in hitIndex = max(0, hits.count - 1); jumpTo(proxy) }
+            .onChange(of: hitIndex) { _, _ in jumpTo(proxy) }
+            .onChange(of: hits.count) { old, new in
+                // Matches can arrive after the query (history still loading): start at the newest.
+                if old == 0 && new > 0 { hitIndex = new - 1; jumpTo(proxy) }
+            }
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if finding {
+                    HStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                        TextField("在此会话中查找", text: $findText).textInputAutocapitalization(.never).autocorrectionDisabled()
+                        if !findText.isEmpty {
+                            Text(hits.isEmpty ? "无结果" : "\(min(hitIndex, hits.count - 1) + 1)/\(hits.count)")
+                                .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                        }
+                        Button { if !hits.isEmpty { hitIndex = (hitIndex - 1 + hits.count) % hits.count } } label: { Image(systemName: "chevron.up") }.disabled(hits.isEmpty)
+                        Button { if !hits.isEmpty { hitIndex = (hitIndex + 1) % hits.count } } label: { Image(systemName: "chevron.down") }.disabled(hits.isEmpty)
+                        Button("完成") { finding = false; findText = "" }.fontWeight(.semibold)
+                    }.font(.subheadline).padding(.horizontal, 14).padding(.vertical, 9).background(.bar)
+                }
+            }
             .overlay(alignment: .bottomTrailing) {
                 if !following && before == nil && page?.items.isEmpty == false {
                     Button { withAnimation { proxy.scrollTo("end", anchor: .bottom) } } label: {
@@ -133,6 +159,7 @@ struct ThreadView: View {
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
                     Button("会话详情", systemImage: "info.circle") { details = true }
+                    Button("在会话中查找", systemImage: "magnifyingglass") { finding = true }
                     if page?.items.contains(where: { $0.activityType == "diff" }) == true {
                         Button("本页变更", systemImage: "plus.forwardslash.minus") { showingChanges = true }
                     }
@@ -158,6 +185,7 @@ struct ThreadView: View {
             switch env["ONECODE_SCREEN"] {
             case "details": details = true
             case "settings": settings = true
+            case "find": finding = true; findText = env["ONECODE_FIND"] ?? ""
             default: break
             }
             // Development aid: type and send a message once connected.
@@ -177,6 +205,11 @@ struct ThreadView: View {
                 do { try await Task.sleep(for: .milliseconds(before == nil && page?.revision != nil && historyError == nil ? 100 : 3000)) } catch { return }
             }
         }
+    }
+
+    private func jumpTo(_ proxy: ScrollViewProxy) {
+        guard finding, !hits.isEmpty else { return }
+        withAnimation { proxy.scrollTo("block-\(hits[min(hitIndex, hits.count - 1)])", anchor: .center) }
     }
 
     private var statusColor: Color {
