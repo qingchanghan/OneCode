@@ -193,6 +193,7 @@ struct Conversation: View {
                 }
             }
             .defaultScrollAnchor(.bottom)
+            .modifier(FollowSizeChanges(active: following && before == nil))
             .coordinateSpace(name: "transcript")
             .background { GeometryReader { box in Color.clear.onAppear { viewport = box.size.height }.onChange(of: box.size.height) { _, h in viewport = h } } }
             .onPreferenceChange(BottomEdge.self) { edge in
@@ -213,6 +214,14 @@ struct Conversation: View {
                             .overlay { Circle().strokeBorder(MacChrome.outline) }
                             .shadow(color: .black.opacity(0.12), radius: 4, y: 1)
                     }.buttonStyle(.plain).padding(.bottom, 10).help("回到底部").transition(.opacity)
+                }
+            }
+            .onChange(of: inspector) { _, _ in
+                // The column width changes, so rows reflow; stay on the latest message.
+                guard following && before == nil else { return }
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 220_000_000)
+                    scroll.scrollTo("bottom", anchor: .bottom)
                 }
             }
             .onChange(of: revision) { _, _ in
@@ -528,4 +537,14 @@ private struct DraftThumbnail: View {
 private struct BottomEdge: PreferenceKey {
     static let defaultValue: CGFloat = .greatestFiniteMagnitude
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = min(value, nextValue()) }
+}
+
+/// Keeps the bottom in place while content grows (images, reflow), on systems that support it.
+private struct FollowSizeChanges: ViewModifier {
+    let active: Bool
+    func body(content: Content) -> some View {
+        if #available(macOS 15.0, *) {
+            content.defaultScrollAnchor(active ? .bottom : nil, for: .sizeChanges)
+        } else { content }
+    }
 }
