@@ -20,16 +20,28 @@ private struct InlineImage: View {
     let reference: ImageReference
     @Environment(\.sessionImage) private var load
     @State private var image: CGImage?
+    @State private var original: Data?
     @State private var issue: String?
     @State private var retry = 0
+    @State private var zoomed = false
     var body: some View {
         Group {
             if let image {
-                Image(decorative: image, scale: 1).resizable().scaledToFit()
-                    .frame(maxWidth: 420, maxHeight: 280).accessibilityLabel(reference.name)
+                let size = Self.fit(width: image.width, height: image.height)
+                Button { open() } label: {
+                    Image(decorative: image, scale: 1).resizable().scaledToFill()
+                        .frame(width: size.width, height: size.height)
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                        .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(Color.primary.opacity(0.1)) }
+                }.buttonStyle(.plain).accessibilityLabel(reference.name).help("点按查看原图")
             } else if let issue {
-                Button("重新加载图片") { self.issue = nil; retry += 1 }.help(issue)
-            } else if load != nil { ProgressView().controlSize(.small) }
+                Button { self.issue = nil; retry += 1 } label: {
+                    Label("图片加载失败，点按重试", systemImage: "photo.badge.exclamationmark")
+                }.buttonStyle(.borderless).font(.caption).help(issue)
+            } else if load != nil {
+                RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(0.05))
+                    .frame(width: 160, height: 110).overlay { ProgressView().controlSize(.small) }
+            }
         }.task(id: retry) {
             guard let load, image == nil else { return }
             do {
@@ -41,9 +53,46 @@ private struct InlineImage: View {
                         kCGImageSourceCreateThumbnailWithTransform: true,
                         kCGImageSourceThumbnailMaxPixelSize: 1024] as CFDictionary)
                 else { throw CocoaError(.fileReadCorruptFile) }
-                if !Task.isCancelled { image = cg }
+                if !Task.isCancelled { image = cg; original = data }
             } catch { if !Task.isCancelled { issue = error.localizedDescription } }
         }
+        #if os(iOS)
+        .fullScreenCover(isPresented: $zoomed) {
+            ZStack(alignment: .topTrailing) {
+                Color.black.ignoresSafeArea()
+                if let original, let ui = UIImage(data: original) {
+                    Image(uiImage: ui).resizable().scaledToFit().frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                HStack {
+                    if let original, let ui = UIImage(data: original) {
+                        ShareLink(item: Image(uiImage: ui), preview: SharePreview(reference.name, image: Image(uiImage: ui))) {
+                            Image(systemName: "square.and.arrow.up")
+                        }
+                    }
+                    Button { zoomed = false } label: { Image(systemName: "xmark") }
+                }.font(.title3).foregroundStyle(.white).padding(20)
+            }
+        }
+        #endif
+    }
+
+    /// Thumbnail size that keeps the aspect ratio within 300 × 220 points.
+    static func fit(width: Int, height: Int) -> CGSize {
+        guard width > 0, height > 0 else { return CGSize(width: 160, height: 110) }
+        let scale = min(300 / CGFloat(width), 220 / CGFloat(height), 1)
+        return CGSize(width: max(40, CGFloat(width) * scale), height: max(40, CGFloat(height) * scale))
+    }
+
+    private func open() {
+        #if os(macOS)
+        // Preview gives zoom, copy and save for free.
+        guard let original else { return }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("OneCode-" + UUID().uuidString.prefix(8) + "-" + (reference.name.isEmpty ? "image" : reference.name))
+        let file = url.pathExtension.isEmpty ? url.appendingPathExtension("png") : url
+        do { try original.write(to: file); NSWorkspace.shared.open(file) } catch { issue = error.localizedDescription }
+        #else
+        zoomed = true
+        #endif
     }
 }
 
@@ -124,20 +173,28 @@ struct CopyButton: View {
 
 struct MessageRow: View {
     let event: Event
+    /// Attachments sent by the user sit on the user's side of the column.
+    var fromUser = false
     @State private var hovering = false
 
     var body: some View {
-        VStack(alignment: event.kind == "user" ? .trailing : .leading, spacing: 4) {
+        VStack(alignment: trailing ? .trailing : .leading, spacing: 4) {
             if event.kind == "user" {
                 HStack(alignment: .bottom, spacing: 4) {
-                    Spacer(minLength: 36)
+                    #if os(macOS)
+                    Spacer(minLength: 120)
+                    #else
+                    Spacer(minLength: 44)
+                    #endif
                     #if os(macOS)
                     copy.padding(.bottom, 4)
                     #endif
                     UserBubble(text: event.displayText).contextMenu { copyItems }
                 }
             } else if event.kind == "attachment" {
-                Label(event.text, systemImage: "paperclip").font(.callout).foregroundStyle(.secondary)
+                if event.images?.isEmpty ?? true {
+                    Label(event.text, systemImage: "paperclip").font(.callout).foregroundStyle(.secondary)
+                }
             } else {
                 MarkdownView(text: event.text).contextMenu { copyItems }
             }
@@ -146,7 +203,7 @@ struct MessageRow: View {
             }
             if event.truncated { Text("内容已截断").font(.caption).foregroundStyle(.secondary) }
         }
-        .frame(maxWidth: .infinity, alignment: event.kind == "user" ? .trailing : .leading)
+        .frame(maxWidth: .infinity, alignment: trailing ? .trailing : .leading)
         #if os(macOS)
         // Floats over the reply's top-right corner on hover; takes no space in the column.
         .overlay(alignment: .topTrailing) {
@@ -165,6 +222,7 @@ struct MessageRow: View {
         #endif
     }
 
+    private var trailing: Bool { event.kind == "user" || (event.kind == "attachment" && fromUser) }
     private var copyText: String { event.kind == "user" ? event.displayText : event.text }
 
     @ViewBuilder private var copyItems: some View {
@@ -201,9 +259,6 @@ private struct UserBubble: View {
             }
         }.padding(.vertical, 10).padding(.horizontal, 14)
             .background(Color.primary.opacity(0.065), in: RoundedRectangle(cornerRadius: 16))
-            #if os(macOS)
-            .frame(maxWidth: MacChrome.readingWidth * 0.82, alignment: .leading)
-            #endif
     }
 }
 

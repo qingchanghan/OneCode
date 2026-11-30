@@ -82,6 +82,10 @@ export function activitySteps(run) {
 
 /// One-line description of an activity run, matching the native clients.
 export function runSummary(steps) {
+  const contextNames = {instructions:'项目说明', environment:'运行环境', clock:'时间上下文', goal:'目标'}
+  if (steps.length && steps.every(({event}) => contextNames[event.activityType])) {
+    return [...new Set(steps.map(({event}) => contextNames[event.activityType]))].join(' · ')
+  }
   const kinds = {commands:0, reads:0, edits:0, searches:0, web:0, thoughts:0, other:0}
   for (const {event} of steps) {
     const name=(event.toolName || '').toLowerCase()

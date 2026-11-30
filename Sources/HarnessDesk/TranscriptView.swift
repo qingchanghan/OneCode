@@ -19,6 +19,7 @@ struct TranscriptView: View {
     var body: some View {
         let blocks = ActivityBlock.timeline(events, start: start)
         let headed = Self.headedBlocks(blocks)
+        let userSide = Self.userAttachments(blocks)
         ForEach(blocks) { block in
             if block.isProcess {
                 processCard(block)
@@ -30,10 +31,21 @@ struct TranscriptView: View {
                             Text(agent).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(.secondary)
                         }
                     }
-                    MessageRow(event: event)
+                    MessageRow(event: event, fromUser: event.kind == "attachment" && userSide.contains(block.id))
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }
         }
+    }
+
+    /// Attachments that directly follow a user message belong to that message.
+    static func userAttachments(_ blocks: [ActivityBlock]) -> Set<Int> {
+        var result = Set<Int>(), previous: String?
+        for block in blocks where !block.isProcess {
+            guard let kind = block.events.first?.kind else { continue }
+            if kind == "attachment" && previous == "user" { result.insert(block.id); continue }
+            previous = kind
+        }
+        return result
     }
 
     /// The agent name appears once per reply, on its first message after the user spoke.

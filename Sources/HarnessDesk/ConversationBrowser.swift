@@ -171,6 +171,13 @@ struct ActivityStep: Identifiable {
     }
     /// One-line description of a run of steps, e.g. "运行 3 条命令 · 读取 2 个文件".
     static func summary(_ steps: [ActivityStep]) -> String {
+        // Context the native client injected (project rules, environment, clock, goal).
+        let context: Set<String> = ["instructions", "environment", "clock", "goal"]
+        if !steps.isEmpty, steps.allSatisfy({ context.contains($0.event.activityType ?? "") }) {
+            var seen = [String]()
+            for step in steps where !seen.contains(step.event.activityLabel) { seen.append(step.event.activityLabel) }
+            return seen.joined(separator: " · ")
+        }
         var commands = 0, reads = 0, edits = 0, searches = 0, web = 0, thoughts = 0, other = 0
         for step in steps {
             switch step.symbol {

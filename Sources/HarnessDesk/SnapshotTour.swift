@@ -52,6 +52,9 @@ enum SnapshotTour {
     /// Draws the main window and every visible child (popovers, sheets, menus) at
     /// their on-screen positions into one PNG.
     @MainActor static func capture(_ url: URL) {
+        if ProcessInfo.processInfo.environment["ONECODE_TOUR_DEBUG"] != nil {
+            for w in NSApp.windows { print("window", w.className, w.isVisible, w.level.rawValue, w.frame) }
+        }
         let windows = NSApp.windows.filter { $0.isVisible && $0.frame.width > 8 && $0.frame.height > 8 }
             .sorted { $0.level.rawValue == $1.level.rawValue ? $0.orderedIndex > $1.orderedIndex : $0.level.rawValue < $1.level.rawValue }
         guard let main = mainWindow else { return }
