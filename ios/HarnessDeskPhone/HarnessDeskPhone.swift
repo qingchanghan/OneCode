@@ -92,7 +92,7 @@ final class WorkspaceModel: ObservableObject {
 }
 
 enum PhoneBrowse: String, CaseIterable {
-    case recent = "最近", projects = "项目", agents = "Agent"
+    case recent = "最近", projects = "项目", tree = "分组"
 }
 
 struct Workspace: View {
@@ -101,6 +101,7 @@ struct Workspace: View {
     @State private var search = ""
     @AppStorage("phone.browse") private var browse = PhoneBrowse.recent
     @AppStorage("phone.agentFilter") private var agentFilter = ""
+    @AppStorage("library.mode") private var order = BrowseOrder(rawValue: "机器|Agent")!
     @Environment(\.colorScheme) private var scheme
     @State private var repairing = false
     @State private var creating = false
@@ -244,6 +245,9 @@ struct Workspace: View {
             Picker("浏览方式", selection: $browse) {
                 ForEach(PhoneBrowse.allCases, id: \.self) { Text($0.rawValue).tag($0) }
             }.pickerStyle(.segmented).padding(.horizontal, 14)
+            if browse == .tree {
+                BrowseTabs(order: $order).padding(.horizontal, 14)
+            }
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 7) {
                     PhoneChip(title: "全部", selected: agentFilter.isEmpty) { agentFilter = "" }
@@ -276,7 +280,12 @@ struct Workspace: View {
             case .projects: groupSections(by: { [$0.machine ?? "", $0.project] }, title: { $0.folderName },
                                           detail: { [$0.machine ?? "", $0.project].filter { !$0.isEmpty }.joined(separator: " · ") },
                                           symbol: { _ in "folder" })
-            case .agents: groupSections(by: { [$0.agent] }, title: { $0.agent }, detail: { _ in "" }, symbol: { _ in "" })
+            case .tree:
+                // Stacked machine / Agent / project levels, in the order chosen above.
+                LibraryGroups(groups: LibraryGroup.make(sessions, order: order, search: "", host: { $0.machine ?? "" }),
+                              order: order, searching: !search.isEmpty, machine: { $0.machine ?? "" },
+                              selected: { _ in false }, open: { path.append($0) })
+                    .padding(.horizontal, 12)
             }
         }
     }
