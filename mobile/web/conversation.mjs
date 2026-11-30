@@ -99,6 +99,11 @@ export function runSummary(steps) {
   if (kinds.reads) parts.push('读取 '+kinds.reads+' 个文件')
   if (kinds.searches) parts.push('搜索 '+kinds.searches+' 次')
   if (kinds.web) parts.push('访问网页 '+kinds.web+' 次')
+  if (!parts.length && steps.length === 1) {
+    const e = steps[0].event
+    const label = e.activityType === 'clock' ? '时间上下文' : (e.summary || e.subject || e.command || e.text || '').split('\n').find(l => l.trim())
+    if (label) return label.trim().slice(0, 60)
+  }
   if (!parts.length && kinds.thoughts) parts.push('思考')
   if (kinds.other && parts.length<3) parts.push(parts.length ? '其他 '+kinds.other+' 步' : kinds.other+' 个步骤')
   return parts.slice(0,3).join(' · ') || '执行过程'

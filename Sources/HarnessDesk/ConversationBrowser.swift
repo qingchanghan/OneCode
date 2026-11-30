@@ -189,6 +189,11 @@ struct ActivityStep: Identifiable {
         if reads > 0 { parts.append("读取 \(reads) 个文件") }
         if searches > 0 { parts.append("搜索 \(searches) 次") }
         if web > 0 { parts.append("访问网页 \(web) 次") }
+        if parts.isEmpty && steps.count == 1, let only = steps.first {
+            // A lone non-tool step (time context, progress note) is clearer by its own label.
+            let label = only.event.activityType == "clock" ? only.event.activityLabel : only.title
+            return String(label.prefix(60))
+        }
         if parts.isEmpty && thoughts > 0 { parts.append("思考") }
         if other > 0 && parts.count < 3 { parts.append(parts.isEmpty ? "\(other) 个步骤" : "其他 \(other) 步") }
         return parts.prefix(3).joined(separator: " · ")

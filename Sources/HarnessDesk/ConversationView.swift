@@ -51,6 +51,7 @@ struct Conversation: View {
     @State private var sourceRevision: String?
     @State private var revision = 0
     @State private var following = true
+    @State private var viewport: CGFloat = 600
     @State private var dropping = false
 
     private struct Feedback: Equatable { let text: String; let error: Bool }
@@ -161,6 +162,7 @@ struct Conversation: View {
     private var transcript: some View {
         ScrollViewReader { scroll in
             ScrollView {
+                VStack(spacing: 0) {
                 LazyVStack(alignment: .leading, spacing: 20) {
                     if pageStart > 0 || before != nil {
                         HStack(spacing: 10) {
@@ -177,13 +179,26 @@ struct Conversation: View {
                     }
                     TranscriptView(events: events, start: pageStart, agent: session.agent)
                     if owner?.running == true && before == nil { RunningIndicator(agent: session.agent) }
-                    Color.clear.frame(height: 1).id("bottom")
-                        .onAppear { following = true }.onDisappear { following = false }
                 }.padding(.top, 28).padding(.bottom, 20).frame(maxWidth: MacChrome.readingWidth)
                     .padding(.horizontal, 28)
                     .frame(maxWidth: .infinity)
+                // Outside the lazy stack so its position is always reported.
+                Color.clear.frame(height: 1).id("bottom")
+                    .background {
+                        GeometryReader { marker in
+                            Color.clear.preference(key: BottomEdge.self, value: marker.frame(in: .named("transcript")).minY)
+                        }
+                    }
+                }
             }
             .defaultScrollAnchor(.bottom)
+            .coordinateSpace(name: "transcript")
+            .background { GeometryReader { box in Color.clear.onAppear { viewport = box.size.height }.onChange(of: box.size.height) { _, h in viewport = h } } }
+            .onPreferenceChange(BottomEdge.self) { edge in
+                // The end marker is lazily created: when it is gone we are far from the bottom.
+                let near = edge < viewport + 60
+                if near != following { following = near }
+            }
             .overlay {
                 if loading && events.isEmpty { ProgressView().controlSize(.small) }
                 else if events.isEmpty { emptyState }
@@ -507,4 +522,9 @@ private struct DraftThumbnail: View {
             }.buttonStyle(.plain).offset(x: 5, y: -5).help("移除 " + image.name)
         }.padding(.top, 5).padding(.trailing, 5)
     }
+}
+
+private struct BottomEdge: PreferenceKey {
+    static let defaultValue: CGFloat = .greatestFiniteMagnitude
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = min(value, nextValue()) }
 }
