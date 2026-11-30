@@ -32,6 +32,8 @@ struct Event: Decodable, Hashable {
     var images: [ImageReference]? = nil
     var activityType: String? = nil
     var callID, toolName, command, toolStatus: String?
+    var subject: String? = nil
+    var summary: String? = nil
     var displayText: String {
         guard kind == "user" else { return text }
         let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -92,6 +94,10 @@ struct Usage: Decodable {
 struct SessionMetrics: Decodable {
     struct Activity: Decodable {
         let turns, steps, llmMs, toolMs, turnMs, ttftMs, ttftSteps, decodeTokens, decodeMs: Int?
+        /// "response" when the reader could only time whole model responses
+        /// (Codex), so the speed includes time-to-first-token.
+        var decodeBasis: String? = nil
+        var throughputIsEstimate: Bool { decodeBasis == "response" }
         var meanTTFT: Double? {
             guard let ttftMs, let ttftSteps, ttftSteps > 0 else { return nil }
             return Double(ttftMs) / Double(ttftSteps)

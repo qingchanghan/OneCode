@@ -87,134 +87,270 @@ private struct StaticHTMLPage: NativeHTMLView {
     #endif
 }
 
+enum Clipboard {
+    static func copy(_ text: String) {
+        #if os(macOS)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        #else
+        UIPasteboard.general.string = text
+        #endif
+    }
+}
+
+/// Small copy icon that confirms with a checkmark.
+struct CopyButton: View {
+    var label = "复制"
+    var size: CGFloat = 11
+    let text: () -> String
+    @State private var copied = false
+    @State private var hovering = false
+    var body: some View {
+        Button {
+            Clipboard.copy(text())
+            copied = true
+            Task { try? await Task.sleep(nanoseconds: 1_400_000_000); copied = false }
+        } label: {
+            Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                .font(.system(size: size, weight: .medium))
+                .frame(width: size * 2.2, height: size * 2.1)
+                .background(Color.primary.opacity(hovering ? 0.07 : 0), in: RoundedRectangle(cornerRadius: 5))
+                .contentShape(Rectangle())
+        }.buttonStyle(.plain).foregroundStyle(copied ? Color.green : .secondary)
+            .onHover { hovering = $0 }
+            .help(copied ? "已复制" : label).accessibilityLabel(copied ? "已复制" : label)
+    }
+}
+
 struct MessageRow: View {
     let event: Event
+    @State private var hovering = false
+
     var body: some View {
-        if event.kind == "user" {
-            HStack {
-                Spacer(minLength: 28)
-                Text(verbatim: event.displayText).textSelection(.enabled)
-                    .padding(.vertical, 10).padding(.horizontal, 14)
-                    .background(Color.primary.opacity(0.065), in: RoundedRectangle(cornerRadius: 16))
-            }
-        } else if event.kind == "attachment" {
-            Label(event.text, systemImage: "paperclip").font(.callout).foregroundStyle(.secondary)
-        } else {
-            let parts = event.text.components(separatedBy: "```")
-            VStack(alignment: .leading, spacing: 10) {
-                ForEach(parts.indices, id: \.self) { index in
-                    if index.isMultiple(of: 2) {
-                        let prose = parts[index].trimmingCharacters(in: .newlines)
-                        if !prose.isEmpty {
-                            ForEach(Array(Self.parts(prose).enumerated()), id: \.offset) { _, block in
-                                switch block {
-                                case .text(let line, let heading):
-                                    Text(Self.inline(line)).font(heading ? .headline : .body).lineSpacing(4)
-                                case .table(let rows):
-                                    MessageTable(rows: rows)
-                                }
-                            }
-                        }
-                    } else { CodePanel(fenced: parts[index]) }
+        VStack(alignment: event.kind == "user" ? .trailing : .leading, spacing: 4) {
+            if event.kind == "user" {
+                HStack(alignment: .bottom, spacing: 4) {
+                    Spacer(minLength: 28)
+                    copy.padding(.bottom, 4)
+                    Text(verbatim: event.displayText).textSelection(.enabled)
+                        .padding(.vertical, 10).padding(.horizontal, 14)
+                        .background(Color.primary.opacity(0.065), in: RoundedRectangle(cornerRadius: 16))
                 }
-            }.textSelection(.enabled)
+            } else if event.kind == "attachment" {
+                Label(event.text, systemImage: "paperclip").font(.callout).foregroundStyle(.secondary)
+            } else {
+                MarkdownView(text: event.text)
+            }
+            if let images = event.images {
+                ForEach(images, id: \.self) { InlineImage(reference: $0) }
+            }
+            if event.truncated { Text("内容已截断").font(.caption).foregroundStyle(.secondary) }
+            if event.kind != "attachment" && event.kind != "user" { copy.padding(.leading, -5) }
+        }
+        .frame(maxWidth: .infinity, alignment: event.kind == "user" ? .trailing : .leading)
+        .contentShape(Rectangle())
+        .onHover { hovering = $0 }
+    }
+
+    private var copyText: String { event.kind == "user" ? event.displayText : event.text }
+
+    private var copy: some View {
+        CopyButton(label: event.kind == "user" ? "复制消息" : "复制回复（Markdown 原文）") { copyText }
+            .contextMenu {
+                Button("复制 Markdown 原文") { Clipboard.copy(copyText) }
+                Button("复制纯文本") { Clipboard.copy(Markdown.plainText(copyText)) }
+            }
+            #if os(macOS)
+            .opacity(hovering ? 1 : 0).animation(.easeOut(duration: 0.12), value: hovering)
+            #endif
+    }
+
+    // Kept for callers that render one-line markdown (tables, legacy views).
+    static func inline(_ text: String) -> AttributedString { Markdown.inline(text) }
+}
+
+extension Markdown {
+    // MARK: inline
+
+    private static let linkDetector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
+    private final class InlineBox { let value: AttributedString; init(_ v: AttributedString) { value = v } }
+    private static let inlineCache: NSCache<NSString, InlineBox> = { let c = NSCache<NSString, InlineBox>(); c.countLimit = 3000; return c }()
+
+    static func inline(_ text: String) -> AttributedString {
+        if let hit = inlineCache.object(forKey: text as NSString) { return hit.value }
+        let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace,
+                                                              failurePolicy: .returnPartiallyParsedIfPossible)
+        var value = (try? AttributedString(markdown: text, options: options)) ?? AttributedString(text)
+        for run in value.runs {
+            guard let intent = run.inlinePresentationIntent else { continue }
+            if intent.contains(.code) { value[run.range].swiftUI.backgroundColor = Color.primary.opacity(0.075) }
+        }
+        // Bare URLs become links too, unless they are inside code or already linked.
+        let plain = String(value.characters)
+        if let detector = linkDetector, plain.contains("://") || plain.contains("www.") {
+            for match in detector.matches(in: plain, range: NSRange(plain.startIndex..., in: plain)) {
+                guard let url = match.url, ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+                      let range = Range(match.range, in: plain),
+                      let lower = AttributedString.Index(range.lowerBound, within: value),
+                      let upper = AttributedString.Index(range.upperBound, within: value) else { continue }
+                let slice = value[lower..<upper]
+                if slice.runs.contains(where: { $0.link != nil || $0.inlinePresentationIntent?.contains(.code) == true }) { continue }
+                value[lower..<upper].link = url
+            }
+        }
+        inlineCache.setObject(InlineBox(value), forKey: text as NSString)
+        return value
+    }
+
+    /// Markdown source reduced to readable plain text.
+    static func plainText(_ text: String) -> String {
+        func render(_ blocks: [Block], _ depth: Int) -> [String] {
+            blocks.flatMap { block -> [String] in
+                switch block {
+                case .heading(_, let t), .paragraph(let t): return [String(inline(t).characters)]
+                case .code(_, let code): return [code]
+                case .quote(let inner): return render(inner, depth).map { "  " + $0 }
+                case .rule: return []
+                case .table(let header, _, let rows):
+                    return ([header] + rows).map { $0.map { String(inline($0).characters) }.joined(separator: "\t") }
+                case .list(let ordered, let start, let items):
+                    return items.enumerated().flatMap { n, item -> [String] in
+                        let lines = render(item.blocks, depth + 1)
+                        let mark = ordered ? "\(start + n). " : "• "
+                        let pad = String(repeating: "  ", count: depth)
+                        return lines.enumerated().map { $0 == 0 ? pad + mark + $1 : pad + "   " + $1 }
+                    }
+                }
+            }
+        }
+        return render(blocks(text), 0).joined(separator: "\n")
+    }
+}
+
+
+struct MarkdownView: View {
+    let text: String
+    var body: some View {
+        MarkdownBlocks(blocks: Markdown.blocks(text), depth: 0)
+            .textSelection(.enabled)
             .environment(\.openURL, OpenURLAction { url in
                 ["https", "http"].contains(url.scheme?.lowercased() ?? "") ? .systemAction : .discarded
             })
-        }
-        if let images = event.images {
-            ForEach(images, id: \.self) { InlineImage(reference: $0) }
-        }
-        if event.truncated { Text("内容已截断").font(.caption).foregroundStyle(.secondary) }
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
+}
 
-    static func inline(_ text: String) -> AttributedString {
-        let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        return (try? AttributedString(markdown: text, options: options)) ?? AttributedString(text)
+private struct MarkdownBlocks: View {
+    let blocks: [Markdown.Block]
+    let depth: Int
+    var body: some View {
+        VStack(alignment: .leading, spacing: depth == 0 ? 11 : 6) {
+            ForEach(Array(blocks.enumerated()), id: \.offset) { index, block in
+                MarkdownBlock(block: block, depth: depth, first: index == 0)
+            }
+        }
     }
+}
 
-    enum Block { case text(String, Bool), table([[String]]) }
-
-    static func parts(_ text: String) -> [Block] {
-        let source = text.components(separatedBy: .newlines)
-        var result: [Block] = [], prose: [String] = []
-        func flush() {
-            if !prose.isEmpty { result.append(.text(prose.joined(separator: "\n"), false)); prose.removeAll() }
-        }
-        func cells(_ line: String) -> [String] {
-            var value = line.trimmingCharacters(in: .whitespaces)
-            if value.first == "|" { value.removeFirst() }
-            if value.last == "|" { value.removeLast() }
-            return value.components(separatedBy: "|").map { $0.trimmingCharacters(in: .whitespaces) }
-        }
-        var i = 0
-        while i < source.count {
-            let raw = source[i]
-            if raw.contains("|"), i+1 < source.count {
-                let header = cells(raw), separator = cells(source[i+1])
-                if header.count > 1, separator.count == header.count,
-                   separator.allSatisfy({ $0.range(of: "^:?-{3,}:?$", options: .regularExpression) != nil }) {
-                    flush()
-                    var table = [header]; i += 2
-                    while i < source.count, source[i].contains("|"), cells(source[i]).count == header.count {
-                        table.append(cells(source[i])); i += 1
+private struct MarkdownBlock: View {
+    let block: Markdown.Block
+    let depth: Int
+    let first: Bool
+    var body: some View {
+        switch block {
+        case .heading(let level, let title):
+            Text(Markdown.inline(title)).font(Self.font(level)).fixedSize(horizontal: false, vertical: true)
+                .padding(.top, first ? 0 : (level <= 2 ? 8 : 4))
+        case .paragraph(let text):
+            Text(Markdown.inline(text)).lineSpacing(4).fixedSize(horizontal: false, vertical: true)
+        case .code(let language, let code):
+            CodePanel(language: language, code: code)
+        case .quote(let inner):
+            HStack(alignment: .top, spacing: 10) {
+                RoundedRectangle(cornerRadius: 1.5).fill(Color.secondary.opacity(0.35)).frame(width: 3)
+                MarkdownBlocks(blocks: inner, depth: depth + 1).foregroundStyle(.secondary)
+            }.fixedSize(horizontal: false, vertical: true)
+        case .rule:
+            Divider().padding(.vertical, 4)
+        case .table(let header, let alignments, let rows):
+            MessageTable(rows: [header] + rows, alignments: alignments)
+        case .list(let ordered, let start, let items):
+            let digits = String(start + items.count - 1).count
+            VStack(alignment: .leading, spacing: 5) {
+                ForEach(Array(items.enumerated()), id: \.offset) { n, item in
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Group {
+                            if let checked = item.checked {
+                                Image(systemName: checked ? "checkmark.square.fill" : "square")
+                                    .foregroundStyle(checked ? Color.accentColor : .secondary)
+                            } else if ordered {
+                                Text(verbatim: "\(start + n).").monospacedDigit().foregroundStyle(.secondary)
+                            } else {
+                                Text(verbatim: ["•", "◦", "▪︎"][depth % 3]).foregroundStyle(.secondary)
+                            }
+                        }.frame(minWidth: ordered ? CGFloat(digits) * 8 + 8 : 12, alignment: .trailing)
+                        MarkdownBlocks(blocks: item.blocks, depth: depth + 1)
                     }
-                    result.append(.table(table)); continue
                 }
             }
-            let hashes = raw.prefix(while: { $0 == "#" })
-            if (1...6).contains(hashes.count), raw.dropFirst(hashes.count).hasPrefix(" ") {
-                flush(); result.append(.text(String(raw.dropFirst(hashes.count + 1)),true))
-            } else if raw.isEmpty { flush() }
-            else { prose.append(raw.hasPrefix("- ") ? "• " + raw.dropFirst(2) : raw) }
-            i += 1
         }
-        flush(); return result
+    }
+    static func font(_ level: Int) -> Font {
+        switch level {
+        case 1: return .title2.weight(.bold)
+        case 2: return .title3.weight(.semibold)
+        case 3: return .headline
+        default: return .subheadline.weight(.semibold)
+        }
     }
 }
 
 private struct MessageTable: View {
     let rows: [[String]]
+    var alignments: [Int] = []
     var body: some View {
-        ScrollView(.horizontal) {
+        ScrollView(.horizontal, showsIndicators: false) {
             Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
                 ForEach(rows.indices, id: \.self) { row in
                     GridRow {
                         ForEach(rows[row].indices, id: \.self) { column in
-                            Text(MessageRow.inline(rows[row][column])).font(.callout.weight(row == 0 ? .semibold : .regular))
-                                .monospacedDigit().padding(.horizontal, 11).padding(.vertical, 7)
+                            let align = column < alignments.count ? alignments[column] : 0
+                            Text(Markdown.inline(rows[row][column])).font(.callout.weight(row == 0 ? .semibold : .regular))
+                                .monospacedDigit().multilineTextAlignment(align == 1 ? .center : align == 2 ? .trailing : .leading)
+                                .frame(maxWidth: 360, alignment: align == 1 ? .center : align == 2 ? .trailing : .leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .padding(.horizontal, 11).padding(.vertical, 7)
+                                .gridColumnAlignment(align == 1 ? .center : align == 2 ? .trailing : .leading)
                         }
-                    }.background(row == 0 ? Color.primary.opacity(0.055) : .clear)
+                    }.background(row == 0 ? Color.primary.opacity(0.055) : row.isMultiple(of: 2) ? Color.primary.opacity(0.02) : .clear)
                     if row < rows.count - 1 { Divider().gridCellUnsizedAxes(.horizontal) }
                 }
             }.overlay(RoundedRectangle(cornerRadius: 6).stroke(DeskInk.edge))
+                .clipShape(RoundedRectangle(cornerRadius: 6))
         }
     }
 }
 
 struct CodePanel: View {
-    let fenced: String
+    let tag: String
+    let code: String
     @State private var preview = false
-    var body: some View {
+    init(language: String, code: String) { tag = language; self.code = code }
+    init(fenced: String) {
         let pieces = fenced.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
-        let tag = pieces.count > 1 ? String(pieces[0]).trimmingCharacters(in: .whitespaces) : ""
-        let code = pieces.count > 1 ? String(pieces[1]).trimmingCharacters(in: .newlines) : fenced
+        tag = pieces.count > 1 ? String(pieces[0]).trimmingCharacters(in: .whitespaces) : ""
+        code = pieces.count > 1 ? String(pieces[1]).trimmingCharacters(in: .newlines) : fenced
+    }
+    var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack {
+            HStack(spacing: 6) {
                 Text(tag.isEmpty ? "代码" : tag).font(.caption.monospaced())
                 Spacer()
                 if ["html","htm"].contains(tag.lowercased()) {
-                    Button(preview ? "源码" : "预览") { preview.toggle() }.buttonStyle(.borderless)
+                    Button(preview ? "源码" : "预览") { preview.toggle() }.buttonStyle(.borderless).font(.caption)
                 }
-                Button {
-                    #if os(macOS)
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(code, forType: .string)
-                    #else
-                    UIPasteboard.general.string = code
-                    #endif
-                } label: { Image(systemName: "doc.on.doc") }.buttonStyle(.plain).accessibilityLabel("复制代码")
-            }.foregroundStyle(.secondary).padding(.horizontal, 12).padding(.vertical, 7)
+                CopyButton(label: "复制代码") { code }
+            }.foregroundStyle(.secondary).padding(.leading, 12).padding(.trailing, 6).padding(.vertical, 4)
             Divider()
             if preview { StaticHTMLPage(html: code).id(code).frame(height: 260) } else {
             ScrollView(.horizontal) {

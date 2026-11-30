@@ -12,16 +12,28 @@ import sys
 
 WORKER = Path(__file__).with_name("host.mjs")
 
+def ssh(host, *remote):
+    """OpenSSH argv for an alias. Requests share one multiplexed connection so a
+    conversation switch costs one round trip instead of a fresh handshake."""
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_@.-]*", host):
+        raise ValueError("请输入 SSH 配置中的主机别名")
+    cmd = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8"]
+    if os.environ.get("ONECODE_SSH_MUX", "1") != "0":
+        folder = Path.home() / ".ssh"
+        try:
+            folder.mkdir(mode=0o700, exist_ok=True)
+            cmd += ["-o", "ControlMaster=auto", "-o", "ControlPath=" + str(folder / "onecode-%C"), "-o", "ControlPersist=180"]
+        except OSError:
+            pass
+    return cmd + ["--", host, *remote]
+
 def query(host, request):
     encoded = base64.b64encode(json.dumps(request).encode()).decode()
     if host == "local":
         node = shutil.which("node") or next((p for p in ("/opt/homebrew/bin/node", "/usr/local/bin/node") if os.path.isfile(p)), "node")
         cmd = [node, "--no-warnings", "--input-type=module", "-", encoded]
     else:
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_@.-]*", host):
-            raise ValueError("请输入 SSH 配置中的主机别名")
-        cmd = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "--", host,
-               "node", "--no-warnings", "--input-type=module", "-", encoded]
+        cmd = ssh(host, "node", "--no-warnings", "--input-type=module", "-", encoded)
     result = subprocess.run(cmd, input=WORKER.read_bytes(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
     if result.returncode:
         raise RuntimeError(result.stderr.decode(errors="replace").strip()[-900:] or "主机请求失败")
@@ -33,14 +45,12 @@ def live(host, request):
     if host == "local":
         cmd = [sys.executable, str(source)]
     else:
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_@.-]*", host):
-            raise ValueError("无效的 SSH 别名")
         script = source.read_bytes()
         # Send source and request in separate stdin frames. User text never becomes shell code.
         loader = "import sys; r=sys.stdin.buffer; exec(compile(r.read(int(r.readline())), 'live.py', 'exec'))"
         import shlex
         remote = 'p=$(command -v python3.9 || command -v python3) && exec "$p" -c ' + shlex.quote(loader)
-        cmd = ["ssh","-T","-o","BatchMode=yes","-o","ConnectTimeout=8","--",host,remote]
+        cmd = ssh(host, remote)
         body = str(len(script)).encode()+b"\n"+script+body
     r = subprocess.run(cmd,input=body,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=195 if request.get("op")=="create" else 40)
     if r.returncode:

@@ -87,11 +87,68 @@ enum Worker {
     }
 }
 
+/// Latest page, connection state and model catalog of recently viewed
+/// conversations. Switching back renders the cached page at once while the
+/// native reader confirms or replaces it in the background.
+final class ConversationCache: @unchecked Sendable {
+    struct Entry { var history: History; var owner: Owner?; var info: NativeInfo?; var stamp: Date }
+    static let shared = ConversationCache()
+    private let lock = NSLock()
+    private var entries = [String: Entry]()
+    private var recency = [String]()
+    private var pending = Set<String>()
+    private let limit = 48
+
+    private func locked<T>(_ body: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return body() }
+    func entry(_ key: String) -> Entry? { locked { entries[key] } }
+    func store(_ key: String, history: History) {
+        locked {
+            var entry = entries[key] ?? Entry(history: history, owner: nil, info: nil, stamp: Date())
+            entry.history = history; entry.stamp = Date()
+            entries[key] = entry; touch(key)
+        }
+    }
+    func store(_ key: String, owner: Owner?) { locked { entries[key]?.owner = owner } }
+    func store(_ key: String, info: NativeInfo) { locked { entries[key]?.info = info } }
+    private func touch(_ key: String) {
+        recency.removeAll { $0 == key }; recency.append(key)
+        while recency.count > limit { entries[recency.removeFirst()] = nil }
+    }
+    /// Reads the newest page of a conversation the user is likely to open next.
+    func prefetch(_ session: Session, freshness: TimeInterval = 20) async {
+        let key = session.key
+        let skip: Bool = locked {
+            if pending.contains(key) { return true }
+            if let e = entries[key], Date().timeIntervalSince(e.stamp) < freshness { return true }
+            pending.insert(key); return false
+        }
+        guard !skip else { return }
+        defer { locked { _ = pending.remove(key) } }
+        if let h: History = try? await Worker.call(["--host", session.host, "history", session.agent, session.id]) {
+            store(key, history: h)
+        }
+    }
+}
+
 struct Conversation: View {
     let session: Session
     let sidebarVisible: Bool
     let toggleSidebar: () -> Void
     let toggleChanges: () -> Void
+
+    init(session: Session, sidebarVisible: Bool, toggleSidebar: @escaping () -> Void, toggleChanges: @escaping () -> Void) {
+        self.session = session; self.sidebarVisible = sidebarVisible
+        self.toggleSidebar = toggleSidebar; self.toggleChanges = toggleChanges
+        if let cached = ConversationCache.shared.entry(session.key) {
+            let h = cached.history
+            _events = State(initialValue: h.items); _total = State(initialValue: h.total)
+            _pageStart = State(initialValue: h.start); _usage = State(initialValue: h.usage)
+            _metrics = State(initialValue: h.metrics); _goal = State(initialValue: h.goal)
+            _quota = State(initialValue: h.quota); _sourceRevision = State(initialValue: h.revision)
+            _owner = State(initialValue: cached.owner); _nativeInfo = State(initialValue: cached.info)
+            _loading = State(initialValue: false)
+        }
+    }
     @Environment(\.colorScheme) private var scheme
     @State private var events: [Event] = []
     @State private var total=0
@@ -124,6 +181,18 @@ struct Conversation: View {
             WorkspaceHeader(sidebarVisible: sidebarVisible, title: session.shortTitle,
                             context: [session.machine, session.folder].joined(separator: "  /  "),
                             toggleSidebar: toggleSidebar) {
+                Menu {
+                    Button("复制本页对话（Markdown）") { Clipboard.copy(transcriptMarkdown) }.disabled(events.isEmpty)
+                    Button("复制最后一条回复") {
+                        if let last = events.last(where: { $0.kind == "assistant" && !$0.isActivity }) { Clipboard.copy(last.text) }
+                    }.disabled(!events.contains { $0.kind == "assistant" && !$0.isActivity })
+                    Divider()
+                    Button("复制会话 ID") { Clipboard.copy(session.id) }
+                    Button("复制会话标题") { Clipboard.copy(session.shortTitle) }
+                    if !session.project.isEmpty { Button("复制项目路径") { Clipboard.copy(session.project) } }
+                } label: { Image(systemName: "doc.on.doc") }
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                    .frame(width: 28, height: 28).help("复制").accessibilityLabel("复制")
                 Button(action:toggleChanges) { Image(systemName:"point.3.connected.trianglepath.dotted") }
                     .buttonStyle(ChromeIconStyle()).help("查看 Git 变更").accessibilityLabel("查看 Git 变更")
                 Button { showingUsage.toggle() } label: { Image(systemName: "sidebar.right") }
@@ -134,7 +203,6 @@ struct Conversation: View {
                             .frame(width: 350).task { await loadInfo() }
                     }
             }
-            if loading { ProgressView().padding() }
             if !trouble.isEmpty { Text(trouble).foregroundStyle(.orange).font(.caption).padding(8) }
             ScrollViewReader { scroll in
                 ScrollView {
@@ -153,7 +221,8 @@ struct Conversation: View {
                         .padding(.horizontal, 24)
                         .frame(maxWidth: .infinity)
                 }.overlay {
-                    if !loading && events.isEmpty && trouble.isEmpty {
+                    if loading && events.isEmpty { ProgressView().controlSize(.small) }
+                    else if !loading && events.isEmpty && trouble.isEmpty {
                         VStack(spacing: 10) {
                             AgentMark(agent: session.agent, size: 48)
                             Text(session.canControl && owner?.connected == true ? "开始对话" : "暂无消息")
@@ -164,6 +233,14 @@ struct Conversation: View {
                     }
                 }.onChange(of:revision) { _ in
                     if before == nil && (following || revision == 1) { scroll.scrollTo("bottom",anchor:.bottom) }
+                }.onAppear {
+                    // A cached page is already in place; open it at the latest message.
+                    guard !events.isEmpty else { return }
+                    Task { @MainActor in
+                        scroll.scrollTo("bottom", anchor: .bottom)
+                        try? await Task.sleep(nanoseconds: 60_000_000)
+                        scroll.scrollTo("bottom", anchor: .bottom)
+                    }
                 }
             }
             if session.canControl {
@@ -184,15 +261,21 @@ struct Conversation: View {
                             Spacer(minLength: 2)
                             if owner.connected {
                                 Button { settingsOpen = true } label: {
-                                    HStack(spacing:4) {
-                                        if options.serviceTier != nil && options.serviceTier != "__standard" { Image(systemName:"bolt.fill") }
+                                    HStack(spacing:5) {
+                                        let tier = options.serviceTier ?? nativeInfo?.serviceTier
+                                        if let tier, tier != "__standard", tier != "default" {
+                                            Image(systemName:"bolt.fill").foregroundStyle(.orange).help(TurnSettings.tierName(tier))
+                                        }
                                         let choice=nativeInfo.flatMap { options.selected(in:$0) }
-                                        Text(choice?.label ?? options.model ?? nativeInfo?.model ?? "模型设置").lineLimit(1)
+                                        Text(choice?.label ?? options.model ?? nativeInfo?.model ?? "模型设置").lineLimit(1).foregroundStyle(.primary)
                                         if let info=nativeInfo, let effort=options.effectiveEffort(info,choice) {
                                             Text(TurnOptions.name(effort)).foregroundStyle(.secondary)
                                         }
-                                        Image(systemName:"chevron.up.chevron.down").font(.system(size:8))
-                                    }.font(.system(size:11)).padding(.horizontal,6).frame(height:26).contentShape(Rectangle())
+                                        if options != TurnOptions() { Circle().fill(Color.accentColor).frame(width:5,height:5).help("已调整下一轮设置") }
+                                        Image(systemName:"chevron.down").font(.system(size:8,weight:.semibold)).foregroundStyle(.secondary)
+                                    }.font(.system(size:11.5)).padding(.horizontal,8).frame(height:26)
+                                        .background(Color.primary.opacity(settingsOpen ? 0.08 : 0.045), in: Capsule())
+                                        .contentShape(Capsule())
                                 }.buttonStyle(.plain).help("下一轮模型、思考强度和速度").accessibilityLabel("下一轮设置").disabled(owner.running || sending)
                                  .popover(isPresented:$settingsOpen,arrowEdge:.top) {
                                     Group {
@@ -241,6 +324,11 @@ struct Conversation: View {
             }
         }
     }
+    private var transcriptMarkdown: String {
+        events.filter { ["user", "assistant"].contains($0.kind) && !$0.isActivity }.map { event in
+            (event.kind == "user" ? "**用户**" : "**" + session.agent + "**") + "\n\n" + (event.kind == "user" ? event.displayText : event.text)
+        }.joined(separator: "\n\n---\n\n")
+    }
     private var connectionStatus: String {
         if !session.canControl { return "仅查看历史" }
         if !ownerError.isEmpty { return ownerError }
@@ -250,7 +338,8 @@ struct Conversation: View {
     func refresh(waitForChange: Bool = false) async {
         async let history: Void = loadHistory(waitForChange: waitForChange)
         if session.canControl {
-            do { let value:Owner = try await Worker.call(args+["status",session.agent,session.id]); owner=value;ownerError="" }
+            do { let value:Owner = try await Worker.call(args+["status",session.agent,session.id]); owner=value;ownerError=""
+                ConversationCache.shared.store(session.key, owner: value) }
             catch { owner=nil;ownerError=error.localizedDescription }
         }
         await history
@@ -266,6 +355,7 @@ struct Conversation: View {
             let h:History=try await Worker.call(args+["history",session.agent,session.id]+paging+watch)
             guard request==historyRequest, cursor==before, !Task.isCancelled else { return }
             sourceRevision=h.revision
+            if cursor == nil { ConversationCache.shared.store(session.key, history: h) }
             pageStart=h.start
             if events != h.items { events=h.items;revision+=1 }
             total=h.total;usage=h.usage;metrics=h.metrics;goal=h.goal;quota=h.quota;trouble=""
@@ -273,7 +363,7 @@ struct Conversation: View {
     }
     private func loadInfo() async {
         do { let value: NativeInfo = try await Worker.call(args+["info",session.agent,session.id])
-            if !Task.isCancelled { nativeInfo=value; infoIssue="" }
+            if !Task.isCancelled { nativeInfo=value; infoIssue=""; ConversationCache.shared.store(session.key, info: value) }
         } catch { if !Task.isCancelled { infoIssue=error.localizedDescription } }
     }
     private func chooseImages() {

@@ -259,9 +259,11 @@ function timelineItems(events,start) {
     const card=disclosure('run'+run.id,'执行过程 · '+steps.length+' 项'+(ms!=null ? ' · '+Math.round(ms/1000)+' 秒' : ''),'process')
     for (const {id,event,results} of steps) {
       const label=({diff:'文件修改',goal:'目标',clock:'时间上下文',tool:'工具调用',summary:'思考摘要',result:'工具结果'})[event.activityType || event.kind] || '步骤'
-      const title=(event.command || event.text || label).split('\n')[0]
-      const detail=disclosure('step'+id,label+' · '+title.slice(0,90))
-      const body=[event.command && event.command !== event.text ? '$ '+event.command : null,event.text,...results.map(r=>r.text)].filter(Boolean).join('\n')
+      const named=event.kind==='tool' && event.toolName
+      const title=(event.summary || event.subject || event.command || (named ? '' : event.text) || label).split('\n').find(l=>l.trim()) || label
+      const detail=disclosure('step'+id,(named ? event.toolName : label)+' · '+title.slice(0,90))
+      const own=named && event.text===event.toolName ? null : event.text
+      const body=[event.subject && !event.command ? event.subject : null,event.command && event.command !== event.text ? '$ '+event.command : null,own,...results.map(r=>r.text)].filter(Boolean).join('\n')
       detail.append(event.activityType === 'diff' ? patch(body) : node('pre',body))
       const status=results[results.length-1]?.toolStatus || event.toolStatus
       if (status) detail.append(node('small',({completed:'成功',success:'成功',succeeded:'成功',failed:'失败',inProgress:'进行中'})[status] || status))

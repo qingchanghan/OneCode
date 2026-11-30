@@ -411,11 +411,40 @@ function imagePage(event, index, request) {
   return {...rest, images:images.map((img,part)=>({name:img.name,nativeId:img.nativeId,index,part}))}
 }
 
+// Native tools name their arguments differently: DSH stores a JSON string in
+// `arguments`, Codex custom tools keep raw code or patches in `input`, older
+// Codex shells pass argv arrays. `command` is runnable text; `subject` is the
+// file, pattern, URL or query a non-shell tool worked on.
 function toolMeta(name,args,id) {
-  if (typeof args==='string') { try { args=JSON.parse(args) } catch { args={} } }
-  const command=args?.cmd ?? args?.command ?? args?.file_path ?? args?.path ?? args?.pattern
+  const raw=args
+  if (typeof args==='string') { try { args=JSON.parse(args) } catch { args=undefined } }
+  if (args==null || typeof args!=='object' || Array.isArray(args)) args={}
+  const text=v=>typeof v==='string' && v.trim() ? v : undefined
+  let command=args.cmd ?? args.command ?? args.script
+  if (Array.isArray(command)) {
+    const argv=command.filter(v=>typeof v==='string')
+    command=argv.length>=3 && /(^|\/)(ba|z|da|k)?sh$/.test(argv[0]) && /^-\w*c$/.test(argv[1]) ? argv.slice(2).join(' ') : argv.join(' ')
+  }
+  command=text(command)
+  if (!command && typeof raw==='string' && text(raw) && !Object.keys(args).length && !/^\s*[{[]/.test(raw)) command=raw
+  const list=v=>Array.isArray(v) ? text(v.filter(x=>typeof x==='string').join(' · ')) : undefined
+  const subject=[args.file_path,args.filePath,args.path,args.pattern,args.query,list(args.queries),args.url,args.uri,
+    args.cd,args.skill,args.objective,args.prompt].map(text).find(Boolean) ?? (name==='skill' ? text(args.name) : undefined)
+  const summary=text(args.description) ?? text(args.title)
+  // Codex `exec` scripts wrap shell commands in tools.exec_command({cmd:"…"}).
+  // Surface the shell lines as the step title; the full script stays in `command`.
+  let shell
+  if (command && /\bexec_command\s*\(/.test(command)) {
+    const literal=/(["'`])((?:\\[\s\S]|(?!\1)[^\\])*)\1/g
+    const unquote=m=>m[1]==='"' ? (()=>{ try { return JSON.parse('"'+m[2]+'"') } catch { return m[2] } })() : m[2].replace(/\\(.)/g,'$1')
+    let found=[...command.matchAll(/\bcmd\s*:\s*(["'`])((?:\\[\s\S]|(?!\1)[^\\])*)\1/g)].map(unquote)
+    // ["git status","git log"].map(cmd=>tools.exec_command({cmd,…}))
+    const list=!found.length && command.match(/\[((?:\s*(["'`])(?:\\[\s\S]|(?!\2)[^\\])*\2\s*,?)+)\s*\]\s*\.map\(/)
+    if (list) found=[...list[1].matchAll(literal)].map(unquote)
+    if (found.length) shell=found.join(' ; ')
+  }
   return {callID:typeof id==='string'?id:undefined,toolName:typeof name==='string'?name:undefined,
-    command:typeof command==='string'?command.slice(0,12000):undefined}
+    command:command?.slice(0,12000),subject:(command?shell:subject)?.slice(0,600),summary:summary?.slice(0,300)}
 }
 function publicItems(agent,r) {
   const items = []
@@ -446,7 +475,9 @@ function publicItems(agent,r) {
     if (r.type==='response_item') {
       if (p.type==='message' && ['user','assistant'].includes(p.role)) blocks(p.role,p.content,p.role === 'assistant' && p.phase === 'commentary' ? 'commentary' : undefined)
       if (p.type==='reasoning') for (const s of p.summary || []) push('summary',s.text)
-      if (['function_call','custom_tool_call'].includes(p.type)) push('tool',p.name,undefined,toolMeta(p.name,p.arguments,p.call_id))
+      if (['function_call','custom_tool_call'].includes(p.type)) push('tool',p.name,undefined,toolMeta(p.name,p.arguments ?? p.input,p.call_id))
+      if (p.type==='local_shell_call') push('tool','shell',undefined,toolMeta('shell',p.action,p.call_id))
+      if (p.type==='web_search_call' && typeof p.action?.query==='string') push('tool','web_search',undefined,{toolName:'web_search',subject:p.action.query.slice(0,600)})
       if (['function_call_output','custom_tool_call_output'].includes(p.type)) push('tool',typeof p.output==='string' ? p.output : visibleText(p.output),'result',{callID:p.call_id})
     }
   } else if (agent==='Claude Code') {
@@ -462,11 +493,11 @@ function publicItems(agent,r) {
       const doingWork = Array.isArray(content) && content.some(b => b.type === 'tool-call')
       blocks('assistant',content,doingWork ? 'commentary' : undefined)
     }
-    if (r.type==='tool/call') push('tool',r.data?.name,undefined,toolMeta(r.data?.name,r.data?.args,r.data?.callId))
+    if (r.type==='tool/call') push('tool',r.data?.name,undefined,toolMeta(r.data?.name,r.data?.args ?? r.data?.arguments,r.data?.callId))
     if (r.type==='tool/result') push('tool',visibleText(r.data?.message?.content),'result',{callID:r.data?.message?.source?.callId,toolStatus:r.data?.isError===true?'failed':undefined})
   } else {
     if (r.type==='USER_INPUT') push('user',r.content?.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/)?.[1] || r.content)
-    if (r.type==='PLANNER_RESPONSE') { push('assistant',r.content); for (const call of r.tool_calls || []) push('tool',call.name) }
+    if (r.type==='PLANNER_RESPONSE') { push('assistant',r.content); for (const call of r.tool_calls || []) push('tool',call.name,undefined,toolMeta(call.name,call.args ?? call.arguments ?? call.input,call.id)) }
     if (r.type==='GENERIC' && ['DONE','ERROR'].includes(r.status)) push('tool',r.error || r.content)
   }
   return items
@@ -704,6 +735,40 @@ async function main() {
   let tokens, maxSeq=-1
   const activity={}
   const addTime=(k,n)=>{ if (Number.isFinite(n) && n>=0) activity[k]=(activity[k] ?? 0)+n }
+  // Codex rollouts carry no first-token time. A model response spans from the
+  // input that triggered it (user message, tool output) to its last output item;
+  // its output tokens arrive in the following per-response usage record. The
+  // resulting speed includes time-to-first-token, so it is labelled an estimate.
+  const cx={boundary:undefined,start:undefined,end:undefined,calls:new Map()}
+  const codexOutputs=new Set(['reasoning','function_call','custom_tool_call','local_shell_call','web_search_call'])
+  function codexTiming(r) {
+    const t=safeTime(r.timestamp), p=r.payload || {}
+    if (!t) return
+    const usage=r.type==='token_usage_record' ? p.usage : r.type==='event_msg' && p.type==='token_count' ? p.info?.last_token_usage : undefined
+    if (usage) {
+      const ms=cx.end-cx.start, out=usage.output_tokens
+      if (cx.start!=null && ms>0 && ms<=15*60000 && validCount(out) && out>0) {
+        addTime('llmMs',ms); addTime('steps',1); addTime('decodeMs',ms); addTime('decodeTokens',out)
+        activity.decodeBasis='response'
+      }
+      cx.start=cx.end=undefined
+      cx.boundary=Math.max(cx.boundary ?? t,t)
+      return
+    }
+    if (r.type==='event_msg' && ['task_started','turn_aborted'].includes(p.type)) { cx.boundary=t; cx.start=cx.end=undefined; return }
+    if (r.type==='compacted') { cx.boundary=t; return }
+    if (r.type!=='response_item') return
+    if (['function_call','custom_tool_call','local_shell_call'].includes(p.type) && p.call_id) cx.calls.set(p.call_id,t)
+    if (['function_call_output','custom_tool_call_output'].includes(p.type)) {
+      if (cx.calls.has(p.call_id)) { addTime('toolMs',t-cx.calls.get(p.call_id)); cx.calls.delete(p.call_id) }
+      cx.boundary=t; return
+    }
+    if (p.type==='message' && p.role==='user') { cx.boundary=t; return }
+    if (codexOutputs.has(p.type) || (p.type==='message' && p.role==='assistant')) {
+      if (cx.start==null) cx.start=cx.boundary ?? t
+      cx.end=t
+    }
+  }
   for await (const r of records(file,file.endsWith('.zstd'))) {
     if (validCount(r.seq)) maxSeq=Math.max(maxSeq,r.seq)
     if (request.agent==='Codex') {
@@ -721,6 +786,7 @@ async function main() {
         if (id!=null && Number.isSafeInteger(ms) && ms>=0) durations.set(String(id),ms)
         if (activeTurn===id) activeTurn=undefined
       }
+      codexTiming(r)
     } else if (request.agent==='DeepSeek Harness') {
       if (r.type==='step/end') { addTime('steps',1); if (r.data?.turn!=null) turns.add(r.data.turn) }
       if (r.type==='tool/call' && r.data?.callId && validCount(r.time)) calls.set(r.data.callId,r.time)

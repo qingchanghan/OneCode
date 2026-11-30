@@ -23,6 +23,8 @@ struct WorkspaceView: View {
     @AppStorage("library.pinnedKeys") private var pinData = Data()
     @State private var trail = [String]()
     @State private var cursor = -1
+    @State private var hovered: String?
+    @State private var prefetching: Task<Void, Never>?
     private var pins: [String] { (try? JSONDecoder().decode([String].self, from: pinData)) ?? [] }
 
     var body: some View {
@@ -64,6 +66,12 @@ struct WorkspaceView: View {
             await store.refresh()
             if store.selected == nil {
                 store.selected = store.sessions.first { $0.key == lastConversation } ?? store.sessions.first
+            }
+            // Warm the conversations most likely to be opened next, one at a time.
+            let likely = pins.compactMap { key in store.sessions.first { $0.key == key } } + store.sessions.prefix(6)
+            var seen = Set<String>()
+            for session in likely where session.key != store.selected?.key && seen.insert(session.key).inserted {
+                await ConversationCache.shared.prefetch(session, freshness: 60)
             }
         }
         .onChange(of: store.selected?.key) { key in
@@ -275,6 +283,26 @@ struct WorkspaceView: View {
              .background(Color.primary.opacity(session.key == store.selected?.key ? 0.085 : 0), in:RoundedRectangle(cornerRadius:6))
              .contentShape(Rectangle())
         }.buttonStyle(.plain).help([session.agent,session.machine,session.project,session.title].joined(separator:" · "))
-         .contextMenu { Button(pins.contains(session.key) ? "取消置顶" : "置顶会话") { togglePin(session) } }
+         .onHover { inside in
+             if inside {
+                 hovered = session.key
+                 prefetching?.cancel()
+                 guard session.key != store.selected?.key else { return }
+                 prefetching = Task {
+                     try? await Task.sleep(nanoseconds: 120_000_000)
+                     guard !Task.isCancelled else { return }
+                     await ConversationCache.shared.prefetch(session)
+                 }
+             } else if hovered == session.key {
+                 hovered = nil; prefetching?.cancel()
+             }
+         }
+         .contextMenu {
+             Button(pins.contains(session.key) ? "取消置顶" : "置顶会话") { togglePin(session) }
+             Divider()
+             Button("复制会话标题") { Clipboard.copy(session.shortTitle) }
+             Button("复制会话 ID") { Clipboard.copy(session.id) }
+             if !session.project.isEmpty { Button("复制项目路径") { Clipboard.copy(session.project) } }
+         }
     }
 }

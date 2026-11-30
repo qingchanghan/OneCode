@@ -55,6 +55,48 @@ enum LibraryChecks {
         reply.callID="a"
         let grouped=ActivityStep.group(ActivityBlock(id:50,events:[call,other,reply],isProcess:true))
         precondition(grouped.count==2 && grouped[0].id==50 && grouped[0].title=="pwd" && grouped[0].output=="/work")
+        var bare=Event(kind:"tool",text:"bash",truncated:false)
+        bare.toolName="bash";bare.callID="z"
+        let empty=ActivityStep.group(ActivityBlock(id:0,events:[bare],isProcess:true))[0]
+        precondition(empty.title=="bash" && empty.name=="bash" && empty.output.isEmpty, "a call without arguments must not repeat its name")
+        var described=bare;described.command="git status";described.summary="Check repo"
+        precondition(ActivityStep.group(ActivityBlock(id:0,events:[described],isProcess:true))[0].title=="Check repo")
+        var read=Event(kind:"tool",text:"read",truncated:false);read.toolName="read";read.subject="/a/b.swift"
+        precondition(ActivityStep.group(ActivityBlock(id:0,events:[read],isProcess:true))[0].title=="/a/b.swift")
+
+        let md = Markdown.parse("""
+        # Title
+        Intro line
+        second line
+
+        1. one
+           - nested
+           - [x] done
+        2. two
+
+        > quoted
+        > more
+
+        | a | b |
+        |:--|--:|
+        | 1 | x \\| y |
+        | 2 |
+
+        ---
+        ```swift
+        let x = 1
+        ```
+        - [ ] todo
+        """.components(separatedBy: "\n"))
+        guard case .heading(1, "Title") = md[0], case .paragraph("Intro line\nsecond line") = md[1],
+              case .list(true, 1, let items) = md[2], items.count == 2,
+              case .list(false, _, let nested) = items[0].blocks[1], nested.count == 2, nested[1].checked == true,
+              case .quote(let quote) = md[3], case .paragraph("quoted\nmore") = quote[0],
+              case .table(let header, let aligns, let rows) = md[4], header == ["a","b"], aligns == [0,2],
+              rows == [["1","x | y"],["2",""]],
+              case .rule = md[5], case .code("swift", "let x = 1") = md[6],
+              case .list(false, _, let todo) = md[7], todo[0].checked == false
+        else { preconditionFailure("markdown blocks: \(md)") }
         let token = ConnectionToken.encode(Data(repeating: 0x05, count: 32))
         let key = ConnectionToken.encode(Data(repeating: 0x2a, count: 32))
         let url = "https://example.com:8443/#t=\(token)&k=\(key)"

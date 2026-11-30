@@ -287,3 +287,56 @@ test('Git changes enumerate the selected workspace, index and merge-base, with l
   assert.equal(call('staged').files[0].added,1)
   assert.throws(()=>call('working',{file:'../outside'}))
 })
+
+test('tool calls keep their arguments across DSH, Codex custom tools and argv shells', t => {
+  const home=mkdtempSync(join(tmpdir(),'harnessdesk-tools-'))
+  t.after(()=>rmSync(home,{recursive:true,force:true}))
+  const dir=join(home,'sessions','p','tools')
+  mkdirSync(dir,{recursive:true})
+  writeFileSync(join(dir,'session.v4.jsonl'),[{type:'session',cwd:'/p'},
+    {type:'tool/call',data:{callId:'a',name:'bash',arguments:JSON.stringify({description:'Check repo',command:'git status -sb'})}},
+    {type:'tool/call',data:{callId:'b',name:'read',arguments:JSON.stringify({file_path:'/p/a.swift'})}},
+    {type:'tool/call',data:{callId:'c',name:'skill',arguments:JSON.stringify({name:'tars-stages'})}}].map(r=>JSON.stringify(r)).join('\n'))
+  const run=(agent,id,env)=>JSON.parse(execFileSync(process.execPath,['--no-warnings',worker,Buffer.from(JSON.stringify({op:'history',agent,id})).toString('base64')],{env:{...process.env,...env}})).items
+  const dsh=run('DeepSeek Harness','tools',{DSH_HOME:home})
+  assert.deepEqual(dsh.map(i=>[i.toolName,i.command,i.subject,i.summary]),[
+    ['bash','git status -sb',undefined,'Check repo'],['read',undefined,'/p/a.swift',undefined],['skill',undefined,'tars-stages',undefined]])
+})
+
+test('Codex output speed is estimated per model response and labelled as including first-token wait', async t => {
+  const {DatabaseSync}=await import('node:sqlite')
+  const home=mkdtempSync(join(tmpdir(),'harnessdesk-codex-tps-'))
+  t.after(()=>rmSync(home,{recursive:true,force:true}))
+  const file=join(home,'rollout.jsonl')
+  const db=new DatabaseSync(join(home,'state_1.sqlite'))
+  db.exec('CREATE TABLE threads(id,title,cwd,updated_at,rollout_path,archived)')
+  db.prepare('INSERT INTO threads VALUES(?,?,?,?,?,?)').run('s','s','/p',0,file,0)
+  db.close()
+  const at=s=>new Date(Date.UTC(2026,10,30,0,0,s)).toISOString()
+  const usage=out=>({input_tokens:100,cached_input_tokens:0,output_tokens:out,total_tokens:100+out})
+  const rows=[
+    {timestamp:at(0),type:'event_msg',payload:{type:'task_started',turn_id:'t'}},
+    {timestamp:at(0),type:'response_item',payload:{type:'message',role:'user',content:[{type:'input_text',text:'go'}]}},
+    {timestamp:at(3),type:'response_item',payload:{type:'reasoning',summary:[]}},
+    {timestamp:at(4),type:'response_item',payload:{type:'custom_tool_call',name:'exec',call_id:'c1',input:'text(await tools.exec_command({cmd:`ls -la`}))'}},
+    {timestamp:at(4),type:'token_usage_record',payload:{usage:usage(200)}},
+    {timestamp:at(6),type:'response_item',payload:{type:'custom_tool_call_output',call_id:'c1',output:'files'}},
+    {timestamp:at(6),type:'event_msg',payload:{type:'token_count',info:{last_token_usage:usage(200),total_token_usage:usage(200)}}},
+    {timestamp:at(8),type:'response_item',payload:{type:'function_call',name:'shell',call_id:'c2',arguments:JSON.stringify({command:['bash','-lc','pwd']})}},
+    {timestamp:at(8),type:'token_usage_record',payload:{usage:usage(100)}},
+    {timestamp:at(9),type:'response_item',payload:{type:'function_call_output',call_id:'c2',output:'/p'}},
+    {timestamp:at(13),type:'response_item',payload:{type:'message',role:'assistant',content:[{type:'output_text',text:'done'}]}},
+    {timestamp:at(13),type:'token_usage_record',payload:{usage:usage(300)}},
+  ]
+  writeFileSync(file,rows.map(r=>JSON.stringify(r)).join('\n'))
+  const h=JSON.parse(execFileSync(process.execPath,['--no-warnings',worker,Buffer.from(JSON.stringify({op:'history',agent:'Codex',id:'s'})).toString('base64')],{env:{...process.env,CODEX_HOME:home}}))
+  const a=h.metrics.activity
+  assert.equal(a.decodeBasis,'response')
+  assert.equal(a.decodeTokens,600)
+  assert.equal(a.decodeMs,4000+2000+4000)
+  assert.equal(a.steps,3)
+  assert.equal(a.toolMs,2000+1000)
+  const tools=h.items.filter(i=>i.kind==='tool' && !i.activityType)
+  assert.deepEqual(tools.map(i=>[i.toolName,i.subject,i.command]),[
+    ['exec','ls -la','text(await tools.exec_command({cmd:`ls -la`}))'],['shell',undefined,'pwd']])
+})

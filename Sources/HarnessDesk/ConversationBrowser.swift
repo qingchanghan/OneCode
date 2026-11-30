@@ -156,22 +156,41 @@ struct ActivityStep: Identifiable {
     var symbol: String {
         if event.activityType == "diff" { return "doc.badge.plus" }
         if event.activityType == "clock" { return "clock" }
+        if event.activityType == "goal" { return "target" }
         let name=(event.toolName ?? "").lowercased()
-        if name.contains("read") { return "book" }
-        if name.contains("search") || name.contains("grep") { return "magnifyingglass" }
-        if name.contains("list") { return "folder" }
+        if name.contains("read") || name == "view" { return "doc.text" }
+        if name.contains("grep") || name.contains("glob") || name == "search" || name.contains("find") { return "magnifyingglass" }
+        if name.contains("web") || name.contains("fetch") || name.contains("browser") { return "globe" }
+        if name.contains("edit") || name.contains("write") || name.contains("patch") { return "pencil" }
+        if name.contains("list") || name.contains("directory") || name == "ls" { return "folder" }
+        if name.contains("agent") || name == "task" { return "person.2" }
+        if name.contains("skill") { return "sparkles" }
+        if name.contains("todo") || name.contains("plan") { return "checklist" }
         if event.kind == "tool" { return "terminal" }
         return event.kind == "summary" ? "text.alignleft" : "text.bubble"
     }
-    var title: String {
-        if let command=event.command { return command.components(separatedBy:.newlines).first ?? command }
-        if event.activityType == "clock" { return event.activityLabel }
-        return String(event.text.prefix(150)).components(separatedBy:.newlines).first ?? event.activityLabel
+    /// Tool name shown before the title, for native tool calls only.
+    var name: String? {
+        guard event.kind == "tool", event.activityType == nil, let tool = event.toolName, !tool.isEmpty else { return nil }
+        return tool
     }
+    private static func firstLine(_ text: String) -> String? {
+        text.prefix(600).split(whereSeparator: \.isNewline).lazy
+            .map { $0.trimmingCharacters(in: .whitespaces) }.first { !$0.isEmpty }
+    }
+    var title: String {
+        if event.activityType == "clock" { return event.activityLabel }
+        for candidate in [event.summary, event.subject, event.command] {
+            if let candidate, let line = Self.firstLine(candidate) { return line }
+        }
+        if let tool = event.toolName, event.text == tool { return tool }
+        return Self.firstLine(event.text) ?? event.activityLabel
+    }
+    /// Text the call produced, without repeating its name or command.
     var output: String {
         if !results.isEmpty { return results.map(\.text).joined(separator:"\n") }
         if let cmd=event.command, event.text.hasPrefix(cmd+"\n") { return String(event.text.dropFirst(cmd.count+1)) }
-        if event.command != nil && (event.text == event.toolName || event.text == event.command) { return "" }
+        if event.text == event.toolName || event.text == event.command || event.text == event.subject { return "" }
         return event.text
     }
     var status: String? {
@@ -180,5 +199,202 @@ struct ActivityStep: Identifiable {
         if ["completed","success","succeeded"].contains(state ?? "") { return "成功" }
         if state == "inProgress" { return "进行中" }
         return nil
+    }
+}
+
+// MARK: - Markdown
+
+/// A small CommonMark-style block parser for chat replies: headings, paragraphs,
+/// nested ordered/unordered/task lists, block quotes, fenced code, tables and rules.
+/// Inline syntax is delegated to Foundation's markdown parser.
+enum Markdown {
+    indirect enum Block: Hashable {
+        case heading(Int, String)
+        case paragraph(String)
+        case code(String, String)
+        case quote([Block])
+        case list(ordered: Bool, start: Int, items: [Item])
+        case table(header: [String], alignments: [Int], rows: [[String]])
+        case rule
+    }
+    struct Item: Hashable { let checked: Bool?; let blocks: [Block] }
+
+    private final class Box { let blocks: [Block]; init(_ b: [Block]) { blocks = b } }
+    private static let cache: NSCache<NSString, Box> = { let c = NSCache<NSString, Box>(); c.countLimit = 600; return c }()
+
+    static func blocks(_ text: String) -> [Block] {
+        let key = text as NSString
+        if let hit = cache.object(forKey: key) { return hit.blocks }
+        let parsed = parse(text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n"))
+        cache.setObject(Box(parsed), forKey: key)
+        return parsed
+    }
+
+    // MARK: line helpers
+    private static func indent(_ line: String) -> Int {
+        var n = 0
+        for c in line { if c == " " { n += 1 } else if c == "\t" { n += 4 } else { break } }
+        return n
+    }
+    private static func blank(_ line: String) -> Bool { line.allSatisfy { $0 == " " || $0 == "\t" } }
+    private static func dropIndent(_ line: String, _ count: Int) -> String {
+        var removed = 0, index = line.startIndex
+        while index < line.endIndex, removed < count, line[index] == " " || line[index] == "\t" {
+            removed += line[index] == "\t" ? 4 : 1; index = line.index(after: index)
+        }
+        return String(line[index...])
+    }
+    private static func fence(_ line: String) -> (Character, Int, String)? {
+        let t = line.trimmingCharacters(in: .whitespaces)
+        guard let c = t.first, c == "`" || c == "~" else { return nil }
+        let run = t.prefix { $0 == c }.count
+        guard run >= 3 else { return nil }
+        let info = t.dropFirst(run).trimmingCharacters(in: .whitespaces)
+        if c == "`" && info.contains("`") { return nil }
+        return (c, run, info.split(separator: " ").first.map(String.init) ?? "")
+    }
+    private static func heading(_ line: String) -> (Int, String)? {
+        let t = dropIndent(line, 3)
+        let hashes = t.prefix { $0 == "#" }.count
+        guard (1...6).contains(hashes) else { return nil }
+        let rest = t.dropFirst(hashes)
+        guard rest.isEmpty || rest.first == " " || rest.first == "\t" else { return nil }
+        var title = rest.trimmingCharacters(in: .whitespaces)
+        while title.hasSuffix("#") { title.removeLast() }
+        return (hashes, title.trimmingCharacters(in: .whitespaces))
+    }
+    private static func isRule(_ line: String) -> Bool {
+        let t = line.filter { $0 != " " && $0 != "\t" }
+        guard t.count >= 3, let c = t.first, "-*_".contains(c) else { return false }
+        return t.allSatisfy { $0 == c } && indent(line) < 4
+    }
+    /// (indent, marker width including trailing space, ordered, number, content)
+    private static func listMarker(_ line: String) -> (Int, Int, Bool, Int, String)? {
+        let lead = indent(line)
+        let t = dropIndent(line, lead)
+        if let c = t.first, "-*+".contains(c) {
+            let rest = t.dropFirst()
+            if rest.isEmpty { return (lead, 2, false, 0, "") }
+            guard rest.first == " " || rest.first == "\t" else { return nil }
+            let content = String(rest.drop { $0 == " " || $0 == "\t" })
+            return (lead, 1 + max(1, min(4, rest.prefix { $0 == " " }.count)), false, 0, content)
+        }
+        let digits = t.prefix { $0.isASCII && $0.isNumber }
+        guard (1...9).contains(digits.count) else { return nil }
+        let after = t.dropFirst(digits.count)
+        guard let d = after.first, d == "." || d == ")" else { return nil }
+        let rest = after.dropFirst()
+        guard rest.isEmpty || rest.first == " " || rest.first == "\t" else { return nil }
+        let content = String(rest.drop { $0 == " " || $0 == "\t" })
+        return (lead, digits.count + 1 + max(1, min(4, rest.prefix { $0 == " " }.count)), true, Int(digits) ?? 1, content)
+    }
+    private static func cells(_ line: String) -> [String] {
+        var value = line.trimmingCharacters(in: .whitespaces)
+        if value.hasPrefix("|") { value.removeFirst() }
+        if value.hasSuffix("|") && !value.hasSuffix("\\|") { value.removeLast() }
+        var result = [String](), current = "", escaped = false, code = false
+        for c in value {
+            if escaped { current.append(c); escaped = false; continue }
+            if c == "\\" { escaped = true; current.append(c); continue }
+            if c == "`" { code.toggle() }
+            if c == "|" && !code { result.append(current); current = ""; continue }
+            current.append(c)
+        }
+        result.append(current)
+        return result.map { $0.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "\\|", with: "|") }
+    }
+    private static func separator(_ line: String) -> [Int]? {
+        guard line.contains("-") else { return nil }
+        let parts = cells(line)
+        guard !parts.isEmpty, parts.allSatisfy({ $0.range(of: "^:?-{1,}:?$", options: .regularExpression) != nil }) else { return nil }
+        return parts.map { $0.hasPrefix(":") && $0.hasSuffix(":") ? 1 : $0.hasSuffix(":") ? 2 : 0 }
+    }
+    private static func startsBlock(_ line: String) -> Bool {
+        fence(line) != nil || heading(line) != nil || dropIndent(line, 3).hasPrefix(">") || listMarker(line) != nil || isRule(line)
+    }
+
+    static func parse(_ lines: [String]) -> [Block] {
+        var out = [Block](), i = 0
+        while i < lines.count {
+            let line = lines[i]
+            if blank(line) { i += 1; continue }
+            if let (char, run, info) = fence(line) {
+                let base = indent(line)
+                var body = [String](); i += 1
+                while i < lines.count {
+                    if let close = fence(lines[i]), close.0 == char, close.1 >= run, close.2.isEmpty { i += 1; break }
+                    body.append(dropIndent(lines[i], base)); i += 1
+                }
+                out.append(.code(info, body.joined(separator: "\n"))); continue
+            }
+            if let (level, title) = heading(line) { out.append(.heading(level, title)); i += 1; continue }
+            if isRule(line) { out.append(.rule); i += 1; continue }
+            if dropIndent(line, 3).hasPrefix(">") {
+                var inner = [String]()
+                while i < lines.count, !blank(lines[i]) {
+                    let t = dropIndent(lines[i], 3)
+                    if t.hasPrefix(">") {
+                        var rest = t.dropFirst()
+                        if rest.first == " " { rest = rest.dropFirst() }
+                        inner.append(String(rest))
+                    } else if !startsBlock(lines[i]) { inner.append(lines[i]) } else { break }
+                    i += 1
+                }
+                out.append(.quote(parse(inner))); continue
+            }
+            if let first = listMarker(line) {
+                var items = [Item]()
+                while i < lines.count, let marker = listMarker(lines[i]), marker.0 <= first.0 + 1, marker.2 == first.2 {
+                    let contentIndent = marker.0 + marker.1
+                    var body = [marker.4]; i += 1
+                    while i < lines.count {
+                        let next = lines[i]
+                        if blank(next) {
+                            // A blank line continues the item only if indented content follows.
+                            var j = i + 1
+                            while j < lines.count && blank(lines[j]) { j += 1 }
+                            if j < lines.count && indent(lines[j]) >= contentIndent { body.append(""); i += 1; continue }
+                            break
+                        }
+                        if indent(next) >= contentIndent { body.append(dropIndent(next, contentIndent)); i += 1; continue }
+                        if let m = listMarker(next), m.0 > marker.0 { body.append(dropIndent(next, min(m.0, contentIndent))); i += 1; continue }
+                        if startsBlock(next) { break }
+                        body.append(next.trimmingCharacters(in: .whitespaces)); i += 1   // lazy continuation
+                    }
+                    var checked: Bool?
+                    if let head = body.first, head.count >= 3 {
+                        let box = head.prefix(3).lowercased()
+                        if box == "[ ]" || box == "[x]" {
+                            checked = box == "[x]"
+                            body[0] = String(head.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+                        }
+                    }
+                    items.append(Item(checked: checked, blocks: parse(body)))
+                    // Skip blank lines between items of the same list.
+                    var j = i
+                    while j < lines.count && blank(lines[j]) { j += 1 }
+                    if j > i, j < lines.count, let m = listMarker(lines[j]), m.0 <= first.0 + 1, m.2 == first.2 { i = j }
+                }
+                out.append(.list(ordered: first.2, start: first.3, items: items)); continue
+            }
+            if line.contains("|"), i + 1 < lines.count, let aligns = separator(lines[i + 1]) {
+                let header = cells(line)
+                if header.count == aligns.count || (header.count > 1 && abs(header.count - aligns.count) <= 1) {
+                    let width = max(header.count, aligns.count)
+                    func pad(_ row: [String]) -> [String] { Array((row + Array(repeating: "", count: max(0, width - row.count))).prefix(width)) }
+                    var rows = [[String]](); i += 2
+                    while i < lines.count, !blank(lines[i]), lines[i].contains("|") { rows.append(pad(cells(lines[i]))); i += 1 }
+                    out.append(.table(header: pad(header), alignments: pad(aligns.map(String.init)).map { Int($0) ?? 0 }, rows: rows))
+                    continue
+                }
+            }
+            var para = [line.trimmingCharacters(in: .whitespaces)]; i += 1
+            while i < lines.count, !blank(lines[i]), !startsBlock(lines[i]) {
+                if lines[i].contains("|"), i + 1 < lines.count, separator(lines[i + 1]) != nil { break }
+                para.append(lines[i].trimmingCharacters(in: .whitespaces)); i += 1
+            }
+            out.append(.paragraph(para.joined(separator: "\n")))
+        }
+        return out
     }
 }

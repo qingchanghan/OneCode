@@ -20,3 +20,14 @@ app: .build/OneCode.icns
 		sips -z $$((size * 2)) $$((size * 2)) "$<" --out ".build/OneCode.iconset/icon_$${size}x$${size}@2x.png" >/dev/null || exit 1; \
 	done
 	iconutil -c icns .build/OneCode.iconset -o "$@"
+
+# Offscreen PNGs of the shared conversation views (markdown, steps, model picker).
+.PHONY: snapshots
+snapshots:
+	mkdir -p .build/snapshot-bin
+	swiftc -O -parse-as-library Sources/HarnessDesk/ConversationModels.swift Sources/HarnessDesk/ConversationBrowser.swift \
+		Sources/HarnessDesk/MessageRow.swift Sources/HarnessDesk/TranscriptView.swift Sources/HarnessDesk/LibraryViews.swift \
+		Sources/HarnessDesk/ConversationStatusBar.swift Sources/HarnessDesk/TurnOptions.swift Sources/HarnessDesk/MacChrome.swift \
+		tools/snapshot.swift -o .build/snapshot-bin/snapshot
+	rsync -a Sources/HarnessDesk/Resources/ .build/snapshot-bin/Resources/
+	cd .build/snapshot-bin && ./snapshot ../snapshots

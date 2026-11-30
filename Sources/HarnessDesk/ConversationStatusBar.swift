@@ -118,8 +118,8 @@ struct ConversationStatusBar: View {
         case .activity:
             if let n = metrics?.activity?.turns { parts.append("\(n) 轮") }
             if let n = metrics?.activity?.steps, width >= 520 { parts.append("\(n) 步") }
-            if let tps = metrics?.activity?.throughput, width >= 410 {
-                parts.append(MetricFormat.number(tps, digits: 0) + " tok/s")
+            if let a = metrics?.activity, let tps = a.throughput, width >= 410 {
+                parts.append((a.throughputIsEstimate ? "≈" : "") + MetricFormat.number(tps, digits: 0) + " tok/s")
             }
         case .tokens:
             if let tokens = metrics?.tokens {
@@ -177,11 +177,17 @@ struct ConversationStatusBar: View {
             if a.turns != nil || a.steps != nil {
                 row("会话进度", [a.turns.map { "\($0) 轮" }, a.steps.map { "\($0) 步" }].compactMap { $0 }.joined(separator: " · "))
             }
-            if let ms = a.llmMs { row("模型用时", MetricFormat.duration(ms)) }
+            if let ms = a.turnMs { row("已记录轮次总用时", MetricFormat.duration(ms)) }
+            if let ms = a.llmMs { row(a.throughputIsEstimate ? "模型请求用时" : "模型用时", MetricFormat.duration(ms)) }
             if let ms = a.toolMs { row("工具调用用时", MetricFormat.duration(ms)) }
-            if a.llmMs == nil, let ms = a.turnMs { row("已记录轮次总用时", MetricFormat.duration(ms)) }
             if let ttft = a.meanTTFT { row("平均首 Token 延迟（TTFT）", MetricFormat.number(ttft / 1000) + " 秒") }
-            if let tps = a.throughput { row("输出速度（TPS）", MetricFormat.number(tps) + " tok/s") }
+            if let tps = a.throughput {
+                row("输出速度（TPS）", (a.throughputIsEstimate ? "≈ " : "") + MetricFormat.number(tps) + " tok/s")
+                if a.throughputIsEstimate {
+                    Text("原生记录没有首 Token 时间，按每次模型请求从发出到最后一项输出的时长估算，包含首 Token 等待，会低于纯解码速度。")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+            }
         } else { empty("原生记录暂未提供轮次或计时数据。") }
     }
 

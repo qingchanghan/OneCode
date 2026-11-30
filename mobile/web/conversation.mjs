@@ -20,7 +20,8 @@ export function meters(history,info) {
   if (a.llmMs == null) add(activity,'已记录轮次总用时',a.turnMs,duration)
   const ttft=a.ttftSteps>0 && present(a.ttftMs) ? a.ttftMs/a.ttftSteps : u.ttftMs
   const tps=a.decodeMs>0 && present(a.decodeTokens) ? a.decodeTokens*1000/a.decodeMs : u.tokensPerSecond
-  add(activity,'平均首 Token 延迟',ttft,duration); add(activity,'输出速度',tps,n=>number(n)+' tok/s')
+  const approx=a.decodeBasis==='response' ? '≈ ' : ''
+  add(activity,'平均首 Token 延迟',ttft,duration); add(activity,approx?'输出速度（含首 Token 等待）':'输出速度',tps,n=>approx+number(n)+' tok/s')
   panel('会话统计',present(a.turns)?a.turns+' 轮':present(tps)?number(tps)+' tok/s':null,activity)
 
   const tokens=[], total=t.total ?? (present(u.prompt) && present(u.output) ? u.prompt+u.output : null)
