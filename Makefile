@@ -1,3 +1,10 @@
+# A stable signing identity keeps keychain approvals valid across rebuilds.
+# Uses the first Apple Development certificate when present, else ad-hoc.
+SIGN_IDENTITY ?= $(shell security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\(Apple Development:[^"]*\)".*/\1/p' | head -n 1)
+ifeq ($(strip $(SIGN_IDENTITY)),)
+SIGN_IDENTITY := -
+endif
+
 .PHONY: app
 app: .build/OneCode.icns
 	swift build -c release --jobs 2
@@ -7,7 +14,7 @@ app: .build/OneCode.icns
 	rsync -a --delete Sources/HarnessDesk/Resources/AgentIcons/ .build/OneCode.app/Contents/Resources/AgentIcons/
 	cp .build/OneCode.icns .build/OneCode.app/Contents/Resources/
 	cp Info.plist .build/OneCode.app/Contents/
-	codesign --force --sign - --timestamp=none .build/OneCode.app
+	codesign --force --sign "$(SIGN_IDENTITY)" --timestamp=none .build/OneCode.app
 
 .build/OneCode-mac.png: ios/HarnessDeskPhone/Assets.xcassets/AppIcon.appiconset/AppIcon.png tools/mac-icon.swift
 	mkdir -p .build
