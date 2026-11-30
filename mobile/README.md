@@ -5,7 +5,7 @@
 ## 配对和服务
 
 1. 在可信设备上运行 `python3 mobile/pair.py <新的私有目录> --origin https://<中转地址> --name <主机名>`。将 `relay.json` 安装到中转服务的凭据目录，将 `host.json` 安装到开发机的用户私有目录。两端文件权限为 600。
-2. 中转使用 Python 3.11 和 aiohttp。使用 `mobile/systemd` 中的 service 与 timer 部署时，代码位于 `/opt/harnessdesk/mobile`，Python 位于 `/opt/harnessdesk/venv/bin/python`。短期 IP 证书由 certbot 续期，续期成功触发服务重启。服务默认监听 8443。
+2. 中转使用 Python 3.11 和 aiohttp。使用 `mobile/systemd` 中的 service 与 timer 部署时，代码位于 `/opt/harnessdesk/mobile`，Python 位于 `/opt/harnessdesk/venv/bin/python`。短期 IP 证书由 certbot 续期，续期成功触发服务重启。部署的 systemd 服务监听 TCP 443，通过 CAP_NET_BIND_SERVICE 绑定端口。
 3. 在开发机保留仓库目录结构，选择能加载 aiohttp 和 cryptography 的 Python 3.9 或以上版本，将支持 SQLite 和 Zstandard 的 Node.js 加入 PATH。运行 `python mobile/host.py /path/to/private/host.json`。使用用户级进程管理器启动可让它在 SSH 断开后继续工作。若网络需要代理，在主机配置的 `proxy` 字段填写允许此应用流量的 HTTP 代理。
 4. 手机打开可信设备生成的 `phone.url` 或扫描对应的私有二维码。链接片段用于本机配对，页面加载时立即从地址栏移除。它包含当前设备的控制凭据，应像密码一样保存。首次页面及代码更新依赖对中转 HTTPS 站点的信任。
 5. 中转持有两端访问令牌的摘要。对话请求和响应使用 AES-GCM 加密，请求编号和方向参与认证。开发机验证有效期并在 SQLite 中登记写请求编号。断线后核对原生历史再决定是否重发。轮换配对时用新目录生成凭据，替换两端配置并重启，中转会拒绝旧令牌。
@@ -14,6 +14,6 @@
 
 2026-11-30，在 H20 回环网络上运行独立中转、开发机客户端和网页实际引用的 Web Crypto 通信模块，从两个已打开的原生测试会话读写。共返回 390 条 Codex 和 DeepSeek 会话。Codex 记录包含用户标记 MOBILE-4f6dcbc6 和助手引导回复 GUIDE-4f6dcbc6。DeepSeek 记录包含用户标记 MOBILE-e329896e 和助手引导回复 GUIDE-e329896e。浏览器界面另以隔离的测试数据验证了配对、会话选择和轮中引导。
 
-VPS 的 8443 从 Mac 可完成 TLS 并加载页面。H20 出口代理连接同一 IP 时，443 返回 CONNECT 200，8080、8443、9443 返回 CONNECT 403。8080、9443 测试期间确有 HTTPS 监听，分别从 Mac 验证返回 204。H20 直连三个备用端口均未完成 TLS。公网 WSS 与 Mac 合盖下的真机操作待入口可用后验收。
+VPS 的 8443 从 Mac 可完成 TLS 并加载页面。H20 出口代理连接同一 IP 时，443 返回 CONNECT 200，8080、8443、9443 返回 CONNECT 403。8080、9443 测试期间确有 HTTPS 监听，分别从 Mac 验证返回 204。H20 直连三个备用端口均未完成 TLS。VPS 切换为 443 后，H20 经代理使用系统证书校验成功建立 WSS。外部客户端经中转读取 391 条会话，向 Codex 和 DeepSeek 各发送一轮并引导。两条原生记录分别包含回复 GUIDE-84e0176f 和 GUIDE-aebd8e76。H20 用户级 cron 每分钟确保单实例客户端运行。Mac 合盖后的手机真机验收需单独记录。
 
 `tests/mobile_smoke.mjs` 可对专用会话执行真实发送和引导。传入私有测试配置文件（origin、token、secret）及 Codex 和 DeepSeek 的原生会话 ID。测试将修改这两条会话的历史。
