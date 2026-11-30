@@ -1,0 +1,117 @@
+"""Single-host HTTPS rendezvous. Only ciphertext and delivery metadata cross the relay."""
+import argparse
+import asyncio
+import hashlib
+import hmac
+import json
+import logging
+import os
+import re
+import ssl
+from pathlib import Path
+from aiohttp import web, WSMsgType
+
+ASSETS = Path(__file__).with_name("web")
+REQUEST_ID = re.compile(r"[0-9a-f]{32}\Z")
+MAX_PACKET = 8 * 1024 * 1024
+
+
+@web.middleware
+async def headers(request, handler):
+    response = await handler(request)
+    response.headers.update({
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
+        "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; manifest-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+        "Strict-Transport-Security": "max-age=86400",
+    })
+    return response
+
+
+class Relay:
+    def __init__(self, config):
+        self.keys = config
+        self.host = None
+        self.pending = {}
+
+    def authorize(self, req, role):
+        value = req.headers.get("Authorization", "")
+        scheme, _, token = value.partition(" ")
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        if scheme != "Bearer" or not hmac.compare_digest(digest, self.keys[role]):
+            raise web.HTTPUnauthorized()
+
+    async def connect(self, req):
+        self.authorize(req, "host")
+        ws = web.WebSocketResponse(heartbeat=20, max_msg_size=MAX_PACKET, compress=False)
+        await ws.prepare(req)
+        previous = self.host
+        self.host = ws
+        if previous is not None:
+            await previous.close()
+        try:
+            async for msg in ws:
+                if msg.type != WSMsgType.TEXT:
+                    break
+                packet = json.loads(msg.data)
+                entry = self.pending.get(packet["id"])
+                if entry and entry[0] is ws and not entry[1].done():
+                    entry[1].set_result(packet)
+        finally:
+            if self.host is ws:
+                self.host = None
+            for socket, fut in list(self.pending.values()):
+                if socket is ws and not fut.done():
+                    fut.cancel()
+        return ws
+
+    async def exchange(self, req):
+        self.authorize(req, "phone")
+        ws = self.host
+        if ws is None or ws.closed:
+            raise web.HTTPServiceUnavailable(text="开发机离线")
+        data = await req.json()
+        rid = data.get("id") if isinstance(data, dict) else None
+        if not isinstance(rid, str) or not REQUEST_ID.fullmatch(rid) or not isinstance(data.get("box"), str):
+            raise web.HTTPBadRequest()
+        if rid in self.pending or len(self.pending) >= 20:
+            raise web.HTTPTooManyRequests()
+        fut = asyncio.get_running_loop().create_future()
+        self.pending[rid] = (ws, fut)
+        try:
+            await ws.send_json(data)
+            result = await asyncio.wait_for(fut, timeout=60)
+            return web.json_response(result)
+        except (asyncio.TimeoutError, asyncio.CancelledError, ConnectionError):
+            raise web.HTTPBadGateway(text="连接中断，请核对会话记录")
+        finally:
+            self.pending.pop(rid, None)
+
+
+def make_app(config):
+    relay = Relay(config)
+    app = web.Application(client_max_size=192 * 1024, middlewares=[headers])
+    app.router.add_get("/host", relay.connect)
+    app.router.add_post("/rpc", relay.exchange)
+    async def static(req):
+        name = req.match_info.get("name") or "index.html"
+        if name not in {"index.html","app.js","transport.mjs","style.css","manifest.webmanifest","mark.svg"}:
+            raise web.HTTPNotFound()
+        return web.FileResponse(ASSETS/name)
+    app.router.add_get("/", static)
+    app.router.add_get("/{name}", static)
+    return app
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--port", type=int, default=8443)
+    ap.add_argument("--credentials", default=os.environ.get("CREDENTIALS_DIRECTORY"))
+    args = ap.parse_args()
+    directory = Path(args.credentials)
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.minimum_version = ssl.TLSVersion.TLSv1_2
+    tls.load_cert_chain(directory/"fullchain.pem", directory/"privkey.pem")
+    web.run_app(make_app(json.loads((directory/"relay.json").read_text())),
+                host="0.0.0.0", port=args.port, ssl_context=tls, access_log=None)

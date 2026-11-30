@@ -1,0 +1,157 @@
+"""H20 outbound client. The phone and owner share the content key."""
+import argparse
+import asyncio
+import base64
+import fcntl
+import json
+import logging
+import os
+import re
+import sqlite3
+import sys
+import time
+from pathlib import Path
+import aiohttp
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+ENGINE = Path(__file__).resolve().parents[1]/"Sources/HarnessDesk/Resources"
+sys.path.insert(0, str(ENGINE))
+from hdesk import query
+from live import dispatch
+
+AGENTS = {"Codex","DeepSeek Harness"}
+RID = re.compile(r"[0-9a-f]{32}\Z")
+
+
+def encode(data):
+    return base64.urlsafe_b64encode(data).decode().rstrip("=")
+
+
+def decode(value):
+    return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+
+
+def encrypt(key, direction, rid, value):
+    nonce = os.urandom(12)
+    plaintext = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
+    cipher = AESGCM(key).encrypt(nonce, plaintext, (direction+"."+rid).encode())
+    return {"id":rid, "box":encode(nonce+cipher)}
+
+
+def decrypt(key, direction, packet):
+    raw = decode(packet["box"])
+    return json.loads(AESGCM(key).decrypt(raw[:12], raw[12:], (direction+"."+packet["id"]).encode()))
+
+
+class Host:
+    def __init__(self, config, state):
+        self.config = config
+        self.key = decode(config["key"])
+        self.db = sqlite3.connect(state/"commands.sqlite3")
+        self.db.execute("CREATE TABLE IF NOT EXISTS commands (id TEXT PRIMARY KEY, ts INTEGER NOT NULL)")
+        self.slots = asyncio.Semaphore(3)
+        self.writing = set()
+        self.index = None
+        self.index_time = 0
+
+    async def run(self, rid, data):
+        if abs(time.time()-int(data["ts"])) > 90:
+            raise ValueError("请求已过期，请检查设备时间")
+        op = data.get("op")
+        if op == "list":
+            if self.index is None or time.monotonic()-self.index_time>12:
+                result = await asyncio.to_thread(query, "local", {"op":"list"})
+                self.index = [s for s in result["sessions"] if s["agent"] in AGENTS]
+                self.index_time = time.monotonic()
+            return {"host":self.config["name"], "sessions":self.index}
+        agent, sid = data.get("agent"), data.get("id")
+        if agent not in AGENTS or not isinstance(sid,str) or len(sid)>180 or not sid:
+            raise ValueError("会话无效")
+        request = {"op":op,"agent":agent,"id":sid}
+        if op == "history":
+            before = data.get("before")
+            if isinstance(before,int) and before>=0:
+                request["before"] = before
+            request["limit"] = 60
+            return await asyncio.to_thread(query, "local", request)
+        if op == "status":
+            return await asyncio.wait_for(dispatch(request), 25)
+        if op not in ("send","steer"):
+            raise ValueError("未知操作")
+        text = data.get("text")
+        if not isinstance(text,str) or not text.strip() or len(text.encode())>60000:
+            raise ValueError("请输入 60 KB 以内的消息")
+        request["text"] = text
+        if op=="steer" and agent=="Codex":
+            if not isinstance(data.get("expectedTurnId"),str) or not data["expectedTurnId"]:
+                raise ValueError("请刷新活动轮次")
+            request["expectedTurnId"] = data["expectedTurnId"]
+        target = (agent,sid)
+        if target in self.writing:
+            raise ValueError("当前会话正在处理另一条指令")
+        try:
+            with self.db:
+                self.db.execute("DELETE FROM commands WHERE ts<?",(int(time.time())-86400,))
+                self.db.execute("INSERT INTO commands VALUES (?,?)",(rid,int(time.time())))
+        except sqlite3.IntegrityError:
+            raise ValueError("已处理过该指令，请核对会话")
+        self.writing.add(target)
+        try:
+            return await asyncio.wait_for(dispatch(request), 30)
+        finally:
+            self.writing.discard(target)
+
+    async def reply(self, socket, packet):
+        rid = packet.get("id")
+        if not isinstance(rid,str) or not RID.fullmatch(rid):
+            return
+        try:
+            request = decrypt(self.key,"request",packet)
+        except Exception:
+            return
+        async with self.slots:
+            try:
+                result = {"ok":True, "value":await self.run(rid,request)}
+            except (ValueError, RuntimeError) as e:
+                result = {"ok":False, "error":str(e)[:250]}
+            except Exception as e:
+                result = {"ok":False, "error":"原生服务未完成请求（"+type(e).__name__+"），请核对会话"}
+            if not socket.closed:
+                await socket.send_json(encrypt(self.key,"response",rid,result))
+
+    async def listen(self):
+        config = self.config
+        delay = 1
+        while True:
+            tasks = set()
+            try:
+                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None,sock_connect=12)) as session:
+                    async with session.ws_connect(config["relay"]+"/host", headers={"Authorization":"Bearer "+config["hostToken"]},
+                                                  proxy=config.get("proxy"),heartbeat=20,max_msg_size=200000,compress=0) as ws:
+                        logging.info("connected")
+                        delay=1
+                        async for msg in ws:
+                            if msg.type != aiohttp.WSMsgType.TEXT:
+                                break
+                            tasks = {t for t in tasks if not t.done()}
+                            if len(tasks)<20:
+                                tasks.add(asyncio.create_task(self.reply(ws,json.loads(msg.data))))
+            except Exception as exc:
+                logging.warning("relay unavailable (%s)",type(exc).__name__)
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            await asyncio.sleep(delay)
+            delay = min(30, delay*2)
+
+
+if __name__=="__main__":
+    ap=argparse.ArgumentParser()
+    ap.add_argument("config",type=Path)
+    args=ap.parse_args()
+    lock=(args.config.parent/"host.lock").open("a")
+    try:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit(0)
+    logging.basicConfig(level=logging.INFO,format="%(asctime)s %(message)s")
+    asyncio.run(Host(json.loads(args.config.read_text()),args.config.parent).listen())

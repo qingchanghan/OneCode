@@ -1,0 +1,26 @@
+const bytes = value => Uint8Array.from(atob(value.replace(/-/g,'+').replace(/_/g,'/')), c => c.charCodeAt(0))
+const encode = value => btoa(Array.from(value, b => String.fromCharCode(b)).join('')).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'')
+const utf8 = new TextEncoder()
+export class PairingError extends Error {}
+export const importKey = value => crypto.subtle.importKey('raw',bytes(value),'AES-GCM',false,['encrypt','decrypt'])
+export async function exchange(origin, token, key, command) {
+  const id = crypto.randomUUID().replaceAll('-','')
+  const iv = crypto.getRandomValues(new Uint8Array(12))
+  const cipher = new Uint8Array(await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:utf8.encode('request.'+id)},key,
+    utf8.encode(JSON.stringify({...command,ts:Math.floor(Date.now()/1000)}))))
+  const box = new Uint8Array(iv.length + cipher.length)
+  box.set(iv); box.set(cipher,iv.length)
+  const response = await fetch(new URL('/rpc',origin),{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify({id,box:encode(box)})})
+  if (!response.ok) {
+    if (response.status === 401) { throw new PairingError('配对凭据已失效') }
+    if (response.status === 503) throw Error('开发机离线')
+    throw Error('请求未确认。请检查会话后再决定是否重发')
+  }
+  const packet = await response.json()
+  if (packet.id !== id) throw Error('响应编号不匹配')
+  const data = bytes(packet.box)
+  const plain = await crypto.subtle.decrypt({name:'AES-GCM',iv:data.slice(0,12),additionalData:utf8.encode('response.'+id)},key,data.slice(12))
+  const result = JSON.parse(new TextDecoder().decode(plain))
+  if (!result.ok) throw Error(result.error)
+  return result.value
+}

@@ -1,0 +1,15 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#151616"><meta name="apple-mobile-web-app-capable" content="yes"><link rel="manifest" href="/manifest.webmanifest"><link rel="icon" href="/mark.svg"><link rel="stylesheet" href="/style.css"><title>HarnessDesk</title></head><body>
+<main id="shell">
+<aside id="sidebar"><header class="brand"><img src="/mark.svg" alt=""><strong>HarnessDesk</strong><span class="led" id="led"></span></header>
+<div class="listhead"><h1>会话</h1><button id="reload" class="icon" aria-label="刷新会话">↻</button></div>
+<p class="location" id="location">尚未连接</p>
+<label class="search"><span aria-hidden="true">⌕</span><input id="search" type="search" placeholder="搜索会话、项目" aria-label="搜索会话、项目"></label>
+<nav aria-label="Agent 筛选" id="filters"><button aria-pressed="true">全部</button><button aria-pressed="false">Codex</button><button aria-pressed="false">DeepSeek Harness</button></nav>
+<div id="sessions" aria-label="会话列表"></div></aside>
+<section id="chat"><div class="empty" id="empty"><img src="/mark.svg" alt=""><h2>选择一条会话</h2></div>
+<header id="chathead" hidden><button class="icon back" id="back" aria-label="返回会话列表">‹</button><div><span id="breadcrumb"></span><h2 id="title"></h2></div></header>
+<div id="timeline" tabindex="0"><button id="older" hidden>更早的消息</button><button id="latest" hidden>回到最新消息</button><div id="events"></div></div>
+<div id="foot" hidden><div id="meter"></div><form id="composer"><textarea aria-label="消息" placeholder="给当前会话发消息…" rows="2" maxlength="20000"></textarea><div class="tools"><span id="owner"></span><select id="action" aria-label="发送方式"><option value="send">发送消息</option></select><button id="send" aria-label="提交消息">↑</button></div></form></div></section>
+</main><div id="notice" role="status" hidden></div>
+<dialog id="pair"><img src="/mark.svg" alt=""><h2>配对这台设备</h2><p>扫描 HarnessDesk 的配对二维码，或粘贴配对链接。</p><form id="pairform"><input id="pairurl" type="password" placeholder="配对链接" autocomplete="off" required><button>连接开发机</button></form></dialog>
+<script src="/app.js" type="module"></script></body></html>

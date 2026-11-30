@@ -238,7 +238,8 @@ async function main() {
   if (!file) throw new Error('会话不在这台主机的索引中')
   if (!fs.existsSync(file)) throw new Error('原生索引中有此会话，当前找不到可读取的正文文件')
   // Keep the newest page; only public display fields leave the host.
-  const limit = 300, items = []
+  const limit = Number.isInteger(request.limit) ? Math.max(1, Math.min(request.limit, 300)) : 300
+  const items = []
   const before = Number.isSafeInteger(request.before) && request.before >= 0 ? request.before : Infinity
   let total = 0, usage
   for await (const r of records(file,file.endsWith('.zstd'))) {

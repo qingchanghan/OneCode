@@ -1,0 +1,21 @@
+[Unit]
+Description=HarnessDesk encrypted message relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+DynamicUser=yes
+WorkingDirectory=/opt/harnessdesk
+ExecStart=/opt/harnessdesk/venv/bin/python /opt/harnessdesk/mobile/relay.py
+LoadCredential=relay.json:/etc/harnessdesk/relay.json
+LoadCredential=fullchain.pem:/etc/letsencrypt/live/harnessdesk-ip/fullchain.pem
+LoadCredential=privkey.pem:/etc/letsencrypt/live/harnessdesk-ip/privkey.pem
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

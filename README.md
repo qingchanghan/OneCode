@@ -41,3 +41,5 @@ printf %s '补充约束：仅运行单元测试' | python3 "$H" --host devbox st
 `send` 和 `steer` 从标准输入读取文本。投递状态不确定时请先核对原生记录，避免重复发送。
 
 完整能力、原生客户端验收与手机中转协议见 [设计与验收](docs/plans/2026-11-30-harnessdesk-design.md)。
+
+手机网页、中转部署、配对步骤及 H20 网络实测见 [手机远控](mobile/README.md)。

@@ -243,26 +243,19 @@ struct Conversation: View {
                             }.buttonStyle(.borderless).foregroundStyle(accent)
                         }
                         ForEach(events.indices,id:\.self) { i in
-                            let e=events[i]
-                            VStack(alignment:.leading,spacing:5) {
-                                Text(["user":"你","assistant":session.agent,"tool":"工具","summary":"思考摘要","attachment":"附件"][e.kind] ?? e.kind)
-                                    .font(.caption.weight(.semibold)).foregroundStyle(e.kind=="user" ? accent : .secondary)
-                                Text(e.text).font(e.kind=="tool" ? .system(size:12,design:.monospaced):.body)
-                                    .textSelection(.enabled).fixedSize(horizontal:false,vertical:true)
-                                if e.truncated { Text("内容已截断").font(.caption).foregroundStyle(.secondary) }
-                            }.padding(12).frame(maxWidth:.infinity,alignment:.leading)
-                                .background(e.kind=="user" ? accent.opacity(0.07):surface).cornerRadius(7)
+                            MessageRow(event: events[i]).id(pageStart + i)
                         }
                         if !loading && events.isEmpty && trouble.isEmpty { Text("此记录中暂无可展示的消息").foregroundStyle(.secondary) }
                         Color.clear.frame(height:1).id("bottom")
-                    }.padding(16)
+                    }.padding(.horizontal, 22).padding(.vertical, 16).frame(maxWidth: 820)
+                        .frame(maxWidth: .infinity)
                 }.onChange(of:revision) { _ in scroll.scrollTo("bottom",anchor:.bottom) }
             }
             if session.canControl {
                 Divider()
                 VStack(alignment:.leading,spacing:8) {
                     if let o=owner, o.connected {
-                        TextField("发消息给 "+session.agent,text:$draft,axis:.vertical).lineLimit(1...5).textFieldStyle(.roundedBorder)
+                        TextField("发消息给 "+session.agent,text:$draft,axis:.vertical).lineLimit(2...6).textFieldStyle(.plain)
                         HStack {
                             Circle().fill(accent).frame(width:6,height:6)
                             Text(o.running ? "原生会话正在工作" : "已连接原生会话").font(.caption).foregroundStyle(.secondary)
@@ -276,7 +269,11 @@ struct Conversation: View {
                         }.disabled(sending || draft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
                     } else { Text(ownerError.isEmpty ? (owner?.detail ?? "正在检查原生连接…"):ownerError).font(.caption).foregroundStyle(.secondary) }
                     if !feedback.isEmpty { Text(feedback).font(.caption).foregroundStyle(.secondary).textSelection(.enabled) }
-                }.padding(12)
+                }.padding(14)
+                    .background(surface, in: RoundedRectangle(cornerRadius: 16))
+                    .overlay(RoundedRectangle(cornerRadius: 16).stroke(line))
+                    .padding(.horizontal, 15).padding(.vertical, 10)
+                    .frame(maxWidth: 820).frame(maxWidth: .infinity)
             }
         }.task {
             while !Task.isCancelled {

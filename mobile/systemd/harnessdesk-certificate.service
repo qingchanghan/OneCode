@@ -1,0 +1,6 @@
+[Unit]
+Description=Renew the HarnessDesk IP certificate
+
+[Service]
+Type=oneshot
+ExecStart=/opt/harnessdesk/venv/bin/certbot renew --cert-name harnessdesk-ip --quiet --deploy-hook "/usr/bin/systemctl restart harnessdesk-relay.service"
