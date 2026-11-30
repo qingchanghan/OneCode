@@ -43,3 +43,5 @@ printf %s '补充约束：仅运行单元测试' | python3 "$H" --host devbox st
 完整能力、原生客户端验收与手机中转协议见 [设计与验收](docs/plans/2026-11-30-harnessdesk-design.md)。
 
 手机网页、中转部署、配对步骤及 H20 网络实测见 [手机远控](mobile/README.md)。
+
+原生 iPhone 客户端位于 [HarnessDeskPhone.xcodeproj](ios/HarnessDeskPhone.xcodeproj)，支持 iOS 18 及以上。连接自己的 iPhone 时，按[真机运行说明](mobile/README.md#在自己的-iphone-上运行)完成签名与配对。

@@ -17,3 +17,14 @@
 VPS 的 8443 从 Mac 可完成 TLS 并加载页面。H20 出口代理连接同一 IP 时，443 返回 CONNECT 200，8080、8443、9443 返回 CONNECT 403。8080、9443 测试期间确有 HTTPS 监听，分别从 Mac 验证返回 204。H20 直连三个备用端口均未完成 TLS。VPS 切换为 443 后，H20 经代理使用系统证书校验成功建立 WSS。外部客户端经中转读取 391 条会话，向 Codex 和 DeepSeek 各发送一轮并引导。两条原生记录分别包含回复 GUIDE-84e0176f 和 GUIDE-aebd8e76。H20 用户级 cron 每分钟确保单实例客户端运行。Mac 合盖后的手机真机验收需单独记录。
 
 `tests/mobile_smoke.mjs` 可对专用会话执行真实发送和引导。传入私有测试配置文件（origin、token、secret）及 Codex 和 DeepSeek 的原生会话 ID。测试将修改这两条会话的历史。
+
+## 在自己的 iPhone 上运行
+
+在 Mac 安装 Xcode，打开仓库的 `ios/HarnessDeskPhone.xcodeproj`，选择 `HarnessDeskPhone` scheme。原生 App 支持 iOS 18 及以上。它沿用当前中转的一台主机配对配置。
+
+1. 将 iPhone 连接 Mac，在 Xcode 的运行目标中选择这台手机。在目标的 **Signing & Capabilities → Team** 选择自己的 Personal Team。首次使用请按 Xcode 和 iPhone 的提示配对设备、开启开发者模式。
+2. 在 Xcode 按 **⌘R**。打开手机上的 HarnessDesk，点「扫描配对二维码」，扫描现有手机配对码，或粘贴完整配对链接。凭据存放在这部手机的钥匙串。
+3. 按 Agent 或项目浏览、搜索会话。打开后会在前台轮询原生记录和状态；支持 Markdown、代码块、折叠工具记录和已公开的思考摘要。历史页可翻到更早的消息。手机回到前台时自动刷新。
+4. 空闲时点上箭头发送。原生会话运行中点「引导」补充当前轮要求，DeepSeek 还可在旁边的菜单选择「排到下一轮」。若中途断线，请先核对原生记录再决定是否重发。
+
+2026-11-30 的原生客户端验收使用 Xcode 27.2 构建通用 iPhone Release。另在 Mac 运行同一份 Swift 通信代码，经公网中转从 devbox 读取 392 条会话，确认 Codex 和 DeepSeek Harness 均接收了消息、当前轮引导，且历史中有按引导生成的回复。iPhone 安装、相机扫码与合盖实测待真机验收。

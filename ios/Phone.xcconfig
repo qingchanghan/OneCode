@@ -1,0 +1,17 @@
+PRODUCT_NAME = HarnessDesk
+PRODUCT_BUNDLE_IDENTIFIER = com.qingchanghan.harnessdesk.phone
+CURRENT_PROJECT_VERSION = 1
+MARKETING_VERSION = 0.1
+CODE_SIGN_STYLE = Automatic
+GENERATE_INFOPLIST_FILE = YES
+INFOPLIST_KEY_CFBundleDisplayName = HarnessDesk
+INFOPLIST_KEY_NSCameraUsageDescription = 扫描 HarnessDesk 配对二维码以连接你的开发机。
+INFOPLIST_KEY_UILaunchScreen_Generation = YES
+INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES
+INFOPLIST_KEY_LSApplicationCategoryType = public.app-category.developer-tools
+INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
+TARGETED_DEVICE_FAMILY = 1
+ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon
+SUPPORTED_PLATFORMS = iphoneos iphonesimulator
+SUPPORTS_MACCATALYST = NO
+ALWAYS_SEARCH_USER_PATHS = NO
