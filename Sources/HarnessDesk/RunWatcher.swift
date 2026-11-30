@@ -6,7 +6,10 @@ import UserNotifications
 /// that are not on screen, and tells the user when a reply has finished.
 @MainActor final class RunWatcher: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
     static let shared = RunWatcher()
-    @Published private(set) var running = Set<String>()
+    @Published private(set) var running = Set<String>() {
+        // The Dock icon shows how many conversations are still working.
+        didSet { NSApp.dockTile.badgeLabel = running.isEmpty ? nil : String(running.count) }
+    }
     private var sessions = [String: Session]()
     private var visible: String?
     private var loop: Task<Void, Never>?
