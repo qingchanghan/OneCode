@@ -120,16 +120,29 @@ struct ChangesPane: View {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 0) {
                             ForEach(index.files) { f in
-                                Divider()
+                                Divider().opacity(0.5)
                                 Button { selected = selected == f.path ? nil : f.path } label: {
                                     HStack(spacing: 7) {
-                                        Image(systemName: selected == f.path ? "chevron.down" : "chevron.right").font(.caption2)
-                                        Image(systemName: "doc.text").foregroundStyle(.secondary)
-                                        Text(verbatim: f.previous.map { $0 + " → " + f.path } ?? f.path).lineLimit(1).truncationMode(.middle)
-                                        Spacer()
+                                        Image(systemName: "chevron.right").font(.system(size: 8, weight: .bold)).foregroundStyle(.tertiary)
+                                            .rotationEffect(.degrees(selected == f.path ? 90 : 0))
+                                        statusBadge(f)
+                                        let parts = Self.split(f.path)
+                                        HStack(spacing: 5) {
+                                            Text(verbatim: parts.name).font(.system(size: 12, weight: .medium)).lineLimit(1).truncationMode(.middle).layoutPriority(1)
+                                            if let previous = f.previous {
+                                                Text(verbatim: "← " + Self.split(previous).name).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                                            }
+                                            if !parts.folder.isEmpty {
+                                                Text(verbatim: parts.folder).font(.system(size: 11)).foregroundStyle(.tertiary)
+                                                    .lineLimit(1).truncationMode(.head)
+                                            }
+                                        }
+                                        Spacer(minLength: 6)
                                         if let a = f.added, let r = f.removed { delta(a,r) }
-                                        else { Text(f.untracked == true ? "新增" : "二进制").foregroundStyle(.secondary) }
-                                    }.font(.system(size: 11)).padding(.horizontal, 10).frame(minHeight: 34).contentShape(Rectangle())
+                                        else if f.binary == true { Text("二进制").foregroundStyle(.tertiary) }
+                                    }.font(.system(size: 11)).padding(.horizontal, 10).frame(minHeight: 32)
+                                        .background(selected == f.path ? Color.primary.opacity(0.05) : .clear)
+                                        .contentShape(Rectangle())
                                 }.buttonStyle(.plain).help(f.path)
                                 if selected == f.path { FilePatch(arguments: args + ["--file", f.path, "--context",String(context)]).id([scope.argument,base,f.path,String(sequence),String(context)]) }
                             }
@@ -145,6 +158,19 @@ struct ChangesPane: View {
     private var args: [String] {
         ["--host",session.host,"changes",session.project,scope.argument] + (scope == .branch && !base.isEmpty ? ["--base",base] : [])
     }
+    static func split(_ path: String) -> (name: String, folder: String) {
+        let trimmed = path.hasSuffix("/") ? String(path.dropLast()) : path
+        guard let slash = trimmed.lastIndex(of: "/") else { return (path, "") }
+        return (String(trimmed[trimmed.index(after: slash)...]) + (path.hasSuffix("/") ? "/" : ""), String(trimmed[..<slash]))
+    }
+    /// One-letter Git status, coloured like most editors.
+    private func statusBadge(_ f: ChangeFile) -> some View {
+        let (letter, color): (String, Color) = f.untracked == true ? ("U", .green) : f.previous != nil ? ("R", .blue)
+            : (f.added ?? 0) > 0 && f.removed == 0 && f.binary != true ? ("A", .green) : (f.added == 0 && (f.removed ?? 0) > 0) ? ("D", .red) : ("M", .orange)
+        return Text(letter).font(.system(size: 10, weight: .bold, design: .monospaced)).foregroundStyle(color)
+            .frame(width: 16, height: 16).background(color.opacity(0.12), in: RoundedRectangle(cornerRadius: 4))
+            .help(["U": "未跟踪", "R": "重命名", "A": "新增", "D": "删除", "M": "修改"][letter] ?? "")
+    }
     private func short(_ ref: String) -> String { ref.replacingOccurrences(of: "^refs/(heads|remotes)/", with: "", options: .regularExpression) }
     private func delta(_ a: Int, _ r: Int) -> some View {
         HStack(spacing: 5) { Text("+\(a)").foregroundStyle(.green); Text("−\(r)").foregroundStyle(.red) }.monospacedDigit()
@@ -155,7 +181,9 @@ struct ChangesPane: View {
             let value: ChangeIndex = try await Worker.call(args)
             guard !Task.isCancelled else { return }
             index = value
-            if !value.files.contains(where: { $0.path == selected }) { selected = value.files.first?.path }
+            if !value.files.contains(where: { $0.path == selected }) {
+                selected = (value.files.first { !$0.path.hasSuffix("/") && $0.binary != true } ?? value.files.first)?.path
+            }
         } catch {
             guard !Task.isCancelled else { return }
             issue = error.localizedDescription; index = nil
@@ -184,19 +212,30 @@ private struct FilePatch: View {
                     ScrollView(.horizontal) {
                         VStack(alignment: .leading, spacing: 0) {
                             ForEach(rows) { line in
-                                let color: Color = line.marker == "+" ? .green : line.marker == "-" ? .red : .secondary
-                                HStack(alignment: .firstTextBaseline, spacing: 5) {
-                                    Text(line.old.map(String.init) ?? "").frame(width: 29, alignment: .trailing)
-                                    Text(line.new.map(String.init) ?? "").frame(width: 29, alignment: .trailing)
-                                    Text(line.marker.map(String.init) ?? " ").frame(width: 9)
-                                    Text(verbatim: line.text).foregroundStyle(.primary).fixedSize()
-                                }.font(.system(size: 11, design: .monospaced)).foregroundStyle(color)
-                                    .frame(minWidth: geometry.size.width, alignment: .leading)
-                                    .frame(height: 19).background(color.opacity("+-".contains(line.marker ?? " ") ? 0.13 : line.marker == "@" ? 0.08 : 0))
+                                if line.marker == "@" {
+                                    // Hunk header: show only the enclosing function, quietly.
+                                    let context = line.text.components(separatedBy: "@@").last?.trimmingCharacters(in: .whitespaces) ?? ""
+                                    HStack(spacing: 6) {
+                                        Image(systemName: "ellipsis").font(.system(size: 9)).frame(width: 63)
+                                        Text(verbatim: context.isEmpty ? line.text : context).fixedSize()
+                                    }.font(.system(size: 10.5, design: .monospaced)).foregroundStyle(.secondary)
+                                        .frame(minWidth: geometry.size.width, alignment: .leading)
+                                        .frame(height: 22).background(Color.blue.opacity(0.06))
+                                } else {
+                                    let color: Color = line.marker == "+" ? .green : line.marker == "-" ? .red : .secondary
+                                    HStack(alignment: .firstTextBaseline, spacing: 5) {
+                                        Text(line.old.map(String.init) ?? "").frame(width: 29, alignment: .trailing).foregroundStyle(.tertiary)
+                                        Text(line.new.map(String.init) ?? "").frame(width: 29, alignment: .trailing).foregroundStyle(.tertiary)
+                                        Text(line.marker.map(String.init) ?? " ").frame(width: 9).foregroundStyle(color)
+                                        Text(verbatim: line.text).foregroundStyle(.primary).fixedSize()
+                                    }.font(.system(size: 11, design: .monospaced))
+                                        .frame(minWidth: geometry.size.width, alignment: .leading)
+                                        .frame(height: 19).background(color.opacity("+-".contains(line.marker ?? " ") ? 0.11 : 0))
+                                }
                             }
                         }.textSelection(.enabled)
                     }
-                }.frame(height: CGFloat(rows.count)*19)
+                }.frame(height: rows.reduce(0) { $0 + ($1.marker == "@" ? 22 : 19) })
                 if truncated { Text("已显示差异预览，后续内容已截断").font(.caption).foregroundStyle(.secondary).padding(6) }
             }
         }.task {

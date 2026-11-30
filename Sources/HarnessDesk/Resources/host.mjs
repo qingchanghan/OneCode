@@ -653,7 +653,21 @@ function gitChanges(request) {
   }
   if (request.scope==='working') {
     const newFiles=git(root,['ls-files','--others','--exclude-standard','-z']).split('\0').filter(Boolean)
-    for (const name of newFiles) response.files.push({path:name,untracked:true})
+    for (const name of newFiles) {
+      // New text files count as all-added lines, like the rest of the list.
+      const entry={path:name,untracked:true}
+      if (!name.endsWith('/')) {
+        try {
+          const full=path.join(root,name), size=fs.statSync(full).size
+          if (size<=2*1024*1024) {
+            const data=fs.readFileSync(full)
+            if (data.includes(0)) entry.binary=true
+            else { entry.added=data.length ? data.toString('utf8').split('\n').length-(data.at(-1)===10?1:0) : 0; entry.removed=0 }
+          }
+        } catch {}
+      }
+      response.files.push(entry)
+    }
   }
   if (request.file!=null) {
     const f=response.files.find(f=>f.path===request.file)
