@@ -70,3 +70,14 @@ test('every Markdown block renders without touching the real DOM', async () => {
   assert.equal(table.children[1].children[0].children[1].style.textAlign, 'right')
   assert.equal(root.children[1].children.find(c => c.tagName === 'a').href, 'https://x.dev')
 })
+
+test('code highlighting keeps every character and skips keywords inside strings and comments', async () => {
+  const {codeTokens} = await import('../mobile/web/markdown.mjs')
+  const code = 'const x = "if" // return 1\nfunction go() { return 42 }'
+  const tokens = codeTokens(code, 'js')
+  assert.equal(tokens.map(t => t.text).join(''), code)
+  const kinds = tokens.filter(t => t.kind).map(t => [t.text, t.kind])
+  assert.deepEqual(kinds.slice(0, 3), [['const','keyword'],['"if"','string'],['// return 1','comment']])
+  assert.ok(kinds.some(([t, k]) => t === '42' && k === 'number'))
+  assert.deepEqual(codeTokens('plain', 'text'), [{text:'plain', kind:null}])
+})

@@ -270,3 +270,53 @@ export function render(parent, text, options = {}) {
   blocks(parent, parse(text))
   return parent
 }
+
+// Lightweight highlighting, mirroring CodeTokens in the Swift clients.
+const KEYWORDS = {
+  c: 'if else for while do switch case break continue return default const static struct enum class public private protected new delete true false null nullptr void int char float double long unsigned auto template typename namespace using try catch throw import package interface extends implements final this super virtual override inline sizeof',
+  js: 'const let var function return if else for while do switch case break continue new class extends import export from default async await try catch finally throw typeof instanceof in of true false null undefined this yield interface type enum implements public private readonly as',
+  py: 'def class return if elif else for while in not and or is import from as with try except finally raise pass break continue lambda yield async await True False None self global nonlocal assert del',
+  swift: 'let var func struct class enum protocol extension return if else guard for while in switch case default import private public fileprivate internal static true false nil self Self try await async throws throw some any init where inout mutating override final defer do catch break continue',
+  go: 'func package import return if else for range switch case default go defer chan map struct interface type var const true false nil break continue select',
+  rust: 'fn let mut pub struct enum impl trait use mod return if else match for while loop in as ref self Self true false const static crate super where async await move unsafe dyn',
+  sh: 'if then else elif fi for in do done while case esac function return export local echo cd set exit sudo source',
+  json: 'true false null'
+}
+export function codeFamily(language) {
+  const l = String(language || '').toLowerCase()
+  if (['c','cpp','c++','cc','h','hpp','cuda','cu','java','kotlin','kt','cs','csharp','objc','scala'].includes(l)) return 'c'
+  if (['js','javascript','ts','typescript','tsx','jsx','mjs'].includes(l)) return 'js'
+  if (['py','python','python3'].includes(l)) return 'py'
+  if (['rs','rust'].includes(l)) return 'rust'
+  if (['go','golang'].includes(l)) return 'go'
+  if (['sh','bash','zsh','shell','console','fish'].includes(l)) return 'sh'
+  if (['json','jsonc'].includes(l)) return 'json'
+  return l === 'swift' ? 'swift' : null
+}
+/// [{text, kind}] covering the whole input; kind is null for plain runs.
+export function codeTokens(code, language) {
+  const family = codeFamily(language)
+  if (!family || code.length > 60000) return [{text: code, kind: null}]
+  const hash = family === 'py' || family === 'sh', slashes = !hash && family !== 'json'
+  const words = KEYWORDS[family].split(' ').sort((a, b) => b.length - a.length).join('|')
+  const parts = [
+    slashes && String.raw`(?<comment>\/\*[\s\S]*?\*\/|\/\/[^\n]*)`,
+    hash && String.raw`(?<hash>(?<![\w$'"])#[^\n]*)`,
+    String.raw`(?<string>"""[\s\S]*?"""|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|\x60(?:\\.|[^\x60\\])*\x60)`,
+    String.raw`(?<number>\b(?:0x[0-9a-fA-F_]+|\d[\d_]*(?:\.\d+)?(?:[eE][+-]?\d+)?)\b)`,
+    String.raw`(?<keyword>\b(?:${words})\b)`,
+    family !== 'sh' && family !== 'json' && String.raw`(?<type>\b[A-Z][A-Za-z0-9_]*[a-z][A-Za-z0-9_]*\b)`
+  ].filter(Boolean)
+  const re = new RegExp(parts.join('|'), 'g')
+  const out = []
+  let last = 0
+  for (const m of code.matchAll(re)) {
+    if (m.index > last) out.push({text: code.slice(last, m.index), kind: null})
+    const g = m.groups
+    const kind = g.comment || g.hash ? 'comment' : g.string ? 'string' : g.number ? 'number' : g.keyword ? 'keyword' : 'type'
+    out.push({text: m[0], kind})
+    last = m.index + m[0].length
+  }
+  if (last < code.length) out.push({text: code.slice(last), kind: null})
+  return out
+}

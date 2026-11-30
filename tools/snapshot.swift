@@ -58,8 +58,23 @@ let markdown = """
 ### 代码
 
 ```swift
+// Show the cached page first
 let cache = ConversationCache.shared
-cache.store(key, history: page)
+if let entry = cache.entry(key), entry.history.items.count > 0 {
+    cache.store(key, history: page)   // refresh
+}
+```
+
+```python
+def fit(width: int, height: int) -> tuple[int, int]:
+    # Keep aspect ratio within 300 x 220.
+    scale = min(300 / width, 220 / height, 1.0)
+    return round(width * scale), round(height * scale)
+```
+
+```bash
+# rebuild and install
+make app && ditto .build/OneCode.app ~/Applications/OneCode.app
 ```
 
 最后一段文字。

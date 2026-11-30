@@ -451,3 +451,64 @@ enum Markdown {
         return out
     }
 }
+
+/// Token classes for lightweight code highlighting. Regex-based and per language
+/// family; good enough to make code in replies scannable, not a full parser.
+enum CodeTokens {
+    enum Kind { case keyword, string, comment, number, type }
+    struct Token: Equatable { let range: Range<String.Index>; let kind: Kind }
+
+    private static let families: [String: (keywords: Set<String>, line: String?, block: Bool, hash: Bool)] = {
+        let c: Set<String> = ["if","else","for","while","do","switch","case","break","continue","return","default","const","static","struct","enum","class","public","private","protected","new","delete","true","false","null","nullptr","void","int","char","float","double","long","unsigned","auto","template","typename","namespace","using","try","catch","throw","import","package","interface","extends","implements","final","this","super","virtual","override","inline","sizeof"]
+        let js: Set<String> = ["const","let","var","function","return","if","else","for","while","do","switch","case","break","continue","new","class","extends","import","export","from","default","async","await","try","catch","finally","throw","typeof","instanceof","in","of","true","false","null","undefined","this","yield","interface","type","enum","implements","public","private","readonly","as"]
+        let py: Set<String> = ["def","class","return","if","elif","else","for","while","in","not","and","or","is","import","from","as","with","try","except","finally","raise","pass","break","continue","lambda","yield","async","await","True","False","None","self","global","nonlocal","assert","del"]
+        let swift: Set<String> = ["let","var","func","struct","class","enum","protocol","extension","return","if","else","guard","for","while","in","switch","case","default","import","private","public","fileprivate","internal","static","true","false","nil","self","Self","try","await","async","throws","throw","some","any","init","where","inout","mutating","override","final","defer","do","catch","break","continue"]
+        let go: Set<String> = ["func","package","import","return","if","else","for","range","switch","case","default","go","defer","chan","map","struct","interface","type","var","const","true","false","nil","break","continue","select"]
+        let rust: Set<String> = ["fn","let","mut","pub","struct","enum","impl","trait","use","mod","return","if","else","match","for","while","loop","in","as","ref","self","Self","true","false","const","static","crate","super","where","async","await","move","unsafe","dyn"]
+        let sh: Set<String> = ["if","then","else","elif","fi","for","in","do","done","while","case","esac","function","return","export","local","echo","cd","set","exit","sudo","source"]
+        return ["c": (c, "//", true, false), "js": (js, "//", true, false), "py": (py, nil, false, true),
+                "swift": (swift, "//", true, false), "go": (go, "//", true, false), "rust": (rust, "//", true, false),
+                "sh": (sh, nil, false, true), "json": (["true","false","null"], nil, false, false)]
+    }()
+    static func family(_ language: String) -> String? {
+        switch language.lowercased() {
+        case "c","cpp","c++","cc","h","hpp","cuda","cu","java","kotlin","kt","cs","csharp","objc","scala": return "c"
+        case "js","javascript","ts","typescript","tsx","jsx","mjs": return "js"
+        case "py","python","python3": return "py"
+        case "swift": return "swift"
+        case "go","golang": return "go"
+        case "rs","rust": return "rust"
+        case "sh","bash","zsh","shell","console","fish": return "sh"
+        case "json","jsonc": return "json"
+        default: return nil
+        }
+    }
+
+    static func tokens(_ code: String, language: String) -> [Token] {
+        guard let name = family(language), let f = families[name], code.utf16.count < 60_000 else { return [] }
+        var tokens = [Token]()
+        let ns = code as NSString
+        var claimed = IndexSet()
+        func add(_ pattern: String, _ kind: Kind, options: NSRegularExpression.Options = []) {
+            guard let re = try? NSRegularExpression(pattern: pattern, options: options) else { return }
+            for m in re.matches(in: code, range: NSRange(location: 0, length: ns.length)) {
+                let r = m.range
+                guard r.length > 0, !claimed.intersects(integersIn: r.location..<(r.location + r.length)),
+                      let range = Range(r, in: code) else { continue }
+                claimed.insert(integersIn: r.location..<(r.location + r.length))
+                tokens.append(Token(range: range, kind: kind))
+            }
+        }
+        // Comments and strings first, so keywords inside them are left alone.
+        if f.block { add(#"/\*[\s\S]*?\*/"#, .comment) }
+        if let line = f.line { add(NSRegularExpression.escapedPattern(for: line) + #"[^\n]*"#, .comment) }
+        if f.hash { add(#"(?m)(?<![\w$'"])#[^\n]*"#, .comment) }
+        add(#""""[\s\S]*?"""|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`"#, .string)
+        add(#"\b(?:0x[0-9a-fA-F_]+|\d[\d_]*(?:\.\d+)?(?:[eE][+-]?\d+)?)\b"#, .number)
+        if !f.keywords.isEmpty {
+            add(#"\b(?:"# + f.keywords.sorted { $0.count > $1.count }.map(NSRegularExpression.escapedPattern(for:)).joined(separator: "|") + #")\b"#, .keyword)
+        }
+        if name != "sh" && name != "json" { add(#"\b[A-Z][A-Za-z0-9_]*[a-z][A-Za-z0-9_]*\b"#, .type) }
+        return tokens.sorted { $0.range.lowerBound < $1.range.lowerBound }
+    }
+}

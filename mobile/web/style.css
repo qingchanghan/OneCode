@@ -179,3 +179,5 @@ textarea {resize:none;field-sizing:content}
 .message.pending:before {content:"";display:inline-block;width:10px;height:10px;margin:0 8px 12px 0;vertical-align:bottom;
   border:2px solid var(--edge);border-top-color:transparent;border-radius:50%;animation:spin 1s linear infinite}
 @keyframes spin {to {transform:rotate(360deg)}}
+.tok-keyword {color:#9b2393}.tok-string {color:#c41a16}.tok-comment {color:#777;font-style:italic}.tok-number {color:#1c00cf}.tok-type {color:#0b5e87}
+@media(prefers-color-scheme:dark) {.tok-keyword {color:#fc78a8}.tok-string {color:#fc8f66}.tok-comment {color:#8c8c8c}.tok-number {color:#d0bf80}.tok-type {color:#7dcdf7}}

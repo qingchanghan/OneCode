@@ -100,6 +100,12 @@ enum LibraryChecks {
         let shots = Markdown.parse(["![Mac 欢迎页](</tmp/a.png>) ![iPhone](/tmp/b.png)", "", "见 ![内联](x.png) 文字"])
         guard shots.count == 3, case .image("Mac 欢迎页", "/tmp/a.png") = shots[0], case .image("iPhone", "/tmp/b.png") = shots[1],
               case .paragraph = shots[2] else { preconditionFailure("markdown images: \(shots)") }
+        let sample = "let x = \"if\" // return 1\nfunc go() { return 42 }"
+        let kinds = CodeTokens.tokens(sample, language: "swift").map { (String(sample[$0.range]), $0.kind) }
+        precondition(kinds.contains { $0 == ("let", .keyword) } && kinds.contains { $0 == ("\"if\"", .string) }
+                     && kinds.contains { $0 == ("// return 1", .comment) } && kinds.contains { $0 == ("42", .number) }
+                     && !kinds.contains { $0.0 == "if" || $0.0 == "1" }, "code tokens: \(kinds)")
+        precondition(CodeTokens.tokens("anything", language: "text").isEmpty)
         let token = ConnectionToken.encode(Data(repeating: 0x05, count: 32))
         let key = ConnectionToken.encode(Data(repeating: 0x2a, count: 32))
         let url = "https://example.com:8443/#t=\(token)&k=\(key)"

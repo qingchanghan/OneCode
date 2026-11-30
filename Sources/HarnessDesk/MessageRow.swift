@@ -474,6 +474,23 @@ private struct MessageTable: View {
 struct CodePanel: View {
     let tag: String
     let code: String
+    @Environment(\.colorScheme) private var scheme
+
+    static func highlighted(_ code: String, language: String, dark: Bool) -> AttributedString {
+        var value = AttributedString(code)
+        let palette: [CodeTokens.Kind: Color] = dark
+            ? [.keyword: Color(red: 0.99, green: 0.47, blue: 0.66), .string: Color(red: 0.99, green: 0.56, blue: 0.40),
+               .comment: Color(white: 0.55), .number: Color(red: 0.82, green: 0.75, blue: 0.50), .type: Color(red: 0.49, green: 0.80, blue: 0.97)]
+            : [.keyword: Color(red: 0.61, green: 0.14, blue: 0.58), .string: Color(red: 0.77, green: 0.10, blue: 0.09),
+               .comment: Color(white: 0.47), .number: Color(red: 0.11, green: 0.0, blue: 0.81), .type: Color(red: 0.04, green: 0.37, blue: 0.53)]
+        for token in CodeTokens.tokens(code, language: language) {
+            guard let lower = AttributedString.Index(token.range.lowerBound, within: value),
+                  let upper = AttributedString.Index(token.range.upperBound, within: value) else { continue }
+            value[lower..<upper].foregroundColor = palette[token.kind]
+            if token.kind == .comment { value[lower..<upper].font = .system(.callout, design: .monospaced).italic() }
+        }
+        return value
+    }
     @State private var preview = false
     init(language: String, code: String) { tag = language; self.code = code }
     init(fenced: String) {
@@ -501,7 +518,7 @@ struct CodePanel: View {
                                 Text(verbatim: line).foregroundStyle(line.hasPrefix("+") ? Color.green : line.hasPrefix("-") ? .red : .primary)
                             }
                         }
-                    } else { Text(verbatim: code) }
+                    } else { Text(Self.highlighted(code, language: tag, dark: scheme == .dark)) }
                 }.font(.system(.callout, design: .monospaced))
                     .fixedSize(horizontal: true, vertical: false).textSelection(.enabled).padding(12)
             }

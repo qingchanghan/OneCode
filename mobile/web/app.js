@@ -1,5 +1,5 @@
 import {meters,activityRuns,activitySteps,runSummary} from './conversation.mjs'
-import {inline as inlineMarkdown, plainText, render as renderMarkdown} from './markdown.mjs'
+import {inline as inlineMarkdown, plainText, render as renderMarkdown, codeTokens} from './markdown.mjs'
 import {exchange, importKey, PairingError} from './transport.mjs'
 const byId = id => document.getElementById(id)
 const node = (tag, text, cls) => {
@@ -261,7 +261,13 @@ function codeBlock(language,text) {
   const box=node('div',null,'code')
   const head=node('div',null,'codehead')
   head.append(node('span',language || '代码'),copyButton(()=>text,'复制代码'))
-  box.append(head,['diff','patch'].includes((language||'').toLowerCase()) ? patch(text) : node('pre',text))
+  let body
+  if (['diff','patch'].includes((language||'').toLowerCase())) body=patch(text)
+  else {
+    body=node('pre')
+    for (const t of codeTokens(text,language)) body.append(t.kind ? node('span',t.text,'tok-'+t.kind) : document.createTextNode(t.text))
+  }
+  box.append(head,body)
   if ((language||'').toLowerCase()==='html') {
     const more=node('details');more.append(node('summary','HTML 预览'))
     more.ontoggle=()=>{if(more.open && !more.querySelector('iframe')) more.append(htmlPreview(text))}
