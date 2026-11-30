@@ -1,4 +1,5 @@
-import {meters,activityRuns,activitySteps} from './conversation.mjs'
+import {meters,activityRuns,activitySteps,runSummary} from './conversation.mjs'
+import {parse as parseMarkdown, inline as inlineMarkdown, plainText} from './markdown.mjs'
 import {exchange, importKey, PairingError} from './transport.mjs'
 const byId = id => document.getElementById(id)
 const node = (tag, text, cls) => {
@@ -20,6 +21,7 @@ const axes = ['host','agent','project']
 const storedOrder = (localStorage.getItem('harnessdesk.groupOrder') || '').split(',').filter(axis => axes.includes(axis))
 let order = storedOrder.length ? [...new Set(storedOrder)] : ['host','agent']
 let grouped = false
+let agentFilter = localStorage.getItem('harnessdesk.agentFilter') || ''
 let lastHistory, nativeInfo, catalogModels = []
 const groupLabels = {host:'机器', agent:'Agent', project:'项目'}
 function updateNavigation() {
@@ -46,6 +48,28 @@ for (const b of byId('groups').children) b.onclick = () => {
   else if (order.length > 1) order = order.filter(x => x !== axis)
   localStorage.setItem('harnessdesk.groupOrder', order.join(','))
   updateNavigation(); renderList()
+}
+function renderAgentFilter() {
+  const present=['Codex','DeepSeek Harness','Claude Code','Antigravity'].filter(a=>sessions.some(s=>s.agent===a))
+  const bar=byId('agentFilter')
+  if (bar.dataset.signature===present.join()+'|'+agentFilter) return
+  bar.dataset.signature=present.join()+'|'+agentFilter
+  const chip=(label,value,agent)=>{
+    const b=node('button',null,'chip')
+    b.type='button'
+    if (agent) b.append(agentMark(agent))
+    b.append(document.createTextNode(label))
+    b.setAttribute('aria-pressed',String(agentFilter===value))
+    b.onclick=()=>{
+      agentFilter=agentFilter===value?'':value
+      localStorage.setItem('harnessdesk.agentFilter',agentFilter)
+      bar.dataset.signature='';renderList()
+    }
+    return b
+  }
+  const all=chip('全部','')
+  all.setAttribute('aria-pressed',String(!agentFilter))
+  bar.replaceChildren(all,...present.map(a=>chip(a,a,a)))
 }
 function agentMark(agent) {
   const icon = node('span', null, 'mark '+({'Codex':'codex','DeepSeek Harness':'dsh','Claude Code':'claude','Antigravity':'agy'}[agent] || 'unknown'))
@@ -97,7 +121,10 @@ async function rpc(command) {
 function renderList() {
   const list = document.createDocumentFragment()
   const q = byId('search').value.trim().toLowerCase()
-  const matches=sessions.filter(s=>!q || [s.title,s.project,s.agent,s.machine].join(' ').toLowerCase().includes(q))
+  byId('clearSearch').hidden = !q
+  const matches=sessions.filter(s=>(!agentFilter || s.agent===agentFilter) &&
+    (!q || [s.title,s.project,s.agent,s.machine].join(' ').toLowerCase().includes(q)))
+  renderAgentFilter()
   function append(parent, rows, level, path) {
     if (grouped && level < order.length) {
       const groups=new Map(), axis=order[level]
@@ -202,20 +229,78 @@ function optionLabel(value) {
   return {minimal:'最小',low:'低',medium:'中',high:'高',xhigh:'极高',max:'最大',priority:'快速',fast:'快速',ultrafast:'超快'}[value] || value
 }
 byId('action').onchange = controls
-function markdown(parent,text) {
-  for (const line of text.split('\n')) {
-    if (!line.trim()) continue
-    const heading=/^(#{1,4})\s+(.+)$/.exec(line)
-    const bullet=/^\s*(?:[-*+] |(\d+[.)]) )(.+)$/.exec(line)
-    const p=node(heading?'h'+Math.min(4,heading[1].length+1):'p')
-    const content=heading?heading[2]:bullet?(bullet[1] || '•')+' '+bullet[2]:line
-    for(const piece of content.split(/(\*\*[^*]+\*\*|`[^`]+`)/g)) {
-      if(piece.startsWith('**') && piece.endsWith('**')) p.append(node('strong',piece.slice(2,-2)))
-      else if(piece.startsWith('`') && piece.endsWith('`')) p.append(node('code',piece.slice(1,-1)))
-      else p.append(document.createTextNode(piece))
-    }
-    parent.append(p)
+function copyButton(getText,label='复制') {
+  const b=node('button','复制','copy')
+  b.type='button';b.title=label;b.setAttribute('aria-label',label)
+  b.onclick=async e=>{
+    e.stopPropagation()
+    try {
+      const text=getText()
+      if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(text)
+      else {
+        const area=node('textarea');area.value=text;document.body.append(area);area.select()
+        document.execCommand('copy');area.remove()
+      }
+      b.textContent='已复制';b.classList.add('done')
+      setTimeout(()=>{b.textContent='复制';b.classList.remove('done')},1400)
+    } catch { notice('复制失败，请长按选择文本') }
   }
+  return b
+}
+function codeBlock(language,text) {
+  const box=node('div',null,'code')
+  const head=node('div',null,'codehead')
+  head.append(node('span',language || '代码'),copyButton(()=>text,'复制代码'))
+  box.append(head,['diff','patch'].includes((language||'').toLowerCase()) ? patch(text) : node('pre',text))
+  if ((language||'').toLowerCase()==='html') {
+    const more=node('details');more.append(node('summary','HTML 预览'))
+    more.ontoggle=()=>{if(more.open && !more.querySelector('iframe')) more.append(htmlPreview(text))}
+    box.append(more)
+  }
+  return box
+}
+function renderBlocks(parent,blocks,depth=0) {
+  for (const block of blocks) {
+    if (block.type==='heading') {
+      const h=node('h'+Math.min(5,block.level+1));h.append(...inlineMarkdown(block.text));parent.append(h)
+    } else if (block.type==='paragraph') {
+      const p=node('p');p.append(...inlineMarkdown(block.text));parent.append(p)
+    } else if (block.type==='code') {
+      parent.append(codeBlock(block.language,block.text))
+    } else if (block.type==='rule') {
+      parent.append(node('hr'))
+    } else if (block.type==='quote') {
+      const q=node('blockquote');renderBlocks(q,block.blocks,depth+1);parent.append(q)
+    } else if (block.type==='table') {
+      const wrap=node('div',null,'tablewrap'), table=node('table')
+      const head=node('tr')
+      block.header.forEach((cell,i)=>{const th=node('th');th.style.textAlign=block.alignments[i];th.append(...inlineMarkdown(cell));head.append(th)})
+      table.append(node('thead')).lastChild.append(head)
+      const body=node('tbody')
+      for (const row of block.rows) {
+        const tr=node('tr')
+        row.forEach((cell,i)=>{const td=node('td');td.style.textAlign=block.alignments[i];td.append(...inlineMarkdown(cell));tr.append(td)})
+        body.append(tr)
+      }
+      table.append(body);wrap.append(table);parent.append(wrap)
+    } else if (block.type==='list') {
+      const list=node(block.ordered?'ol':'ul')
+      if (block.ordered && block.start!==1) list.start=block.start
+      for (const item of block.items) {
+        const li=node('li')
+        if (item.checked!=null) {
+          li.classList.add('task')
+          const box=node('input');box.type='checkbox';box.checked=item.checked;box.disabled=true;li.append(box)
+        }
+        renderBlocks(li,item.blocks,depth+1);list.append(li)
+      }
+      parent.append(list)
+    }
+  }
+}
+function markdown(parent,text) {
+  if (!String(text).trim()) return
+  renderBlocks(parent,parseMarkdown(text))
 }
 function htmlPreview(html) {
   const frame=node('iframe')
@@ -252,11 +337,21 @@ function disclosure(id,title,cls) {
   return d
 }
 function timelineItems(events,start) {
+  let awaitingByline = true
   return activityRuns(events,start).map(run=>{
-    if (!run.process) return renderEvent(run.items[0])
+    if (!run.process) {
+      const event=run.items[0]
+      if (event.kind==='user') awaitingByline=true
+      const showsByline = event.kind==='assistant' && awaitingByline
+      if (showsByline) awaitingByline=false
+      return renderEvent({...event, showsByline})
+    }
     const steps=activitySteps(run)
     const ms=run.items[0].turnDurationMs
-    const card=disclosure('run'+run.id,'执行过程 · '+steps.length+' 项'+(ms!=null ? ' · '+Math.round(ms/1000)+' 秒' : ''),'process')
+    const failed=steps.some(({results,event})=>['failed','error','declined'].includes(results[results.length-1]?.toolStatus || event.toolStatus))
+    const seconds=ms!=null ? (ms<60000 ? Math.round(ms/1000)+' 秒' : Math.floor(ms/60000)+' 分 '+Math.round(ms%60000/1000)+' 秒') : null
+    const card=disclosure('run'+run.id,[runSummary(steps),failed?'有失败':null,seconds].filter(Boolean).join(' · '),'process')
+    if (failed) card.classList.add('failed')
     for (const {id,event,results} of steps) {
       const label=({diff:'文件修改',goal:'目标',clock:'时间上下文',tool:'工具调用',summary:'思考摘要',result:'工具结果'})[event.activityType || event.kind] || '步骤'
       const named=event.kind==='tool' && event.toolName
@@ -306,25 +401,16 @@ byId('viewChanges').onclick=()=>{
 }
 function renderEvent(event) {
   const el = node('div',null,'message '+(event.kind==='user'?'user':'assistant'))
-  if (event.kind === 'assistant') {
+  if (event.kind === 'assistant' && event.showsByline !== false) {
     const author = node('div',null,'byline'); author.append(agentMark(active.agent),document.createTextNode(active.agent)); el.append(author)
   }
-  const fences=/\x60{3}([^\n\x60]*)\n([\s\S]*?)\x60{3}/g
-  let pos=0
-  for (const match of event.text.matchAll(fences)) {
-    markdown(el,event.text.slice(pos,match.index))
-    el.append(['diff','patch'].includes(match[1].trim().toLowerCase()) ? patch(match[2]) : node('pre',match[2]))
-    if(match[1].trim().toLowerCase()==='html') {
-      const more=node('details');more.append(node('summary','HTML 预览'))
-      more.ontoggle=()=>{if(more.open && !more.querySelector('iframe')) more.append(htmlPreview(match[2]))}
-      el.append(more)
-    }
-    pos=match.index+match[0].length
-  }
-  markdown(el,event.text.slice(pos))
+  const body = node('div',null,'body')
+  markdown(body,event.kind==='user' ? displayText(event) : event.text)
+  el.append(body)
   const thread=active
   for(const ref of event.images || []) {
     const open=node('button','查看'+(ref.name || '图片'))
+    open.type='button'
     open.onclick=async()=>{
       open.disabled=true
       try {
@@ -338,7 +424,26 @@ function renderEvent(event) {
     el.append(open)
   }
   if (event.truncated) el.append(node('small',' 原生记录预览已截断'))
+  const source=event.kind==='user' ? displayText(event) : event.text
+  const actions=node('div',null,'msgactions')
+  actions.append(copyButton(()=>source,'复制原文'))
+  const asText=node('button','纯文本','copy');asText.type='button'
+  asText.onclick=async()=>{try{await navigator.clipboard.writeText(plainText(source));notice('已复制纯文本')}catch{notice('复制失败')}}
+  actions.append(asText)
+  el.append(actions)
   return el
+}
+function displayText(event) {
+  const value=(event.text || '').trim()
+  const open='<send_user_message_question_reply>', close='</send_user_message_question_reply>'
+  if (value.startsWith(open) && value.endsWith(close)) {
+    try {
+      const rows=JSON.parse(value.slice(open.length,-close.length))
+      const pairs=rows.map(r=>r && typeof r.question==='string' && typeof r.answer==='string' ? r.question+'\n'+r.answer : null)
+      if (pairs.length && pairs.every(Boolean)) return pairs.join('\n\n')
+    } catch {}
+  }
+  return event.text
 }
 async function refresh(s = active) {
   if (!s || loadingPage) return
@@ -387,6 +492,13 @@ byId('reload').onclick=loadList
 byId('older').onclick=()=>{cursor=pageStart;latestSignature='';controls();void refresh()}
 byId('latest').onclick=()=>{cursor=undefined;latestSignature='';controls();void refresh()}
 byId('search').oninput=renderList
+byId('clearSearch').onclick=()=>{byId('search').value='';renderList();byId('search').focus()}
+byId('copyChat').onclick=async()=>{
+  const rows=(lastHistory?.items || []).filter(e=>['user','assistant'].includes(e.kind) && !e.activityType)
+  if(!rows.length) {notice('本页没有可复制的消息');return}
+  const text=rows.map(e=>(e.kind==='user'?'**用户**':'**'+active.agent+'**')+'\n\n'+(e.kind==='user'?displayText(e):e.text)).join('\n\n---\n\n')
+  try {await navigator.clipboard.writeText(text);notice('已复制本页对话')} catch {notice('复制失败，请长按选择文本')}
+}
 for(const b of document.querySelectorAll('[data-close]')) b.onclick=()=>b.closest('dialog').close()
 byId('photo').onchange=e=>{
   if(!active) return
@@ -482,7 +594,17 @@ byId('createForm').onsubmit=async e=>{
     if(result.notice) notice(result.notice)
   } catch(e) {notice(e.message)} finally {submit.disabled=false}
 }
-textarea.oninput=controls
+textarea.oninput=()=>{
+  textarea.style.height='auto'
+  textarea.style.height=Math.min(textarea.scrollHeight,160)+'px'
+  controls()
+}
+textarea.onkeydown=e=>{
+  if (e.key!=='Enter' || e.shiftKey || e.altKey || e.isComposing) return
+  if (!matchMedia('(pointer:fine)').matches) return
+  e.preventDefault()
+  if (!byId('send').disabled) byId('composer').requestSubmit()
+}
 byId('composer').onsubmit=async e=>{
   e.preventDefault()
   if(byId('send').disabled || !active) return

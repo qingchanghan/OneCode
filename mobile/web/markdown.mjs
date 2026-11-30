@@ -1,0 +1,205 @@
+// Block-level Markdown for the phone and Android transcript. Mirrors the Swift
+// renderer in Sources/HarnessDesk/ConversationBrowser.swift so both clients show
+// the same lists, tables, quotes and code.
+const INDENT = line => { let n = 0; for (const c of line) { if (c === ' ') n += 1; else if (c === '\t') n += 4; else break } return n }
+const BLANK = line => !line.trim()
+const dropIndent = (line, count) => {
+  let removed = 0, i = 0
+  while (i < line.length && removed < count && (line[i] === ' ' || line[i] === '\t')) { removed += line[i] === '\t' ? 4 : 1; i++ }
+  return line.slice(i)
+}
+function fence(line) {
+  const t = line.trim(), c = t[0]
+  if (c !== '`' && c !== '~') return null
+  let run = 0
+  while (t[run] === c) run++
+  if (run < 3) return null
+  const info = t.slice(run).trim()
+  if (c === '`' && info.includes('`')) return null
+  return {char: c, run, info: info.split(/\s+/)[0] || ''}
+}
+function heading(line) {
+  const m = /^(#{1,6})(\s+(.*))?$/.exec(dropIndent(line, 3))
+  if (!m) return null
+  return {level: m[1].length, text: (m[3] || '').replace(/\s*#+\s*$/, '').trim()}
+}
+const isRule = line => INDENT(line) < 4 && /^([-*_])\s*(?:\1\s*){2,}$/.test(line.trim())
+function listMarker(line) {
+  const lead = INDENT(line), t = dropIndent(line, lead)
+  let m = /^([-*+])(\s+)(.*)$/.exec(t)
+  if (m) return {lead, width: 1 + Math.min(4, m[2].length), ordered: false, start: 0, text: m[3]}
+  if (/^[-*+]$/.test(t)) return {lead, width: 2, ordered: false, start: 0, text: ''}
+  m = /^(\d{1,9})([.)])(\s+)(.*)$/.exec(t)
+  if (m) return {lead, width: m[1].length + 1 + Math.min(4, m[3].length), ordered: true, start: Number(m[1]), text: m[4]}
+  return null
+}
+export function cells(line) {
+  let value = line.trim()
+  if (value.startsWith('|')) value = value.slice(1)
+  if (value.endsWith('|') && !value.endsWith('\\|')) value = value.slice(0, -1)
+  const out = []
+  let current = '', escaped = false, code = false
+  for (const c of value) {
+    if (escaped) { current += c; escaped = false; continue }
+    if (c === '\\') { escaped = true; current += c; continue }
+    if (c === '`') code = !code
+    if (c === '|' && !code) { out.push(current); current = ''; continue }
+    current += c
+  }
+  out.push(current)
+  return out.map(x => x.trim().replace(/\\\|/g, '|'))
+}
+function separator(line) {
+  if (!line.includes('-')) return null
+  const parts = cells(line)
+  if (!parts.length || !parts.every(p => /^:?-{1,}:?$/.test(p))) return null
+  return parts.map(p => p.startsWith(':') && p.endsWith(':') ? 'center' : p.endsWith(':') ? 'right' : 'left')
+}
+const startsBlock = line => !!(fence(line) || heading(line) || dropIndent(line, 3).startsWith('>') || listMarker(line) || isRule(line))
+
+export function parse(text) {
+  const lines = String(text).replace(/\r\n/g, '\n').split('\n')
+  const out = []
+  let i = 0
+  while (i < lines.length) {
+    const line = lines[i]
+    if (BLANK(line)) { i++; continue }
+    const open = fence(line)
+    if (open) {
+      const base = INDENT(line), body = []
+      i++
+      while (i < lines.length) {
+        const close = fence(lines[i])
+        if (close && close.char === open.char && close.run >= open.run && !close.info) { i++; break }
+        body.push(dropIndent(lines[i], base)); i++
+      }
+      out.push({type: 'code', language: open.info, text: body.join('\n')})
+      continue
+    }
+    const head = heading(line)
+    if (head) { out.push({type: 'heading', level: head.level, text: head.text}); i++; continue }
+    if (isRule(line)) { out.push({type: 'rule'}); i++; continue }
+    if (dropIndent(line, 3).startsWith('>')) {
+      const inner = []
+      while (i < lines.length && !BLANK(lines[i])) {
+        const t = dropIndent(lines[i], 3)
+        if (t.startsWith('>')) inner.push(t.slice(1).replace(/^ /, ''))
+        else if (!startsBlock(lines[i])) inner.push(lines[i])
+        else break
+        i++
+      }
+      out.push({type: 'quote', blocks: parse(inner.join('\n'))})
+      continue
+    }
+    const first = listMarker(line)
+    if (first) {
+      const items = []
+      let marker
+      while (i < lines.length && (marker = listMarker(lines[i])) && marker.lead <= first.lead + 1 && marker.ordered === first.ordered) {
+        const contentIndent = marker.lead + marker.width
+        const body = [marker.text]
+        i++
+        while (i < lines.length) {
+          const next = lines[i]
+          if (BLANK(next)) {
+            let j = i + 1
+            while (j < lines.length && BLANK(lines[j])) j++
+            if (j < lines.length && INDENT(lines[j]) >= contentIndent) { body.push(''); i++; continue }
+            break
+          }
+          if (INDENT(next) >= contentIndent) { body.push(dropIndent(next, contentIndent)); i++; continue }
+          const nested = listMarker(next)
+          if (nested && nested.lead > marker.lead) { body.push(dropIndent(next, Math.min(nested.lead, contentIndent))); i++; continue }
+          if (startsBlock(next)) break
+          body.push(next.trim()); i++
+        }
+        let checked = null
+        const box = /^\[([ xX])\]\s*(.*)$/.exec(body[0] || '')
+        if (box) { checked = box[1].toLowerCase() === 'x'; body[0] = box[2] }
+        items.push({checked, blocks: parse(body.join('\n'))})
+        let j = i
+        while (j < lines.length && BLANK(lines[j])) j++
+        const after = j > i && j < lines.length ? listMarker(lines[j]) : null
+        if (after && after.lead <= first.lead + 1 && after.ordered === first.ordered) i = j
+      }
+      out.push({type: 'list', ordered: first.ordered, start: first.start, items})
+      continue
+    }
+    const aligns = i + 1 < lines.length && line.includes('|') ? separator(lines[i + 1]) : null
+    if (aligns) {
+      const header = cells(line)
+      if (header.length === aligns.length || (header.length > 1 && Math.abs(header.length - aligns.length) <= 1)) {
+        const width = Math.max(header.length, aligns.length)
+        const pad = row => [...row, ...Array(Math.max(0, width - row.length)).fill('')].slice(0, width)
+        const rows = []
+        i += 2
+        while (i < lines.length && !BLANK(lines[i]) && lines[i].includes('|')) { rows.push(pad(cells(lines[i]))); i++ }
+        out.push({type: 'table', header: pad(header), alignments: pad(aligns).map(a => a || 'left'), rows})
+        continue
+      }
+    }
+    const para = [line.trim()]
+    i++
+    while (i < lines.length && !BLANK(lines[i]) && !startsBlock(lines[i])) {
+      if (lines[i].includes('|') && i + 1 < lines.length && separator(lines[i + 1])) break
+      para.push(lines[i].trim()); i++
+    }
+    out.push({type: 'paragraph', text: para.join('\n')})
+  }
+  return out
+}
+
+/// Inline spans: code, bold, italic, links, autolinks. Returns DOM nodes.
+export function inline(source, make) {
+  const value = String(source)
+  const node = make || ((tag, value) => {
+    const el = document.createElement(tag)
+    if (value != null) el.textContent = value
+    return el
+  })
+  const out = []
+  const plain = value => ({textContent: value == null ? '' : String(value)})
+  const span = chunk => (make ? plain(chunk) : document.createTextNode(chunk))
+  const pattern = /(`+)([\s\S]*?)\1|\*\*([\s\S]+?)\*\*|__([\s\S]+?)__|(?<![*\w])\*([^*\n]+)\*(?!\*)|(?<!\w)_([^_\n]+)_(?!\w)|!?\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)|(https?:\/\/[^\s<>"'，。）】]+)/g
+  let last = 0
+  for (const m of value.matchAll(pattern)) {
+    if (m.index > last) out.push(span(value.slice(last, m.index)))
+    last = m.index + m[0].length
+    if (m[2] !== undefined) out.push(node('code', m[2].trim()))
+    else if (m[3] !== undefined || m[4] !== undefined) out.push(node('strong', m[3] ?? m[4]))
+    else if (m[5] !== undefined || m[6] !== undefined) out.push(node('em', m[5] ?? m[6]))
+    else if (m[8] !== undefined) {
+      const safe = /^https?:\/\//i.test(m[8])
+      const el = node(safe ? 'a' : 'span', m[7] || m[8])
+      if (safe) { el.href = m[8]; el.target = '_blank'; el.rel = 'noopener noreferrer' }
+      out.push(el)
+    } else if (m[9] !== undefined) {
+      const el = node('a', m[9]); el.href = m[9]; el.target = '_blank'; el.rel = 'noopener noreferrer'
+      out.push(el)
+    }
+  }
+  if (last < value.length) out.push(span(value.slice(last)))
+  return out
+}
+
+/// Markdown reduced to plain text, for the copy-as-text action.
+export function plainText(text) {
+  const strip = value => inline(value, (tag, v) => ({textContent: v == null ? '' : String(v)})).map(n => n.textContent || '').join('')
+  const render = (blocks, depth) => blocks.flatMap(block => {
+    switch (block.type) {
+      case 'heading': case 'paragraph': return [strip(block.text)]
+      case 'code': return [block.text]
+      case 'rule': return []
+      case 'quote': return render(block.blocks, depth).map(l => '  ' + l)
+      case 'table': return [block.header, ...block.rows].map(row => row.map(strip).join('\t'))
+      case 'list': return block.items.flatMap((item, n) => {
+        const lines = render(item.blocks, depth + 1)
+        const mark = block.ordered ? (block.start + n) + '. ' : '• '
+        const pad = '  '.repeat(depth)
+        return lines.map((l, k) => k === 0 ? pad + mark + l : pad + '   ' + l)
+      })
+      default: return []
+    }
+  })
+  return render(parse(text), 0).join('\n')
+}

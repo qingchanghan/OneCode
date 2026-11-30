@@ -18,3 +18,26 @@ test('a result joins its call only in the same activity run and turn', () => {
   assert.equal(activitySteps(runs[0])[0].results.length,1)
   assert.equal(activitySteps(runs[1])[0].results.length,0)
 })
+
+test('block Markdown keeps lists, tables, quotes and code out of plain paragraphs', async () => {
+  const {parse, plainText} = await import('../mobile/web/markdown.mjs')
+  const blocks = parse(['# 标题','正文 **粗体** 与 `code`','','1. 一','   - 嵌套','   - [x] 完成','2. 二','','> 引用','','| a | b |','|:--|--:|','| 1 | x \\| y |','','---','```swift','let x = 1','```'].join('\n'))
+  assert.deepEqual(blocks.map(b => b.type), ['heading','paragraph','list','quote','table','rule','code'])
+  const [, , list, quote, table] = blocks
+  assert.equal(list.ordered, true)
+  assert.equal(list.items.length, 2)
+  assert.equal(list.items[0].blocks[1].items[1].checked, true)
+  assert.equal(quote.blocks[0].text, '引用')
+  assert.deepEqual(table.alignments, ['left','right'])
+  assert.deepEqual(table.rows, [['1','x | y']])
+  assert.equal(blocks.at(-1).language, 'swift')
+  assert.match(plainText('- 一\n- 二\n\n**粗体**'), /• 一\n• 二\n粗体/)
+})
+
+test('an activity run is summarised by what it did', async () => {
+  const {runSummary} = await import('../mobile/web/conversation.mjs')
+  const step = (toolName, kind = 'tool', activityType) => ({event: {kind, toolName, activityType}, results: []})
+  assert.equal(runSummary([step('bash'), step('bash'), step('read'), step('edit')]),
+    '运行 2 条命令 · 修改 1 个文件 · 读取 1 个文件')
+  assert.equal(runSummary([step(undefined, 'summary')]), '思考')
+})

@@ -79,3 +79,27 @@ export function activitySteps(run) {
   })
   return steps
 }
+
+/// One-line description of an activity run, matching the native clients.
+export function runSummary(steps) {
+  const kinds = {commands:0, reads:0, edits:0, searches:0, web:0, thoughts:0, other:0}
+  for (const {event} of steps) {
+    const name=(event.toolName || '').toLowerCase()
+    if (event.activityType==='diff' || /edit|write|patch|apply/.test(name)) kinds.edits++
+    else if (/read|view|cat\b/.test(name)) kinds.reads++
+    else if (/grep|glob|search|find|list|ls\b|director/.test(name)) kinds.searches++
+    else if (/web|fetch|browser|http/.test(name)) kinds.web++
+    else if (event.kind==='tool') kinds.commands++
+    else if (event.kind==='summary') kinds.thoughts++
+    else kinds.other++
+  }
+  const parts=[]
+  if (kinds.commands) parts.push('运行 '+kinds.commands+' 条命令')
+  if (kinds.edits) parts.push('修改 '+kinds.edits+' 个文件')
+  if (kinds.reads) parts.push('读取 '+kinds.reads+' 个文件')
+  if (kinds.searches) parts.push('搜索 '+kinds.searches+' 次')
+  if (kinds.web) parts.push('访问网页 '+kinds.web+' 次')
+  if (!parts.length && kinds.thoughts) parts.push('思考')
+  if (kinds.other && parts.length<3) parts.push(parts.length ? '其他 '+kinds.other+' 步' : kinds.other+' 个步骤')
+  return parts.slice(0,3).join(' · ') || '执行过程'
+}

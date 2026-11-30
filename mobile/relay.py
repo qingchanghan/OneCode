@@ -107,7 +107,7 @@ def make_app(config):
         name = req.match_info.get("name") or "index.html"
         if name == "mark.svg":
             raise web.HTTPFound("/onecode-192.png")
-        if name not in {"index.html","app.js","transport.mjs","conversation.mjs","style.css","manifest.webmanifest","onecode-192.png","onecode-512.png","agent-marks.png"}:
+        if name not in {"index.html","app.js","transport.mjs","conversation.mjs","markdown.mjs","style.css","manifest.webmanifest","onecode-192.png","onecode-512.png","agent-marks.png"}:
             raise web.HTTPNotFound()
         return web.FileResponse(ASSETS/name)
     app.router.add_get("/", static)

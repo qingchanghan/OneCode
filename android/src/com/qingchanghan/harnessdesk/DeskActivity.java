@@ -85,7 +85,8 @@ public final class DeskActivity extends Activity {
                 String mime;
                 switch (path) {
                     case "/index.html": mime = "text/html"; break;
-                    case "/app.js": case "/transport.mjs": case "/conversation.mjs": mime = "text/javascript"; break;
+                    case "/app.js": case "/transport.mjs": case "/conversation.mjs": case "/markdown.mjs":
+                        mime = "text/javascript"; break;
                     case "/style.css": mime = "text/css"; break;
                     case "/onecode-192.png": case "/onecode-512.png": case "/agent-marks.png": mime = "image/png"; break;
                     case "/manifest.webmanifest": mime = "application/manifest+json"; break;
@@ -134,8 +135,11 @@ public final class DeskActivity extends Activity {
         if (web==null) {super.onBackPressed();return;}
         web.evaluateJavascript("(function(){var d=document.querySelector('dialog[open]');" +
             "if(d && d.id!=='pair'){d.close();return 'handled'};" +
-            "if(!d && document.body.classList.contains('open')){document.getElementById('back').click();return 'handled'};" +
-            "if(!d && document.querySelector('[data-view=groups][aria-pressed=true]')){document.querySelector('[data-view=recent]').click();return 'handled'};" +
+            "if(d) return 'exit';" +
+            "if(document.body.classList.contains('open')){document.getElementById('back').click();return 'handled'};" +
+            "var s=document.getElementById('search');" +
+            "if(s && s.value){s.value='';s.dispatchEvent(new Event('input'));return 'handled'};" +
+            "if(document.querySelector('[data-view=groups][aria-pressed=true]')){document.querySelector('[data-view=recent]').click();return 'handled'};" +
             "return 'exit'})()", result -> {
             if ("\"handled\"".equals(result)) return;
             new AlertDialog.Builder(this).setItems(new String[]{"退出","连接其他中转"},(d,i)->{

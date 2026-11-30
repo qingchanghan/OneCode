@@ -114,3 +114,48 @@ dialog button+button {background:var(--surface);color:var(--ink)}
 .patch span {display:block;min-width:max-content}
 .patch .added {color:#217147;background:#4bb57420}.patch .removed {color:#a33d38;background:#df726820}
 @media(prefers-color-scheme:dark) {.patch .added {color:#91cfa6}.patch .removed {color:#efa49c}}
+
+/* Agent filter chips */
+#agentFilter {display:flex;gap:6px;overflow-x:auto;scrollbar-width:none;margin:9px 16px 0;padding-bottom:2px}
+#agentFilter::-webkit-scrollbar {display:none}
+.chip {display:inline-flex;align-items:center;gap:5px;flex:none;padding:6px 11px;font-size:12.5px;border-radius:999px;
+  background:var(--surface);color:var(--muted);border:1px solid transparent}
+.chip .mark {width:14px;height:14px}
+.chip[aria-pressed=true] {background:var(--card);color:var(--ink);border-color:var(--edge);font-weight:600}
+.search button {border:0;background:transparent;color:var(--muted);font-size:20px;line-height:1;padding:0 2px;min-width:28px}
+
+/* Rich message body */
+.message .body>*:first-child {margin-top:0}
+.message h2,.message h3,.message h4,.message h5 {margin:14px 0 6px;line-height:1.35}
+.message h2 {font-size:19px}.message h3 {font-size:17px}.message h4,.message h5 {font-size:15px}
+.message ul,.message ol {margin:6px 0;padding-left:1.5em}
+.message li {margin:3px 0}
+.message li.task {list-style:none;margin-left:-1.2em}
+.message li.task input {margin-right:6px;vertical-align:-1px}
+.message blockquote {margin:8px 0;padding:2px 0 2px 12px;border-left:3px solid var(--edge);color:var(--muted)}
+.message hr {border:0;border-top:1px solid var(--line);margin:14px 0}
+.message a {color:#3b74c4;overflow-wrap:anywhere}
+@media(prefers-color-scheme:dark) {.message a {color:#87b2f0}}
+.tablewrap {overflow-x:auto;margin:10px 0;border:1px solid var(--line);border-radius:8px}
+.message table {border-collapse:collapse;font-size:13.5px;min-width:100%}
+.message th,.message td {padding:7px 11px;border-bottom:1px solid var(--line);white-space:nowrap}
+.message thead th {background:var(--surface);font-weight:620}
+.message tbody tr:last-child td {border-bottom:0}
+.code {margin:10px 0;border:1px solid var(--line);border-radius:9px;overflow:hidden;background:var(--surface)}
+.codehead {display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 6px 4px 11px;
+  font:11px/1.6 ui-monospace,monospace;color:var(--muted);border-bottom:1px solid var(--line)}
+.code pre {margin:0;border-radius:0;background:transparent;max-height:46dvh}
+.copy {font-size:11.5px;color:var(--muted);padding:5px 8px;border-radius:6px;background:var(--card)}
+.copy.done {color:var(--live)}
+.msgactions {display:flex;gap:4px;margin-top:4px;opacity:0;transition:opacity .12s}
+.message:hover .msgactions,.message:focus-within .msgactions {opacity:1}
+.message.user .msgactions {justify-content:flex-end}
+@media(hover:none) {.msgactions {display:none}}
+.process.failed>summary {color:#b4562f}
+.message.user .msgactions {display:none}
+.process>summary {font:13px/1.5 system-ui,-apple-system,"Roboto","PingFang SC",sans-serif;font-weight:500;color:var(--muted)}
+.process {background:transparent;border:0;margin:8px 0}
+.process>summary {padding:6px 4px;border-radius:7px}
+.process[open] {background:var(--process);border:1px solid var(--line)}
+.process[open]>summary {color:var(--ink)}
+textarea {resize:none;field-sizing:content}
