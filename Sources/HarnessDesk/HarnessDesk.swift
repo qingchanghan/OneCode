@@ -1,7 +1,7 @@
 import SwiftUI
 import AppKit
 
-struct Session: Decodable, Hashable, LibrarySession {
+struct Session: Codable, Hashable, LibrarySession {
     static let supportedAgents = ["Codex", "DeepSeek Harness", "Claude Code", "Antigravity"]
     let host, agent, id, title, project: String
     let updated: Double
@@ -55,9 +55,20 @@ enum Worker {
     @Published var selected: Session?
     @Published var search = ""
 
+    /// The last index, so the sidebar is populated the moment the window opens.
+    private static var snapshot: URL? {
+        guard let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return nil }
+        return base.appendingPathComponent("OneCode", isDirectory: true).appendingPathComponent("sessions.json")
+    }
+    private struct Snapshot: Codable { let hosts: [String]; let sessions: [Session] }
+
     init() {
         let args = CommandLine.arguments
         if let i = args.firstIndex(of:"--ssh"), i+1 < args.count { add(args[i+1]) }
+        if let url = Self.snapshot, let data = try? Data(contentsOf: url),
+           let saved = try? JSONDecoder().decode(Snapshot.self, from: data), saved.hosts == hosts {
+            sessions = saved.sessions
+        }
     }
     func add(_ host: String) {
         let name = host.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -90,6 +101,10 @@ enum Worker {
             for session in result.sessions { awaitingIndex[session.key] = nil }
             sessions = (result.sessions + awaitingIndex.values).sorted { $0.updated > $1.updated }
             warnings = result.warnings; online = result.online
+            if let url = Self.snapshot, let data = try? JSONEncoder().encode(Snapshot(hosts: currentHosts, sessions: result.sessions)) {
+                try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try? data.write(to: url, options: .atomic)
+            }
         } catch { warnings = [error.localizedDescription] }
         if currentHosts != hosts { Task { await Task.yield(); await refresh() } }
     }

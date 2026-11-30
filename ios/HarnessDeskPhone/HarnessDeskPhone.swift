@@ -24,7 +24,16 @@ final class WorkspaceModel: ObservableObject {
         Task { await refresh() }
     }
 
-    init() { restoreIfNeeded() }
+    /// The last list, shown immediately on launch while the relay is asked again.
+    private static var snapshot: URL? {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?.appendingPathComponent("catalog.json")
+    }
+
+    init() {
+        restoreIfNeeded()
+        if relay != nil, let url = Self.snapshot, let data = try? Data(contentsOf: url),
+           let saved = try? JSONDecoder().decode(PhoneCatalog.self, from: data) { catalog = saved }
+    }
 
     func restoreIfNeeded() {
         guard relay == nil else { return }
@@ -84,6 +93,7 @@ final class WorkspaceModel: ObservableObject {
             }
             guard !Task.isCancelled, revision == latestRead else { return }
             catalog = PhoneCatalog(host: allMachines ? "全部机器" : targets[0].name, sessions: rows.sorted { $0.updated > $1.updated })
+            if failures.isEmpty, let url = Self.snapshot, let data = try? JSONEncoder().encode(catalog) { try? data.write(to: url, options: .atomic) }
             issue = failures.isEmpty ? nil : failures.joined(separator: "\n")
         } catch {
             if !Task.isCancelled, revision == latestRead { issue = error.localizedDescription }
@@ -207,7 +217,8 @@ struct Workspace: View {
                     Button("连接设置", systemImage: "key") { repairing = true }
                 } label: {
                     HStack(spacing: 5) {
-                        Circle().fill(model.onlineCount > 0 ? Color.green : Color.orange).frame(width: 6, height: 6)
+                        Circle().fill(model.machines.isEmpty ? Color.secondary.opacity(0.4) : model.onlineCount > 0 ? Color.green : Color.orange)
+                            .frame(width: 6, height: 6)
                         Text(model.machineName).font(.subheadline.weight(.semibold))
                         Image(systemName: "chevron.down").font(.system(size: 9, weight: .bold)).foregroundStyle(.secondary)
                     }

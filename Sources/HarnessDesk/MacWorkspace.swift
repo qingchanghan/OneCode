@@ -76,6 +76,10 @@ struct WorkspaceView: View {
             }.hidden()
         }
         .task {
+            // Open the last conversation from the saved index before the live refresh lands.
+            if store.selected == nil, let saved = store.sessions.first(where: { $0.key == lastConversation }) {
+                store.selected = saved
+            }
             await store.refresh()
             if store.selected == nil {
                 store.selected = store.sessions.first { $0.key == lastConversation } ?? store.sessions.first

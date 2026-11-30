@@ -34,7 +34,7 @@ struct Pairing {
     }
 }
 
-struct PhoneSession: Decodable, Hashable, LibrarySession {
+struct PhoneSession: Codable, Hashable, LibrarySession {
     let id, agent, title, project: String
     let updated: Double
     let archived, subagent: Bool?
@@ -43,7 +43,7 @@ struct PhoneSession: Decodable, Hashable, LibrarySession {
     var identity: String { [target ?? "default",agent,id].joined(separator:"/") }
 }
 
-struct PhoneCatalog: Decodable {
+struct PhoneCatalog: Codable {
     let host: String
     let sessions: [PhoneSession]
     func routed(_ target:String) -> [PhoneSession] {
