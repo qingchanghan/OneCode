@@ -333,6 +333,13 @@ struct Workspace: View {
                 Button { path.append(session) } label: {
                     PhoneSessionRow(session: session, showsMachine: model.allMachines)
                 }.buttonStyle(PhoneRowStyle())
+                    .contextMenu {
+                        Button("复制标题", systemImage: "doc.on.doc") { Clipboard.copy(session.shortTitle) }
+                        Button("复制会话 ID", systemImage: "number") { Clipboard.copy(session.id) }
+                        if !session.project.isEmpty { Button("复制项目路径", systemImage: "folder") { Clipboard.copy(session.project) } }
+                    } preview: {
+                        PhoneSessionRow(session: session).frame(width: 340).background(DeskInk.raised(scheme))
+                    }
                 if index < rows.count - 1 {
                     Divider().padding(.leading, 52)
                 }

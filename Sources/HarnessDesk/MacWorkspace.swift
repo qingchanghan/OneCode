@@ -270,6 +270,20 @@ struct MacSidebar: View {
             if mode == .tree {
                 BrowseTabs(order: $order).controlSize(.small).padding(.horizontal, 10).padding(.bottom, 4)
             }
+            if !store.warnings.isEmpty {
+                Button { hostsOpen = true } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                        Text(Self.warningSummary(store.warnings)).lineLimit(2).multilineTextAlignment(.leading)
+                        Spacer(minLength: 0)
+                        Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(.tertiary)
+                    }.font(.system(size: 11.5)).foregroundStyle(.secondary)
+                        .padding(.horizontal, 10).padding(.vertical, 7)
+                        .background(Color.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
+                        .contentShape(Rectangle())
+                }.buttonStyle(.plain).padding(.horizontal, 10).padding(.bottom, 4)
+                    .help(store.warnings.joined(separator: "\n"))
+            }
             ScrollViewReader { reader in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 1) {
@@ -287,10 +301,6 @@ struct MacSidebar: View {
                             Image(systemName: store.search.isEmpty ? "tray" : "magnifyingglass").font(.system(size: 20)).foregroundStyle(.tertiary)
                             Text(store.search.isEmpty ? "没有会话" : "没有匹配「\(store.search)」的会话").font(.callout).foregroundStyle(.secondary)
                         }.frame(maxWidth: .infinity).padding(.top, 40)
-                    }
-                    if !store.warnings.isEmpty {
-                        Label(store.warnings.joined(separator: "\n"), systemImage: "exclamationmark.triangle")
-                            .font(.caption).foregroundStyle(.orange).textSelection(.enabled).padding(10)
                     }
                 }.padding(.horizontal, 8).padding(.bottom, 12)
             }.onChange(of: store.selected?.key) { _, key in
@@ -461,7 +471,8 @@ struct MacSidebar: View {
         HStack(spacing: 4) {
             Button { hostsOpen.toggle() } label: {
                 HStack(spacing: 6) {
-                    Circle().fill(store.online.isEmpty ? Color.orange : Color.green).frame(width: 7, height: 7)
+                    Circle().fill(store.online.isEmpty ? Color.red : store.online.count < store.hosts.count ? Color.orange : Color.green)
+                        .frame(width: 7, height: 7)
                     Text(store.loading ? "正在同步…" : "\(store.online.count)/\(store.hosts.count) 台机器在线")
                         .font(.system(size: 12)).foregroundStyle(.secondary)
                     Image(systemName: "chevron.up").font(.system(size: 8, weight: .semibold)).foregroundStyle(.tertiary)
@@ -477,6 +488,14 @@ struct MacSidebar: View {
         }.padding(.horizontal, 6).frame(height: 40)
     }
 
+    /// "devbox 无法连接" rather than a raw SSH transcript.
+    static func warningSummary(_ warnings: [String]) -> String {
+        let hosts = warnings.compactMap { $0.components(separatedBy: " · ").first }.filter { !$0.isEmpty }
+        let unique = Array(NSOrderedSet(array: hosts)) as? [String] ?? hosts
+        if unique.isEmpty { return warnings.first ?? "" }
+        return unique.prefix(2).joined(separator: "、") + (unique.count > 2 ? " 等 \(unique.count) 台" : "") + " 暂时无法读取，点按查看"
+    }
+
     private var hostsPanel: some View {
         VStack(alignment: .leading, spacing: 2) {
             Text("机器").font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary).padding(.horizontal, 10).padding(.top, 10).padding(.bottom, 4)
@@ -487,7 +506,10 @@ struct MacSidebar: View {
                     Image(systemName: host == "local" ? "laptopcomputer" : "server.rack").frame(width: 18).foregroundStyle(.secondary)
                     VStack(alignment: .leading, spacing: 1) {
                         Text(host == "local" ? "本机" : host).font(.system(size: 13))
-                        Text(online ? "在线 · \(count) 个会话" : "离线或无法连接").font(.system(size: 11)).foregroundStyle(.secondary)
+                        Text(online ? "在线 · \(count) 个会话" : (store.warnings.first { $0.hasPrefix(host + " · ") }?
+                                .components(separatedBy: " · ").dropFirst().joined(separator: " · ") ?? "离线或无法连接"))
+                            .font(.system(size: 11)).foregroundStyle(online ? Color.secondary : Color.orange).lineLimit(3)
+                            .help(store.warnings.filter { $0.hasPrefix(host + " · ") }.joined(separator: "\n"))
                     }
                     Spacer()
                     Circle().fill(online ? Color.green : Color.orange).frame(width: 7, height: 7)
@@ -495,7 +517,7 @@ struct MacSidebar: View {
                         Button { store.remove(host) } label: { Image(systemName: "minus.circle") }
                             .buttonStyle(.plain).foregroundStyle(.tertiary).help("移除这台机器")
                     }
-                }.padding(.horizontal, 10).frame(height: 40)
+                }.padding(.horizontal, 10).frame(minHeight: 40).padding(.vertical, 2)
             }
             Divider().padding(.vertical, 4)
             Button { hostsOpen = false; addHost() } label: {
