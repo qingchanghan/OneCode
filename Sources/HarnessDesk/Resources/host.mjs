@@ -200,17 +200,21 @@ function reportedUsage(agent, record) {
   }
 }
 
-function isCodexEnvironment(text) {
+function codexContextKind(text) {
   const value = text.trim()
-  return value.startsWith('<environment_context>') && value.endsWith('</environment_context>') &&
-    value.indexOf('</environment_context>') === value.length - '</environment_context>'.length
+  const environmentEnd = '</environment_context>'
+  if (value.startsWith('<environment_context>') && value.endsWith(environmentEnd) &&
+      value.indexOf(environmentEnd) === value.length - environmentEnd.length) return 'environment'
+  const instructionsEnd = '</INSTRUCTIONS>'
+  if (value.startsWith('# AGENTS.md instructions') && value.includes('\n<INSTRUCTIONS>') &&
+      value.endsWith(instructionsEnd) && value.indexOf(instructionsEnd) === value.length - instructionsEnd.length) return 'instructions'
 }
 
 function publicItems(agent,r) {
   const items = []
   const push = (kind,text,activityType) => {
     if (typeof text !== 'string' || !text.trim()) return
-    if (agent === 'Codex' && kind === 'user' && isCodexEnvironment(text)) activityType = 'environment'
+    if (agent === 'Codex' && kind === 'user') activityType = codexContextKind(text) || activityType
     items.push({kind,text,...(activityType ? {activityType} : {})})
   }
   function blocks(role,content,activityType) {
@@ -285,7 +289,7 @@ function codexStoredItem(item) {
   switch (item.type) {
     case 'userMessage':
       kind='user'; text=textOf(item.content)
-      if (isCodexEnvironment(text)) activityType='environment'
+      activityType=codexContextKind(text)
       break
     case 'agentMessage': kind='assistant'; text=item.text; if (item.phase==='commentary') activityType='commentary'; break
     case 'reasoning': kind='summary'; text=item.summary.filter(t => typeof t==='string').join('\n'); break

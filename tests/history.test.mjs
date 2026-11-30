@@ -64,6 +64,8 @@ test('Codex database-only conversations can be opened and paged with public reas
   db.exec("CREATE TABLE thread_items(thread_id,rollout_ordinal,item_type,item_json); CREATE TABLE thread_turns(thread_id)")
   const insert = db.prepare('INSERT INTO thread_items VALUES(?,?,?,?)')
   const sequence = [
+    {type:'userMessage',content:[{type:'text',text:'# AGENTS.md instructions for /repo\n<INSTRUCTIONS>\nProject rules\n</INSTRUCTIONS>'}]},
+    {type:'userMessage',content:[{type:'text',text:'<environment_context>\n<cwd>/repo</cwd>\n</environment_context>'}]},
     {type:'userMessage',content:[{type:'text',text:'start'}]},
     {type:'reasoning',summary:[],content:['private']},
     {type:'reasoning',summary:['visible'],content:['private']},
@@ -77,8 +79,9 @@ test('Codex database-only conversations can be opened and paged with public reas
     Buffer.from(JSON.stringify({op:'history',agent:'Codex',id:'target',limit:2,before})).toString('base64')],
     {env:{...process.env,CODEX_HOME:home}}))
   const last = run()
-  assert.equal(last.total,4)
-  assert.equal(last.start,2)
+  assert.equal(last.total,6)
+  assert.equal(last.start,4)
+  assert.deepEqual(run(2).items.map(v=>v.activityType), ['instructions','environment'])
   assert.deepEqual(last.items.map(v=>v.text),['pwd\n/repo','finished'])
   assert.deepEqual(run(last.start).items.map(v=>v.text),['start','visible'])
 })

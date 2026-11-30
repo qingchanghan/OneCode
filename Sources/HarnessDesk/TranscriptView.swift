@@ -29,14 +29,13 @@ struct TranscriptView: View {
                             ForEach(block.events.indices, id: \.self) { index in
                                 let event = block.events[index]
                                 let key = block.id + index
-                                let kind = event.activityType == "environment" ? "运行环境" : event.activityType == "diff" ? "文件修改" : event.activityType == "result" ? "工具结果" : event.kind == "summary" ? "思考摘要" : event.kind == "tool" ? "工具调用" : "进展"
                                 VStack(alignment: .leading, spacing: 6) {
                                     Button {
                                         if !details.insert(key).inserted { details.remove(key) }
                                     } label: {
                                         HStack(spacing: 7) {
                                             Image(systemName: details.contains(key) ? "chevron.down" : "chevron.right")
-                                            Text(kind).fontWeight(.medium)
+                                            Text(event.activityLabel).fontWeight(.medium)
                                             Text(verbatim: String(event.text.prefix(120))).lineLimit(1)
                                         }.font(.caption).foregroundStyle(.secondary)
                                     }.buttonStyle(.plain).accessibilityValue(details.contains(key) ? "已展开" : "已收起")

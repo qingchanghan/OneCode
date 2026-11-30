@@ -26,6 +26,20 @@ struct Event: Decodable, Hashable {
         }
         return text
     }
+    var activityLabel: String {
+        switch activityType {
+        case "instructions": return "项目说明"
+        case "environment": return "运行环境"
+        case "diff": return "文件修改"
+        case "result": return "工具结果"
+        default:
+            switch kind {
+            case "summary": return "思考摘要"
+            case "tool": return "工具调用"
+            default: return "进展"
+            }
+        }
+    }
     var isActivity: Bool { ["tool", "summary", "activity"].contains(kind) || activityType != nil }
 }
 struct Usage: Decodable {
