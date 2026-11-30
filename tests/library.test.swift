@@ -3,11 +3,12 @@ import Foundation
 @main
 enum LibraryChecks {
     struct Row: LibrarySession {
-        let agent = "Codex"
+        let agent: String
         let title = "会话"
         let id, project: String
         let updated: Double
-        init(id: String, project: String, updated: Double) {
+        init(id: String, project: String, updated: Double, agent: String = "Codex") {
+            self.agent = agent
             self.id = id; self.project = project; self.updated = updated
         }
         let archived: Bool? = nil, subagent: Bool? = nil
@@ -15,9 +16,31 @@ enum LibraryChecks {
     static func main() {
         let rows = [Row(id: "a", project: "/one/repo", updated: 5), Row(id: "b", project: "/two/repo", updated: 4), Row(id: "c", project: "/one/repo", updated: 3)]
         for (mode, count) in [(BrowseMode.machine, 2), (.agent, 1), (.project, 3)] {
-            let groups = LibraryGroup.make(rows, mode: mode, search: "", host: { $0.id == "c" ? "mac" : "linux" })
+            let groups = LibraryGroup.make(rows, order: BrowseOrder(mode), search: "", host: { $0.id == "c" ? "mac" : "linux" })
             precondition(groups.count == count && groups.flatMap(\.items).count == 3)
         }
+        var order = BrowseOrder(rawValue: "机器")!
+        order.toggle(.agent)
+        order.toggle(.project)
+        precondition(order.levels == [.machine,.agent,.project])
+        precondition(BrowseOrder(rawValue: order.rawValue) == order)
+        let fixture = rows + [Row(id: "d", project: "/two/repo", updated: 7, agent: "DeepSeek Harness")]
+        let host: (Row) -> String = { $0.id == "c" ? "mac" : "linux" }
+        let tree = LibraryGroup.make(fixture, order: order, search: "", host: host)
+        let linux = tree.first { $0.title == "linux" }!
+        let linuxCodex = linux.children.first { $0.title == "Codex" }!
+        let macCodex = tree.first { $0.title == "mac" }!.children.first!
+        precondition(linux.children.count == 2 && linuxCodex.id != macCodex.id)
+        precondition(linuxCodex.children.count == 2 && linuxCodex.children.allSatisfy { $0.items.count == 1 })
+        let leaves = tree.flatMap(\.children).flatMap(\.children)
+        precondition(Set(leaves.map(\.id)).count == 4 && Set(leaves.flatMap(\.items).map(\.id)) == ["a","b","c","d"])
+        let matching = LibraryGroup.make(fixture, order: order, search: "DeepSeek", host: host)
+        precondition(matching.count == 1 && matching.first?.children.first?.children.first?.items.first?.id == "d")
+        order.toggle(.machine)
+        order.toggle(.machine)
+        precondition(order.levels == [.agent,.project,.machine])
+        precondition(LibraryGroup.make(fixture, order: order, search: "", host: host).first?.title == "DeepSeek Harness")
+        precondition(BrowseOrder(rawValue: "机器|机器") == nil)
         let events = ["user","summary","tool","assistant","user","tool","assistant"].map { Event(kind: $0, text: $0, truncated: false) }
         let blocks = ActivityBlock.timeline(events, start: 35)
         precondition(blocks.map(\.id) == [35,36,38,39,40,41] && blocks[1].isProcess && !blocks[2].isProcess)
@@ -30,6 +53,6 @@ enum LibraryChecks {
         for bad in [url + "&t=x", url.replacingOccurrences(of: "https:", with: "http:"), "HD1.bad.123.456"] {
             precondition(ConnectionToken(bad) == nil)
         }
-        print("3 grouping modes, project identity, activity boundaries, token import and restoration passed")
+        print("Single and stacked grouping, path identity, saved order, activity boundaries, token import and restoration passed")
     }
 }

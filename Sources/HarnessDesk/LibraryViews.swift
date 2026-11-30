@@ -1,9 +1,9 @@
 import SwiftUI
 
 enum DeskInk {
-    static let jade = Color(red: 0.12, green: 0.51, blue: 0.40)
-    static func paper(_ scheme: ColorScheme) -> Color { scheme == .dark ? Color(white: 0.105) : Color(red: 0.992, green: 0.989, blue: 0.980) }
-    static func shelf(_ scheme: ColorScheme) -> Color { scheme == .dark ? Color(white: 0.139) : Color(red: 0.956, green: 0.953, blue: 0.938) }
+    static let jade = Color(red: 0.26, green: 0.43, blue: 0.80)
+    static func paper(_ scheme: ColorScheme) -> Color { scheme == .dark ? Color(white: 0.105) : Color(white: 0.998) }
+    static func shelf(_ scheme: ColorScheme) -> Color { scheme == .dark ? Color(white: 0.139) : Color(red: 0.956, green: 0.962, blue: 0.971) }
     static func raised(_ scheme: ColorScheme) -> Color { scheme == .dark ? Color(white: 0.18) : .white }
     static let edge = Color.primary.opacity(0.09)
 }
@@ -29,19 +29,22 @@ struct AgentMark: View {
 }
 
 struct BrowseTabs: View {
-    @Binding var mode: BrowseMode
+    @Binding var order: BrowseOrder
     @Environment(\.colorScheme) private var scheme
     var body: some View {
         HStack(spacing: 2) {
             ForEach(BrowseMode.allCases, id: \.self) { value in
-                Button { mode = value } label: {
-                    Label(value.rawValue, systemImage: value.symbol)
-                        .font(.subheadline.weight(mode == value ? .semibold : .regular))
+                let position = order.levels.firstIndex(of: value)
+                Button { order.toggle(value) } label: {
+                    Label(value.rawValue, systemImage: position.map { "\($0 + 1).circle.fill" } ?? value.symbol)
+                        .font(.subheadline.weight(position != nil ? .semibold : .regular))
                         .lineLimit(1).frame(maxWidth: .infinity).padding(.vertical, 7)
-                        .foregroundStyle(mode == value ? Color.primary : .secondary)
-                        .background(mode == value ? DeskInk.raised(scheme) : .clear, in: RoundedRectangle(cornerRadius: 8))
+                        .foregroundStyle(position != nil ? Color.primary : .secondary)
+                        .background(position != nil ? DeskInk.raised(scheme) : .clear, in: RoundedRectangle(cornerRadius: 8))
                         .contentShape(Rectangle())
-                }.buttonStyle(.plain).accessibilityLabel(value.rawValue).accessibilityAddTraits(mode == value ? .isSelected : [])
+                }.buttonStyle(.plain).accessibilityLabel(value.rawValue).accessibilityAddTraits(position != nil ? .isSelected : [])
+                    .accessibilityValue(position.map { "第 \($0 + 1) 层" } ?? "未选择")
+                    .help(position.map { "第 \($0 + 1) 层" } ?? "添加到分组末尾")
             }
         }.padding(3).background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 11))
     }
@@ -60,7 +63,7 @@ struct LibraryRow<Item: LibrarySession>: View {
                 HStack(spacing: 5) {
                     if session.subagent == true { Image(systemName: "arrow.triangle.branch").accessibilityLabel("子会话") }
                     if session.archived == true { Image(systemName: "archivebox").accessibilityLabel("已归档") }
-                    Text(verbatim: context).lineLimit(1).truncationMode(.middle)
+                    if !context.isEmpty { Text(verbatim: context).lineLimit(1).truncationMode(.middle) }
                     Spacer(minLength: 2)
                     if session.updated > 0 {
                         let date = Date(timeIntervalSince1970: session.updated / 1000)
@@ -70,25 +73,26 @@ struct LibraryRow<Item: LibrarySession>: View {
                 }.font(.caption).foregroundStyle(.secondary).monospacedDigit()
             }
         }.padding(.vertical, 9).padding(.horizontal, 9)
-            .background(selected ? DeskInk.jade.opacity(0.14) : .clear, in: RoundedRectangle(cornerRadius: 10))
+            .background(selected ? DeskInk.jade.opacity(0.105) : .clear, in: RoundedRectangle(cornerRadius: 10))
             .contentShape(Rectangle()).accessibilityElement(children: .combine)
     }
 }
 
 struct LibraryGroups<Item: LibrarySession>: View {
     let groups: [LibraryGroup<Item>]
-    let mode: BrowseMode
+    let order: BrowseOrder
     let searching: Bool
     let machine: (Item) -> String
     let selected: (Item) -> Bool
     let open: (Item) -> Void
-    @State private var opened: [LibraryGroup<Item>.Key: Bool] = [:]
-    @State private var searchExpansion: [LibraryGroup<Item>.Key: Bool] = [:]
-    @State private var full = Set<LibraryGroup<Item>.Key>()
+    private typealias GroupID = [LibraryGroup<Item>.Key]
+    @State private var opened: [GroupID: Bool] = [:]
+    @State private var searchExpansion: [GroupID: Bool] = [:]
+    @State private var full = Set<GroupID>()
 
     private enum ItemKind: Hashable { case heading, session(String, String, String), more, divider }
     private struct RowID: Hashable {
-        let group: LibraryGroup<Item>.Key
+        let group: GroupID
         let kind: ItemKind
     }
     private enum Row {
@@ -101,21 +105,26 @@ struct LibraryGroups<Item: LibrarySession>: View {
 
     private var entries: [Entry] {
         var result = [Entry]()
-        for (index, group) in groups.enumerated() {
-            func append(_ kind: ItemKind, _ row: Row) {
-                result.append(Entry(id: RowID(group: group.id, kind: kind), row: row))
-            }
-            let expanded = searching ? (searchExpansion[group.id] ?? true) : (opened[group.id] ?? (index == 0))
-            append(.heading, .heading(group, expanded))
-            if expanded {
-                let limit = full.contains(group.id) ? group.items.count : 6
-                for item in group.items.prefix(limit) {
-                    append(.session(machine(item), item.agent, item.id), .session(item))
+        func visit(_ nodes: [LibraryGroup<Item>]) {
+            for (index, group) in nodes.enumerated() {
+                func append(_ kind: ItemKind, _ row: Row) {
+                    result.append(Entry(id: RowID(group: group.id, kind: kind), row: row))
                 }
-                if group.items.count > 6 { append(.more, .more(group)) }
+                let expanded = searching ? (searchExpansion[group.id] ?? true) : (opened[group.id] ?? (index == 0))
+                append(.heading, .heading(group, expanded))
+                if expanded {
+                    if group.children.isEmpty {
+                        let limit = full.contains(group.id) ? group.items.count : 6
+                        for item in group.items.prefix(limit) {
+                            append(.session(machine(item), item.agent, item.id), .session(item))
+                        }
+                        if group.items.count > 6 { append(.more, .more(group)) }
+                    } else { visit(group.children) }
+                }
+                if group.id.count == 1 { append(.divider, .divider) }
             }
-            append(.divider, .divider)
         }
+        visit(groups)
         return result
     }
 
@@ -127,7 +136,7 @@ struct LibraryGroups<Item: LibrarySession>: View {
                     if searching { searchExpansion[group.id] = !expanded } else { opened[group.id] = !expanded }
                 } label: {
                     HStack(spacing: 9) {
-                        Image(systemName: mode.symbol).foregroundStyle(DeskInk.jade)
+                        Image(systemName: group.mode.symbol).foregroundStyle(DeskInk.jade)
                         VStack(alignment: .leading, spacing: 3) {
                             Text(verbatim: group.title).font(.subheadline.weight(.semibold)).lineLimit(1)
                             if !group.detail.isEmpty { Text(verbatim: group.detail).font(.caption2).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle) }
@@ -136,19 +145,101 @@ struct LibraryGroups<Item: LibrarySession>: View {
                         Text(group.items.count.formatted()).monospacedDigit().font(.caption).foregroundStyle(.secondary)
                         Image(systemName: expanded ? "chevron.down" : "chevron.right").font(.caption2.bold()).foregroundStyle(.secondary)
                     }.padding(.horizontal, 8).padding(.vertical, 12).contentShape(Rectangle())
-                }.buttonStyle(.plain).accessibilityValue(expanded ? "已展开" : "已收起")
+                }.buttonStyle(.plain).padding(.leading, CGFloat(group.id.count - 1) * 12).accessibilityValue(expanded ? "已展开" : "已收起")
             case .session(let item):
-                let detail = mode == .agent ? [machine(item), item.folderName] : mode == .project ? [item.agent] : [item.agent, item.folderName]
+                let detail = [order.levels.contains(.machine) || order.levels.contains(.project) ? nil : machine(item),
+                              order.levels.contains(.agent) ? nil : item.agent,
+                              order.levels.contains(.project) ? nil : item.folderName].compactMap { $0 }
                 Button { open(item) } label: {
                     LibraryRow(session: item, context: detail.joined(separator: " · "), selected: selected(item))
-                }.buttonStyle(.plain)
+                }.buttonStyle(.plain).padding(.leading, CGFloat(entry.id.group.count - 1) * 12)
             case .more(let group):
                 Button(full.contains(group.id) ? "收起列表" : "查看其余 \(group.items.count - 6) 条") {
                     if !full.insert(group.id).inserted { full.remove(group.id) }
                 }.buttonStyle(.plain).font(.caption.weight(.medium)).foregroundStyle(DeskInk.jade)
-                    .padding(.leading, 46).padding(.vertical, 8)
+                    .padding(.leading, 46 + CGFloat(group.id.count - 1) * 12).padding(.vertical, 8)
             case .divider: Divider()
             }
         }
+    }
+}
+
+struct RecentSessions<Item: LibrarySession>: View {
+    let sessions: [Item]
+    let search: String
+    let machine: (Item) -> String
+    let selected: (Item) -> Bool
+    let open: (Item) -> Void
+    @State private var limit = 40
+
+    private struct DayRow: Identifiable {
+        let key: [String]
+        let heading: String?
+        let item: Item
+        var id: [String] { key }
+    }
+    private func rows(_ matching: [Item]) -> [DayRow] {
+        var previous = "", result: [DayRow] = []
+        for item in matching.prefix(limit) {
+            let date = Date(timeIntervalSince1970: item.updated / 1000)
+            let label = Calendar.current.isDateInToday(date) ? "今天" : Calendar.current.isDateInYesterday(date) ? "昨天" : "更早"
+            result.append(DayRow(key: [machine(item),item.agent,item.id], heading: label == previous ? nil : label, item: item))
+            previous = label
+        }
+        return result
+    }
+    var body: some View {
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matching = sessions.filter { $0.matches(query, host: machine($0)) }
+        ForEach(rows(matching)) { row in
+            if let heading = row.heading {
+                Text(heading).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    .padding(.horizontal, 10).padding(.top, 18).padding(.bottom, 4)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            Button { open(row.item) } label: {
+                LibraryRow(session: row.item, context: [row.item.agent, row.item.folderName, machine(row.item)].joined(separator: " · "),
+                           selected: selected(row.item))
+            }.buttonStyle(.plain)
+        }
+        if matching.count > limit {
+            Button("显示更多会话") { limit += 40 }.buttonStyle(.plain).foregroundStyle(DeskInk.jade).padding(12)
+        }
+        if matching.isEmpty && !query.isEmpty {
+            Label("没有匹配的会话", systemImage: "magnifyingglass").font(.callout).foregroundStyle(.secondary).padding()
+        }
+    }
+}
+
+struct SessionDetails: View {
+    let machine, project, agent, status: String
+    let usage: Usage?
+    private func line(_ label: String, _ value: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Text(label).foregroundStyle(.secondary)
+            Spacer(minLength: 4)
+            Text(verbatim: value).multilineTextAlignment(.trailing).textSelection(.enabled)
+        }.font(.callout)
+    }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 13) {
+            Label("会话详情", systemImage: "sidebar.right").font(.headline)
+            Divider()
+            line("机器", machine)
+            line("Agent", agent)
+            line("项目", project.isEmpty ? "无项目" : project)
+            line("连接", status)
+            if let usage, !usage.description.isEmpty {
+                Divider()
+                Text("最近一次用量").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                if let prompt = usage.prompt { line("输入 token", prompt.formatted()) }
+                else if let fresh = usage.fresh { line("未缓存输入", fresh.formatted()) }
+                if let output = usage.output { line("输出 token", output.formatted()) }
+                if let cached = usage.cached, let prompt = usage.prompt, prompt > 0, cached <= prompt {
+                    line("缓存命中", (Double(cached)/Double(prompt)).formatted(.percent.precision(.fractionLength(1))))
+                } else if let cached = usage.cached { line("缓存读取", cached.formatted()) }
+                if let window = usage.window { line("上下文窗口", window.formatted()) }
+            }
+        }.padding(22).frame(maxWidth: .infinity, alignment: .leading)
     }
 }

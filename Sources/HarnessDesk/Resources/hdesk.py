@@ -42,7 +42,7 @@ def live(host, request):
         remote = 'p=$(command -v python3.9 || command -v python3) && exec "$p" -c ' + shlex.quote(loader)
         cmd = ["ssh","-T","-o","BatchMode=yes","-o","ConnectTimeout=8","--",host,remote]
         body = str(len(script)).encode()+b"\n"+script+body
-    r = subprocess.run(cmd,input=body,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=40)
+    r = subprocess.run(cmd,input=body,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=195 if request.get("op")=="create" else 40)
     if r.returncode:
         raise RuntimeError(r.stderr.decode(errors="replace").strip().splitlines()[-1] if r.stderr.strip() else "请求失败")
     return json.loads(r.stdout)
@@ -56,6 +56,11 @@ def main():
     history.add_argument("agent")
     history.add_argument("id")
     history.add_argument("--before",type=int)
+    folders = sub.add_parser("folders")
+    folders.add_argument("path",nargs="?",default="")
+    create = sub.add_parser("create")
+    create.add_argument("agent")
+    create.add_argument("project")
     for op in ("status","send","steer","queue"):
         command = sub.add_parser(op)
         command.add_argument("agent")
@@ -64,6 +69,15 @@ def main():
             command.add_argument("--turn-id", help="Codex 界面所显示的活动轮次 ID")
     args = ap.parse_args()
     hosts = list(dict.fromkeys(args.host or ["local"]))
+    if args.op == "folders":
+        if len(hosts)!=1: ap.error("浏览目录需要一台主机")
+        print(json.dumps(query(hosts[0],{"op":"folders","path":args.path})))
+        return
+    if args.op == "create":
+        if len(hosts)!=1: ap.error("新建会话需要指定一台主机")
+        result = live(hosts[0],dict(op="create",agent=args.agent,project=args.project,text=sys.stdin.read(),localDesktop=hosts[0]=="local"))
+        print(json.dumps(result))
+        return
     if args.op in ("status","send","steer","queue"):
         if len(hosts)!=1: ap.error("实时操作需要指定一台主机")
         text = sys.stdin.read() if args.op!="status" else ""

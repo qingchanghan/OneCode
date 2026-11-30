@@ -7,6 +7,27 @@ enum BrowseMode: String, CaseIterable {
     }
 }
 
+struct BrowseOrder: RawRepresentable, Equatable {
+    private(set) var levels: [BrowseMode]
+
+    // Single values are the saved preferences from older releases.
+    init?(rawValue: String) {
+        let parts = rawValue.components(separatedBy: "|")
+        let decoded = parts.compactMap(BrowseMode.init(rawValue:))
+        guard !decoded.isEmpty, decoded.count == parts.count, Set(decoded).count == decoded.count else { return nil }
+        levels = decoded
+    }
+
+    init(_ first: BrowseMode) { levels = [first] }
+    var rawValue: String { levels.map(\.rawValue).joined(separator: "|") }
+
+    mutating func toggle(_ level: BrowseMode) {
+        if let index = levels.firstIndex(of: level) {
+            if levels.count > 1 { levels.remove(at: index) }
+        } else { levels.append(level) }
+    }
+}
+
 protocol LibrarySession {
     var agent: String { get }
     var id: String { get }
@@ -23,40 +44,52 @@ extension LibrarySession {
         if clean.isEmpty || clean == id { return "未命名会话 · " + id.suffix(8) }
         return clean.split(whereSeparator: \.isNewline).first.map(String.init) ?? clean
     }
+    func matches(_ query: String, host: String) -> Bool {
+        query.isEmpty || [title, id, project, agent, host].contains { $0.localizedCaseInsensitiveContains(query) }
+    }
     var folderName: String { project.isEmpty ? "无项目" : URL(fileURLWithPath: project).lastPathComponent }
 }
 
 struct LibraryGroup<Item: LibrarySession>: Identifiable {
     struct Key: Hashable { let mode: BrowseMode; let host: String; let value: String }
-    let id: Key
+    let id: [Key]
+    let mode: BrowseMode
     let title: String
     let detail: String
     let items: [Item]
+    let children: [Self]
 
-    static func make(_ sessions: [Item], mode: BrowseMode, search: String, host: (Item) -> String) -> [Self] {
+    static func make(_ sessions: [Item], order: BrowseOrder, search: String, host: (Item) -> String) -> [Self] {
         let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
         let matching = sessions.filter { s in
-            query.isEmpty || [s.title, s.id, s.project, s.agent, host(s)].contains { $0.localizedCaseInsensitiveContains(query) }
-        }
-        let groups = Dictionary(grouping: matching) { s in
-            switch mode {
-            case .machine: return Key(mode: mode, host: host(s), value: host(s))
-            case .agent: return Key(mode: mode, host: "", value: s.agent)
-            case .project: return Key(mode: mode, host: host(s), value: s.project)
-            }
-        }
-        return groups.map { key, items in
-            let ordered = items.sorted {
-                if $0.updated == $1.updated { return (host($0), $0.agent, $0.id) < (host($1), $1.agent, $1.id) }
-                return $0.updated > $1.updated
-            }
-            let title = mode == .project ? ordered[0].folderName : key.value
-            let detail = mode == .project ? [key.host, key.value].filter { !$0.isEmpty }.joined(separator: " · ") : ""
-            return Self(id: key, title: title, detail: detail, items: ordered)
+            s.matches(query, host: host(s))
         }.sorted {
-            let a = $0.items[0].updated, b = $1.items[0].updated
-            return a == b ? ($0.title, $0.id.host, $0.id.value) < ($1.title, $1.id.host, $1.id.value) : a > b
+            if $0.updated == $1.updated { return (host($0), $0.agent, $0.id) < (host($1), $1.agent, $1.id) }
+            return $0.updated > $1.updated
         }
+        func build(_ rows: [Item], at depth: Int, parent: [Key]) -> [Self] {
+            guard depth < order.levels.count else { return [] }
+            let mode = order.levels[depth]
+            let groups = Dictionary(grouping: rows) { s in
+                switch mode {
+                case .machine: return Key(mode: mode, host: host(s), value: host(s))
+                case .agent: return Key(mode: mode, host: "", value: s.agent)
+                case .project: return Key(mode: mode, host: host(s), value: s.project)
+                }
+            }
+            return groups.map { key, items in
+                let path = parent + [key]
+                let title = mode == .project ? items[0].folderName : key.value
+                let detail = mode == .project ? [key.host, key.value].filter { !$0.isEmpty }.joined(separator: " · ") : ""
+                return Self(id: path, mode: mode, title: title, detail: detail, items: items,
+                            children: build(items, at: depth + 1, parent: path))
+            }.sorted {
+                let a = $0.items[0].updated, b = $1.items[0].updated
+                if a != b { return a > b }
+                return ($0.title, $0.detail) < ($1.title, $1.detail)
+            }
+        }
+        return build(matching, at: 0, parent: [])
     }
 }
 

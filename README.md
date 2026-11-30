@@ -1,6 +1,6 @@
 # HarnessDesk
 
-一个在 Mac 上查看本机和 SSH 开发机会话的原型。侧栏顶部可切换机器、Agent、项目三种视图，搜索会话标题或目录。初版使用用户现有的 OpenSSH 配置。主机直接读取其本地原生记录，无需安装 Kiteline。
+一个在 Mac 上查看本机和 SSH 开发机会话的原型。侧栏顶部可按点选顺序叠加机器、Agent、项目分组，搜索会话标题或目录。初版使用用户现有的 OpenSSH 配置。主机直接读取其本地原生记录，无需安装 Kiteline。
 
 ## 打开 Mac 客户端
 
@@ -19,13 +19,21 @@ open .build/HarnessDesk.app --args --ssh devbox
 
 开发时需要 Swift 5.9 或更新的工具链。读取历史需每台来源主机有 Node.js 22.15 或支持内置 SQLite 与 Zstandard 的更新版本；本次验证版本为 22.22/22.23。Mac 的控制脚本使用系统 Python 3。Codex 和 DeepSeek 的在线控制还需来源主机的 Python 有 aiohttp。SSH 上优先用 python3.9，再尝试 python3。
 
+## Mac 工作区
+
+打开 Mac 客户端后会回到上次选中的对话。侧栏可搜索最近会话或逐层浏览机器、Agent 和项目。右上角的会话详情显示机器、项目、连接状态及可用的原生用量。
+
+点侧栏顶部的写作图标或按 ⇧⌘N 新建会话。选定机器和 Agent 后可选最近项目、直接填写绝对路径或浏览目录。Codex、DeepSeek 创建空会话；Claude Code 和 Antigravity 使用所选主机的原生 CLI 处理首条消息，需要有效登录。SSH Codex 使用所选主机的现有 daemon，DeepSeek 使用原生 Web Host。
+
+[原始需求的逐项验收和缺口](docs/requirements-status.md)
+
 ## 当前可用
 
 - 搜索 Claude Code、Codex、DeepSeek Harness、Antigravity 在两类主机上的历史索引，包含已结束会话。侧栏始终展示主机和 Agent。项目按设备及完整目录分组。
 - 浏览对话。客户端选中一条会话后约每三秒轮询，SSH 耗时另计。只提取受支持的原生消息类型，包括文本、部分工具事件和 Codex 公开的思考摘要。
-- 标题下显示最近一次原生用量。Codex、Claude Code、DeepSeek 可显示输入和输出 token，以及字段足够时的缓存命中率。Codex 上报窗口容量时也会显示。用量对应最近一次原生报告。
+- Mac 的会话详情显示最近一次原生用量。Codex、Claude Code、DeepSeek 可显示输入和输出 token，以及字段足够时的缓存命中率。Codex 上报窗口容量时也会显示。用量对应最近一次原生报告。
 - 向原生服务已经接入的 Codex、DeepSeek 对话发文本。在原生服务报告运行中时可以选择「引导当前轮」。DeepSeek 还支持「排到下一轮」。使用原生服务自身的权限决策。
-- Mac 上的 Codex 实时接口未开放时仍可浏览历史。支持原生队列的本地 Codex 可通过「加入 Codex 队列」保存下一条留言，打开历史不会启动新一轮。
+- Mac 客户端中的本机 Codex 会话仅供阅读，实时回复和引导在原生 Codex Desktop 中操作。
 - Codex 使用已有 app-server Unix socket；DeepSeek 使用运行中 Web Host 发布给当前用户的实例描述和原生登录流程。实时命令在会话所在的主机执行。
 - 索引由各产品能访问的数据决定。Codex 读取原生 state 数据库，旧 JSONL 缺失时从分页历史数据库读取正文，Claude 读取项目 JSONL，DeepSeek 读取已落盘的会话及标题投影，Antigravity 读取各产品的 summaries 数据库。正文文件缺失时界面会显示原因。
 

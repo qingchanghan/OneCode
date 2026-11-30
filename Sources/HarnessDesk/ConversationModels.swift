@@ -4,6 +4,28 @@ struct Event: Decodable, Hashable {
     let kind, text: String
     let truncated: Bool
     var activityType: String? = nil
+    var displayText: String {
+        guard kind == "user" else { return text }
+        let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let opening = "<send_user_message_question_reply>", closing = "</send_user_message_question_reply>"
+        if value.hasPrefix(opening), value.hasSuffix(closing) {
+            let payload = value.dropFirst(opening.count).dropLast(closing.count)
+            if let answers = try? JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [[String: Any]] {
+                let pairs = answers.compactMap { row -> String? in
+                    guard let question = row["question"] as? String, let answer = row["answer"] as? String else { return nil }
+                    return question + "\n" + answer
+                }
+                if !pairs.isEmpty && pairs.count == answers.count { return pairs.joined(separator: "\n\n") }
+            }
+        }
+        if value.hasPrefix("# Files mentioned by the user:"), let request = value.range(of: "\n## My request:\n") {
+            let names = value[..<request.lowerBound].components(separatedBy: .newlines).filter { $0.hasPrefix("## ") }
+                .map { String($0.dropFirst(3).components(separatedBy: ": ").first ?? "") }
+            let content = String(value[request.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !names.isEmpty && !content.isEmpty { return (names.map { "📎 " + $0 } + [content]).joined(separator: "\n") }
+        }
+        return text
+    }
     var isActivity: Bool { ["tool", "summary", "activity"].contains(kind) || activityType != nil }
 }
 struct Usage: Decodable {

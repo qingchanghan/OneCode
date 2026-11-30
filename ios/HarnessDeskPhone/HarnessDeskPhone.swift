@@ -53,7 +53,7 @@ struct Workspace: View {
     @Environment(\.scenePhase) private var phase
     @StateObject private var model = WorkspaceModel()
     @State private var search = ""
-    @AppStorage("library.mode") private var mode = BrowseMode.machine
+    @AppStorage("library.mode") private var order = BrowseOrder(.machine)
     @Environment(\.colorScheme) private var scheme
     @State private var repairing = false
     @State private var path = [PhoneSession]()
@@ -94,7 +94,7 @@ struct Workspace: View {
 
     private var library: some View {
         let host = model.catalog?.host ?? ""
-        let groups = LibraryGroup<PhoneSession>.make(model.catalog?.sessions ?? [], mode: mode, search: search, host: { _ in host })
+        let groups = LibraryGroup<PhoneSession>.make(model.catalog?.sessions ?? [], order: order, search: search, host: { _ in host })
         return VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
@@ -111,7 +111,7 @@ struct Workspace: View {
                         Text("\(catalog.sessions.count) 条会话").monospacedDigit()
                     }.font(.caption).foregroundStyle(.secondary)
                 }
-                BrowseTabs(mode: $mode)
+                BrowseTabs(order: $order)
                 HStack {
                     Image(systemName: "magnifyingglass")
                     TextField("搜索会话、项目或 Agent", text: $search).textInputAutocapitalization(.never)
@@ -123,7 +123,7 @@ struct Workspace: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     if let issue = model.issue { Label(issue, systemImage: "exclamationmark.circle").font(.callout).foregroundStyle(.secondary).padding(10) }
-                    LibraryGroups(groups: groups, mode: mode, searching: !search.isEmpty, machine: { _ in host },
+                    LibraryGroups(groups: groups, order: order, searching: !search.isEmpty, machine: { _ in host },
                                   selected: { _ in false }, open: { path.append($0) })
                     if model.catalog != nil && groups.isEmpty {
                         ContentUnavailableView("没有匹配的会话", systemImage: "bubble.left.and.text.bubble.right")

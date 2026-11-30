@@ -8,7 +8,7 @@ struct Session: Decodable, Hashable, LibrarySession {
     var key: String { [host, agent, id].joined(separator: "\u{1f}") }
     var machine: String { host == "local" ? "本机" : host }
     var folder: String { project.isEmpty ? "无项目" : URL(fileURLWithPath: project).lastPathComponent }
-    var canControl: Bool { agent == "Codex" || agent == "DeepSeek Harness" }
+    var canControl: Bool { (agent == "Codex" && host != "local") || agent == "DeepSeek Harness" }
 }
 struct Index: Decodable { let sessions: [Session]; let warnings, online: [String] }
 enum ClientError: LocalizedError {
@@ -45,7 +45,9 @@ enum Worker {
     @Published var hosts: [String] = UserDefaults.standard.stringArray(forKey: "hosts") ?? ["local"]
     @Published var sessions: [Session] = []
     @Published var warnings: [String] = []
+    @Published var creationNotice: String?
     @Published var online: [String] = []
+    private var awaitingIndex: [String: Session] = [:]
     @Published var loading = false
     @Published var selected: Session?
     @Published var search = ""
@@ -61,13 +63,24 @@ enum Worker {
         }
         if !hosts.contains(name) { hosts.append(name); UserDefaults.standard.set(hosts,forKey:"hosts") }
     }
+    func openCreated(host: String, agent: String, id: String, project: String, title: String) async {
+        let session = Session(host: host, agent: agent, id: id, title: title, project: project,
+                              updated: Date().timeIntervalSince1970 * 1000, archived: false, subagent: false)
+        awaitingIndex[session.key] = session
+        if !sessions.contains(where: { $0.key == session.key }) { sessions.insert(session, at: 0) }
+        selected = session
+        await refresh()
+        if selected?.key == session.key { selected = sessions.first { $0.key == session.key } ?? session }
+    }
     func refresh() async {
         guard !loading else { return }
         loading = true; defer { loading = false }
         let currentHosts = hosts
         do {
             let result: Index = try await Worker.call(currentHosts.flatMap { ["--host",$0] } + ["list"])
-            sessions = result.sessions; warnings = result.warnings; online = result.online
+            for session in result.sessions { awaitingIndex[session.key] = nil }
+            sessions = (result.sessions + awaitingIndex.values).sorted { $0.updated > $1.updated }
+            warnings = result.warnings; online = result.online
         } catch { warnings = [error.localizedDescription] }
         if currentHosts != hosts { Task { await Task.yield(); await refresh() } }
     }
@@ -75,6 +88,7 @@ enum Worker {
 
 struct Conversation: View {
     let session: Session
+    let toggleSidebar: () -> Void
     @Environment(\.colorScheme) private var scheme
     @State private var events: [Event] = []
     @State private var total=0
@@ -94,31 +108,29 @@ struct Conversation: View {
     private var args:[String] { ["--host",session.host] }
     var body: some View {
         VStack(alignment:.leading,spacing:0) {
-            HStack(spacing: 12) {
-                AgentMark(agent: session.agent, size: 36)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(verbatim: session.shortTitle).font(.title3.weight(.semibold)).lineLimit(1)
-                    Text([session.machine, session.agent, session.folder].joined(separator: "  /  "))
-                        .font(.caption).foregroundStyle(.secondary).lineLimit(1).help(session.project)
+            HStack(spacing: 13) {
+                Button(action: toggleSidebar) { Image(systemName: "sidebar.left") }
+                    .help("切换侧栏").accessibilityLabel("切换侧栏")
+                Rectangle().fill(DeskInk.edge).frame(width: 1,height: 21)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text([session.machine, session.folder].joined(separator: "  /  "))
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    Text(verbatim: session.shortTitle).font(.headline).lineLimit(1)
                 }
                 Spacer()
-                if let usage, !usage.description.isEmpty {
-                    Button { showingUsage.toggle() } label: { Label("用量", systemImage: "chart.bar") }
-                        .buttonStyle(.borderless).help(usage.description)
-                        .popover(isPresented: $showingUsage) {
-                            VStack(alignment: .leading, spacing: 7) {
-                                Text("最近一次用量").font(.headline)
-                                Text(usage.description).font(.callout.monospacedDigit()).textSelection(.enabled)
-                            }.padding(16).frame(maxWidth: 360)
-                        }
-                }
-            }.padding(.horizontal, 22).padding(.vertical, 14)
+                Button { showingUsage.toggle() } label: { Image(systemName: "sidebar.right") }
+                    .help("会话详情").accessibilityLabel("会话详情")
+                    .popover(isPresented: $showingUsage) {
+                        SessionDetails(machine: session.machine, project: session.project, agent: session.agent,
+                                       status: connectionStatus, usage: usage).frame(width: 330)
+                    }
+            }.buttonStyle(.plain).padding(.horizontal, 20).padding(.vertical, 11)
             Divider()
             if loading { ProgressView().padding() }
             if !trouble.isEmpty { Text(trouble).foregroundStyle(.orange).font(.caption).padding(8) }
             ScrollViewReader { scroll in
                 ScrollView {
-                    LazyVStack(alignment:.leading,spacing:12) {
+                    LazyVStack(alignment:.leading,spacing:18) {
                         if total>events.count {
                             HStack {
                                 if pageStart>0 { Button("更早的消息"){before=pageStart;Task{await loadHistory()}} }
@@ -127,54 +139,55 @@ struct Conversation: View {
                             }.buttonStyle(.borderless).foregroundStyle(DeskInk.jade)
                         }
                         TranscriptView(events: events, start: pageStart, agent: session.agent)
-                        if !loading && events.isEmpty && trouble.isEmpty { Text("此记录中暂无可展示的消息").foregroundStyle(.secondary) }
                         Color.clear.frame(height:1).id("bottom")
                             .onAppear { following = true }.onDisappear { following = false }
-                    }.padding(.horizontal, 22).padding(.vertical, 16).frame(maxWidth: 820)
+                    }.padding(.horizontal, 30).padding(.vertical, 22).frame(maxWidth: 790)
                         .frame(maxWidth: .infinity)
+                }.overlay {
+                    if !loading && events.isEmpty && trouble.isEmpty {
+                        VStack(spacing: 10) {
+                            AgentMark(agent: session.agent, size: 48)
+                            Text(session.canControl && owner?.connected == true ? "开始对话" : "暂无消息")
+                                .font(.system(size: 22, weight: .semibold))
+                            Text([session.agent, session.folder].joined(separator: "  ·  "))
+                                .font(.callout).foregroundStyle(.secondary)
+                        }.padding()
+                    }
                 }.onChange(of:revision) { _ in
                     if before == nil && (following || revision == 1) { scroll.scrollTo("bottom",anchor:.bottom) }
                 }
             }
             if session.canControl {
-                Divider()
-                VStack(alignment:.leading,spacing:8) {
-                    if let o=owner, o.connected {
-                        TextField("发消息给 "+session.agent,text:$draft,axis:.vertical).lineLimit(2...6).textFieldStyle(.plain)
-                        HStack {
-                            Circle().fill(DeskInk.jade).frame(width:6,height:6)
-                            Text(o.running ? "原生会话正在工作" : "已连接原生会话").font(.caption).foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 9) {
+                    if let owner, owner.connected || owner.canQueue == true && session.archived != true && session.subagent != true {
+                        TextField("发消息给 " + session.agent, text: $draft, axis: .vertical)
+                            .textFieldStyle(.plain).font(.body).lineLimit(1...6).padding(.top, 3)
+                        HStack(spacing: 8) {
+                            AgentMark(agent: session.agent, size: 18)
+                            Text(session.agent).font(.caption.weight(.semibold))
+                            Text(connectionStatus).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                             Spacer()
-                            if o.running && (session.agent != "Codex" || o.turn != nil) {
-                                Button("引导当前轮"){Task{await send("steer", turn:o.turn)}}
+                            let available = !sending && !draft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty
+                            if owner.running && session.agent == "DeepSeek Harness" {
+                                Button("排到下一轮") { Task { await send("send") } }.disabled(!available)
                             }
-                            if !o.running || session.agent=="DeepSeek Harness" {
-                                Button(o.running ? "排到下一轮":"发送"){Task{await send("send")}}.buttonStyle(.borderedProminent)
-                            }
-                        }.disabled(sending || draft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
-                    } else if let owner {
-                        let canQueue = owner.canQueue == true && session.archived != true && session.subagent != true
-                        Label(canQueue ? "等待 Codex 接入" : "历史会话", systemImage: canQueue ? "clock" : "book")
-                            .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                        Text(owner.detail ?? "实时连接暂不可用。").font(.caption).foregroundStyle(.secondary)
-                        if canQueue {
-                            TextField("为这条会话留言…", text:$draft, axis:.vertical).lineLimit(2...6).textFieldStyle(.plain)
-                            HStack {
-                                Text("消息保存在原生队列，处理时间由 Codex 决定。").font(.caption).foregroundStyle(.secondary)
-                                Spacer()
-                                Button("加入 Codex 队列") { Task { await send("queue") } }
-                                    .disabled(sending || draft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
-                            }
+                            let op = !owner.connected ? "queue" : owner.running ? "steer" : "send"
+                            let label = op == "queue" ? "加入队列" : op == "steer" ? "引导当前轮" : "发送"
+                            Button { Task { await send(op, turn: op == "steer" ? owner.turn : nil) } } label: {
+                                Label(label, systemImage: op == "steer" ? "arrow.turn.up.right" : "arrow.up")
+                                    .font(.caption.weight(.semibold))
+                            }.buttonStyle(.borderedProminent).keyboardShortcut(.return, modifiers: .command)
+                                .disabled(!available || (op == "steer" && session.agent == "Codex" && owner.turn == nil))
                         }
                     } else {
-                        Text(ownerError.isEmpty ? "正在检查原生连接…" : ownerError).font(.caption).foregroundStyle(.secondary)
+                        Label(connectionStatus, systemImage: "bubble.left").font(.caption).foregroundStyle(.secondary)
                     }
                     if !feedback.isEmpty { Text(feedback).font(.caption).foregroundStyle(.secondary).textSelection(.enabled) }
-                }.padding(14)
+                }.padding(.horizontal, 16).padding(.vertical, 12)
                     .background(DeskInk.raised(scheme), in: RoundedRectangle(cornerRadius: 16))
-                    .overlay(RoundedRectangle(cornerRadius: 16).stroke(DeskInk.edge))
-                    .padding(.horizontal, 15).padding(.vertical, 10)
-                    .frame(maxWidth: 820).frame(maxWidth: .infinity)
+                    .overlay(RoundedRectangle(cornerRadius: 16).stroke(.primary.opacity(0.11)))
+                    .shadow(color: .black.opacity(0.045), radius: 7, y: 2)
+                    .padding(.horizontal, 25).padding(.vertical, 13).frame(maxWidth: 790).frame(maxWidth: .infinity)
             }
         }.task {
             while !Task.isCancelled {
@@ -182,6 +195,12 @@ struct Conversation: View {
                 do {try await Task.sleep(nanoseconds:3_000_000_000)} catch {return}
             }
         }
+    }
+    private var connectionStatus: String {
+        if !session.canControl { return "仅查看历史" }
+        if !ownerError.isEmpty { return ownerError }
+        if let owner, owner.connected { return owner.running ? "正在回复" : "已连接" }
+        return owner?.detail ?? "正在检查实时连接"
     }
     func refresh() async {
         async let history: Void = loadHistory()

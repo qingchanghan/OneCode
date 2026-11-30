@@ -200,9 +200,19 @@ function reportedUsage(agent, record) {
   }
 }
 
+function isCodexEnvironment(text) {
+  const value = text.trim()
+  return value.startsWith('<environment_context>') && value.endsWith('</environment_context>') &&
+    value.indexOf('</environment_context>') === value.length - '</environment_context>'.length
+}
+
 function publicItems(agent,r) {
   const items = []
-  const push = (kind,text,activityType) => { if (typeof text === 'string' && text.trim()) items.push({kind,text,...(activityType ? {activityType} : {})}) }
+  const push = (kind,text,activityType) => {
+    if (typeof text !== 'string' || !text.trim()) return
+    if (agent === 'Codex' && kind === 'user' && isCodexEnvironment(text)) activityType = 'environment'
+    items.push({kind,text,...(activityType ? {activityType} : {})})
+  }
   function blocks(role,content,activityType) {
     if (typeof content === 'string') { push(role,content,activityType); return }
     for (const b of Array.isArray(content) ? content : []) {
@@ -273,12 +283,15 @@ function codexStoredItem(item) {
     ['image','localImage'].includes(block?.type) ? '图片附件' : block?.text).filter(t => typeof t === 'string').join('\n')
   let kind = 'tool', text, activityType
   switch (item.type) {
-    case 'userMessage': kind='user'; text=textOf(item.content); break
+    case 'userMessage':
+      kind='user'; text=textOf(item.content)
+      if (isCodexEnvironment(text)) activityType='environment'
+      break
     case 'agentMessage': kind='assistant'; text=item.text; if (item.phase==='commentary') activityType='commentary'; break
     case 'reasoning': kind='summary'; text=item.summary.filter(t => typeof t==='string').join('\n'); break
     case 'plan': kind='summary'; text=item.text; break
     case 'commandExecution': text=[item.command,item.aggregatedOutput].filter(Boolean).join('\n'); break
-    case 'fileChange': text=(item.changes || []).map(f=>[f.path,f.diff].filter(Boolean).join('\n')).join('\n'); break
+    case 'fileChange': activityType='diff'; text=(item.changes || []).map(f=>[f.path,f.diff].filter(Boolean).join('\n')).join('\n'); break
     case 'mcpToolCall': text=[item.tool,textOf(item.result?.content),item.error?.message].filter(Boolean).join('\n'); break
     case 'dynamicToolCall': text=[item.tool,textOf(item.contentItems)].filter(Boolean).join('\n'); break
     case 'webSearch': text=item.query || '网页搜索'; break
@@ -293,6 +306,15 @@ function codexStoredItem(item) {
 
 async function main() {
   const request = JSON.parse(Buffer.from(process.argv.at(-1),'base64').toString())
+  if (request.op==='folders') {
+    let dir = request.path || home
+    if (dir==='~' || dir.startsWith('~/')) dir = path.join(home,dir.slice(1))
+    if (!path.isAbsolute(dir)) throw new Error('请输入绝对目录')
+    dir = fs.realpathSync(dir)
+    const folders = entries(dir).filter(e => e.isDirectory() && !e.name.startsWith('.'))
+      .map(e => e.name).sort((a,b) => a.localeCompare(b))
+    return {path:dir,parent:path.dirname(dir),folders}
+  }
   const viewing = request.op==='history'
   if (!viewing && request.op!=='list') throw new Error('Unknown operation')
   if (viewing && !Object.hasOwn(scanners,request.agent)) throw new Error('Unknown agent')
