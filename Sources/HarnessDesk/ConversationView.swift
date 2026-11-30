@@ -82,6 +82,7 @@ struct Conversation: View {
                 }
             }
         }
+        .environment(\.localFiles, session.host == "local")
         .environment(\.sessionImage) { ref in
             if let native = ref.nativeId { return try await Worker.call(args + ["attachment", session.agent, session.id, native]) }
             return try await Worker.call(args + ["image", session.agent, session.id, String(ref.index), String(ref.part)])

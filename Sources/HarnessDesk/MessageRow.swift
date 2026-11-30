@@ -27,7 +27,7 @@ private struct InlineImage: View {
     var body: some View {
         Group {
             if let image {
-                let size = Self.fit(width: image.width, height: image.height)
+                let size = InlineImageSize.fit(width: image.width, height: image.height)
                 Button { open() } label: {
                     Image(decorative: image, scale: 1).resizable().scaledToFill()
                         .frame(width: size.width, height: size.height)
@@ -74,13 +74,6 @@ private struct InlineImage: View {
             }
         }
         #endif
-    }
-
-    /// Thumbnail size that keeps the aspect ratio within 300 × 220 points.
-    static func fit(width: Int, height: Int) -> CGSize {
-        guard width > 0, height > 0 else { return CGSize(width: 160, height: 110) }
-        let scale = min(300 / CGFloat(width), 220 / CGFloat(height), 1)
-        return CGSize(width: max(40, CGFloat(width) * scale), height: max(40, CGFloat(height) * scale))
     }
 
     private func open() {
@@ -304,6 +297,7 @@ extension Markdown {
                 case .code(_, let code): return [code]
                 case .quote(let inner): return render(inner, depth).map { "  " + $0 }
                 case .rule: return []
+                case .image(let alt, let source): return ["[" + (alt.isEmpty ? "图片" : alt) + "] " + source]
                 case .table(let header, _, let rows):
                     return ([header] + rows).map { $0.map { String(inline($0).characters) }.joined(separator: "\t") }
                 case .list(let ordered, let start, let items):
@@ -320,6 +314,57 @@ extension Markdown {
     }
 }
 
+
+private struct LocalFilesKey: EnvironmentKey { static let defaultValue = false }
+extension EnvironmentValues {
+    /// True when the conversation lives on this device, so absolute file paths in
+    /// replies (screenshots, generated images) can be shown directly.
+    var localFiles: Bool {
+        get { self[LocalFilesKey.self] }
+        set { self[LocalFilesKey.self] = newValue }
+    }
+}
+
+/// `![alt](path)` in a reply. Local files render inline; anything else stays a
+/// labelled reference instead of silently disappearing.
+private struct MarkdownImage: View {
+    let alt: String
+    let source: String
+    @Environment(\.localFiles) private var localFiles
+    private var fileURL: URL? {
+        if source.hasPrefix("file://") { return URL(string: source) }
+        guard source.hasPrefix("/") else { return nil }
+        return URL(fileURLWithPath: source.removingPercentEncoding ?? source)
+    }
+    var body: some View {
+        #if os(macOS)
+        if localFiles, let url = fileURL, let image = NSImage(contentsOf: url) {
+            let size = InlineImageSize.fit(width: Int(image.size.width), height: Int(image.size.height), maxWidth: 520, maxHeight: 360)
+            Button { NSWorkspace.shared.open(url) } label: {
+                Image(nsImage: image).resizable().scaledToFill().frame(width: size.width, height: size.height)
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                    .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(Color.primary.opacity(0.1)) }
+            }.buttonStyle(.plain).help(alt.isEmpty ? url.lastPathComponent : alt)
+        } else { reference }
+        #else
+        reference
+        #endif
+    }
+    private var reference: some View {
+        Label {
+            Text(alt.isEmpty ? (fileURL?.lastPathComponent ?? "图片") : alt)
+        } icon: { Image(systemName: "photo") }
+        .font(.callout).foregroundStyle(.secondary).help(source)
+    }
+}
+
+enum InlineImageSize {
+    static func fit(width: Int, height: Int, maxWidth: CGFloat = 300, maxHeight: CGFloat = 220) -> CGSize {
+        guard width > 0, height > 0 else { return CGSize(width: 160, height: 110) }
+        let scale = min(maxWidth / CGFloat(width), maxHeight / CGFloat(height), 1)
+        return CGSize(width: max(40, CGFloat(width) * scale), height: max(40, CGFloat(height) * scale))
+    }
+}
 
 struct MarkdownView: View {
     let text: String
@@ -363,6 +408,8 @@ private struct MarkdownBlock: View {
                 RoundedRectangle(cornerRadius: 1.5).fill(Color.secondary.opacity(0.35)).frame(width: 3)
                 MarkdownBlocks(blocks: inner, depth: depth + 1).foregroundStyle(.secondary)
             }.fixedSize(horizontal: false, vertical: true)
+        case .image(let alt, let source):
+            MarkdownImage(alt: alt, source: source)
         case .rule:
             Divider().padding(.vertical, 4)
         case .table(let header, let alignments, let rows):

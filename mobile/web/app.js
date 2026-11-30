@@ -267,6 +267,9 @@ function renderBlocks(parent,blocks,depth=0) {
       const p=node('p');p.append(...inlineMarkdown(block.text));parent.append(p)
     } else if (block.type==='code') {
       parent.append(codeBlock(block.language,block.text))
+    } else if (block.type==='image') {
+      const ref=node('span',(block.alt || block.source.split('/').pop() || '图片'),'imageRef')
+      ref.title=block.source;parent.append(ref)
     } else if (block.type==='rule') {
       parent.append(node('hr'))
     } else if (block.type==='quote') {

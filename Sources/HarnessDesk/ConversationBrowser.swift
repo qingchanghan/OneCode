@@ -252,6 +252,7 @@ enum Markdown {
         case list(ordered: Bool, start: Int, items: [Item])
         case table(header: [String], alignments: [Int], rows: [[String]])
         case rule
+        case image(alt: String, source: String)
     }
     struct Item: Hashable { let checked: Bool?; let blocks: [Block] }
 
@@ -349,6 +350,17 @@ enum Markdown {
         fence(line) != nil || heading(line) != nil || dropIndent(line, 3).hasPrefix(">") || listMarker(line) != nil || isRule(line)
     }
 
+    /// A line made only of `![alt](source)` tokens, e.g. two screenshots side by side.
+    static func imagesOnly(_ line: String) -> [Block]? {
+        guard let pattern = try? NSRegularExpression(pattern: #"!\[([^\]]*)\]\(<?([^)\s>]+)>?\)"#) else { return nil }
+        let ns = line as NSString
+        let matches = pattern.matches(in: line, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return nil }
+        let rest = pattern.stringByReplacingMatches(in: line, range: NSRange(location: 0, length: ns.length), withTemplate: "")
+        guard rest.trimmingCharacters(in: .whitespaces).isEmpty else { return nil }
+        return matches.map { .image(alt: ns.substring(with: $0.range(at: 1)), source: ns.substring(with: $0.range(at: 2))) }
+    }
+
     static func parse(_ lines: [String]) -> [Block] {
         var out = [Block](), i = 0
         while i < lines.count {
@@ -424,7 +436,12 @@ enum Markdown {
                     continue
                 }
             }
-            var para = [line.trimmingCharacters(in: .whitespaces)]; i += 1
+            // A line that is only an image becomes an image block.
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("!["), let images = Self.imagesOnly(trimmed) {
+                out.append(contentsOf: images); i += 1; continue
+            }
+            var para = [trimmed]; i += 1
             while i < lines.count, !blank(lines[i]), !startsBlock(lines[i]) {
                 if lines[i].contains("|"), i + 1 < lines.count, separator(lines[i + 1]) != nil { break }
                 para.append(lines[i].trimmingCharacters(in: .whitespaces)); i += 1

@@ -159,3 +159,6 @@ dialog button+button {background:var(--surface);color:var(--ink)}
 .process[open] {background:var(--process);border:1px solid var(--line)}
 .process[open]>summary {color:var(--ink)}
 textarea {resize:none;field-sizing:content}
+.imageRef {display:inline-flex;align-items:center;gap:5px;margin:4px 8px 4px 0;padding:4px 9px;border-radius:7px;
+  background:var(--surface);color:var(--muted);font-size:13px}
+.imageRef:before {content:"🖼";font-size:12px}

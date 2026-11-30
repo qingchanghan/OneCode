@@ -138,6 +138,11 @@ export function parse(text) {
         continue
       }
     }
+    const images = [...line.trim().matchAll(/!\[([^\]]*)\]\(<?([^)\s>]+)>?\)/g)]
+    if (images.length && !line.trim().replace(/!\[([^\]]*)\]\(<?([^)\s>]+)>?\)/g, '').trim()) {
+      for (const m of images) out.push({type: 'image', alt: m[1], source: m[2]})
+      i++; continue
+    }
     const para = [line.trim()]
     i++
     while (i < lines.length && !BLANK(lines[i]) && !startsBlock(lines[i])) {
@@ -190,6 +195,7 @@ export function plainText(text) {
       case 'heading': case 'paragraph': return [strip(block.text)]
       case 'code': return [block.text]
       case 'rule': return []
+      case 'image': return ['[' + (block.alt || '图片') + '] ' + block.source]
       case 'quote': return render(block.blocks, depth).map(l => '  ' + l)
       case 'table': return [block.header, ...block.rows].map(row => row.map(strip).join('\t'))
       case 'list': return block.items.flatMap((item, n) => {

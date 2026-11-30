@@ -41,3 +41,9 @@ test('an activity run is summarised by what it did', async () => {
     '运行 2 条命令 · 修改 1 个文件 · 读取 1 个文件')
   assert.equal(runSummary([step(undefined, 'summary')]), '思考')
 })
+
+test('a line of image references becomes image blocks', async () => {
+  const {parse} = await import('../mobile/web/markdown.mjs')
+  assert.deepEqual(parse('![a](</x/a.png>) ![b](/x/b.png)').map(b => [b.type, b.alt, b.source]),
+    [['image','a','/x/a.png'],['image','b','/x/b.png']])
+})

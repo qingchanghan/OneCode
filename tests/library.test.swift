@@ -97,6 +97,9 @@ enum LibraryChecks {
               case .rule = md[5], case .code("swift", "let x = 1") = md[6],
               case .list(false, _, let todo) = md[7], todo[0].checked == false
         else { preconditionFailure("markdown blocks: \(md)") }
+        let shots = Markdown.parse(["![Mac 欢迎页](</tmp/a.png>) ![iPhone](/tmp/b.png)", "", "见 ![内联](x.png) 文字"])
+        guard shots.count == 3, case .image("Mac 欢迎页", "/tmp/a.png") = shots[0], case .image("iPhone", "/tmp/b.png") = shots[1],
+              case .paragraph = shots[2] else { preconditionFailure("markdown images: \(shots)") }
         let token = ConnectionToken.encode(Data(repeating: 0x05, count: 32))
         let key = ConnectionToken.encode(Data(repeating: 0x2a, count: 32))
         let url = "https://example.com:8443/#t=\(token)&k=\(key)"
