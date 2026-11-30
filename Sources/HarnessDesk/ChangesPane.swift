@@ -175,6 +175,10 @@ private struct FilePatch: View {
             if loading { ProgressView().controlSize(.small).padding(8) }
             else if !issue.isEmpty { Text(issue).font(.caption).padding(8) }
             else if rows.isEmpty { Text("没有文本差异").font(.caption).padding(8) }
+            else if rows.allSatisfy({ $0.marker == nil }) {
+                Text(verbatim: rows.map(\.text).joined(separator: "\n")).font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true).padding(.horizontal, 12).padding(.vertical, 8)
+            }
             else {
                 GeometryReader { geometry in
                     ScrollView(.horizontal) {

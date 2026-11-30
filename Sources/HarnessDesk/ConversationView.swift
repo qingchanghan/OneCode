@@ -38,7 +38,7 @@ struct Conversation: View {
     @State private var infoIssue = ""
     @State private var options = TurnOptions()
     @State private var images = [DraftImage]()
-    @State private var showingDetails = false
+    @AppStorage("conversation.inspector") private var inspector = false
     @State private var loading = true
     @State private var draft = ""
     @State private var editorHeight: CGFloat = 22
@@ -64,8 +64,22 @@ struct Conversation: View {
                     .lineLimit(2).padding(.horizontal, 16).padding(.vertical, 6).frame(maxWidth: .infinity, alignment: .leading)
                     .background(Color.orange.opacity(0.08))
             }
-            transcript
-            composer
+            HStack(spacing: 0) {
+                VStack(spacing: 0) {
+                    transcript
+                    composer
+                }
+                if inspector {
+                    Divider()
+                    ScrollView {
+                        SessionDetails(machine: session.machine, project: session.project, agent: session.agent,
+                                       status: connectionStatus, usage: usage, info: nativeInfo, goal: goal, quota: quota,
+                                       issue: infoIssue, contextReading: metrics?.context, sessionID: session.id, metrics: metrics)
+                    }.frame(width: 300).background(DeskInk.shelf(scheme))
+                        .task { await loadInfo() }
+                        .transition(.move(edge: .trailing))
+                }
+            }
         }
         .environment(\.sessionImage) { ref in
             if let native = ref.nativeId { return try await Worker.call(args + ["attachment", session.agent, session.id, native]) }
@@ -82,9 +96,9 @@ struct Conversation: View {
         .onReceive(NotificationCenter.default.publisher(for: .oneCodeTour)) { note in
             switch note.userInfo?["command"] as? String {
             case "settings": settingsOpen = true
-            case "details": showingDetails = true
+            case "details": inspector = true
             case "draft": draft = note.userInfo?["argument"] as? String ?? ""
-            case "close": settingsOpen = false; showingDetails = false
+            case "close": settingsOpen = false; inspector = false
             default: break
             }
         }
@@ -107,14 +121,9 @@ struct Conversation: View {
             Button(action: toggleChanges) { Image(systemName: "plus.forwardslash.minus") }
                 .buttonStyle(ChromeIconStyle(active: changesVisible)).help("Git 变更 (⇧⌘D)").accessibilityLabel("Git 变更")
                 .disabled(session.project.isEmpty)
-            Button { showingDetails.toggle() } label: { Image(systemName: "info.circle") }
-                .buttonStyle(ChromeIconStyle(active: showingDetails)).help("会话详情").accessibilityLabel("会话详情")
-                .popover(isPresented: $showingDetails, arrowEdge: .bottom) {
-                    SessionDetails(machine: session.machine, project: session.project, agent: session.agent,
-                                   status: connectionStatus, usage: usage, info: nativeInfo, goal: goal, quota: quota,
-                                   issue: infoIssue, contextReading: metrics?.context)
-                        .frame(width: 340).task { await loadInfo() }
-                }
+            Button { withAnimation(.easeOut(duration: 0.18)) { inspector.toggle() } } label: { Image(systemName: "sidebar.right") }
+                .buttonStyle(ChromeIconStyle(active: inspector)).help("会话详情 (⌥⌘I)").accessibilityLabel("会话详情")
+                .keyboardShortcut("i", modifiers: [.command, .option])
             Menu {
                 Button("复制本页对话（Markdown）") { Clipboard.copy(transcriptMarkdown) }.disabled(events.isEmpty)
                 Button("复制最后一条回复") {
