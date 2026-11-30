@@ -114,6 +114,8 @@ class Host:
             raise ValueError("这条会话仅支持阅读")
         if op == "status":
             return await asyncio.wait_for(dispatch(request), 25)
+        if op == "interrupt":
+            return await asyncio.wait_for(dispatch(request), 25)
         if op not in ("send","steer"):
             raise ValueError("未知操作")
         text = data.get("text")

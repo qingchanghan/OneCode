@@ -53,6 +53,7 @@ struct Conversation: View {
     @State private var following = true
     @State private var pending = [String]()
     @State private var finding = false
+    @State private var stopping = false
     @State private var findText = ""
     @State private var hitIndex = 0
     @FocusState private var findFocused: Bool
@@ -113,6 +114,7 @@ struct Conversation: View {
                 if let text = note.userInfo?["argument"] as? String, !text.isEmpty { findText = text }
             case "toggleDetails": withAnimation(.easeOut(duration: 0.18)) { inspector.toggle() }
             case "draft": draft = note.userInfo?["argument"] as? String ?? ""
+            case "stop": Task { await interrupt() }
             case "send": if canSend { Task { await send(operation, turn: operation == "steer" ? owner?.turn : nil) } }
             case "close": settingsOpen = false; inspector = false
             default: break
@@ -400,6 +402,13 @@ struct Conversation: View {
                     modelButton
                 }
                 Spacer(minLength: 4)
+                if owner?.running == true && owner?.connected == true {
+                    Button { Task { await interrupt() } } label: {
+                        if stopping { ProgressView().controlSize(.small) }
+                        else { Image(systemName: "stop.fill").font(.system(size: 10)) }
+                    }.buttonStyle(StopStyle()).help("停止当前轮（⌘.）").accessibilityLabel("停止当前轮")
+                        .keyboardShortcut(".", modifiers: .command).disabled(stopping)
+                }
                 if owner?.running == true && session.agent == "DeepSeek Harness" {
                     Button { Task { await send("send") } } label: {
                         Label("排到下一轮", systemImage: "text.append").font(.system(size: 12))
@@ -555,6 +564,17 @@ struct Conversation: View {
         }
         return true
     }
+    func interrupt() async {
+        guard !stopping else { return }
+        stopping = true; defer { stopping = false }
+        do {
+            let turn = owner?.turn.map { ["--turn-id", $0] } ?? []
+            let _: Receipt = try await Worker.call(args + ["interrupt", session.agent, session.id] + turn)
+            feedback = Feedback(text: "已请求停止当前轮", error: false)
+            await refresh()
+        } catch { feedback = Feedback(text: error.localizedDescription, error: true) }
+    }
+
     func send(_ op: String, turn: String? = nil) async {
         guard !sending else { return }
         let text = draft
@@ -628,5 +648,15 @@ private struct FollowSizeChanges: ViewModifier {
         if #available(macOS 15.0, *) {
             content.defaultScrollAnchor(active ? .bottom : nil, for: .sizeChanges)
         } else { content }
+    }
+}
+
+/// Square stop control shown next to send while a turn runs.
+private struct StopStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.foregroundStyle(.primary)
+            .frame(width: 30, height: 30)
+            .background(Circle().strokeBorder(Color.primary.opacity(0.35), lineWidth: 1.5))
+            .contentShape(Circle()).scaleEffect(configuration.isPressed ? 0.92 : 1)
     }
 }

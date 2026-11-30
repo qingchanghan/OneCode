@@ -85,13 +85,13 @@ def main():
     create = sub.add_parser("create")
     create.add_argument("agent")
     create.add_argument("project")
-    for op in ("status","send","steer","queue","info","attachment"):
+    for op in ("status","send","steer","queue","info","attachment","interrupt"):
         command = sub.add_parser(op)
         command.add_argument("agent")
         command.add_argument("id")
         if op in ("send","steer"): command.add_argument("--structured",action="store_true")
         if op=="attachment": command.add_argument("attachment_id")
-        if op == "steer":
+        if op in ("steer","interrupt"):
             command.add_argument("--turn-id", help="Codex 界面所显示的活动轮次 ID")
     args = ap.parse_args()
     hosts = list(dict.fromkeys(args.host or ["local"]))
@@ -112,9 +112,9 @@ def main():
         result = live(hosts[0],dict(op="create",agent=args.agent,project=args.project,text=sys.stdin.read(),localDesktop=hosts[0]=="local"))
         print(json.dumps(result))
         return
-    if args.op in ("status","send","steer","queue","attachment","info"):
+    if args.op in ("status","send","steer","queue","attachment","info","interrupt"):
         if len(hosts)!=1: ap.error("实时操作需要指定一台主机")
-        if hosts[0]=="local" and sys.platform=="darwin" and args.agent=="Codex" and args.op in ("send","steer","queue"):
+        if hosts[0]=="local" and sys.platform=="darwin" and args.agent=="Codex" and args.op in ("send","steer","queue","interrupt"):
             raise ValueError("本机 Codex Desktop 会话仅供阅读，请在原生窗口发送或引导")
         text = sys.stdin.read() if args.op in ("send","steer","queue") else ""
         request = dict(op=args.op, agent=args.agent, id=args.id, text=text)

@@ -31,6 +31,7 @@ struct ThreadView: View {
     @State private var revision = 0
     @State private var following = true
     @State private var pending = [String]()
+    @State private var stopping = false
     @State private var finding = false
     @State private var findText = ""
     @State private var hitIndex = 0
@@ -363,6 +364,15 @@ struct ThreadView: View {
                         }.buttonStyle(.plain).foregroundStyle(.secondary)
                             .accessibilityLabel("下一轮模型设置，" + modelLabel).disabled(submitting || owner?.running == true)
                         Spacer(minLength: 0)
+                        if owner?.running == true {
+                            Button { stop() } label: {
+                                Group {
+                                    if stopping { ProgressView().controlSize(.small) }
+                                    else { Image(systemName: "stop.fill").font(.system(size: 11)) }
+                                }.frame(width: 34, height: 34)
+                                    .overlay { Circle().strokeBorder(Color.primary.opacity(0.35), lineWidth: 1.5) }
+                            }.buttonStyle(.plain).disabled(stopping).accessibilityLabel("停止当前轮")
+                        }
                         if owner?.running == true && session.agent == "DeepSeek Harness" {
                             Button { submit("send") } label: {
                                 Image(systemName: "text.append").font(.system(size: 14))
@@ -502,6 +512,20 @@ struct ThreadView: View {
             }
             if !Task.isCancelled { photo = image }
         } catch { if !Task.isCancelled { delivery = Delivery(text: error.localizedDescription, error: true); photo = nil } }
+    }
+
+    private func stop() {
+        guard !stopping else { return }
+        stopping = true
+        Task {
+            defer { stopping = false; revision += 1 }
+            do {
+                var command = Command(op: "interrupt", agent: session.agent, id: session.id)
+                command.expectedTurnId = owner?.turn
+                _ = try await relay.call(command, as: Receipt.self)
+                delivery = Delivery(text: "已请求停止当前轮", error: false)
+            } catch { delivery = Delivery(text: error.localizedDescription, error: true) }
+        }
     }
 
     private func submit(_ op: String) {

@@ -228,6 +228,7 @@ function controls() {
   const saved = active && choicesByChat.get(draftKey(active))
   const name = nativeInfo?.models?.find(m => m.model === (saved?.model || nativeInfo?.model))?.label || saved?.model || nativeInfo?.model
   byId('turnOptions').textContent = [name || '模型设置', optionLabel(saved?.effort || nativeInfo?.effort)].filter(Boolean).join(' · ') + ' ⌄'
+  byId('stop').hidden = !(active && owner?.connected && owner?.running && cursor === undefined)
   byId('send').textContent = selector.value === 'steer' ? '↱' : '↑'
   byId('send').setAttribute('aria-label',selector.selectedOptions[0]?.text || '发送消息')
   byId('composer').hidden = !choices.length
@@ -657,4 +658,14 @@ document.addEventListener('visibilitychange',()=>{if(!document.hidden && key){if
     jump.hidden=pinned || cursor!==undefined
   })
   new ResizeObserver(()=>{if(pinned && cursor===undefined) timeline.scrollTop=timeline.scrollHeight}).observe(timeline)
+}
+
+byId('stop').onclick=async()=>{
+  if(!active) return
+  const s=active, b=byId('stop')
+  b.disabled=true
+  try {
+    await rpc({op:'interrupt',agent:s.agent,id:s.id,target:s.target,expectedTurnId:owner?.turn})
+    notice('已请求停止当前轮')
+  } catch(e) {notice(e.message)} finally {b.disabled=false;void refresh()}
 }

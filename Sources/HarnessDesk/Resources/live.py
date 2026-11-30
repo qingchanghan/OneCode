@@ -224,6 +224,7 @@ async def connected_codex(req):
                 if req["op"] == "status":
                     await rpc("thread/read", {"threadId":sid,"includeTurns":False})
                     return {"connected":True,"running":False,"detail":"发送时接入原生会话"}
+                if req["op"] == "interrupt": return {"accepted":True,"idle":True}
                 if req["op"] != "send": raise NativeError("这轮已经结束，引导未发送")
                 await rpc("thread/resume", {"threadId":sid})
             thread=(await rpc("thread/read",{"threadId":sid,"includeTurns":False}))["thread"]
@@ -235,6 +236,15 @@ async def connected_codex(req):
                                  if turn.get("status") == "inProgress"), None)
             if req["op"] == "status":
                 return {"connected":True, "running":running, "turn":expected}
+            if req["op"] == "interrupt":
+                if not running: return {"accepted":True,"idle":True}
+                if not expected:
+                    thread = (await rpc("thread/read", {"threadId":sid, "includeTurns":True}))["thread"]
+                    expected = next((turn["id"] for turn in reversed(thread.get("turns", []))
+                                     if turn.get("status") == "inProgress"), None)
+                if not expected: raise NativeError("没有找到正在运行的轮次")
+                await rpc("turn/interrupt", {"threadId":sid, "turnId":expected})
+                return {"accepted":True}
             args={"threadId":sid,"input":message_parts(req)}
             if req["op"]=="steer":
                 if not running: raise NativeError("这轮已经结束，引导未发送")
@@ -306,6 +316,10 @@ async def deepseek(req):
                 result=await rpc("session/attachment",{"request":{"sessionId":sid,"attachmentId":req["attachmentId"]}})
                 return {"data":result["data"],"mediaType":result["attachment"]["mediaType"]}
             if req["op"]=="status":return {"connected":True,"running":running}
+            if req["op"]=="interrupt":
+                if not running: return {"accepted":True,"idle":True}
+                await rpc("session/cancel",{"request":{"sessionId":sid}})
+                return {"accepted":True}
             if req["op"]=="steer" and not running:raise NativeError("这轮已经结束，引导未发送")
             mode="steer" if req["op"]=="steer" else "queue"
             parts=message_parts(req)
@@ -387,7 +401,7 @@ async def dispatch(req):
         else: raise NativeError("未知 Agent")
         return dict(result, project=req["project"])
     if req["op"]=="info" and req["agent"]=="Codex" and req.get("localDesktop"): return await stdio_codex(req)
-    if req.get("op") not in ("status","send","steer","queue","info","attachment"):raise NativeError("未知操作")
+    if req.get("op") not in ("status","send","steer","queue","info","attachment","interrupt"):raise NativeError("未知操作")
     if req["op"] in ("send","steer","queue") and not req.get("images") and not req.get("text","").strip():raise NativeError("请输入消息或图片")
     if req["op"]=="steer" and req.get("options"): raise NativeError("当前轮不能修改模型设置")
     if req["op"]=="attachment" and req["agent"]!="DeepSeek Harness": raise NativeError("此来源没有原生附件读取接口")
