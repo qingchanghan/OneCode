@@ -291,14 +291,24 @@ struct SessionDetails: View {
     var sessionID: String? = nil
     var metrics: SessionMetrics? = nil
 
-    private func row(_ label: String, _ value: String, mono: Bool = false) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 12) {
-            Text(label).foregroundStyle(.secondary)
-            Spacer(minLength: 6)
-            Text(verbatim: value).multilineTextAlignment(.trailing).textSelection(.enabled)
-                .font(mono ? .system(.callout, design: .monospaced) : .callout)
-                .lineLimit(3).truncationMode(.middle)
-        }.font(.callout).padding(.vertical, 2)
+    @ViewBuilder private func row(_ label: String, _ value: String, mono: Bool = false) -> some View {
+        if value.count > 26 {
+            // Long values (paths, IDs) read better on their own line than squeezed to the right.
+            VStack(alignment: .leading, spacing: 2) {
+                Text(label).foregroundStyle(.secondary)
+                Text(verbatim: value).textSelection(.enabled)
+                    .font(mono ? .system(.footnote, design: .monospaced) : .callout)
+                    .fixedSize(horizontal: false, vertical: true)
+            }.font(.callout).padding(.vertical, 2).frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                Text(label).foregroundStyle(.secondary)
+                Spacer(minLength: 6)
+                Text(verbatim: value).multilineTextAlignment(.trailing).textSelection(.enabled)
+                    .font(mono ? .system(.callout, design: .monospaced) : .callout)
+                    .lineLimit(2)
+            }.font(.callout).padding(.vertical, 2)
+        }
     }
 
     private func section<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {

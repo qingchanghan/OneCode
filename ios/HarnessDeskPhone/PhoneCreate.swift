@@ -43,7 +43,7 @@ struct PhoneCreate: View {
                             HStack(spacing: 8) {
                                 ForEach(machines.filter(\.online)) { machine in
                                     PhoneChip(title: machine.name, selected: destination == machine.id) {
-                                        target = machine.id; project = ""
+                                        target = machine.id; project = projects.first ?? ""
                                     }
                                 }
                             }.padding(.horizontal, 1)
@@ -94,6 +94,8 @@ struct PhoneCreate: View {
             .background(DeskInk.shelf(scheme))
             .scrollDismissesKeyboard(.interactively)
             .disabled(busy).interactiveDismissDisabled(busy)
+            .onAppear { if project.isEmpty { project = projects.first ?? "" } }
+            .onChange(of: destination) { _, _ in if project.isEmpty { project = projects.first ?? "" } }
             .navigationTitle("新会话").navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) { Button("取消") { dismiss() }.disabled(busy) }

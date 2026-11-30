@@ -99,6 +99,7 @@ struct Conversation: View {
             case "details": inspector = true
             case "toggleDetails": withAnimation(.easeOut(duration: 0.18)) { inspector.toggle() }
             case "draft": draft = note.userInfo?["argument"] as? String ?? ""
+            case "send": if canSend { Task { await send(operation, turn: operation == "steer" ? owner?.turn : nil) } }
             case "close": settingsOpen = false; inspector = false
             default: break
             }

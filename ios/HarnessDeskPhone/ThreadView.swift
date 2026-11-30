@@ -134,7 +134,14 @@ struct ThreadView: View {
         .sheet(isPresented: $showingChanges) { changesSheet }
         .sheet(isPresented: $details) { detailsSheet }
         .safeAreaInset(edge: .bottom, spacing: 0) { composer }
-        .task(id: session.identity) { info = try? await relay.call(Command(op: "info", agent: session.agent, id: session.id), as: NativeInfo.self) }
+        .task(id: session.identity) {
+            info = try? await relay.call(Command(op: "info", agent: session.agent, id: session.id), as: NativeInfo.self)
+            switch ProcessInfo.processInfo.environment["ONECODE_SCREEN"] {
+            case "details": details = true
+            case "settings": settings = true
+            default: break
+            }
+        }
         .onChange(of: phase) { _, next in if next != .active { owner = nil } }
         .task(id: PollKey(active: phase == .active, before: before, revision: revision)) {
             guard phase == .active else { return }

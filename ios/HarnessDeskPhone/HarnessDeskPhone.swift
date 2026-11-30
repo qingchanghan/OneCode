@@ -143,7 +143,10 @@ struct Workspace: View {
                     .toolbar { Button("关闭") { repairing = false } }
             }
         }
-        .onChange(of: model.catalog?.sessions.count) { _, _ in openRequestedSession() }
+        .onChange(of: model.catalog?.sessions.count) { _, _ in
+            openRequestedSession()
+            if requestedScreen == "create" && !creating && path.isEmpty { creating = true }
+        }
         .task(id: phase == .active && path.isEmpty && model.relay != nil && !repairing) {
             guard phase == .active, path.isEmpty, model.relay != nil, !repairing else { return }
             while !Task.isCancelled {
@@ -160,6 +163,8 @@ struct Workspace: View {
         else { return }
         path.append(session)
     }
+
+    private var requestedScreen: String { ProcessInfo.processInfo.environment["ONECODE_SCREEN"] ?? "" }
 
     // MARK: library
 
@@ -205,8 +210,8 @@ struct Workspace: View {
                 }.accessibilityLabel("选择机器，当前 " + model.machineName)
             }
             ToolbarItem(placement: .topBarTrailing) {
-                if model.refreshing { ProgressView() }
-                else { Text("\(sessions.count)").font(.footnote.monospacedDigit()).foregroundStyle(.secondary) }
+                Button { repairing = true } label: { Image(systemName: "gearshape") }
+                    .accessibilityLabel("连接设置")
             }
         }
         .safeAreaInset(edge: .bottom) {
