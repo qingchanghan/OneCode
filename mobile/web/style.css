@@ -162,3 +162,12 @@ textarea {resize:none;field-sizing:content}
 .imageRef {display:inline-flex;align-items:center;gap:5px;margin:4px 8px 4px 0;padding:4px 9px;border-radius:7px;
   background:var(--surface);color:var(--muted);font-size:13px}
 .imageRef:before {content:"🖼";font-size:12px}
+@media(min-width:741px) {
+  .row {min-height:44px;padding:7px 8px;gap:9px;border-radius:8px}
+  .row .mark {width:20px;height:20px}
+  .rowCopy strong {font-size:14px;font-weight:500}
+  .rowCopy small {margin-top:1px}
+  h1 {font-size:24px;letter-spacing:-.6px}
+  .message {line-height:1.65}
+}
+.row strong {font-weight:500}
