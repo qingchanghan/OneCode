@@ -96,48 +96,98 @@ private struct PriceEditor: View {
     }
 }
 
+extension TurnOptions {
+    func selected(in info: NativeInfo) -> ModelChoice? {
+        let id = model ?? info.model
+        let source = provider ?? (model == nil ? info.provider : nil)
+        return info.models.first { $0.model == id && (source == nil || $0.provider == source) }
+            ?? (id == nil ? info.models.first { $0.isDefault == true } : nil)
+    }
+    func effectiveEffort(_ info: NativeInfo, _ choice: ModelChoice?) -> String? {
+        effort ?? ((model == nil || model == info.model && (provider == nil || provider == info.provider)) ? info.effort : nil) ?? choice?.defaultEffort
+    }
+    static func name(_ effort: String) -> String {
+        ["off":"关闭","none":"关闭","minimal":"最小","low":"低","medium":"中","high":"高","xhigh":"极高","max":"最高","ultra":"超高"][effort] ?? effort
+    }
+}
+
 struct TurnSettings: View {
     let info: NativeInfo
     let host: String
     @Binding var options: TurnOptions
-    private var choice: ModelChoice? {
-        let model = options.model ?? info.model, provider = options.provider ?? info.provider
-        return info.models.first { $0.model == model && (provider == nil || $0.provider == provider) }
-    }
+    private var choice: ModelChoice? { options.selected(in:info) }
+    private var effort: String? { options.effectiveEffort(info,choice) }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("下一轮设置").font(.headline)
-            Text("随下次发送生效，原生会话会沿用已选模型和速度。").font(.caption).foregroundStyle(.secondary)
-            Picker("模型", selection: Binding(get: { choice?.id ?? "" }, set: { id in
-                let m = info.models.first { $0.id == id }
-                options = TurnOptions(provider:m?.provider, model:m?.model)
-            })) {
-                Text("沿用原生设置").tag("")
-                ForEach(info.models) { m in Text([m.provider,m.label].compactMap{$0}.joined(separator:" / ")).tag(m.id) }
+        VStack(spacing:12) {
+            HStack {
+                if let m = choice, !m.tiers.isEmpty {
+                    Menu {
+                        let tier = options.serviceTier ?? info.serviceTier
+                        ForEach(["__standard"]+m.tiers.filter { $0 != "__standard" },id:\.self) { id in
+                            Button { options.model=m.model;options.provider=m.provider;options.serviceTier=id } label: {
+                                let name = ["__standard":"标准","priority":"快速","fast":"快速","ultrafast":"超快"][id] ?? id
+                                if tier == id { Label(name,systemImage:"checkmark") } else { Text(name) }
+                            }
+                        }
+                    } label: { Image(systemName:"bolt") }.menuStyle(.borderlessButton).fixedSize().help("选择速度").accessibilityLabel("选择速度")
+                }
+                Spacer()
+                Text(effort.map(TurnOptions.name) ?? "原生默认").font(.headline).foregroundStyle(Color.accentColor)
+                Spacer()
+                Button { options = TurnOptions() } label: { Image(systemName:"arrow.counterclockwise") }
+                    .buttonStyle(.plain).help("恢复原生设置").accessibilityLabel("恢复原生设置")
             }
-            if let choice {
-                if !choice.efforts.isEmpty {
-                    Picker("思考强度", selection: Binding(get: { options.effort ?? "" },set:{ value in
-                        options.model=choice.model; options.provider=choice.provider; options.effort=value.isEmpty ? nil : value
-                    })) {
-                        Text("原生默认").tag("")
-                        ForEach(choice.efforts,id:\.self) { Text($0).tag($0) }
+            Menu {
+                Button("沿用原生设置") { options = TurnOptions() }
+                Divider()
+                ForEach(info.models) { m in
+                    Button { options = TurnOptions(provider:m.provider,model:m.model) } label: {
+                        let label = [m.provider,m.label].compactMap{$0}.joined(separator:" / ")
+                        if choice?.id == m.id { Label(label,systemImage:"checkmark") } else { Text(label) }
                     }
                 }
-                if !choice.tiers.isEmpty {
-                    Picker("速度", selection: Binding(get:{options.serviceTier ?? ""},set:{ value in
-                        options.model=choice.model; options.serviceTier=value.isEmpty ? nil : value
-                    })) {
-                        Text("沿用原生设置").tag("")
-                        Text("标准（清除加速）").tag("__standard")
-                        ForEach(choice.tiers,id:\.self){Text($0).tag($0)}
-                    }
+            } label: { Text(choice?.label ?? info.model ?? "选择模型").lineLimit(1) }
+                .menuStyle(.borderlessButton).fixedSize().accessibilityLabel("选择模型")
+            if let m = choice, !m.efforts.isEmpty {
+                EffortTrack(levels:m.efforts,selected:effort) { value in
+                    options.model=m.model; options.provider=m.provider; options.effort=value
                 }
             }
-            if let choice, let provider = choice.provider {
-                DisclosureGroup("自接模型单价") { PriceEditor(host:host,provider:provider,model:choice.model).id(choice.id) }
+            if let m=choice,let provider=m.provider {
+                DisclosureGroup("自接模型单价") { PriceEditor(host:host,provider:provider,model:m.model).id(m.id) }.font(.caption)
             }
-            if options != TurnOptions() { Button("清除下一轮设置") { options=TurnOptions() } }
-        }.padding(16).frame(width:350)
+        }.padding(14).frame(width:274)
+    }
+}
+
+private struct EffortTrack: View {
+    let levels: [String]
+    let selected: String?
+    let select: (String) -> Void
+    var body: some View {
+        GeometryReader { geo in
+            let unit = geo.size.width / CGFloat(levels.count)
+            let position = levels.firstIndex { $0 == selected }
+            ZStack(alignment:.leading) {
+                Capsule().fill(Color.primary.opacity(0.10))
+                if let position {
+                    Capsule().fill(Color.accentColor).frame(width:unit * (CGFloat(position)+0.5) + 9)
+                }
+                HStack(spacing:0) {
+                    ForEach(levels,id:\.self) { level in
+                        Button { select(level) } label: {
+                            Circle().fill(level == selected ? .white : .secondary.opacity(0.55))
+                                .frame(width:level == selected ? 17 : 4,height:level == selected ? 17 : 4)
+                                .shadow(color:.black.opacity(level == selected ? 0.15 : 0),radius:1)
+                                .frame(maxWidth:.infinity,maxHeight:.infinity).contentShape(Rectangle())
+                        }.buttonStyle(.plain).help(TurnOptions.name(level)).accessibilityLabel(TurnOptions.name(level))
+                         .accessibilityAddTraits(level == selected ? .isSelected : [])
+                    }
+                }
+            }.simultaneousGesture(DragGesture(minimumDistance:3).onChanged { drag in
+                select(levels[max(0,min(levels.count-1,Int(drag.location.x / unit)))])
+            })
+        }.frame(height:24)
     }
 }

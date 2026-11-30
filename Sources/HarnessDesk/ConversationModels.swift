@@ -9,6 +9,8 @@ struct ModelChoice: Decodable, Identifiable {
     let model, label: String
     let provider: String?
     let efforts, tiers: [String]
+    var defaultEffort: String? = nil
+    var isDefault: Bool? = nil
     var id: String { (provider ?? "") + "/" + model }
 }
 struct NativeContext: Decodable { let contextWindow, pressureTokens, projectedTokens: Int? }
@@ -16,6 +18,7 @@ struct NativeInfo: Decodable {
     let context: NativeContext?
     let models: [ModelChoice]
     let model, provider, effort, plan: String?
+    var serviceTier: String? = nil
     let limits: [LimitWindow]?
     let goal: NativeGoal?
     let notes: [String]?
@@ -28,6 +31,7 @@ struct Event: Decodable, Hashable {
     var turnDurationMs: Int? = nil
     var images: [ImageReference]? = nil
     var activityType: String? = nil
+    var callID, toolName, command, toolStatus: String?
     var displayText: String {
         guard kind == "user" else { return text }
         let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -52,6 +56,7 @@ struct Event: Decodable, Hashable {
     }
     var activityLabel: String {
         switch activityType {
+        case "clock": return "时间上下文"
         case "goal": return "目标"
         case "instructions": return "项目说明"
         case "environment": return "运行环境"
@@ -111,6 +116,7 @@ struct SessionMetrics: Decodable {
     struct Context: Decodable {
         let used, window, systemTokens, toolsTokens, messageTokens: Int?
         let projected: Bool?
+        var source: String? = nil
         var ratio: Double? {
             guard let used, let window, window > 0 else { return nil }
             return min(1, Double(used) / Double(window))

@@ -48,6 +48,13 @@ enum LibraryChecks {
         let next = Event(kind: "tool", text: "write", truncated: false, turnId: "b", turnDurationMs: 700)
         let withTimes = ActivityBlock.timeline([timed, events[3], timed, next], start: 100)
         precondition(withTimes.map(\.durationText) == [nil, nil, "1 分 12 秒", "< 1 秒"])
+        var call = Event(kind:"tool",text:"exec",truncated:false)
+        call.callID="a";call.command="pwd"
+        var other=call;other.callID="b";other.command="date"
+        var reply=Event(kind:"tool",text:"/work",truncated:false,activityType:"result")
+        reply.callID="a"
+        let grouped=ActivityStep.group(ActivityBlock(id:50,events:[call,other,reply],isProcess:true))
+        precondition(grouped.count==2 && grouped[0].id==50 && grouped[0].title=="pwd" && grouped[0].output=="/work")
         let token = ConnectionToken.encode(Data(repeating: 0x05, count: 32))
         let key = ConnectionToken.encode(Data(repeating: 0x2a, count: 32))
         let url = "https://example.com:8443/#t=\(token)&k=\(key)"

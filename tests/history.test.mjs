@@ -230,3 +230,60 @@ test('Claude settlements replace chunks of the same response; Codex uses the nat
   assert.equal(codex.tokens.counts.input,55)
   assert.deepEqual(codex.context,{used:20,window:1000})
 })
+
+test('an empty DSH attempt cannot clear context when the native breakdown still describes a prompt', t => {
+  const home=mkdtempSync(join(tmpdir(),'harnessdesk-context-'))
+  t.after(()=>rmSync(home,{recursive:true,force:true}))
+  const dir=join(home,'sessions','p','thread'), cache=join(home,'storages','session_projcache','sessions')
+  mkdirSync(dir,{recursive:true}); mkdirSync(cache,{recursive:true})
+  const rows=[{type:'session',cwd:'/p'},{type:'request/context',data:{contextWindow:1000000}},
+    {type:'assistant/message',data:{turn:39,step:8,usage:{inputTokens:487143,outputTokens:219}}},
+    {type:'user/message',data:{source:{kind:'time-context'},content:'Test clock'}},
+    {type:'assistant/attempt',data:{turn:40,step:1,usage:{inputTokens:0,outputTokens:0,totalTokens:0}}}]
+  writeFileSync(join(dir,'session.v4.jsonl'),rows.map((r,seq)=>JSON.stringify({...r,seq})).join('\n'))
+  const query=()=>JSON.parse(execFileSync(process.execPath,['--no-warnings',worker,Buffer.from(JSON.stringify(
+    {op:'history',agent:'DeepSeek Harness',id:'thread'})).toString('base64')],{env:{...process.env,DSH_HOME:home}}))
+  function snap(pressure,breakdown) {
+    writeFileSync(join(cache,'thread.json'),JSON.stringify({record:{rows:{
+      contextPressure:{seq:4,val:{pressureTokens:pressure,contextWindow:1000000,surfaceTokens:38,sampledSurfaceTokens:38}},
+      contextBreakdown:{seq:4,val:{breakdown}}}}}))
+  }
+  const parts={systemTokens:1407,toolsTokens:6902,messageTokens:252962}
+  snap(0,parts)
+  const h=query()
+  assert.equal(h.metrics.context.used,261271)
+  assert.equal(h.metrics.context.source,'composition')
+  assert.ok(h.items.some(i=>i.activityType==='clock'))
+  snap(0,{systemTokens:1407})
+  assert.equal(query().metrics.context.used,487143)
+  snap(0,{systemTokens:0,toolsTokens:0,messageTokens:0})
+  assert.equal(query().metrics.context.used,0)
+  snap(1234,parts)
+  assert.equal(query().metrics.context.used,1234)
+})
+
+test('Git changes enumerate the selected workspace, index and merge-base, with literal paths and rename diffs', t => {
+  const dir=mkdtempSync(join(tmpdir(),'harnessdesk-worktree-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  const git=(...args)=>execFileSync('git',['-C',dir,'-c','user.name=Fixture','-c','user.email=f@example.invalid',...args],{stdio:'pipe'})
+  const call=(scope,fields={})=>JSON.parse(execFileSync(process.execPath,['--no-warnings',worker,
+    Buffer.from(JSON.stringify({op:'changes',scope,path:dir,...fields})).toString('base64')]))
+  git('init','-b','main')
+  writeFileSync(join(dir,'before.txt'),'first\nsecond\nthird\nlast\n')
+  git('add','.');git('commit','-m','base');git('switch','-c','feature')
+  git('mv','before.txt','after.txt')
+  writeFileSync(join(dir,'after.txt'),'first\nsecond\nthird\nchanged\n')
+  git('add','.');git('commit','-m','rename')
+  const branch=call('branch',{base:'refs/heads/main'})
+  assert.equal(branch.branch,'feature')
+  assert.deepEqual(branch.files.map(f=>[f.path,f.previous,f.added,f.removed]),[['after.txt','before.txt',1,1]])
+  assert.match(call('branch',{base:branch.base,file:'after.txt'}).patch,/^-last\n\+changed/m)
+  const pathWithSpaces='[cache] hits.txt'
+  writeFileSync(join(dir,pathWithSpaces),'example\n')
+  assert.equal(call('staged').files.length,0)
+  assert.equal(call('working').files[0].untracked,true)
+  assert.match(call('working',{file:pathWithSpaces}).patch,/\+example/)
+  git('add','--',':(literal)'+pathWithSpaces)
+  assert.equal(call('staged').files[0].added,1)
+  assert.throws(()=>call('working',{file:'../outside'}))
+})

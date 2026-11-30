@@ -61,7 +61,7 @@ async def codex_info(rpc, req):
             result = await rpc(method, params)
             if method=="thread/read":
                 thread=result["thread"]
-                info.update(model=thread.get("model"),effort=thread.get("reasoningEffort"))
+                info.update(model=thread.get("model"),effort=thread.get("reasoningEffort"),serviceTier=(thread["serviceTier"] or "__standard") if "serviceTier" in thread else None)
             elif method=="thread/goal/get":
                 goal=result.get("goal")
                 if goal: info["goal"] = {k:goal.get(k) for k in ("objective","status","tokensUsed","tokenBudget")}
@@ -77,7 +77,7 @@ async def codex_info(rpc, req):
                         info["models"].append({"model":model["model"],"label":model.get("displayName") or model["model"],
                             "efforts":[x["reasoningEffort"] for x in model["supportedReasoningEfforts"]],
                             "tiers":[t["id"] for t in model.get("serviceTiers",[])] or model.get("additionalSpeedTiers",[]),
-                            "isDefault":bool(model.get("isDefault"))})
+                            "defaultEffort":model.get("defaultReasoningEffort"),"isDefault":bool(model.get("isDefault"))})
                     if not result.get("nextCursor"): break
                     result=await rpc(method, {"limit":100,"cursor":result["nextCursor"]})
         except (NativeError,KeyError,TypeError):

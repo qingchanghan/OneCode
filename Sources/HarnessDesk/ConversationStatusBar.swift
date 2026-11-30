@@ -34,6 +34,7 @@ private enum MetricFormat {
         return "\(ms / 60_000) 分 \((ms / 1000) % 60) 秒"
     }
     static func percent(_ ratio: Double) -> String {
+        if ratio > 0 && ratio < 0.005 { return "<1%" }
         if ratio < 1 && ratio >= 0.995 { return ">99%" }
         return number(ratio * 100, digits: 0) + "%"
     }
@@ -110,7 +111,7 @@ struct ConversationStatusBar: View {
                 }
             }
         case .context:
-            if let ratio = metrics?.context?.ratio { parts.append(MetricFormat.percent(ratio)) }
+            if let c = metrics?.context, let ratio = c.ratio { parts.append((c.source == "composition" ? "≈" : "") + MetricFormat.percent(ratio)) }
         }
         return parts.isEmpty ? meter.rawValue : parts.joined(separator: " · ")
     }
@@ -203,8 +204,8 @@ struct ConversationStatusBar: View {
             let values = [c.systemTokens, c.toolsTokens, c.messageTokens]
             let names = ["系统提示词", "工具定义", "对话消息"]
             if let used = c.used {
-                let prefix = c.projected == true ? "≈ " : ""
-                row(c.projected == true ? "预计下次输入" : "最近一次输入",
+                let prefix = c.projected == true || c.source == "composition" ? "≈ " : ""
+                row(c.source == "composition" ? "按当前分项估算" : c.source == "previous" ? "最近有效输入" : c.projected == true ? "预计下次输入" : "最近一次输入",
                     prefix + used.formatted() + (c.window.map { " / " + $0.formatted() } ?? "") + " tok")
             } else if let window = c.window { row("上下文窗口", window.formatted() + " tok") }
             if let ratio = c.ratio {
@@ -231,7 +232,7 @@ struct ConversationStatusBar: View {
                 }
             }
             if values.contains(where: { $0 != nil }) {
-                Text("分项为原生估算值。").font(.caption).foregroundStyle(.secondary)
+                Text(c.source == "composition" ? "本次缺少有效用量，按下列三项估算。" : "分项为原生估算值。").font(.caption).foregroundStyle(.secondary)
             }
         } else { empty("原生记录暂未提供上下文窗口或占用量。") }
     }

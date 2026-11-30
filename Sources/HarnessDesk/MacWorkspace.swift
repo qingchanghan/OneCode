@@ -13,25 +13,49 @@ struct WorkspaceView: View {
     @State private var sidebar = true
     @State private var alias = ""
 
+    @State private var showChanges = false
+    @State private var expandedChanges = false
+    @State private var searchOpen = false
+    @State private var expandedHosts = Set<String>()
+    @State private var hiddenHosts = Set<String>()
+    @State private var moreRecent = false
+    @AppStorage("library.pinnedKeys") private var pinData = Data()
+    @State private var trail = [String]()
+    @State private var cursor = -1
+    private var pins: [String] { (try? JSONDecoder().decode([String].self, from: pinData)) ?? [] }
+
     var body: some View {
         HSplitView {
-            if sidebar { navigation.frame(minWidth: 232, idealWidth: 264, maxWidth: 300).ignoresSafeArea(.container, edges: .top) }
-            VStack(spacing: 0) {
-                if let session = store.selected {
-                    Conversation(session: session, sidebarVisible: sidebar, toggleSidebar: { sidebar.toggle() }).id(session.key)
-                } else {
-                    WorkspaceHeader(sidebarVisible: sidebar, toggleSidebar: { sidebar.toggle() }) { EmptyView() }
-                    Spacer()
-                    if store.loading { ProgressView("正在读取会话") }
-                    else { Label("选择会话", systemImage: "bubble.left.and.bubble.right").foregroundStyle(.secondary) }
-                    Spacer()
+            if sidebar { navigation.frame(minWidth: 254, idealWidth: 300, maxWidth: 370).ignoresSafeArea(.container, edges: .top) }
+            GeometryReader { geometry in
+                let overlay = geometry.size.width < 770 || expandedChanges
+                HSplitView {
+                    VStack(spacing: 0) {
+                        if let session = store.selected {
+                            Conversation(session: session, sidebarVisible: sidebar, toggleSidebar: { sidebar.toggle() },
+                                         toggleChanges: { showChanges.toggle(); expandedChanges = false }).id(session.key)
+                        } else {
+                            WorkspaceHeader(sidebarVisible: sidebar, toggleSidebar: { sidebar.toggle() }) { EmptyView() }
+                            Spacer()
+                            if store.loading { ProgressView("正在读取会话") }
+                            else { Label("选择会话", systemImage: "bubble.left.and.bubble.right").foregroundStyle(.secondary) }
+                            Spacer()
+                        }
+                    }.frame(minWidth: 350, maxWidth: .infinity, maxHeight: .infinity)
+                        .ignoresSafeArea(.container, edges: .top)
+                    if showChanges && !overlay, let session = store.selected {
+                        changes(session).frame(minWidth: 320, idealWidth: geometry.size.width * 0.46)
+                    }
+                }.overlay {
+                    if showChanges && overlay, let session = store.selected { changes(session, reserveControls: !sidebar) }
                 }
-            }.frame(minWidth: 440, maxWidth: .infinity, maxHeight: .infinity).background(DeskInk.paper(scheme)).ignoresSafeArea(.container, edges: .top)
+            }.frame(minWidth: 440, maxWidth: .infinity, maxHeight: .infinity)
+                .background(DeskInk.paper(scheme)).ignoresSafeArea(.container, edges: .top)
         }.frame(minWidth: 720, minHeight: 510)
         .ignoresSafeArea(.container, edges: .top)
         .background {
             VStack {
-                Button("搜索会话") { sidebar = true; searching = true }.keyboardShortcut("f")
+                Button("搜索会话") { sidebar = true; searchOpen = true; searching = true }.keyboardShortcut("f")
                 Button("新建会话") { creating = true }.keyboardShortcut("n", modifiers: [.command, .shift])
             }.hidden()
         }
@@ -41,7 +65,12 @@ struct WorkspaceView: View {
                 store.selected = store.sessions.first { $0.key == lastConversation } ?? store.sessions.first
             }
         }
-        .onChange(of: store.selected?.key) { if let key = $0 { lastConversation = key } }
+        .onChange(of: store.selected?.key) { key in
+            guard let key else { return }
+            lastConversation = key
+            if trail.indices.contains(cursor), trail[cursor] == key { return }
+            trail = Array(trail.prefix(cursor+1)) + [key]; cursor = trail.count-1
+        }
         .alert("原生会话", isPresented: Binding(get: { store.creationNotice != nil }, set: { if !$0 { store.creationNotice = nil } })) {
             Button("知道了") { store.creationNotice = nil }
         } message: { Text(store.creationNotice ?? "") }
@@ -58,56 +87,148 @@ struct WorkspaceView: View {
         }
     }
 
-    private var navigation: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            SidebarTitlebar { creating = true }
-            HStack {
-                Image(systemName: "magnifyingglass")
-                TextField("搜索会话", text: $store.search).textFieldStyle(.plain).focused($searching)
-                if store.search.isEmpty { Text("⌘F").font(.caption2.monospaced()) }
-                else { Button { store.search = "" } label: { Image(systemName: "xmark.circle.fill") } }
-            }.foregroundStyle(.secondary).buttonStyle(.plain).padding(.horizontal, 9).frame(height: 30)
-                .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 6)).padding(.horizontal, 12).padding(.top, 4)
-            HStack(spacing: 18) {
-                sectionButton("最近", active: !grouped) { grouped = false }
-                sectionButton("分组浏览", active: grouped) { grouped = true }
-                Spacer()
-            }.padding(.horizontal, 16).padding(.top, 14)
-            if grouped { BrowseTabs(order: $order).padding(.horizontal, 10).padding(.top, 10) }
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    if grouped {
-                        let groups = LibraryGroup.make(store.sessions, order: order, search: store.search, host: { $0.machine })
-                        LibraryGroups(groups: groups, order: order, searching: !store.search.isEmpty, machine: { $0.machine },
-                                      selected: { $0.key == store.selected?.key }, open: { store.selected = $0 })
-                        if groups.isEmpty && !store.loading { Text("没有匹配的会话").foregroundStyle(.secondary).padding() }
-                    } else {
-                        RecentSessions(sessions: store.sessions, search: store.search, machine: { $0.machine },
-                                       selected: { $0.key == store.selected?.key }, open: { store.selected = $0 })
-                    }
-                    if !store.warnings.isEmpty { Text(store.warnings.joined(separator: "\n")).font(.caption).foregroundStyle(.orange).textSelection(.enabled).padding(8) }
-                }.padding(.horizontal, MacChrome.sidebarInset).padding(.bottom, 12)
+    private func navigate(_ direction: Int) {
+        var i = cursor + direction
+        while trail.indices.contains(i) {
+            if let session = store.sessions.first(where: { $0.key == trail[i] }) {
+                cursor = i; store.selected = session; return
             }
-            HStack {
-                Text("\(store.online.count) 台在线").font(.system(size: 11)).foregroundStyle(.secondary)
-                Spacer()
-                Menu {
-                    Button("刷新会话") { Task { await store.refresh() } }.disabled(store.loading)
-                    Button("连接 SSH 主机") { adding = true }
-                    Button("手机连接") { pairing = true }
-                } label: { Image(systemName: "ellipsis").frame(width: 26, height: 24) }
-                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-                    .accessibilityLabel("连接与刷新").help("连接与刷新")
-            }.padding(.leading, 17).padding(.trailing, 12).frame(height: 34)
+            i += direction
+        }
+    }
+
+    private struct Entry: Identifiable {
+        let section: String
+        let session: Session
+        var id: String { section + "\u{1e}" + session.key }
+    }
+    private func sectionRows<S: Sequence>(_ sessions: S, _ section: String, indent: CGFloat = 0) -> some View where S.Element == Session {
+        ForEach(sessions.map { Entry(section:section,session:$0) }) { entry in row(entry.session, indent:indent) }
+    }
+
+    private func changes(_ session: Session, reserveControls: Bool = false) -> some View {
+        ChangesPane(session: session, maximized: $expandedChanges, reserveControls: reserveControls,
+                    close: { showChanges = false; expandedChanges = false })
+            .id(session.key).ignoresSafeArea(.container, edges: .top)
+    }
+
+    private var navigation: some View {
+        VStack(spacing: 0) {
+            SidebarTitlebar(hide: { sidebar = false }, back: { navigate(-1) }, forward: { navigate(1) },
+                            canBack: cursor > 0, canForward: cursor >= 0 && cursor+1 < trail.count)
+            HStack(spacing: 0) {
+                VStack(spacing: 7) {
+                    rail("house", "会话", !grouped) { grouped = false }
+                    rail("square.grid.2x2", "分组浏览", grouped) { grouped = true }
+                    Divider().padding(.horizontal, 7)
+                    rail("point.3.connected.trianglepath.dotted", "查看变更", showChanges) {
+                        guard store.selected != nil else { return }
+                        showChanges.toggle(); expandedChanges = false
+                    }
+                    Spacer()
+                    rail("server.rack", "连接 SSH 主机") { adding = true }
+                    rail("iphone", "手机连接") { pairing = true }
+                }.padding(.vertical, 8).frame(width: 42)
+                Divider()
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack {
+                        Text(grouped ? "分组浏览" : "会话").font(.system(size: 17, weight: .semibold))
+                        Spacer()
+                        Button { searchOpen.toggle(); if searchOpen { searching = true } else { store.search = "" } }
+                            label: { Image(systemName: "magnifyingglass") }.buttonStyle(ChromeIconStyle()).help("搜索会话 (⌘F)")
+                    }.padding(.leading, 12).padding(.trailing, 5).frame(height: 35)
+                    Button { creating = true } label: {
+                        Label("新聊天", systemImage: "square.and.pencil").frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 10).frame(height: 32).contentShape(Rectangle())
+                    }.buttonStyle(.plain).padding(.horizontal, 3)
+                    if searchOpen {
+                        TextField("搜索会话",text:$store.search).textFieldStyle(.roundedBorder)
+                            .focused($searching).padding(.horizontal,8).padding(.vertical,5)
+                    }
+                    if grouped { BrowseTabs(order:$order).padding(.horizontal,6).padding(.vertical,5) }
+                    ScrollView {
+                        LazyVStack(alignment:.leading,spacing:2) {
+                            if grouped {
+                                let groups = LibraryGroup.make(store.sessions, order: order, search: store.search, host: { $0.machine })
+                                LibraryGroups(groups: groups, order: order, searching: !store.search.isEmpty, machine: { $0.machine },
+                                              selected: { $0.key == store.selected?.key }, open: { store.selected = $0 },
+                                              pinTitle: { pins.contains($0.key) ? "取消置顶" : "置顶会话" }, togglePin: togglePin)
+                            } else if !store.search.isEmpty {
+                                let matches = store.sessions.filter { $0.matches(store.search, host:$0.machine) }
+                                heading("搜索结果 · "+String(matches.count))
+                                sectionRows(matches,"search")
+                            } else {
+                                let pinned = pins.compactMap { key in store.sessions.first { $0.key == key } }
+                                if !pinned.isEmpty {
+                                    heading("置顶")
+                                    sectionRows(pinned,"pinned")
+                                }
+                                heading("连接")
+                                ForEach(store.hosts,id:\.self) { host in
+                                    Button {
+                                        if !hiddenHosts.insert(host).inserted { hiddenHosts.remove(host) }
+                                    } label: {
+                                        HStack(spacing: 5) {
+                                            Image(systemName:host == "local" ? "laptopcomputer" : "globe")
+                                            Text(host == "local" ? "本机" : host).lineLimit(1)
+                                            Spacer()
+                                            if store.online.contains(host) { Circle().fill(Color.green.opacity(0.72)).frame(width:5,height:5) }
+                                            Image(systemName:hiddenHosts.contains(host) ? "chevron.right":"chevron.down").font(.system(size:8))
+                                        }.font(.system(size:11)).foregroundStyle(.secondary).padding(.horizontal,6)
+                                         .frame(height:26).contentShape(Rectangle())
+                                    }.buttonStyle(.plain)
+                                    if !hiddenHosts.contains(host) {
+                                        let sessions = store.sessions.filter { $0.host == host }
+                                        sectionRows(sessions.prefix(expandedHosts.contains(host) ? sessions.count : 5), "host-"+host, indent:8)
+                                        if sessions.count > 5 {
+                                            more(expandedHosts.contains(host)) { if !expandedHosts.insert(host).inserted { expandedHosts.remove(host) } }
+                                        }
+                                    }
+                                }
+                                heading("最近")
+                                sectionRows(store.sessions.prefix(moreRecent ? store.sessions.count : 8),"recent")
+                                if store.sessions.count > 8 { more(moreRecent) { moreRecent.toggle() } }
+                            }
+                            if !store.warnings.isEmpty { Text(store.warnings.joined(separator:"\n")).font(.caption).foregroundStyle(.orange).textSelection(.enabled) }
+                        }.padding(.horizontal, 8).padding(.bottom, 12)
+                    }
+                    HStack {
+                        Text("\(store.online.count) 台在线").font(.caption).foregroundStyle(.secondary)
+                        Spacer()
+                        Button { Task { await store.refresh() } } label: { Image(systemName:"arrow.clockwise") }
+                            .buttonStyle(ChromeIconStyle()).help("刷新会话")
+                    }.padding(.horizontal,10).frame(height:30)
+                }
+            }
         }.background(DeskInk.shelf(scheme))
     }
 
-    private func sectionButton(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title).font(.callout.weight(active ? .semibold : .regular)).foregroundStyle(active ? Color.primary : .secondary)
-                .padding(.bottom, 9).overlay(alignment: .bottom) {
-                    if active { Capsule().fill(.primary).frame(height: 2) }
-                }
-        }.buttonStyle(.plain).accessibilityAddTraits(active ? .isSelected : [])
+    private func togglePin(_ session: Session) {
+        var next = pins.filter { $0 != session.key }
+        if next.count == pins.count { next.insert(session.key, at: 0) }
+        if let data = try? JSONEncoder().encode(next) { pinData = data }
+    }
+    private func heading(_ title: String) -> some View {
+        Text(title).font(.system(size:11,weight:.medium)).foregroundStyle(.secondary).padding(.leading,6).padding(.top,14).padding(.bottom,4)
+    }
+    private func more(_ expanded: Bool,_ action: @escaping () -> Void) -> some View {
+        Button(expanded ? "收起" : "展开显示",action:action).buttonStyle(.plain).font(.caption).foregroundStyle(.secondary).padding(.leading,18).padding(.vertical,4)
+    }
+    private func rail(_ symbol:String,_ label:String,_ active:Bool = false,_ action:@escaping () -> Void) -> some View {
+        Button(action:action) { Image(systemName:symbol).frame(width:31,height:31)
+                .background(Color.primary.opacity(active ? 0.095 : 0), in:RoundedRectangle(cornerRadius:7)) }
+            .buttonStyle(.plain).foregroundStyle(active ? Color.primary : .secondary).help(label).accessibilityLabel(label)
+    }
+    private func row(_ session:Session, indent:CGFloat=0) -> some View {
+        Button { store.selected = session } label: {
+            HStack(spacing:6) {
+                AgentMark(agent:session.agent,size:16)
+                Text(verbatim:session.shortTitle).lineLimit(1)
+                Spacer(minLength:2)
+            }.font(.system(size:12)).padding(.leading,6+indent).padding(.trailing,5).frame(height:28)
+             .background(Color.primary.opacity(session.key == store.selected?.key ? 0.085 : 0), in:RoundedRectangle(cornerRadius:6))
+             .contentShape(Rectangle())
+        }.buttonStyle(.plain).help([session.agent,session.machine,session.project,session.title].joined(separator:" · "))
+         .contextMenu { Button(pins.contains(session.key) ? "取消置顶" : "置顶会话") { togglePin(session) } }
     }
 }

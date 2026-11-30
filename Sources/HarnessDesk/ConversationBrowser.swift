@@ -135,3 +135,50 @@ struct ActivityBlock: Identifiable {
         return blocks
     }
 }
+
+struct ActivityStep: Identifiable {
+    let id: Int
+    let event: Event
+    var results: [Event] = []
+
+    static func group(_ block: ActivityBlock) -> [Self] {
+        var steps = [Self](), calls = [String:Int]()
+        for (offset, event) in block.events.enumerated() {
+            if event.activityType == "result", let call = event.callID, let index = calls[call] {
+                steps[index].results.append(event)
+            } else {
+                if event.kind == "tool", event.activityType != "result", let call = event.callID { calls[call] = steps.count }
+                steps.append(Self(id:block.id+offset,event:event))
+            }
+        }
+        return steps
+    }
+    var symbol: String {
+        if event.activityType == "diff" { return "doc.badge.plus" }
+        if event.activityType == "clock" { return "clock" }
+        let name=(event.toolName ?? "").lowercased()
+        if name.contains("read") { return "book" }
+        if name.contains("search") || name.contains("grep") { return "magnifyingglass" }
+        if name.contains("list") { return "folder" }
+        if event.kind == "tool" { return "terminal" }
+        return event.kind == "summary" ? "text.alignleft" : "text.bubble"
+    }
+    var title: String {
+        if let command=event.command { return command.components(separatedBy:.newlines).first ?? command }
+        if event.activityType == "clock" { return event.activityLabel }
+        return String(event.text.prefix(150)).components(separatedBy:.newlines).first ?? event.activityLabel
+    }
+    var output: String {
+        if !results.isEmpty { return results.map(\.text).joined(separator:"\n") }
+        if let cmd=event.command, event.text.hasPrefix(cmd+"\n") { return String(event.text.dropFirst(cmd.count+1)) }
+        if event.command != nil && (event.text == event.toolName || event.text == event.command) { return "" }
+        return event.text
+    }
+    var status: String? {
+        let state=results.last?.toolStatus ?? event.toolStatus
+        if ["failed","error","declined"].contains(state ?? "") { return "失败" }
+        if ["completed","success","succeeded"].contains(state ?? "") { return "成功" }
+        if state == "inProgress" { return "进行中" }
+        return nil
+    }
+}

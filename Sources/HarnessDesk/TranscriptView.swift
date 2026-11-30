@@ -27,6 +27,7 @@ struct TranscriptView: View {
     }
 
     private func processCard(_ block: ActivityBlock) -> some View {
+        let steps = ActivityStep.group(block)
         let positions = block.id..<(block.id + block.events.count)
         let open = !expanded.isDisjoint(with: positions)
         return VStack(alignment: .leading, spacing: 0) {
@@ -36,7 +37,7 @@ struct TranscriptView: View {
                 HStack(spacing: 8) {
                     Image(systemName: "list.bullet.indent")
                     Text("执行过程").fontWeight(.medium)
-                    Text("\(block.events.count) 项").foregroundStyle(.secondary)
+                    Text("\(steps.count) 项").foregroundStyle(.secondary)
                     Spacer(minLength: 8)
                     if let duration = block.durationText {
                         Label(duration, systemImage: "clock").foregroundStyle(.secondary)
@@ -48,25 +49,41 @@ struct TranscriptView: View {
             if open {
                 Divider()
                 VStack(alignment: .leading, spacing: 4) {
-                    ForEach(block.events.indices, id: \.self) { index in
-                        let event = block.events[index]
-                        let key = block.id + index
-                        let visible = details.contains(key)
+                    ForEach(steps) { step in
+                        let visible = details.contains(step.id)
                         Button {
-                            if !details.insert(key).inserted { details.remove(key) }
+                            if !details.insert(step.id).inserted { details.remove(step.id) }
                         } label: {
-                            HStack(spacing: 8) {
-                                Image(systemName: visible ? "chevron.down" : "chevron.right")
-                                    .font(.system(size: 9, weight: .medium)).frame(width: 10)
-                                Text(event.activityLabel).fontWeight(.medium)
-                                Text(verbatim: String(event.text.prefix(120))).foregroundStyle(.secondary).lineLimit(1)
-                                Spacer(minLength: 0)
-                            }.padding(.vertical, 4).contentShape(Rectangle())
+                            HStack(spacing: 7) {
+                                Image(systemName:step.symbol).frame(width:16)
+                                Text(verbatim:step.title).lineLimit(1).truncationMode(.tail)
+                                Spacer(minLength:0)
+                                Image(systemName:visible ? "chevron.down" : "chevron.right").font(.system(size:9))
+                            }.foregroundStyle(.secondary).padding(.vertical,5).contentShape(Rectangle())
                         }.buttonStyle(.plain).accessibilityValue(visible ? "已展开" : "已收起")
                         if visible {
-                            if event.activityType == "diff" { CodePanel(fenced: "diff\n" + event.text) }
-                            else { Text(verbatim: event.text).lineSpacing(3).textSelection(.enabled).padding(.leading, 18) }
-                            if event.truncated { Text("内容已截断").foregroundStyle(.secondary) }
+                            if step.event.activityType == "diff" { CodePanel(fenced:"diff\n"+step.event.text) }
+                            else {
+                                VStack(alignment:.leading,spacing:7) {
+                                    HStack {
+                                        Text(step.event.toolName ?? step.event.activityLabel).foregroundStyle(.secondary)
+                                        Spacer()
+                                        if let status=step.status { Text(status).foregroundStyle(.secondary) }
+                                    }
+                                    if let command=step.event.command { Text(verbatim:"$ "+command).textSelection(.enabled) }
+                                    if !step.output.isEmpty {
+                                        ScrollView(.vertical) {
+                                            Text(verbatim:step.output).textSelection(.enabled)
+                                                .frame(maxWidth:.infinity,alignment:.leading)
+                                        }.frame(maxHeight:185).fixedSize(horizontal:false,vertical:true)
+                                    }
+                                    if step.event.truncated || step.results.contains(where: { $0.truncated }) {
+                                        Text("原生记录预览已截断").foregroundStyle(.secondary)
+                                    }
+                                }.padding(10).frame(maxWidth:.infinity,alignment:.leading)
+                                 .background(Color.primary.opacity(0.045),in:RoundedRectangle(cornerRadius:6))
+                                 .overlay { RoundedRectangle(cornerRadius:6).strokeBorder(Color.primary.opacity(0.10)) }
+                            }
                         }
                     }
                 }.padding(.horizontal, 12).padding(.vertical, 8)

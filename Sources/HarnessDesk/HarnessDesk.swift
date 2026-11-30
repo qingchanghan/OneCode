@@ -90,6 +90,7 @@ struct Conversation: View {
     let session: Session
     let sidebarVisible: Bool
     let toggleSidebar: () -> Void
+    let toggleChanges: () -> Void
     @Environment(\.colorScheme) private var scheme
     @State private var events: [Event] = []
     @State private var total=0
@@ -122,11 +123,13 @@ struct Conversation: View {
             WorkspaceHeader(sidebarVisible: sidebarVisible, title: session.shortTitle,
                             context: [session.machine, session.folder].joined(separator: "  /  "),
                             toggleSidebar: toggleSidebar) {
+                Button(action:toggleChanges) { Image(systemName:"point.3.connected.trianglepath.dotted") }
+                    .buttonStyle(ChromeIconStyle()).help("查看 Git 变更").accessibilityLabel("查看 Git 变更")
                 Button { showingUsage.toggle() } label: { Image(systemName: "sidebar.right") }
                     .buttonStyle(ChromeIconStyle()).help("会话详情").accessibilityLabel("会话详情")
                     .popover(isPresented: $showingUsage) {
                         SessionDetails(machine: session.machine, project: session.project, agent: session.agent,
-                                       status: connectionStatus, usage: usage, info: nativeInfo, goal: goal, quota: quota, issue: infoIssue)
+                                       status: connectionStatus, usage: usage, info: nativeInfo, goal: goal, quota: quota, issue: infoIssue, contextReading: metrics?.context)
                             .frame(width: 350).task { await loadInfo() }
                     }
             }
@@ -175,19 +178,29 @@ struct Conversation: View {
                         HStack(spacing: 8) {
                             if owner.connected {
                                 Button { chooseImages() } label: { Image(systemName:"paperclip") }.buttonStyle(ChromeIconStyle()).help("添加图片").accessibilityLabel("添加图片").disabled(sending)
-                                Button { settingsOpen = true } label: { Image(systemName:"slider.horizontal.3") }
-                                    .buttonStyle(ChromeIconStyle()).help("下一轮模型、思考强度和速度").accessibilityLabel("下一轮设置").disabled(owner.running || sending)
-                                    .popover(isPresented: $settingsOpen) {
-                                        Group {
-                                            if let nativeInfo { TurnSettings(info: nativeInfo, host: session.host, options: $options) }
-                                            else if !infoIssue.isEmpty { Text(infoIssue).padding() }
-                                            else { ProgressView("读取原生模型目录").padding() }
-                                        }.task { await loadInfo() }
-                                    }
                             }
-                            Text(options.model ?? session.agent).font(.caption.weight(.semibold)).lineLimit(1)
                             Text(connectionStatus).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                            Spacer()
+                            Spacer(minLength: 2)
+                            if owner.connected {
+                                Button { settingsOpen = true } label: {
+                                    HStack(spacing:4) {
+                                        if options.serviceTier != nil && options.serviceTier != "__standard" { Image(systemName:"bolt.fill") }
+                                        let choice=nativeInfo.flatMap { options.selected(in:$0) }
+                                        Text(choice?.label ?? options.model ?? nativeInfo?.model ?? "模型设置").lineLimit(1)
+                                        if let info=nativeInfo, let effort=options.effectiveEffort(info,choice) {
+                                            Text(TurnOptions.name(effort)).foregroundStyle(.secondary)
+                                        }
+                                        Image(systemName:"chevron.up.chevron.down").font(.system(size:8))
+                                    }.font(.system(size:11)).padding(.horizontal,6).frame(height:26).contentShape(Rectangle())
+                                }.buttonStyle(.plain).help("下一轮模型、思考强度和速度").accessibilityLabel("下一轮设置").disabled(owner.running || sending)
+                                 .popover(isPresented:$settingsOpen,arrowEdge:.top) {
+                                    Group {
+                                        if let nativeInfo { TurnSettings(info:nativeInfo,host:session.host,options:$options) }
+                                        else if !infoIssue.isEmpty { Text(infoIssue).padding() }
+                                        else { ProgressView("读取原生模型目录").padding() }
+                                    }.task { await loadInfo() }
+                                }
+                            }
                             let available = !sending && (!draft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty || (owner.connected && !images.isEmpty))
                             if owner.running && session.agent == "DeepSeek Harness" {
                                 Button("排到下一轮") { Task { await send("send") } }.disabled(!available)
@@ -218,7 +231,8 @@ struct Conversation: View {
         }.environment(\.sessionImage) { ref in
             if let native = ref.nativeId { return try await Worker.call(args+["attachment",session.agent,session.id,native]) }
             return try await Worker.call(args+["image",session.agent,session.id,String(ref.index),String(ref.part)])
-        }.task {
+        }.task(id:owner?.connected) { if owner?.connected == true { await loadInfo() } }
+        .task {
             while !Task.isCancelled {
                 await refresh(waitForChange: true)
                 let delay:UInt64 = sourceRevision != nil && before == nil && trouble.isEmpty ? 100_000_000 : 3_000_000_000
@@ -282,7 +296,7 @@ struct Conversation: View {
             let opts = op == "send" && options != TurnOptions() && owner?.running != true ? options : nil
             let input = structured ? String(decoding: try JSONEncoder().encode(TurnInput(text:text,images:images,options:opts)),as:UTF8.self) : text
             let r:Receipt=try await Worker.call(args+[op,session.agent,session.id]+target+(structured ? ["--structured"] : []),input:input)
-            if r.accepted { images.removeAll(); if opts != nil { options=TurnOptions(); nativeInfo=nil } }
+            if r.accepted { images.removeAll(); if opts != nil { options=TurnOptions(); await loadInfo() } }
             if r.accepted { if draft==text { draft="" };feedback=op=="queue" ? "已加入 Codex 原生队列" : (op=="steer" ? "原生服务已接收引导":"原生服务已接收消息") }
         } catch {feedback=error.localizedDescription}
     }

@@ -303,7 +303,7 @@ function billingTotals(entries) {
 
 // Native projection rows carry their own event cursors; a lagging cache
 // must never replace a newer reading obtained directly from the transcript.
-function deepseekProjection(id,seq) {
+function deepseekProjection(id,seq,lastPrompt,emptyAttempt) {
   const rows=readJSON(path.join(dsh,'storages','session_projcache','sessions',id+'.json'))?.record?.rows
   const atHead=k=>seq>=0 && rows?.[k]?.seq===seq ? rows[k].val:undefined
   const raw=atHead('sessionStats')
@@ -317,6 +317,21 @@ function deepseekProjection(id,seq) {
     const composition=cb?.breakdown ?? cb ?? {}
     context={used:projected ?? used,projected:projected!=null,window:cp.contextWindow}
     for (const k of ['systemTokens','toolsTokens','messageTokens']) if (validCount(composition[k])) context[k]=composition[k]
+    // An interrupted attempt can publish an all-zero usage sample while the
+    // native transcript still carries the complete prompt. Avoid anchoring a
+    // projection to that sample, even if a small surface delta has since landed.
+    const parts=[context.systemTokens,context.toolsTokens,context.messageTokens]
+    const nonempty=parts.some(n=>n>0)
+    if ((!validCount(used) || used===0 || context.used===0) && (nonempty || (emptyAttempt && !parts.every(n=>n===0)))) {
+      if (nonempty && parts.every(validCount)) {
+        context.used=parts.reduce((a,b)=>a+b,0)
+        context.source='composition'
+      } else {
+        context.used=lastPrompt
+        context.source=lastPrompt!=null?'previous':'unavailable'
+      }
+      context.projected=false
+    }
   }
   return {activity,context,usage:atHead('tokenUsage')?.totals}
 }
@@ -396,12 +411,18 @@ function imagePage(event, index, request) {
   return {...rest, images:images.map((img,part)=>({name:img.name,nativeId:img.nativeId,index,part}))}
 }
 
+function toolMeta(name,args,id) {
+  if (typeof args==='string') { try { args=JSON.parse(args) } catch { args={} } }
+  const command=args?.cmd ?? args?.command ?? args?.file_path ?? args?.path ?? args?.pattern
+  return {callID:typeof id==='string'?id:undefined,toolName:typeof name==='string'?name:undefined,
+    command:typeof command==='string'?command.slice(0,12000):undefined}
+}
 function publicItems(agent,r) {
   const items = []
-  const push = (kind,text,activityType) => {
+  const push = (kind,text,activityType,meta={}) => {
     if (typeof text !== 'string' || !text.trim()) return
     if (agent === 'Codex' && kind === 'user') activityType = codexContextKind(text) || activityType
-    items.push({kind,text,...(activityType ? {activityType} : {})})
+    items.push({kind,text,...meta,...(activityType ? {activityType} : {})})
   }
   function blocks(role,content,activityType) {
     if (typeof content === 'string') { push(role,content,activityType); return }
@@ -411,8 +432,8 @@ function publicItems(agent,r) {
         const image=imageBlock(b)
         items.push({kind:'attachment',text:image?.name || '图片附件', images:image ? [image] : []})
       }
-      if (['tool_use','toolCall','tool_call'].includes(b.type)) push('tool',b.name)
-      if (b.type === 'tool_result') push('tool',visibleText(b.content),'result')
+      if (['tool_use','toolCall','tool_call'].includes(b.type)) push('tool',b.name,undefined,toolMeta(b.name,b.input,b.id))
+      if (b.type === 'tool_result') push('tool',visibleText(b.content),'result',{callID:b.tool_use_id,toolStatus:b.is_error===true?'failed':undefined})
       if (agent === 'DeepSeek Harness' && role === 'assistant' && b.type === 'reasoning') push('summary',b.text,'reasoning')
     }
   }
@@ -425,8 +446,8 @@ function publicItems(agent,r) {
     if (r.type==='response_item') {
       if (p.type==='message' && ['user','assistant'].includes(p.role)) blocks(p.role,p.content,p.role === 'assistant' && p.phase === 'commentary' ? 'commentary' : undefined)
       if (p.type==='reasoning') for (const s of p.summary || []) push('summary',s.text)
-      if (['function_call','custom_tool_call'].includes(p.type)) push('tool',p.name)
-      if (['function_call_output','custom_tool_call_output'].includes(p.type)) push('tool',typeof p.output==='string' ? p.output : visibleText(p.output),'result')
+      if (['function_call','custom_tool_call'].includes(p.type)) push('tool',p.name,undefined,toolMeta(p.name,p.arguments,p.call_id))
+      if (['function_call_output','custom_tool_call_output'].includes(p.type)) push('tool',typeof p.output==='string' ? p.output : visibleText(p.output),'result',{callID:p.call_id})
     }
   } else if (agent==='Claude Code') {
     if (['user','assistant'].includes(r.type) && !r.isMeta) blocks(r.type,r.message?.content)
@@ -435,14 +456,14 @@ function publicItems(agent,r) {
       const g=r.data?.goal
       push('activity',[r.data?.operation,g?.objective,g?.phase].filter(Boolean).join(' · '),'goal')
     }
-    if (r.type==='user/message') blocks('user',r.data?.content)
+    if (r.type==='user/message') blocks('user',r.data?.content,r.data?.source?.kind==='time-context'?'clock':undefined)
     if (r.type==='assistant/message') {
       const content = r.data?.message?.content
       const doingWork = Array.isArray(content) && content.some(b => b.type === 'tool-call')
       blocks('assistant',content,doingWork ? 'commentary' : undefined)
     }
-    if (r.type==='tool/call') push('tool',r.data?.name)
-    if (r.type==='tool/result') push('tool',visibleText(r.data?.message?.content),'result')
+    if (r.type==='tool/call') push('tool',r.data?.name,undefined,toolMeta(r.data?.name,r.data?.args,r.data?.callId))
+    if (r.type==='tool/result') push('tool',visibleText(r.data?.message?.content),'result',{callID:r.data?.message?.source?.callId,toolStatus:r.data?.isError===true?'failed':undefined})
   } else {
     if (r.type==='USER_INPUT') push('user',r.content?.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/)?.[1] || r.content)
     if (r.type==='PLANNER_RESPONSE') { push('assistant',r.content); for (const call of r.tool_calls || []) push('tool',call.name) }
@@ -522,7 +543,9 @@ function codexStoredItem(item) {
     case 'contextCompaction': text='压缩上下文'; break
   }
   if (typeof text!=='string' || !text.trim()) text = item.type
-  return {kind,text:text.slice(0,12000),truncated:text.length>12000,images,...(activityType ? {activityType} : {})}
+  const meta=item.type==='commandExecution'?{toolName:'Shell',command:typeof item.command==='string'?item.command.slice(0,12000):undefined,
+    toolStatus:Number.isInteger(item.exitCode)?(item.exitCode===0?'completed':'failed'):item.status}:undefined
+  return {kind,...meta,text:text.slice(0,12000),truncated:text.length>12000,images,...(activityType ? {activityType} : {})}
 }
 
 async function sourceRevision(file, agent, after) {
@@ -553,8 +576,73 @@ async function sourceRevision(file, agent, after) {
   })
 }
 
+function gitChanges(request) {
+  const dir=request.path
+  if (typeof dir!=='string' || !path.isAbsolute(dir)) throw new Error('会话未记录项目路径')
+  const env={...process.env,GIT_OPTIONAL_LOCKS:'0',GIT_TERMINAL_PROMPT:'0',LC_ALL:'C'}
+  function git(cwd,args,{optional=false,patch=false,noIndex=false,input}={}) {
+    const r=spawnSync('git',['--literal-pathspecs','-c','core.fsmonitor=false','-c','color.ui=false','-C',cwd,...args],
+      {env,input,encoding:'utf8',maxBuffer:patch?1024*1024:8*1024*1024,timeout:12000})
+    if (patch && r.error?.code==='ENOBUFS') return {text:r.stdout || '',truncated:true}
+    if (r.status!==0 && !(noIndex && r.status===1)) {
+      if (optional) return ''
+      throw new Error(r.error?.code==='ETIMEDOUT'?'读取 Git 变更超时':(r.stderr || r.error?.message || 'Git 无法读取此工作区').trim().slice(0,380))
+    }
+    return patch?{text:r.stdout,truncated:false}:r.stdout
+  }
+  const root=git(dir,['rev-parse','--show-toplevel'],{optional:true}).trimEnd()
+  if (!root) throw new Error('项目目录不可访问，或不属于 Git 工作区')
+  const branch=git(root,['symbolic-ref','-q','--short','HEAD'],{optional:true}).trim()
+  const head=git(root,['rev-parse','--verify','HEAD'],{optional:true}).trim()
+  const refs=git(root,['for-each-ref','--format=%(refname)','refs/heads','refs/remotes']).trim().split('\n').filter(Boolean)
+  const short=r=>r.replace(/^refs\/(?:heads|remotes)\//,'')
+  const others=refs.filter(r=>r!=='refs/heads/'+branch && !r.endsWith('/HEAD'))
+  const upstream=git(root,['rev-parse','--symbolic-full-name','@{upstream}'],{optional:true}).trim()
+  const remoteHead=git(root,['symbolic-ref','refs/remotes/origin/HEAD'],{optional:true}).trim()
+  const base=[request.base,remoteHead,'refs/remotes/origin/main','refs/remotes/origin/master','refs/heads/main','refs/heads/master',upstream,...others].find(r=>others.includes(r))
+  const response={branch:branch || head.slice(0,9) || '尚无提交',bases:others,base,files:[]}
+  const flags=['diff','--no-ext-diff','--no-textconv','--find-renames','--no-color']
+  switch (request.scope) {
+    case 'working': flags.push(head || git(root,['hash-object','-t','tree','--stdin'],{input:''}).trim()); break
+    case 'staged': flags.push('--cached'); break
+    case 'branch':
+      if (!head || !base) return {...response,note:'该仓库缺少可比较的分支'}
+      if (request.base && request.base!==base) throw new Error('基准分支已不存在')
+      flags.push(git(root,['merge-base',head,base]).trim(),head)
+      break
+    default: throw new Error('未知比较范围')
+  }
+  const stats=git(root,[...flags,'--numstat','-z','--']).split('\0')
+  for (let i=0;i<stats.length;i++) {
+    const m=stats[i].match(/^(\d+|-)\t(\d+|-)\t([\s\S]*)$/)
+    if (!m) continue
+    let name=m[3], previous
+    if (!name) { previous=stats[++i];name=stats[++i] }
+    response.files.push({path:name,previous,added:m[1]==='-'?null:Number(m[1]),removed:m[2]==='-'?null:Number(m[2]),binary:m[1]==='-'})
+  }
+  if (request.scope==='working') {
+    const newFiles=git(root,['ls-files','--others','--exclude-standard','-z']).split('\0').filter(Boolean)
+    for (const name of newFiles) response.files.push({path:name,untracked:true})
+  }
+  if (request.file!=null) {
+    const f=response.files.find(f=>f.path===request.file)
+    if (!f) throw new Error('此文件的变更已更新，请刷新列表')
+    if (f.untracked && f.path.endsWith('/')) return {patch:'未跟踪的目录或嵌套仓库，请在对应的仓库查看变更。',truncated:false}
+    const context=Number(request.context ?? 3)
+    if (![3,20,10000].includes(context)) throw new Error('无效的上下文行数')
+    const unified='--unified='+context
+    const result=f.untracked
+      ? git(root,['diff','--no-index','--no-ext-diff','--no-textconv',unified,'--','/dev/null',f.path],{noIndex:true,patch:true})
+      : git(root,[...flags,unified,'--',...(f.previous?[f.previous]:[]),f.path],{patch:true})
+    const lines=result.text.split('\n')
+    return {patch:lines.slice(0,2000).join('\n').slice(0,160000),truncated:result.truncated || lines.length>2000 || result.text.length>160000}
+  }
+  return response
+}
+
 async function main() {
   const request = JSON.parse(Buffer.from(process.argv.at(-1),'base64').toString())
+  if (request.op==='changes') return gitChanges(request)
   if (request.op==='quota') return quotaSnapshot(request.agent)
   if (request.op==='priceRead' || request.op==='priceSave') {
     const file=priceFile(request.provider,request.model)
@@ -610,7 +698,7 @@ async function main() {
     throw new Error('原生索引中有此会话，当前找不到可读取的正文文件')
   }
   let total=0, usage, timing, route, lastStep, quota, goal, dshWindow, ownedFrom=0
-  let activeTurn, turnStart
+  let activeTurn, turnStart, lastPrompt, emptyAttempt=false
   const durations=new Map()
   const costs=new Map(), turns=new Set(), calls=new Map(), claudeUsage=new Map()
   let tokens, maxSeq=-1
@@ -688,6 +776,8 @@ async function main() {
         (r.seq==null || r.seq>=ownedFrom)) {
       const u=settlementUsage(r.data)
       if (u) {
+        emptyAttempt=u.inputTokens===0 && u.outputTokens===0 && !(u.cacheReadTokens || u.cacheWriteTokens || u.totalTokens)
+        if (sample?.prompt>0) lastPrompt=sample.prompt
         const step=JSON.stringify([r.data.turn,r.data.step]), source=r.data.message?.source
         const entry=pricedAttempt(u,source?.kind==='model'?source:route)
         const same=lastStep?.step===step && r.data.step!=null
@@ -741,9 +831,12 @@ async function main() {
     tokens={counts,prompt,total:prompt!=null && counts.output!=null?prompt+counts.output:undefined}
   }
   if (request.agent==='DeepSeek Harness') {
-    const native=deepseekProjection(request.id,maxSeq)
+    const native=deepseekProjection(request.id,maxSeq,lastPrompt,emptyAttempt)
     Object.assign(activity,native.activity)
     if (native.context) context=native.context
+    else if (emptyAttempt && (!context || !context.used)) {
+      context={used:lastPrompt,window:dshWindow,source:lastPrompt!=null?'previous':'unavailable'}
+    }
     if (costs.size) {
       tokens=billingTotals(costs.values())
       usage ??= {}

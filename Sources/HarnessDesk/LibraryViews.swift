@@ -142,6 +142,8 @@ struct LibraryGroups<Item: LibrarySession>: View {
     let machine: (Item) -> String
     let selected: (Item) -> Bool
     let open: (Item) -> Void
+    var pinTitle: ((Item) -> String)? = nil
+    var togglePin: ((Item) -> Void)? = nil
     private typealias GroupID = [LibraryGroup<Item>.Key]
     @State private var opened: [GroupID: Bool] = [:]
     @State private var searchExpansion: [GroupID: Bool] = [:]
@@ -211,6 +213,9 @@ struct LibraryGroups<Item: LibrarySession>: View {
                     LibraryRow(session: item, context: detail.joined(separator: " · "), selected: selected(item),
                                indent: CGFloat(entry.id.group.count - 1) * 12)
                 }.buttonStyle(.plain)
+                #if os(macOS)
+                .contextMenu { if let pinTitle, let togglePin { Button(pinTitle(item)) { togglePin(item) } } }
+                #endif
             case .more(let group):
                 Button(full.contains(group.id) ? "收起列表" : "查看其余 \(group.items.count - 6) 条") {
                     if !full.insert(group.id).inserted { full.remove(group.id) }
@@ -276,6 +281,7 @@ struct SessionDetails: View {
     var goal: NativeGoal? = nil
     var quota: NativeQuota? = nil
     var issue = ""
+    var contextReading: SessionMetrics.Context? = nil
     private func line(_ label: String, _ value: String) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 12) {
             Text(label).foregroundStyle(.secondary)
@@ -317,7 +323,12 @@ struct SessionDetails: View {
                 if let cached = usage.cached, let prompt = usage.prompt, prompt > 0, cached <= prompt {
                     line("缓存命中", (Double(cached)/Double(prompt)).formatted(.percent.precision(.fractionLength(1))))
                 } else if let cached = usage.cached { line("缓存读取", cached.formatted()) }
-                if let window = info?.context?.contextWindow ?? usage.window {
+                if let c = contextReading, let window = c.window {
+                    line("上下文窗口",window.formatted())
+                    if let used = c.used {
+                        line(c.source == "composition" ? "按当前分项估算" : c.projected == true ? "预计下次输入" : "最近有效输入",used.formatted())
+                    }
+                } else if let window = info?.context?.contextWindow ?? usage.window {
                     line("上下文窗口", window.formatted())
                     if let tokens=info?.context?.pressureTokens { line("最近上下文用量",tokens.formatted()) }
                     if let estimate=info?.context?.projectedTokens { line("下次输入预计",estimate.formatted()) }

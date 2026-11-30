@@ -42,8 +42,8 @@ struct WorkspaceHeader<Trailing: View>: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            Button(action: toggleSidebar) { Image(systemName: "sidebar.left") }
-                .buttonStyle(ChromeIconStyle()).accessibilityLabel("切换侧栏").help("切换侧栏")
+            if !sidebarVisible { Button(action: toggleSidebar) { Image(systemName: "sidebar.left") }
+                .buttonStyle(ChromeIconStyle()).accessibilityLabel("切换侧栏").help("切换侧栏") }
             if let title {
                 VStack(alignment: .leading, spacing: 1) {
                     if let context { Text(verbatim: context).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1) }
@@ -75,13 +75,18 @@ struct ChromeIconStyle: ButtonStyle {
 }
 
 struct SidebarTitlebar: View {
-    let create: () -> Void
+    let hide: () -> Void
+    let back: () -> Void
+    let forward: () -> Void
+    let canBack, canForward: Bool
     var body: some View {
-        HStack {
+        HStack(spacing:2) {
+            Button(action:hide) { Image(systemName:"sidebar.left") }.help("收起侧栏")
             Spacer()
-            Button(action: create) { Image(systemName: "square.and.pencil") }
-                .buttonStyle(ChromeIconStyle()).help("新建会话 (⇧⌘N)").accessibilityLabel("新建会话")
-        }.padding(.trailing, 10).frame(height: MacChrome.barHeight)
+            Button(action:back) { Image(systemName:"chevron.left") }.disabled(!canBack).help("上一个会话")
+            Button(action:forward) { Image(systemName:"chevron.right") }.disabled(!canForward).help("下一个会话")
+        }.buttonStyle(ChromeIconStyle()).padding(.leading,MacChrome.windowControlsInset)
+            .padding(.trailing,8).frame(height: MacChrome.barHeight)
             .background { TitlebarDragArea() }
     }
 }

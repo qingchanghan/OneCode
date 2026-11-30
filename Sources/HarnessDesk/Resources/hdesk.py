@@ -64,6 +64,12 @@ def main():
     image = sub.add_parser("image")
     image.add_argument("agent"); image.add_argument("id")
     image.add_argument("index",type=int); image.add_argument("part",type=int)
+    changes = sub.add_parser("changes")
+    changes.add_argument("path")
+    changes.add_argument("scope", choices=["working","staged","branch"])
+    changes.add_argument("--base")
+    changes.add_argument("--file")
+    changes.add_argument("--context",type=int,choices=[3,20,10000],default=3)
     folders = sub.add_parser("folders")
     folders.add_argument("path",nargs="?",default="")
     create = sub.add_parser("create")
@@ -82,6 +88,10 @@ def main():
     if args.op == "priceLookup":
         from rthprice import lookup
         print(json.dumps(lookup(args.service_id),ensure_ascii=False))
+        return
+    if args.op == "changes":
+        if len(hosts)!=1: ap.error("请选择一台开发机")
+        print(json.dumps(query(hosts[0],dict(op="changes",path=args.path,scope=args.scope,base=args.base,file=args.file,context=args.context)),ensure_ascii=False))
         return
     if args.op == "folders":
         if len(hosts)!=1: ap.error("浏览目录需要一台主机")
