@@ -1,4 +1,6 @@
-Agent marks from @lobehub/icons-static-svg 1.107.0
+chatgpt.png and claude.png are scaled desktop app artwork from OpenAI and Anthropic, respectively.
+
+deepseek.svg and antigravity.svg are from @lobehub/icons-static-svg 1.107.0
 https://github.com/lobehub/lobe-icons
 
 MIT License

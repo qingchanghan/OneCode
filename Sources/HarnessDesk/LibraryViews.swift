@@ -20,17 +20,22 @@ struct AgentMark: View {
     private static let marks: [String: NSImage] = {
         let folder = Bundle.main.url(forResource: "AgentIcons", withExtension: nil)
             ?? Bundle.module.url(forResource: "AgentIcons", withExtension: nil, subdirectory: "Resources")
-        let names = ["Codex": "codex", "DeepSeek Harness": "deepseek",
-                     "Claude Code": "claudecode", "Antigravity": "antigravity"]
-        return names.compactMapValues { name in
-            folder.flatMap { NSImage(contentsOf: $0.appendingPathComponent(name + ".svg")) }
+        let files = ["Codex": "chatgpt.png", "DeepSeek Harness": "deepseek.svg",
+                     "Claude Code": "claude.png", "Antigravity": "antigravity.svg"]
+        return files.compactMapValues { filename in
+            guard let url = folder?.appendingPathComponent(filename), let image = NSImage(contentsOf: url) else { return nil }
+            image.isTemplate = url.pathExtension == "svg"
+            return image
         }
     }()
 
     var body: some View {
         Group {
             if let mark = Self.marks[agent] {
-                Image(nsImage: mark).renderingMode(.template).resizable().scaledToFit().padding(size * 0.08)
+                Image(nsImage: mark)
+                    .renderingMode(mark.isTemplate ? .template : .original)
+                    .resizable().interpolation(.high).scaledToFit()
+                    .padding(mark.isTemplate ? size * 0.08 : 0)
             } else {
                 Image(systemName: "terminal").font(.system(size: size * 0.72))
             }
