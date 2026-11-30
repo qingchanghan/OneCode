@@ -9,6 +9,8 @@ struct Session: Decodable, Hashable, LibrarySession {
     var key: String { [host, agent, id].joined(separator: "\u{1f}") }
     var machine: String { host == "local" ? "本机" : host }
     var folder: String { project.isEmpty ? "无项目" : URL(fileURLWithPath: project).lastPathComponent }
+    /// Created but never used; the reader titles these "新会话（尚无消息）".
+    var isEmpty: Bool { title.hasPrefix("新会话（尚无消息）") }
     var canControl: Bool { (agent == "Codex" && host != "local") || agent == "DeepSeek Harness" }
 }
 struct Index: Decodable { let sessions: [Session]; let warnings, online: [String] }

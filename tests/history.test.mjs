@@ -340,3 +340,17 @@ test('Codex output speed is estimated per model response and labelled as includi
   assert.deepEqual(tools.map(i=>[i.toolName,i.subject,i.command]),[
     ['exec','ls -la','text(await tools.exec_command({cmd:`ls -la`}))'],['shell',undefined,'pwd']])
 })
+
+test('unnamed sessions are titled by their first real message, and empty ones say so', t => {
+  const home=mkdtempSync(join(tmpdir(),'harnessdesk-titles-'))
+  t.after(()=>rmSync(home,{recursive:true,force:true}))
+  const write=(name,rows)=>{const dir=join(home,'sessions','p',name);mkdirSync(dir,{recursive:true});writeFileSync(join(dir,'session.v4.jsonl'),rows.map(r=>JSON.stringify(r)).join('\n'))}
+  write('session-named',[{type:'session',cwd:'/p'},
+    {type:'user/message',data:{source:{kind:'time-context'},content:'Time sampled…'}},
+    {type:'user/message',data:{content:[{type:'text',text:'修复登录页\n第二行'}]}}])
+  write('session-empty',[{type:'session',cwd:'/p'}])
+  const index=JSON.parse(execFileSync(process.execPath,['--no-warnings',worker,Buffer.from(JSON.stringify({op:'list'})).toString('base64')],{env:{...process.env,HOME:home,DSH_HOME:home,CODEX_HOME:home,CLAUDE_CONFIG_DIR:home,ANTIGRAVITY_GEMINI_DIR:home}}))
+  const titles=Object.fromEntries(index.sessions.map(s=>[s.id,s.title]))
+  assert.equal(titles['session-named'],'修复登录页')
+  assert.equal(titles['session-empty'],'新会话（尚无消息）')
+})

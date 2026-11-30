@@ -110,8 +110,11 @@ struct Workspace: View {
 
     private var sessions: [PhoneSession] {
         let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hour = Date().timeIntervalSince1970 * 1000 - 3_600_000
         return (model.catalog?.sessions ?? []).filter {
-            (agentFilter.isEmpty || $0.agent == agentFilter) && $0.matches(query, host: $0.machine ?? "")
+            // Sessions created but never used only clutter the list after the first hour.
+            (!$0.title.hasPrefix("新会话（尚无消息）") || $0.updated > hour || !query.isEmpty)
+            && (agentFilter.isEmpty || $0.agent == agentFilter) && $0.matches(query, host: $0.machine ?? "")
         }
     }
 

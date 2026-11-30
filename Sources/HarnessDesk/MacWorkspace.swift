@@ -227,9 +227,12 @@ struct MacSidebar: View {
     @State private var prefetching: Task<Void, Never>?
     @State private var hovered: String?
 
+    @AppStorage("sidebar.showEmpty") private var showEmpty = false
     private var filtered: [Session] {
-        store.sessions.filter {
-            (hostFilter.isEmpty || $0.host == hostFilter) && (agentFilter.isEmpty || $0.agent == agentFilter)
+        let hour = Date().timeIntervalSince1970 * 1000 - 3_600_000
+        return store.sessions.filter {
+            (showEmpty || !$0.isEmpty || $0.updated > hour || $0.key == store.selected?.key)
+            && (hostFilter.isEmpty || $0.host == hostFilter) && (agentFilter.isEmpty || $0.agent == agentFilter)
                 && $0.matches(store.search.trimmingCharacters(in: .whitespaces), host: $0.machine)
         }
     }
@@ -321,6 +324,7 @@ struct MacSidebar: View {
                     ForEach(store.hosts, id: \.self) { Text($0 == "local" ? "本机" : $0).tag($0) }
                 }.pickerStyle(.inline).labelsHidden()
             }
+            Toggle("显示没有消息的会话", isOn: $showEmpty)
             Section("Agent") {
                 Picker("Agent", selection: $agentFilter) {
                     Text("全部 Agent").tag("")

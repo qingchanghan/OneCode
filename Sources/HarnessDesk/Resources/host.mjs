@@ -105,7 +105,30 @@ function safeTime(value) {
   const iso = typeof value === 'string' ? value : ''
   return Date.parse(iso) || (Number.isFinite(value) ? value : 0)
 }
-function scanCodex() {
+// Sessions the native client never named get their first real user message as a title.
+async function firstUserLine(agent, file, compressed = false) {
+  if (!file || !fs.existsSync(file)) return ''
+  let seen = 0
+  try {
+    for await (const r of records(file, compressed)) {
+      if (++seen > 400) break
+      let text = ''
+      if (agent === 'Codex') {
+        const p = r.payload || {}
+        if (r.type === 'response_item' && p.type === 'message' && p.role === 'user') {
+          text = visibleText(p.content)
+          if (codexContextKind(text) || /^<(environment_context|user_instructions|turn_aborted)/.test(text.trim())) text = ''
+        }
+      } else if (r.type === 'user/message' && r.data?.source?.kind !== 'time-context') {
+        text = visibleText(r.data?.content)
+      }
+      text = text.replace(/^# Files mentioned by the user:[\s\S]*?## My request:\n/, '').trim()
+      if (text) return text.split('\n').find(l => l.trim())?.trim().slice(0, 180) || ''
+    }
+  } catch {}
+  return ''
+}
+async function scanCodex() {
   const db = entries(codex).map(e => e.name).filter(x => /^state_\d+\.sqlite$/.test(x))
     .sort((a,b) => Number(b.match(/\d+/)[0])-Number(a.match(/\d+/)[0]))[0]
   if (!db) return
@@ -117,7 +140,8 @@ function scanCodex() {
     if (validCount(r.tokens_used) && r.tokens_used>0) storedTokenTotals.set(r.id,r.tokens_used)
     let subagent = false
     try { const source = JSON.parse(r.source); subagent = source === 'subagent' || !!source?.subagent } catch { subagent = r.source === 'subagent' }
-    const title = r.title || (subagent && r.agent_nickname) || r.first_user_message || r.preview
+    let title = r.title || (subagent && r.agent_nickname) || r.first_user_message || r.preview
+    if (!title || title === r.id) title = await firstUserLine('Codex', r.rollout_path, String(r.rollout_path || '').endsWith('.zst')) || '新会话（尚无消息）'
     add('Codex',r.id,title,r.cwd,r.updated_at*1000,r.rollout_path,!!r.archived,subagent)
   }
 }
@@ -157,7 +181,9 @@ async function scanDsh() {
       if (!cwd) {
         for await (const r of records(file,file.endsWith('.zstd'))) { cwd = r.cwd; break }
       }
-      add('DeepSeek Harness',s.name,record?.rows?.title?.val,cwd,fs.statSync(file).mtimeMs,file)
+      let title = record?.rows?.title?.val
+      if (!title || title === s.name) title = await firstUserLine('DeepSeek Harness', file, file.endsWith('.zstd')) || '新会话（尚无消息）'
+      add('DeepSeek Harness',s.name,title,cwd,fs.statSync(file).mtimeMs,file)
     }
   }
 }

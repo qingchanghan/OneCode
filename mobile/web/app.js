@@ -129,7 +129,9 @@ function renderList() {
   const list = document.createDocumentFragment()
   const q = byId('search').value.trim().toLowerCase()
   byId('clearSearch').hidden = !q
-  const matches=sessions.filter(s=>(!agentFilter || s.agent===agentFilter) &&
+  const hour=Date.now()-3600000
+  const matches=sessions.filter(s=>(!String(s.title).startsWith('新会话（尚无消息）') || s.updated>hour || q) &&
+    (!agentFilter || s.agent===agentFilter) &&
     (!q || [s.title,s.project,s.agent,s.machine].join(' ').toLowerCase().includes(q)))
   renderAgentFilter()
   function append(parent, rows, level, path) {
