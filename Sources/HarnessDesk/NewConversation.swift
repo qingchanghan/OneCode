@@ -35,7 +35,7 @@ struct NewConversation: View {
                     ForEach(store.hosts, id: \.self) { Text($0 == "local" ? "本机" : $0).tag($0) }
                 }.onChange(of: host) { _ in project = projects.first ?? ""; error = nil }
                 Picker("Agent", selection: $agent) {
-                    ForEach(["Codex","DeepSeek Harness","Claude Code","Antigravity"], id: \.self) { Text($0).tag($0) }
+                    ForEach(Session.supportedAgents, id: \.self) { Text($0).tag($0) }
                 }
                 Text("项目目录").font(.callout.weight(.medium))
                 HStack {

@@ -16,6 +16,27 @@ enum DeskInk {
 struct AgentMark: View {
     let agent: String
     var size: CGFloat = 27
+    #if os(macOS)
+    private static let marks: [String: NSImage] = {
+        let folder = Bundle.main.url(forResource: "AgentIcons", withExtension: nil)
+            ?? Bundle.module.url(forResource: "AgentIcons", withExtension: nil, subdirectory: "Resources")
+        let names = ["Codex": "codex", "DeepSeek Harness": "deepseek",
+                     "Claude Code": "claudecode", "Antigravity": "antigravity"]
+        return names.compactMapValues { name in
+            folder.flatMap { NSImage(contentsOf: $0.appendingPathComponent(name + ".svg")) }
+        }
+    }()
+
+    var body: some View {
+        Group {
+            if let mark = Self.marks[agent] {
+                Image(nsImage: mark).renderingMode(.template).resizable().scaledToFit().padding(size * 0.08)
+            } else {
+                Image(systemName: "terminal").font(.system(size: size * 0.72))
+            }
+        }.frame(width: size, height: size).foregroundStyle(.secondary).accessibilityHidden(true)
+    }
+    #else
     private var symbol: String {
         switch agent {
         case "Codex": return "chevron.left.forwardslash.chevron.right"
@@ -25,13 +46,6 @@ struct AgentMark: View {
         default: return "terminal"
         }
     }
-    #if os(macOS)
-    var body: some View {
-        Image(systemName: symbol).symbolRenderingMode(.monochrome)
-            .font(.system(size: size * 0.58, weight: .regular))
-            .foregroundStyle(.secondary).frame(width: size, height: size).accessibilityHidden(true)
-    }
-    #else
     private var color: Color {
         switch agent {
         case "Codex": return .indigo
@@ -195,7 +209,12 @@ struct LibraryGroups<Item: LibrarySession>: View {
                     if searching { searchExpansion[group.id] = !expanded } else { opened[group.id] = !expanded }
                 } label: {
                     HStack(spacing: 9) {
+                        #if os(macOS)
+                        if group.mode == .agent { AgentMark(agent: group.title, size: 16) }
+                        else { Image(systemName: group.mode.symbol).symbolRenderingMode(.monochrome).foregroundStyle(DeskInk.jade) }
+                        #else
                         Image(systemName: group.mode.symbol).symbolRenderingMode(.monochrome).foregroundStyle(DeskInk.jade)
+                        #endif
                         VStack(alignment: .leading, spacing: 3) {
                             Text(verbatim: group.title).font(.subheadline.weight(.semibold)).lineLimit(1)
                             if !group.detail.isEmpty { Text(verbatim: group.detail).font(.caption2).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle) }

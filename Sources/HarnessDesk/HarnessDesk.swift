@@ -2,6 +2,7 @@ import SwiftUI
 import AppKit
 
 struct Session: Decodable, Hashable, LibrarySession {
+    static let supportedAgents = ["Codex", "DeepSeek Harness", "Claude Code", "Antigravity"]
     let host, agent, id, title, project: String
     let updated: Double
     let archived, subagent: Bool?

@@ -16,7 +16,8 @@ struct WorkspaceView: View {
     @State private var showChanges = false
     @State private var expandedChanges = false
     @State private var searchOpen = false
-    @State private var expandedHosts = Set<String>()
+    @State private var openAgents = Set<String>()
+    @State private var fullAgentLists = Set<String>()
     @State private var hiddenHosts = Set<String>()
     @State private var moreRecent = false
     @AppStorage("library.pinnedKeys") private var pinData = Data()
@@ -67,6 +68,10 @@ struct WorkspaceView: View {
         }
         .onChange(of: store.selected?.key) { key in
             guard let key else { return }
+            if let session = store.selected {
+                hiddenHosts.remove(session.host)
+                openAgents.insert(agentKey(session.host, session.agent))
+            }
             lastConversation = key
             if trail.indices.contains(cursor), trail[cursor] == key { return }
             trail = Array(trail.prefix(cursor+1)) + [key]; cursor = trail.count-1
@@ -164,26 +169,9 @@ struct WorkspaceView: View {
                                     sectionRows(pinned,"pinned")
                                 }
                                 heading("连接")
-                                ForEach(store.hosts,id:\.self) { host in
-                                    Button {
-                                        if !hiddenHosts.insert(host).inserted { hiddenHosts.remove(host) }
-                                    } label: {
-                                        HStack(spacing: 5) {
-                                            Image(systemName:host == "local" ? "laptopcomputer" : "globe")
-                                            Text(host == "local" ? "本机" : host).lineLimit(1)
-                                            Spacer()
-                                            if store.online.contains(host) { Circle().fill(Color.green.opacity(0.72)).frame(width:5,height:5) }
-                                            Image(systemName:hiddenHosts.contains(host) ? "chevron.right":"chevron.down").font(.system(size:8))
-                                        }.font(.system(size:11)).foregroundStyle(.secondary).padding(.horizontal,6)
-                                         .frame(height:26).contentShape(Rectangle())
-                                    }.buttonStyle(.plain)
-                                    if !hiddenHosts.contains(host) {
-                                        let sessions = store.sessions.filter { $0.host == host }
-                                        sectionRows(sessions.prefix(expandedHosts.contains(host) ? sessions.count : 5), "host-"+host, indent:8)
-                                        if sessions.count > 5 {
-                                            more(expandedHosts.contains(host)) { if !expandedHosts.insert(host).inserted { expandedHosts.remove(host) } }
-                                        }
-                                    }
+                                let hosts = Dictionary(grouping: store.sessions, by: \.host)
+                                ForEach(store.hosts, id: \.self) { host in
+                                    connection(host, sessions: hosts[host] ?? [])
                                 }
                                 heading("最近")
                                 sectionRows(store.sessions.prefix(moreRecent ? store.sessions.count : 8),"recent")
@@ -201,6 +189,64 @@ struct WorkspaceView: View {
                 }
             }
         }.background(DeskInk.shelf(scheme))
+    }
+
+    private func agentKey(_ host: String, _ agent: String) -> String { host + "\u{1f}" + agent }
+
+    @ViewBuilder private func connection(_ host: String, sessions: [Session]) -> some View {
+        let visible = !hiddenHosts.contains(host)
+        Button {
+            if visible { hiddenHosts.insert(host) } else { hiddenHosts.remove(host) }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: host == "local" ? "laptopcomputer" : "globe").frame(width: 16)
+                Text(host == "local" ? "本机" : host).lineLimit(1)
+                Spacer()
+                if store.online.contains(host) { Circle().fill(Color.green.opacity(0.72)).frame(width: 5, height: 5) }
+                Image(systemName: visible ? "chevron.down" : "chevron.right").font(.system(size: 8))
+            }.font(.system(size: 12, weight: .medium)).padding(.horizontal, 6)
+                .frame(height: 28).contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityValue(visible ? "已展开" : "已收起")
+        if visible {
+            let groups = Dictionary(grouping: sessions, by: \.agent)
+            let names = Session.supportedAgents.filter { groups[$0] != nil }
+                + groups.keys.filter { !Session.supportedAgents.contains($0) }.sorted()
+            ForEach(names, id: \.self) { agent in
+                if let items = groups[agent] { agentSection(host: host, agent: agent, sessions: items) }
+            }
+        }
+    }
+
+    @ViewBuilder private func agentSection(host: String, agent: String, sessions: [Session]) -> some View {
+        let key = agentKey(host, agent)
+        let open = openAgents.contains(key)
+        Button {
+            if open { openAgents.remove(key) } else { openAgents.insert(key) }
+        } label: {
+            HStack(spacing: 6) {
+                AgentMark(agent: agent, size: 16)
+                Text(verbatim: agent).lineLimit(1)
+                Spacer(minLength: 3)
+                Text(sessions.count.formatted()).monospacedDigit().foregroundStyle(.secondary)
+                Image(systemName: open ? "chevron.down" : "chevron.right").font(.system(size: 8)).foregroundStyle(.secondary)
+            }.font(.system(size: 12)).padding(.leading, 20).padding(.trailing, 6)
+                .frame(height: 26).contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityLabel(agent)
+            .accessibilityValue("\(sessions.count) 个会话，" + (open ? "已展开" : "已收起"))
+        if open {
+            let full = fullAgentLists.contains(key)
+            let prefix = sessions.prefix(full ? sessions.count : 5)
+            sectionRows(prefix, key, indent: 28)
+            if !full, let selected = store.selected, selected.host == host, selected.agent == agent,
+               !prefix.contains(where: { $0.key == selected.key }), sessions.contains(where: { $0.key == selected.key }) {
+                sectionRows([selected], key, indent: 28)
+            }
+            if sessions.count > 5 {
+                more(full) {
+                    if full { fullAgentLists.remove(key) } else { fullAgentLists.insert(key) }
+                }.padding(.leading, 16)
+            }
+        }
     }
 
     private func togglePin(_ session: Session) {
