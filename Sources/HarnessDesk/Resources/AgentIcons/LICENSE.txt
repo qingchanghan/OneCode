@@ -1,6 +1,6 @@
-chatgpt.png and claude.png are scaled desktop app artwork from OpenAI and Anthropic, respectively.
+chatgpt.png, claude.png and antigravity.png are scaled desktop app artwork from OpenAI, Anthropic and Google, respectively.
 
-deepseek.svg and antigravity.svg are from @lobehub/icons-static-svg 1.107.0
+deepseek.svg uses the color DeepSeek mark from @lobehub/icons-static-svg 1.107.0
 https://github.com/lobehub/lobe-icons
 
 MIT License

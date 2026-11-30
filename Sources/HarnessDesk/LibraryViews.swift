@@ -21,11 +21,9 @@ struct AgentMark: View {
         let folder = Bundle.main.url(forResource: "AgentIcons", withExtension: nil)
             ?? Bundle.module.url(forResource: "AgentIcons", withExtension: nil, subdirectory: "Resources")
         let files = ["Codex": "chatgpt.png", "DeepSeek Harness": "deepseek.svg",
-                     "Claude Code": "claude.png", "Antigravity": "antigravity.svg"]
+                     "Claude Code": "claude.png", "Antigravity": "antigravity.png"]
         return files.compactMapValues { filename in
-            guard let url = folder?.appendingPathComponent(filename), let image = NSImage(contentsOf: url) else { return nil }
-            image.isTemplate = url.pathExtension == "svg"
-            return image
+            folder.flatMap { NSImage(contentsOf: $0.appendingPathComponent(filename)) }
         }
     }()
 
@@ -33,9 +31,8 @@ struct AgentMark: View {
         Group {
             if let mark = Self.marks[agent] {
                 Image(nsImage: mark)
-                    .renderingMode(mark.isTemplate ? .template : .original)
+                    .renderingMode(.original)
                     .resizable().interpolation(.high).scaledToFit()
-                    .padding(mark.isTemplate ? size * 0.08 : 0)
             } else {
                 Image(systemName: "terminal").font(.system(size: size * 0.72))
             }
