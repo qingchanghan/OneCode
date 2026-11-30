@@ -1,5 +1,5 @@
 import {meters,activityRuns,activitySteps,runSummary} from './conversation.mjs'
-import {parse as parseMarkdown, inline as inlineMarkdown, plainText} from './markdown.mjs'
+import {inline as inlineMarkdown, plainText, render as renderMarkdown} from './markdown.mjs'
 import {exchange, importKey, PairingError} from './transport.mjs'
 const byId = id => document.getElementById(id)
 const node = (tag, text, cls) => {
@@ -259,51 +259,9 @@ function codeBlock(language,text) {
   }
   return box
 }
-function renderBlocks(parent,blocks,depth=0) {
-  for (const block of blocks) {
-    if (block.type==='heading') {
-      const h=node('h'+Math.min(5,block.level+1));h.append(...inlineMarkdown(block.text));parent.append(h)
-    } else if (block.type==='paragraph') {
-      const p=node('p');p.append(...inlineMarkdown(block.text));parent.append(p)
-    } else if (block.type==='code') {
-      parent.append(codeBlock(block.language,block.text))
-    } else if (block.type==='image') {
-      const ref=node('span',(block.alt || block.source.split('/').pop() || '图片'),'imageRef')
-      ref.title=block.source;parent.append(ref)
-    } else if (block.type==='rule') {
-      parent.append(node('hr'))
-    } else if (block.type==='quote') {
-      const q=node('blockquote');renderBlocks(q,block.blocks,depth+1);parent.append(q)
-    } else if (block.type==='table') {
-      const wrap=node('div',null,'tablewrap'), table=node('table')
-      const head=node('tr')
-      block.header.forEach((cell,i)=>{const th=node('th');th.style.textAlign=block.alignments[i];th.append(...inlineMarkdown(cell));head.append(th)})
-      table.append(node('thead')).lastChild.append(head)
-      const body=node('tbody')
-      for (const row of block.rows) {
-        const tr=node('tr')
-        row.forEach((cell,i)=>{const td=node('td');td.style.textAlign=block.alignments[i];td.append(...inlineMarkdown(cell));tr.append(td)})
-        body.append(tr)
-      }
-      table.append(body);wrap.append(table);parent.append(wrap)
-    } else if (block.type==='list') {
-      const list=node(block.ordered?'ol':'ul')
-      if (block.ordered && block.start!==1) list.start=block.start
-      for (const item of block.items) {
-        const li=node('li')
-        if (item.checked!=null) {
-          li.classList.add('task')
-          const box=node('input');box.type='checkbox';box.checked=item.checked;box.disabled=true;li.append(box)
-        }
-        renderBlocks(li,item.blocks,depth+1);list.append(li)
-      }
-      parent.append(list)
-    }
-  }
-}
 function markdown(parent,text) {
   if (!String(text).trim()) return
-  renderBlocks(parent,parseMarkdown(text))
+  renderMarkdown(parent,text,{codeBlock})
 }
 function htmlPreview(html) {
   const frame=node('iframe')
@@ -469,6 +427,7 @@ async function refresh(s = active) {
     byId('older').hidden=!data.start
     byId('latest').hidden=requested===undefined
     drawMeters()
+    if (requested===undefined && follow) requestAnimationFrame(()=>{timeline.scrollTop=timeline.scrollHeight})
   } catch(e) {if(active===s) notice(e.message)}
   finally {await status;loadingPage=false;clearTimeout(followTimer)
     if(active && !document.hidden) followTimer=setTimeout(()=>refresh(),active!==s || requested!==cursor?0:!requested && lastHistory?.revision?300:3000)
@@ -656,3 +615,17 @@ try {
 } catch {byId('pair').showModal()}
 setInterval(()=>{if(!document.hidden && key && !byId('pair').open){if(active) void refresh();else void loadList()}},4500)
 document.addEventListener('visibilitychange',()=>{if(!document.hidden && key){if(active) void refresh();else void loadList()}})
+
+// Keep the newest message in view when the composer or meters change height.
+{
+  const timeline=byId('timeline')
+  let pinned=true
+  const jump=node('button','↓','jumpLatest');jump.type='button';jump.hidden=true;jump.setAttribute('aria-label','回到最新')
+  jump.onclick=()=>timeline.scrollTo({top:timeline.scrollHeight,behavior:'smooth'})
+  byId('chat').append(jump)
+  timeline.addEventListener('scroll',()=>{
+    pinned=timeline.scrollHeight-timeline.scrollTop-timeline.clientHeight<90
+    jump.hidden=pinned || cursor!==undefined
+  })
+  new ResizeObserver(()=>{if(pinned && cursor===undefined) timeline.scrollTop=timeline.scrollHeight}).observe(timeline)
+}

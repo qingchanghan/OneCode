@@ -47,3 +47,26 @@ test('a line of image references becomes image blocks', async () => {
   assert.deepEqual(parse('![a](</x/a.png>) ![b](/x/b.png)').map(b => [b.type, b.alt, b.source]),
     [['image','a','/x/a.png'],['image','b','/x/b.png']])
 })
+
+// Minimal DOM: enough for render() to build a tree, and strict like the browser
+// (append returns undefined), so chaining mistakes fail here instead of on a phone.
+function fakeDocument() {
+  class Node { constructor(tag) { this.tagName = tag; this.children = []; this.style = {}; this.dataset = {}; this.classList = {add: c => { this.className = ((this.className || '') + ' ' + c).trim() }} }
+    append(...items) { this.children.push(...items) }
+    get textContent() { return this._text ?? this.children.map(c => c.textContent ?? c.data ?? '').join('') }
+    set textContent(v) { this._text = v } }
+  return {createElement: tag => new Node(tag), createTextNode: data => ({data, textContent: data})}
+}
+
+test('every Markdown block renders without touching the real DOM', async () => {
+  const {render} = await import('../mobile/web/markdown.mjs')
+  const doc = fakeDocument()
+  const root = doc.createElement('div')
+  render(root, ['## 标题', '段落 **粗** `c` https://x.dev', '', '- [x] 任务', '1. 一', '', '> 引用', '',
+    '| a | b |', '|---|--:|', '| 1 | 2 |', '', '---', '```js', 'x()', '```', '![图](/a.png)'].join('\n'), {doc})
+  assert.deepEqual(root.children.map(c => c.tagName), ['h3','p','ul','ol','blockquote','div','hr','pre','span'])
+  const table = root.children[5].children[0]
+  assert.deepEqual(table.children.map(c => c.tagName), ['thead','tbody'])
+  assert.equal(table.children[1].children[0].children[1].style.textAlign, 'right')
+  assert.equal(root.children[1].children.find(c => c.tagName === 'a').href, 'https://x.dev')
+})

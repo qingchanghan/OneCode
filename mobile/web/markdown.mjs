@@ -155,16 +155,17 @@ export function parse(text) {
 }
 
 /// Inline spans: code, bold, italic, links, autolinks. Returns DOM nodes.
-export function inline(source, make) {
+/// `make(tag, text)` builds elements; `doc` supplies text nodes (both default to `document`).
+export function inline(source, make, doc = globalThis.document) {
   const value = String(source)
   const node = make || ((tag, value) => {
-    const el = document.createElement(tag)
+    const el = doc.createElement(tag)
     if (value != null) el.textContent = value
     return el
   })
   const out = []
   const plain = value => ({textContent: value == null ? '' : String(value)})
-  const span = chunk => (make ? plain(chunk) : document.createTextNode(chunk))
+  const span = chunk => (make && !doc?.createTextNode ? plain(chunk) : doc.createTextNode(chunk))
   const pattern = /(`+)([\s\S]*?)\1|\*\*([\s\S]+?)\*\*|__([\s\S]+?)__|(?<![*\w])\*([^*\n]+)\*(?!\*)|(?<!\w)_([^_\n]+)_(?!\w)|!?\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)|(https?:\/\/[^\s<>"'，。）】]+)/g
   let last = 0
   for (const m of value.matchAll(pattern)) {
@@ -208,4 +209,64 @@ export function plainText(text) {
     }
   })
   return render(parse(text), 0).join('\n')
+}
+
+/// Renders Markdown into `parent`. `options.codeBlock(language, text)` may supply a
+/// richer code element; `options.doc` replaces `document` (for tests).
+export function render(parent, text, options = {}) {
+  const doc = options.doc || parent.ownerDocument || globalThis.document
+  const el = (tag, value, cls) => {
+    const e = doc.createElement(tag)
+    if (value != null) e.textContent = value
+    if (cls) e.className = cls
+    return e
+  }
+  const spans = value => inline(value, (tag, v) => el(tag, v), doc)
+  const code = options.codeBlock || ((language, value) => {
+    const pre = el('pre', value); pre.dataset.language = language || ''; return pre
+  })
+  function blocks(target, list) {
+    for (const block of list) {
+      if (block.type === 'heading') {
+        const h = el('h' + Math.min(5, block.level + 1)); h.append(...spans(block.text)); target.append(h)
+      } else if (block.type === 'paragraph') {
+        const p = el('p'); p.append(...spans(block.text)); target.append(p)
+      } else if (block.type === 'code') {
+        target.append(code(block.language, block.text))
+      } else if (block.type === 'image') {
+        const ref = el('span', block.alt || block.source.split('/').pop() || '图片', 'imageRef')
+        ref.title = block.source; target.append(ref)
+      } else if (block.type === 'rule') {
+        target.append(el('hr'))
+      } else if (block.type === 'quote') {
+        const q = el('blockquote'); blocks(q, block.blocks); target.append(q)
+      } else if (block.type === 'table') {
+        const wrap = el('div', null, 'tablewrap'), table = el('table'), thead = el('thead'), head = el('tr'), body = el('tbody')
+        block.header.forEach((cell, i) => {
+          const th = el('th'); th.style.textAlign = block.alignments[i]; th.append(...spans(cell)); head.append(th)
+        })
+        thead.append(head)
+        for (const row of block.rows) {
+          const tr = el('tr')
+          row.forEach((cell, i) => { const td = el('td'); td.style.textAlign = block.alignments[i]; td.append(...spans(cell)); tr.append(td) })
+          body.append(tr)
+        }
+        table.append(thead, body); wrap.append(table); target.append(wrap)
+      } else if (block.type === 'list') {
+        const list = el(block.ordered ? 'ol' : 'ul')
+        if (block.ordered && block.start !== 1) list.start = block.start
+        for (const item of block.items) {
+          const li = el('li')
+          if (item.checked != null) {
+            li.classList.add('task')
+            const box = el('input'); box.type = 'checkbox'; box.checked = item.checked; box.disabled = true; li.append(box)
+          }
+          blocks(li, item.blocks); list.append(li)
+        }
+        target.append(list)
+      }
+    }
+  }
+  blocks(parent, parse(text))
+  return parent
 }
