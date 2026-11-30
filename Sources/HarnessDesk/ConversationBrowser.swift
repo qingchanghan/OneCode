@@ -97,6 +97,13 @@ struct ActivityBlock: Identifiable {
     let id: Int
     let events: [Event]
     let isProcess: Bool
+    var durationMs: Int?
+    var durationText: String? {
+        guard let ms = durationMs, ms >= 0 else { return nil }
+        if ms < 1000 { return "< 1 秒" }
+        let seconds = ms / 1000
+        return seconds < 60 ? "\(seconds) 秒" : "\(seconds / 60) 分 \(seconds % 60) 秒"
+    }
 
     static func timeline(_ items: [Event], start: Int) -> [Self] {
         var blocks = [Self]()
@@ -108,6 +115,7 @@ struct ActivityBlock: Identifiable {
         for (index, event) in items.enumerated() {
             let position = start + index
             if event.isActivity {
+                if let previous = pending.last, previous.turnId != event.turnId { flush() }
                 if pending.isEmpty { first = position }
                 pending.append(event)
             } else {
@@ -116,6 +124,14 @@ struct ActivityBlock: Identifiable {
             }
         }
         flush()
+        // A native turn can contain multiple activity runs separated by messages.
+        // Show its duration once, next to the final visible run in that turn.
+        var timed = Set<String>()
+        for i in blocks.indices.reversed() where blocks[i].isProcess {
+            guard let event = blocks[i].events.first, let turn = event.turnId,
+                  let ms = event.turnDurationMs, timed.insert(turn).inserted else { continue }
+            blocks[i].durationMs = ms
+        }
         return blocks
     }
 }

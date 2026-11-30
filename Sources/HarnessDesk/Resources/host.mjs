@@ -414,11 +414,21 @@ function codexStoredHistory(id, limit, before, request) {
     const params = [id,...kinds]
     const {total} = db.prepare('SELECT count(*) AS total FROM thread_items WHERE '+where).get(...params)
     const end = Math.min(total,before), start = Math.max(0,end-limit)
-    // Binary image data and private reasoning content never leave the database.
-    const page = db.prepare("SELECT CASE WHEN item_type='reasoning' THEN json_object('type',item_type,'summary',json_extract(item_json,'$.summary')) " +
+    // Older stores lack timing columns. Their page boundaries and item ordinals
+    // must stay identical, including when a page is used to retrieve an image.
+    const itemColumns = db.prepare('PRAGMA table_info(thread_items)').all().map(c => c.name)
+    const turnColumns = db.prepare('PRAGMA table_info(thread_turns)').all().map(c => c.name)
+    const withTurns = itemColumns.includes('turn_id') && ['turn_id','duration_ms'].every(k => turnColumns.includes(k))
+    const turnFields = withTurns ? 'turn_id,(SELECT t.duration_ms FROM thread_turns t WHERE t.thread_id=thread_items.thread_id AND t.turn_id=thread_items.turn_id) AS duration,' : ''
+    const page = db.prepare("SELECT "+turnFields+"CASE WHEN item_type='reasoning' THEN json_object('type',item_type,'summary',json_extract(item_json,'$.summary')) " +
       "WHEN item_type IN ('imageView','imageGeneration') THEN json_object('type',item_type) " +
       "ELSE item_json END AS item FROM thread_items WHERE "+where+" ORDER BY rollout_ordinal LIMIT ? OFFSET ?")
-    const items = page.all(...params,end-start,start).map((row,i) => imagePage(codexStoredItem(JSON.parse(row.item)),start+i,request))
+    const items = page.all(...params,end-start,start).map((row,i) => {
+      const item=codexStoredItem(JSON.parse(row.item))
+      if (row.turn_id != null) item.turnId=String(row.turn_id)
+      if (Number.isSafeInteger(row.duration) && row.duration>=0) item.turnDurationMs=row.duration
+      return imagePage(item,start+i,request)
+    })
     if (request.op==='image') {
       if (items[0]?.data) return items[0]
       throw new Error('原生记录未包含图片数据')
@@ -538,8 +548,34 @@ async function main() {
     throw new Error('原生索引中有此会话，当前找不到可读取的正文文件')
   }
   let total=0, usage, timing, route, lastStep, currency, quota, goal, dshWindow, ownedFrom=0
+  let activeTurn, turnStart
+  const durations=new Map()
   const costs=new Map()
   for await (const r of records(file,file.endsWith('.zstd'))) {
+    if (request.agent==='Codex') {
+      if (r.type==='turn_context' || (r.type==='event_msg' && r.payload?.type==='task_started')) {
+        if (r.payload?.turn_id!=null) activeTurn=r.payload.turn_id
+      } else if (r.type==='event_msg' && r.payload?.type==='task_complete') {
+        const id=r.payload.turn_id, ms=r.payload.duration_ms
+        if (id!=null && Number.isSafeInteger(ms) && ms>=0) durations.set(String(id),ms)
+        if (activeTurn===id) activeTurn=undefined
+      }
+    } else if (request.agent==='DeepSeek Harness') {
+      if (r.type==='turn/start') { activeTurn=r.data?.turn; turnStart=r.time }
+      if (r.type==='turn/end' && activeTurn!=null && activeTurn===r.data?.turn) {
+        if (Number.isSafeInteger(turnStart) && Number.isSafeInteger(r.time) && r.time>=turnStart) {
+          durations.set(String(activeTurn),r.time-turnStart)
+        }
+        activeTurn=undefined
+      }
+    } else if (request.agent==='Claude Code') {
+      const content=r.message?.content
+      if (r.type==='user' && !r.isMeta && (typeof content==='string' || Array.isArray(content) && content.some(b=>b?.type==='text' || b?.type==='image'))) activeTurn=r.uuid
+      if (r.type==='system' && r.subtype==='turn_duration' && activeTurn!=null) {
+        if (Number.isSafeInteger(r.durationMs) && r.durationMs>=0) durations.set(String(activeTurn),r.durationMs)
+        activeTurn=undefined
+      }
+    }
     const sample = reportedUsage(request.agent,r)
     if (r.type==='request/context') dshWindow=Number.isSafeInteger(r.data?.contextWindow) && r.data.contextWindow>0?r.data.contextWindow:undefined
     if (r.type==='step/start') timing={turn:r.data?.turn,step:r.data?.step,start:r.time}
@@ -590,10 +626,14 @@ async function main() {
       }
       if (index>=before) continue
       if (items.length===limit) items.shift()
+      if (activeTurn!=null) item.turnId=String(activeTurn)
       items.push({...imagePage(item,index,request),text:item.text.slice(0,12000),truncated:item.text.length>12000})
     }
   }
   if (request.op==='image') throw new Error('找不到图片事件')
+  for (const item of items) {
+    if (durations.has(item.turnId)) item.turnDurationMs=durations.get(item.turnId)
+  }
   if (usage && dshWindow) usage.window=dshWindow
   if (usage && costs.size) {
     let cost=0, unpriced=0, known=false

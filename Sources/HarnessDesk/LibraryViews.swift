@@ -1,9 +1,14 @@
 import SwiftUI
 
 enum DeskInk {
+    #if os(macOS)
+    static let jade = Color.primary
+    static func shelf(_ scheme: ColorScheme) -> Color { scheme == .dark ? Color(white: 0.135) : Color(white: 0.966) }
+    #else
     static let jade = Color(red: 0.26, green: 0.43, blue: 0.80)
-    static func paper(_ scheme: ColorScheme) -> Color { scheme == .dark ? Color(white: 0.105) : Color(white: 0.998) }
     static func shelf(_ scheme: ColorScheme) -> Color { scheme == .dark ? Color(white: 0.139) : Color(red: 0.956, green: 0.962, blue: 0.971) }
+    #endif
+    static func paper(_ scheme: ColorScheme) -> Color { scheme == .dark ? Color(white: 0.105) : Color(white: 0.998) }
     static func raised(_ scheme: ColorScheme) -> Color { scheme == .dark ? Color(white: 0.18) : .white }
     static let edge = Color.primary.opacity(0.09)
 }
@@ -11,21 +16,39 @@ enum DeskInk {
 struct AgentMark: View {
     let agent: String
     var size: CGFloat = 27
-    private var style: (String, Color) {
+    private var symbol: String {
         switch agent {
-        case "Codex": return ("chevron.left.forwardslash.chevron.right", .indigo)
-        case "DeepSeek Harness": return ("water.waves", .blue)
-        case "Claude Code": return ("sun.max.fill", .orange)
-        case "Antigravity": return ("sparkles", .purple)
-        default: return ("terminal", DeskInk.jade)
+        case "Codex": return "chevron.left.forwardslash.chevron.right"
+        case "DeepSeek Harness": return "water.waves"
+        case "Claude Code": return "sun.max"
+        case "Antigravity": return "sparkles"
+        default: return "terminal"
+        }
+    }
+    #if os(macOS)
+    var body: some View {
+        Image(systemName: symbol).symbolRenderingMode(.monochrome)
+            .font(.system(size: size * 0.58, weight: .regular))
+            .foregroundStyle(.secondary).frame(width: size, height: size).accessibilityHidden(true)
+    }
+    #else
+    private var color: Color {
+        switch agent {
+        case "Codex": return .indigo
+        case "DeepSeek Harness": return .blue
+        case "Claude Code": return .orange
+        case "Antigravity": return .purple
+        default: return DeskInk.jade
         }
     }
     var body: some View {
-        Image(systemName: style.0).font(.system(size: size * 0.45, weight: .semibold))
-            .foregroundStyle(style.1).frame(width: size, height: size)
-            .background(style.1.opacity(0.12), in: RoundedRectangle(cornerRadius: size * 0.30))
+        Image(systemName: agent == "Claude Code" ? "sun.max.fill" : symbol)
+            .font(.system(size: size * 0.45, weight: .semibold)).foregroundStyle(color)
+            .frame(width: size, height: size)
+            .background(color.opacity(0.12), in: RoundedRectangle(cornerRadius: size * 0.30))
             .accessibilityHidden(true)
     }
+    #endif
 }
 
 struct BrowseTabs: View {
@@ -54,27 +77,61 @@ struct LibraryRow<Item: LibrarySession>: View {
     let session: Item
     let context: String
     var selected = false
+    var indent: CGFloat = 0
+    #if os(macOS)
+    @State private var hovering = false
+    #endif
     var body: some View {
         HStack(spacing: 10) {
+            #if os(macOS)
+            AgentMark(agent: session.agent, size: 21)
+            #else
             AgentMark(agent: session.agent)
+            #endif
             VStack(alignment: .leading, spacing: 4) {
-                Text(verbatim: session.shortTitle).font(.subheadline.weight(.medium)).lineLimit(2)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                #if os(macOS)
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    title
+                    timestamp.font(.caption2).foregroundStyle(.secondary).monospacedDigit().fixedSize()
+                }
+                #else
+                title
+                #endif
                 HStack(spacing: 5) {
                     if session.subagent == true { Image(systemName: "arrow.triangle.branch").accessibilityLabel("子会话") }
                     if session.archived == true { Image(systemName: "archivebox").accessibilityLabel("已归档") }
                     if !context.isEmpty { Text(verbatim: context).lineLimit(1).truncationMode(.middle) }
                     Spacer(minLength: 2)
-                    if session.updated > 0 {
-                        let date = Date(timeIntervalSince1970: session.updated / 1000)
-                        if Calendar.current.isDateInToday(date) { Text(date, style: .time) }
-                        else { Text(date, format: .dateTime.month().day()) }
-                    }
+                    #if !os(macOS)
+                    timestamp
+                    #endif
                 }.font(.caption).foregroundStyle(.secondary).monospacedDigit()
             }
-        }.padding(.vertical, 9).padding(.horizontal, 9)
+        }.padding(.vertical, 8).padding(.horizontal, 9)
+            #if os(macOS)
+            .padding(.leading, indent)
+            .background(Color.primary.opacity(selected ? 0.085 : hovering ? 0.042 : 0), in: RoundedRectangle(cornerRadius: 6))
+            .onHover { hovering = $0 }
+            .accessibilityAddTraits(selected ? .isSelected : [])
+            #else
+            .padding(.vertical, 1)
             .background(selected ? DeskInk.jade.opacity(0.105) : .clear, in: RoundedRectangle(cornerRadius: 10))
+            .padding(.leading, indent)
+            #endif
             .contentShape(Rectangle()).accessibilityElement(children: .combine)
+    }
+
+    private var title: some View {
+        Text(verbatim: session.shortTitle).font(.subheadline.weight(.medium)).lineLimit(2)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder private var timestamp: some View {
+        if session.updated > 0 {
+            let date = Date(timeIntervalSince1970: session.updated / 1000)
+            if Calendar.current.isDateInToday(date) { Text(date, style: .time) }
+            else { Text(date, format: .dateTime.month().day()) }
+        }
     }
 }
 
@@ -136,7 +193,7 @@ struct LibraryGroups<Item: LibrarySession>: View {
                     if searching { searchExpansion[group.id] = !expanded } else { opened[group.id] = !expanded }
                 } label: {
                     HStack(spacing: 9) {
-                        Image(systemName: group.mode.symbol).foregroundStyle(DeskInk.jade)
+                        Image(systemName: group.mode.symbol).symbolRenderingMode(.monochrome).foregroundStyle(DeskInk.jade)
                         VStack(alignment: .leading, spacing: 3) {
                             Text(verbatim: group.title).font(.subheadline.weight(.semibold)).lineLimit(1)
                             if !group.detail.isEmpty { Text(verbatim: group.detail).font(.caption2).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle) }
@@ -151,8 +208,9 @@ struct LibraryGroups<Item: LibrarySession>: View {
                               order.levels.contains(.agent) ? nil : item.agent,
                               order.levels.contains(.project) ? nil : item.folderName].compactMap { $0 }
                 Button { open(item) } label: {
-                    LibraryRow(session: item, context: detail.joined(separator: " · "), selected: selected(item))
-                }.buttonStyle(.plain).padding(.leading, CGFloat(entry.id.group.count - 1) * 12)
+                    LibraryRow(session: item, context: detail.joined(separator: " · "), selected: selected(item),
+                               indent: CGFloat(entry.id.group.count - 1) * 12)
+                }.buttonStyle(.plain)
             case .more(let group):
                 Button(full.contains(group.id) ? "收起列表" : "查看其余 \(group.items.count - 6) 条") {
                     if !full.insert(group.id).inserted { full.remove(group.id) }

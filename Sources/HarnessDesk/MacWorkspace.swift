@@ -15,22 +15,20 @@ struct WorkspaceView: View {
 
     var body: some View {
         HSplitView {
-            if sidebar { navigation.frame(minWidth: 240, idealWidth: 270, maxWidth: 340) }
+            if sidebar { navigation.frame(minWidth: 232, idealWidth: 264, maxWidth: 300).ignoresSafeArea(.container, edges: .top) }
             VStack(spacing: 0) {
                 if let session = store.selected {
-                    Conversation(session: session, toggleSidebar: { sidebar.toggle() }).id(session.key)
+                    Conversation(session: session, sidebarVisible: sidebar, toggleSidebar: { sidebar.toggle() }).id(session.key)
                 } else {
-                    HStack {
-                        Button { sidebar.toggle() } label: { Image(systemName: "sidebar.left") }.accessibilityLabel("切换侧栏")
-                        Spacer()
-                    }.buttonStyle(.plain).padding()
+                    WorkspaceHeader(sidebarVisible: sidebar, toggleSidebar: { sidebar.toggle() }) { EmptyView() }
                     Spacer()
                     if store.loading { ProgressView("正在读取会话") }
                     else { Label("选择会话", systemImage: "bubble.left.and.bubble.right").foregroundStyle(.secondary) }
                     Spacer()
                 }
-            }.frame(minWidth: 440, maxWidth: .infinity, maxHeight: .infinity).background(DeskInk.paper(scheme))
-        }.frame(minWidth: 720, minHeight: 510).tint(DeskInk.jade)
+            }.frame(minWidth: 440, maxWidth: .infinity, maxHeight: .infinity).background(DeskInk.paper(scheme)).ignoresSafeArea(.container, edges: .top)
+        }.frame(minWidth: 720, minHeight: 510)
+        .ignoresSafeArea(.container, edges: .top)
         .background {
             VStack {
                 Button("搜索会话") { sidebar = true; searching = true }.keyboardShortcut("f")
@@ -62,28 +60,19 @@ struct WorkspaceView: View {
 
     private var navigation: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 9) {
-                Image(systemName: "square.stack.3d.up.fill").foregroundStyle(.white)
-                    .frame(width: 29,height: 29).background(.indigo.gradient, in: RoundedRectangle(cornerRadius: 8))
-                Text("HarnessDesk").font(.system(size: 17, weight: .semibold))
-                Spacer()
-                Button { creating = true } label: { Image(systemName: "square.and.pencil").font(.system(size: 16)) }
-                    .help("新建会话 (⇧⌘N)").accessibilityLabel("新建会话")
-            }.buttonStyle(.plain).padding(.horizontal, 15).padding(.vertical, 15)
-                .background(LinearGradient(colors: [.indigo.opacity(0.10), .clear], startPoint: .topLeading, endPoint: .bottomTrailing))
+            SidebarTitlebar { creating = true }
             HStack {
                 Image(systemName: "magnifyingglass")
                 TextField("搜索会话", text: $store.search).textFieldStyle(.plain).focused($searching)
                 if store.search.isEmpty { Text("⌘F").font(.caption2.monospaced()) }
                 else { Button { store.search = "" } label: { Image(systemName: "xmark.circle.fill") } }
-            }.foregroundStyle(.secondary).buttonStyle(.plain).padding(8)
-                .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8)).padding(.horizontal, 12)
+            }.foregroundStyle(.secondary).buttonStyle(.plain).padding(.horizontal, 9).frame(height: 30)
+                .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 6)).padding(.horizontal, 12).padding(.top, 4)
             HStack(spacing: 18) {
                 sectionButton("最近", active: !grouped) { grouped = false }
                 sectionButton("分组浏览", active: grouped) { grouped = true }
                 Spacer()
             }.padding(.horizontal, 16).padding(.top, 14)
-            Divider()
             if grouped { BrowseTabs(order: $order).padding(.horizontal, 10).padding(.top, 10) }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
@@ -97,18 +86,19 @@ struct WorkspaceView: View {
                                        selected: { $0.key == store.selected?.key }, open: { store.selected = $0 })
                     }
                     if !store.warnings.isEmpty { Text(store.warnings.joined(separator: "\n")).font(.caption).foregroundStyle(.orange).textSelection(.enabled).padding(8) }
-                }.padding(.horizontal, 7).padding(.bottom, 12)
+                }.padding(.horizontal, MacChrome.sidebarInset).padding(.bottom, 12)
             }
-            Divider()
-            HStack(spacing: 10) {
-                Circle().fill(store.online.isEmpty ? .gray : .green).frame(width: 7,height: 7)
-                Text("\(store.online.count) 台在线").font(.caption).foregroundStyle(.secondary)
+            HStack {
+                Text("\(store.online.count) 台在线").font(.system(size: 11)).foregroundStyle(.secondary)
                 Spacer()
-                Button { Task { await store.refresh() } } label: { Image(systemName: "arrow.clockwise") }
-                    .disabled(store.loading).help("刷新会话").accessibilityLabel("刷新会话")
-                Button { adding = true } label: { Image(systemName: "plus.rectangle.on.folder") }.help("连接 SSH 主机").accessibilityLabel("连接 SSH 主机")
-                Button { pairing = true } label: { Image(systemName: "iphone") }.help("手机连接").accessibilityLabel("手机连接")
-            }.buttonStyle(.plain).padding(.horizontal, 16).padding(.vertical, 12)
+                Menu {
+                    Button("刷新会话") { Task { await store.refresh() } }.disabled(store.loading)
+                    Button("连接 SSH 主机") { adding = true }
+                    Button("手机连接") { pairing = true }
+                } label: { Image(systemName: "ellipsis").frame(width: 26, height: 24) }
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                    .accessibilityLabel("连接与刷新").help("连接与刷新")
+            }.padding(.leading, 17).padding(.trailing, 12).frame(height: 34)
         }.background(DeskInk.shelf(scheme))
     }
 
@@ -116,7 +106,7 @@ struct WorkspaceView: View {
         Button(action: action) {
             Text(title).font(.callout.weight(active ? .semibold : .regular)).foregroundStyle(active ? Color.primary : .secondary)
                 .padding(.bottom, 9).overlay(alignment: .bottom) {
-                    if active { Capsule().fill(DeskInk.jade).frame(height: 2) }
+                    if active { Capsule().fill(.primary).frame(height: 2) }
                 }
         }.buttonStyle(.plain).accessibilityAddTraits(active ? .isSelected : [])
     }

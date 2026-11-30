@@ -38,15 +38,18 @@ test('DeepSeek progress and tool output remain distinct from the final reply', t
   mkdirSync(dir, {recursive:true})
   const rows = [
     {type:'session',cwd:'/repo'},
+    {type:'turn/start',time:1200,data:{turn:4}},
     {type:'user/message',data:{content:'start'}},
     {type:'assistant/message',data:{message:{content:[{type:'text',text:'looking'},{type:'tool-call',name:'read'}]}}},
     {type:'tool/call',data:{name:'read'}},
     {type:'tool/result',data:{message:{content:[{type:'text',text:'result'}]}}},
-    {type:'assistant/message',data:{message:{content:[{type:'reasoning',text:'shown summary'},{type:'text',text:'finished'}]}}}
+    {type:'assistant/message',data:{message:{content:[{type:'reasoning',text:'shown summary'},{type:'text',text:'finished'}]}}},
+    {type:'turn/end',time:14000,data:{turn:4}}
   ]
   writeFileSync(join(dir,'session.v4.jsonl'), rows.map(x=>JSON.stringify(x)).join('\n'))
   const req = {op:'history',agent:'DeepSeek Harness',id:'test'}
   const {items} = JSON.parse(execFileSync(process.execPath,['--no-warnings',worker,Buffer.from(JSON.stringify(req)).toString('base64')],{env:{...process.env,DSH_HOME:home}}))
+  assert.ok(items.every(e=>e.turnDurationMs===12800 && e.turnId==='4'))
   assert.deepEqual(items.map(e=>[e.kind,e.activityType||'',e.text]),[
     ['user','','start'],['assistant','commentary','looking'],['tool','','read'],['tool','result','result'],['summary','reasoning','shown summary'],['assistant','','finished']
   ])
@@ -84,6 +87,17 @@ test('Codex database-only conversations can be opened and paged with public reas
   assert.deepEqual(run(2).items.map(v=>v.activityType), ['instructions','environment'])
   assert.deepEqual(last.items.map(v=>v.text),['pwd\n/repo','finished'])
   assert.deepEqual(run(last.start).items.map(v=>v.text),['start','visible'])
+  assert.ok(last.items.every(v=>v.turnDurationMs===undefined))
+  const modern = new DatabaseSync(join(home,'thread_history_1.sqlite'))
+  modern.exec("ALTER TABLE thread_items ADD COLUMN turn_id; ALTER TABLE thread_turns ADD COLUMN turn_id; ALTER TABLE thread_turns ADD COLUMN duration_ms")
+  modern.prepare('UPDATE thread_items SET turn_id=?').run('turn-1')
+  const turn = modern.prepare('INSERT INTO thread_turns VALUES(?,?,?)')
+  turn.run('other','turn-1',99)
+  turn.run('target','turn-1',16000)
+  modern.close()
+  const timed = run()
+  assert.equal(timed.start,last.start)
+  assert.deepEqual(timed.items.map(v=>[v.text,v.turnId,v.turnDurationMs]),last.items.map(v=>[v.text,'turn-1',16000]))
 })
 
 test('provider-specific prices preserve context tiers, cache lifetimes and billed retries', t => {

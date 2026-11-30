@@ -24,6 +24,8 @@ struct NativeInfo: Decodable {
 struct Event: Decodable, Hashable {
     let kind, text: String
     let truncated: Bool
+    var turnId: String? = nil
+    var turnDurationMs: Int? = nil
     var images: [ImageReference]? = nil
     var activityType: String? = nil
     var displayText: String {

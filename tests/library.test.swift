@@ -44,6 +44,10 @@ enum LibraryChecks {
         let events = ["user","summary","tool","assistant","user","tool","assistant"].map { Event(kind: $0, text: $0, truncated: false) }
         let blocks = ActivityBlock.timeline(events, start: 35)
         precondition(blocks.map(\.id) == [35,36,38,39,40,41] && blocks[1].isProcess && !blocks[2].isProcess)
+        let timed = Event(kind: "tool", text: "read", truncated: false, turnId: "a", turnDurationMs: 72000)
+        let next = Event(kind: "tool", text: "write", truncated: false, turnId: "b", turnDurationMs: 700)
+        let withTimes = ActivityBlock.timeline([timed, events[3], timed, next], start: 100)
+        precondition(withTimes.map(\.durationText) == [nil, nil, "1 分 12 秒", "< 1 秒"])
         let token = ConnectionToken.encode(Data(repeating: 0x05, count: 32))
         let key = ConnectionToken.encode(Data(repeating: 0x2a, count: 32))
         let url = "https://example.com:8443/#t=\(token)&k=\(key)"

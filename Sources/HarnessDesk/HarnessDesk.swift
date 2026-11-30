@@ -88,6 +88,7 @@ enum Worker {
 
 struct Conversation: View {
     let session: Session
+    let sidebarVisible: Bool
     let toggleSidebar: () -> Void
     @Environment(\.colorScheme) private var scheme
     @State private var events: [Event] = []
@@ -117,25 +118,17 @@ struct Conversation: View {
     private var args:[String] { ["--host",session.host] }
     var body: some View {
         VStack(alignment:.leading,spacing:0) {
-            HStack(spacing: 13) {
-                Button(action: toggleSidebar) { Image(systemName: "sidebar.left") }
-                    .help("切换侧栏").accessibilityLabel("切换侧栏")
-                Rectangle().fill(DeskInk.edge).frame(width: 1,height: 21)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text([session.machine, session.folder].joined(separator: "  /  "))
-                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                    Text(verbatim: session.shortTitle).font(.headline).lineLimit(1)
-                }
-                Spacer()
+            WorkspaceHeader(sidebarVisible: sidebarVisible, title: session.shortTitle,
+                            context: [session.machine, session.folder].joined(separator: "  /  "),
+                            toggleSidebar: toggleSidebar) {
                 Button { showingUsage.toggle() } label: { Image(systemName: "sidebar.right") }
-                    .help("会话详情").accessibilityLabel("会话详情")
+                    .buttonStyle(ChromeIconStyle()).help("会话详情").accessibilityLabel("会话详情")
                     .popover(isPresented: $showingUsage) {
                         SessionDetails(machine: session.machine, project: session.project, agent: session.agent,
                                        status: connectionStatus, usage: usage, info: nativeInfo, goal: goal, quota: quota, issue: infoIssue)
                             .frame(width: 350).task { await loadInfo() }
                     }
-            }.buttonStyle(.plain).padding(.horizontal, 20).padding(.vertical, 11)
-            Divider()
+            }
             if loading { ProgressView().padding() }
             if !trouble.isEmpty { Text(trouble).foregroundStyle(.orange).font(.caption).padding(8) }
             ScrollViewReader { scroll in
@@ -151,7 +144,8 @@ struct Conversation: View {
                         TranscriptView(events: events, start: pageStart, agent: session.agent)
                         Color.clear.frame(height:1).id("bottom")
                             .onAppear { following = true }.onDisappear { following = false }
-                    }.padding(.horizontal, 30).padding(.vertical, 22).frame(maxWidth: 790)
+                    }.padding(.vertical, 24).frame(maxWidth: MacChrome.readingWidth)
+                        .padding(.horizontal, 24)
                         .frame(maxWidth: .infinity)
                 }.overlay {
                     if !loading && events.isEmpty && trouble.isEmpty {
@@ -179,9 +173,9 @@ struct Conversation: View {
                             .textFieldStyle(.plain).font(.body).lineLimit(1...6).padding(.top, 3)
                         HStack(spacing: 8) {
                             if owner.connected {
-                                Button { chooseImages() } label: { Image(systemName:"paperclip") }.help("添加图片").accessibilityLabel("添加图片").disabled(sending)
+                                Button { chooseImages() } label: { Image(systemName:"paperclip") }.buttonStyle(ChromeIconStyle()).help("添加图片").accessibilityLabel("添加图片").disabled(sending)
                                 Button { settingsOpen = true } label: { Image(systemName:"slider.horizontal.3") }
-                                    .help("下一轮模型、思考强度和速度").accessibilityLabel("下一轮设置").disabled(owner.running || sending)
+                                    .buttonStyle(ChromeIconStyle()).help("下一轮模型、思考强度和速度").accessibilityLabel("下一轮设置").disabled(owner.running || sending)
                                     .popover(isPresented: $settingsOpen) {
                                         Group {
                                             if let nativeInfo { TurnSettings(info: nativeInfo, host: session.host, options: $options) }
@@ -190,7 +184,6 @@ struct Conversation: View {
                                         }.task { await loadInfo() }
                                     }
                             }
-                            AgentMark(agent: session.agent, size: 18)
                             Text(options.model ?? session.agent).font(.caption.weight(.semibold)).lineLimit(1)
                             Text(connectionStatus).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                             Spacer()
@@ -201,20 +194,21 @@ struct Conversation: View {
                             let op = !owner.connected ? "queue" : owner.running ? "steer" : "send"
                             let label = op == "queue" ? "加入队列" : op == "steer" ? "引导当前轮" : "发送"
                             Button { Task { await send(op, turn: op == "steer" ? owner.turn : nil) } } label: {
-                                Label(label, systemImage: op == "steer" ? "arrow.turn.up.right" : "arrow.up")
-                                    .font(.caption.weight(.semibold))
-                            }.buttonStyle(.borderedProminent).keyboardShortcut(.return, modifiers: .command)
+                                Image(systemName: op == "steer" ? "arrow.turn.up.right" : "arrow.up")
+                            }.buttonStyle(SendCircleStyle()).keyboardShortcut(.return, modifiers: .command)
+                                .accessibilityLabel(label).help(label + " (⌘↩)")
                                 .disabled(!available || (op == "steer" && session.agent == "Codex" && owner.turn == nil))
                         }
                     } else {
                         Label(connectionStatus, systemImage: "bubble.left").font(.caption).foregroundStyle(.secondary)
                     }
                     if !feedback.isEmpty { Text(feedback).font(.caption).foregroundStyle(.secondary).textSelection(.enabled) }
-                }.padding(.horizontal, 16).padding(.vertical, 12)
-                    .background(DeskInk.raised(scheme), in: RoundedRectangle(cornerRadius: 16))
-                    .overlay(RoundedRectangle(cornerRadius: 16).stroke(.primary.opacity(0.11)))
-                    .shadow(color: .black.opacity(0.045), radius: 7, y: 2)
-                    .padding(.horizontal, 25).padding(.vertical, 13).frame(maxWidth: 790).frame(maxWidth: .infinity)
+                }.padding(.horizontal, 14).padding(.vertical, 11)
+                    .frame(maxWidth: MacChrome.readingWidth, alignment: .leading)
+                    .background(DeskInk.raised(scheme), in: RoundedRectangle(cornerRadius: 12))
+                    .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(MacChrome.outline, lineWidth: 1).allowsHitTesting(false) }
+                    .shadow(color: .black.opacity(scheme == .dark ? 0.20 : 0.075), radius: 6, y: 2)
+                    .padding(.horizontal, 24).padding(.top, 6).padding(.bottom, 18).frame(maxWidth: .infinity)
             }
         }.environment(\.sessionImage) { ref in
             if let native = ref.nativeId { return try await Worker.call(args+["attachment",session.agent,session.id,native]) }
@@ -299,6 +293,9 @@ struct Conversation: View {
         }
     }
     var body: some Scene {
-        WindowGroup("HarnessDesk") { WorkspaceView() }.defaultSize(width:1180,height:740)
+        WindowGroup("HarnessDesk") { WorkspaceView() }
+            .windowStyle(.hiddenTitleBar)
+            .windowToolbarStyle(.unified(showsTitle: false))
+            .defaultSize(width: 1180, height: 740)
     }
 }
