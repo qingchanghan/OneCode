@@ -30,6 +30,7 @@ struct ThreadView: View {
     @State private var submitting = false
     @State private var revision = 0
     @State private var following = true
+    @State private var pending = [String]()
     @FocusState private var editing: Bool
 
     private struct Delivery: Equatable { let text: String; let error: Bool }
@@ -46,6 +47,17 @@ struct ThreadView: View {
                             }.frame(maxWidth: .infinity).padding(.bottom, 4)
                         }
                         TranscriptView(events: page.items, start: page.start, agent: session.agent)
+                        if before == nil {
+                            ForEach(pending, id: \.self) { text in
+                                HStack(alignment: .bottom, spacing: 6) {
+                                    Spacer(minLength: 44)
+                                    ProgressView().controlSize(.mini).padding(.bottom, 8)
+                                    Text(verbatim: text).padding(.vertical, 10).padding(.horizontal, 14)
+                                        .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 16))
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
                         if owner?.running == true && before == nil {
                             HStack(spacing: 8) {
                                 ProgressView().controlSize(.small)
@@ -230,6 +242,10 @@ struct ThreadView: View {
             guard !Task.isCancelled, before == cursor else { return }
             page = result
             historyError = nil
+            if !pending.isEmpty {
+                let recorded = Set(result.items.filter { $0.kind == "user" }.suffix(6).map { $0.displayText.trimmingCharacters(in: .whitespacesAndNewlines) })
+                pending.removeAll { recorded.contains($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            }
         } catch { if !Task.isCancelled { historyError = error.localizedDescription } }
     }
 
@@ -478,6 +494,10 @@ struct ThreadView: View {
                 if command.options != nil { modelID = ""; effort = ""; tier = "" }
                 delivery = op == "send" ? nil : Delivery(text: op == "steer" ? "已送达当前轮" : "已加入队列", error: false)
                 following = true
+                if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    pending.append(text)
+                    Task { try? await Task.sleep(for: .seconds(120)); pending.removeAll { $0 == text } }
+                }
             } catch {
                 delivery = Delivery(text: error.localizedDescription + "。请先核对聊天记录，再决定是否重发。", error: true)
             }

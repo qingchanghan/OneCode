@@ -13,6 +13,13 @@ const textarea = document.querySelector('textarea')
 let token, key, sessions = [], active, hostName = '', owner, pageStart = 0
 let cursor, latestSignature, submitting = false, notification, listBusy = false, loadingPage = false
 const drafts = new Map()
+let pendingTexts = []
+// A sent message shows at once, dimmed, until the native record contains it.
+function pendingBubble(text) {
+  const el=node('div',null,'message user pending'), body=node('div',null,'body')
+  body.append(node('p',text)); el.append(body); el.title='已送达原生服务，等待写入记录'
+  return el
+}
 const attachments = new Map()
 const choicesByChat = new Map()
 const expandedGroups = new Map()
@@ -420,6 +427,9 @@ async function refresh(s = active) {
     const follow = !latestSignature || timeline.scrollHeight-timeline.scrollTop-timeline.clientHeight<90
     if (sig!==latestSignature) {
       byId('events').replaceChildren(...timelineItems(data.items, data.start))
+      const recorded=new Set(data.items.filter(e=>e.kind==='user').slice(-6).map(e=>displayText(e).trim()))
+      pendingTexts=pendingTexts.filter(p=>!recorded.has(p.text.trim()) && Date.now()-p.at<120000)
+      if(requested===undefined) for(const p of pendingTexts) if(p.key===draftKey(s)) byId('events').append(pendingBubble(p.text))
       if (requested===undefined && follow) timeline.scrollTop=timeline.scrollHeight
       latestSignature=sig
     }
@@ -586,7 +596,11 @@ byId('composer').onsubmit=async e=>{
     if(active===s) byId('photo').value=''
     if(active===s && textarea.value===text) textarea.value=''
     if(drafts.get(draftKey(s))===text) drafts.delete(draftKey(s))
-    notice(op==='steer'?'原生服务已接收引导':'原生服务已接收消息')
+    if(text.trim()) {
+      pendingTexts.push({key:draftKey(s),text,at:Date.now()})
+      if(active===s) {byId('events').append(pendingBubble(text));byId('timeline').scrollTop=byId('timeline').scrollHeight}
+    }
+    if(op!=='send') notice(op==='steer'?'已送达当前轮':'已加入队列')
   } catch(e) {notice(e.message)}
   finally {submitting=false;controls();void refresh()}
 }

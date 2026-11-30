@@ -58,7 +58,8 @@ import UserNotifications
 
     private func finished(_ session: Session, reply: String?) {
         let onScreen = NSApp.isActive && visible == session.key
-        guard !onScreen, !SnapshotTour.requested else { return }
+        guard !onScreen else { return }
+        if SnapshotTour.requested { print("tour notify", session.shortTitle, "|", (reply ?? "").prefix(40)); return }
         let content = UNMutableNotificationContent()
         content.title = session.shortTitle
         content.subtitle = session.agent + " · " + session.machine + " 已完成"

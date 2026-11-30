@@ -175,3 +175,7 @@ textarea {resize:none;field-sizing:content}
 #chat {position:relative}
 .jumpLatest {position:absolute;right:20px;bottom:150px;width:38px;height:38px;border-radius:50%;font-size:17px;
   background:var(--card);border:1px solid var(--line);box-shadow:0 2px 8px #0002;color:var(--ink)}
+.message.pending .body {opacity:.6}
+.message.pending:before {content:"";display:inline-block;width:10px;height:10px;margin:0 8px 12px 0;vertical-align:bottom;
+  border:2px solid var(--edge);border-top-color:transparent;border-radius:50%;animation:spin 1s linear infinite}
+@keyframes spin {to {transform:rotate(360deg)}}

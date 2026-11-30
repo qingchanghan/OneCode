@@ -51,6 +51,8 @@ struct Conversation: View {
     @State private var sourceRevision: String?
     @State private var revision = 0
     @State private var following = true
+    @State private var pending = [String]()
+    @State private var scrollRequest = 0
     @State private var viewport: CGFloat = 600
     @State private var dropping = false
 
@@ -179,6 +181,19 @@ struct Conversation: View {
                         }.font(.system(size: 12)).buttonStyle(.borderless).frame(maxWidth: .infinity)
                     }
                     TranscriptView(events: events, start: pageStart, agent: session.agent)
+                    if before == nil {
+                        // Sent messages show at once; the native record replaces them when it lands.
+                        ForEach(pending, id: \.self) { text in
+                            HStack(alignment: .bottom, spacing: 6) {
+                                Spacer(minLength: 120)
+                                ProgressView().controlSize(.mini).padding(.bottom, 8)
+                                Text(verbatim: text).textSelection(.enabled)
+                                    .padding(.vertical, 10).padding(.horizontal, 14)
+                                    .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 16))
+                                    .foregroundStyle(.secondary)
+                            }.help("已送达原生服务，等待写入记录")
+                        }
+                    }
                     if owner?.running == true && before == nil { RunningIndicator(agent: session.agent) }
                 }.padding(.top, 28).padding(.bottom, 20).frame(maxWidth: MacChrome.readingWidth)
                     .padding(.horizontal, 28)
@@ -221,6 +236,13 @@ struct Conversation: View {
                 guard following && before == nil else { return }
                 Task { @MainActor in
                     try? await Task.sleep(nanoseconds: 220_000_000)
+                    scroll.scrollTo("bottom", anchor: .bottom)
+                }
+            }
+            .onChange(of: scrollRequest) { _, _ in
+                Task { @MainActor in
+                    scroll.scrollTo("bottom", anchor: .bottom)
+                    try? await Task.sleep(nanoseconds: 80_000_000)
                     scroll.scrollTo("bottom", anchor: .bottom)
                 }
             }
@@ -435,7 +457,16 @@ struct Conversation: View {
             sourceRevision = h.revision
             if cursor == nil { ConversationCache.shared.store(session.key, history: h) }
             pageStart = h.start
-            if events != h.items { events = h.items; revision += 1 }
+            if events != h.items {
+                // Decide before the new rows change the layout, which would make us look scrolled up.
+                let stick = following && cursor == nil
+                events = h.items; revision += 1
+                if stick { scrollRequest += 1 }
+            }
+            if !pending.isEmpty {
+                let recorded = Set(h.items.filter { $0.kind == "user" }.suffix(6).map { $0.displayText.trimmingCharacters(in: .whitespacesAndNewlines) })
+                pending.removeAll { recorded.contains($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            }
             total = h.total; usage = h.usage; metrics = h.metrics; goal = h.goal; quota = h.quota; trouble = ""
         } catch { if request == historyRequest && !Task.isCancelled { trouble = error.localizedDescription } }
     }
@@ -498,6 +529,14 @@ struct Conversation: View {
                 if draft == text { draft = "" }
                 feedback = op == "send" ? nil : Feedback(text: op == "queue" ? "已加入 Codex 原生队列" : "已送达当前轮", error: false)
                 following = true
+                if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    pending.append(text)
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 120_000_000_000)
+                        pending.removeAll { $0 == text }
+                    }
+                }
+                scrollRequest += 1
             } else { feedback = Feedback(text: "原生服务没有确认这条消息，请先核对记录再决定是否重发", error: true) }
         } catch { feedback = Feedback(text: error.localizedDescription + "。请先核对聊天记录，再决定是否重发。", error: true) }
     }
