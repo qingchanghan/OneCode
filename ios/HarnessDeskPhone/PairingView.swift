@@ -11,60 +11,102 @@ struct PairingView: View {
     @State private var error: String?
     @State private var attempt: Task<Void, Never>?
 
+    @Environment(\.colorScheme) private var scheme
     var body: some View {
-        Form {
-            Section {
-                Text("OneCode").font(.title2.bold())
-                Text("在 Mac 的 OneCode 点侧栏底部的手机按钮，复制连接令牌。首次连接后将存入这部 iPhone 的钥匙串。")
-                    .foregroundStyle(.secondary)
-            }
-            Section("开发机配对") {
+        ScrollView {
+            VStack(spacing: 26) {
+                VStack(spacing: 12) {
+                    Image("Brand").resizable().frame(width: 76, height: 76)
+                        .clipShape(RoundedRectangle(cornerRadius: 18))
+                        .overlay { RoundedRectangle(cornerRadius: 18).strokeBorder(Color.primary.opacity(0.08)) }
+                        .accessibilityHidden(true)
+                    Text("连接你的开发机").font(.title2.weight(.bold))
+                    Text("在手机上继续 Mac 和 SSH 开发机里的 Codex、DeepSeek Harness、Claude Code 与 Antigravity 会话。")
+                        .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                }.padding(.top, 36)
+                VStack(alignment: .leading, spacing: 14) {
+                    step(1, "在 Mac 上打开 OneCode", "侧栏底部点手机图标，或打开 设置 → 手机。")
+                    step(2, "扫描显示的二维码", "也可以复制连接令牌，粘贴到下面。")
+                }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
+                    .background(DeskInk.raised(scheme), in: RoundedRectangle(cornerRadius: 16))
                 if DataScannerViewController.isSupported {
-                    Button("扫描配对二维码", systemImage: "qrcode.viewfinder") {
+                    Button {
                         Task {
-                            if await AVCaptureDevice.requestAccess(for: .video), DataScannerViewController.isAvailable {
-                                scanning = true
-                            } else {
-                                error = "相机不可用。可在系统设置中允许相机访问，或粘贴配对链接。"
-                            }
+                            if await AVCaptureDevice.requestAccess(for: .video), DataScannerViewController.isAvailable { scanning = true }
+                            else { error = "相机不可用。可在系统设置中允许相机访问，或粘贴连接令牌。" }
                         }
-                    }
+                    } label: {
+                        Label("扫描配对二维码", systemImage: "qrcode.viewfinder").font(.body.weight(.semibold))
+                            .frame(maxWidth: .infinity).frame(height: 50)
+                            .background(DeskInk.jade, in: RoundedRectangle(cornerRadius: 14)).foregroundStyle(.white)
+                    }.buttonStyle(.plain)
                 }
-                SecureField("连接令牌或配对链接", text: $link)
-                    .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.asciiCapable)
-                if let pairing = try? Pairing(link: link), let host = pairing.endpoint.host {
-                    LabeledContent("中转", value: host)
-                }
-                Button {
-                    busy = true
-                    error = nil
-                    attempt = Task {
-                        defer { busy = false }
-                        do { try await model.pair(link); link = ""; completed() }
-                        catch { if !Task.isCancelled { self.error = error.localizedDescription } }
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("或粘贴连接令牌").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    HStack(spacing: 8) {
+                        SecureField("HD1.… 或 https://…", text: $link)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.asciiCapable)
+                        if link.isEmpty, UIPasteboard.general.hasStrings {
+                            Button("粘贴") { link = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "" }
+                                .font(.subheadline.weight(.medium))
+                        }
+                    }.padding(.horizontal, 14).frame(height: 48)
+                        .background(DeskInk.raised(scheme), in: RoundedRectangle(cornerRadius: 12))
+                    if let pairing = try? Pairing(link: link), let host = pairing.endpoint.host {
+                        Label("中转 " + host, systemImage: "checkmark.seal").font(.caption).foregroundStyle(.secondary)
                     }
-                } label: {
-                    if busy { ProgressView() } else { Text("连接开发机") }
-                }.disabled(busy || link.isEmpty)
-            }
-            if let message = error ?? (model.relay == nil ? model.issue : nil) {
-                Text(message).foregroundStyle(.secondary)
-            }
+                    Button { connect() } label: {
+                        Group { if busy { ProgressView() } else { Text("连接") } }
+                            .font(.body.weight(.semibold)).frame(maxWidth: .infinity).frame(height: 48)
+                            .background(Color.primary.opacity(link.isEmpty ? 0.06 : 0.12), in: RoundedRectangle(cornerRadius: 12))
+                    }.buttonStyle(.plain).disabled(busy || link.isEmpty)
+                }
+                if let message = error ?? (model.relay == nil ? model.issue : nil) {
+                    Label(message, systemImage: "exclamationmark.triangle").font(.footnote).foregroundStyle(.orange)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                Text("令牌只保存在这台设备的钥匙串里，下次打开会自动连接。").font(.caption).foregroundStyle(.tertiary)
+                    .multilineTextAlignment(.center)
+            }.padding(.horizontal, 22).padding(.bottom, 30)
         }
-        .navigationTitle("连接开发机")
+        .background(DeskInk.shelf(scheme))
+        .scrollDismissesKeyboard(.interactively)
+        .navigationTitle("").navigationBarTitleDisplayMode(.inline)
         .onDisappear { attempt?.cancel() }
         .sheet(isPresented: $scanning) {
             NavigationStack {
                 Scanner { value in
                     scanning = false
                     switch value {
-                    case .success(let text): link = text; error = nil
-                    case .failure: error = "无法打开相机。请检查相机权限，或粘贴配对链接。"
+                    case .success(let text): link = text; error = nil; connect()
+                    case .failure: error = "无法打开相机。请检查相机权限，或粘贴连接令牌。"
                     }
                 }
                 .navigationTitle("扫描配对二维码").navigationBarTitleDisplayMode(.inline)
                 .toolbar { Button("关闭") { scanning = false } }
             }
+        }
+    }
+
+    private func step(_ n: Int, _ title: String, _ detail: String) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Text("\(n)").font(.footnote.weight(.bold)).foregroundStyle(.white)
+                .frame(width: 22, height: 22).background(DeskInk.jade, in: Circle())
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.subheadline.weight(.semibold))
+                Text(detail).font(.footnote).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func connect() {
+        guard !busy, !link.isEmpty else { return }
+        busy = true
+        error = nil
+        attempt = Task {
+            defer { busy = false }
+            do { try await model.pair(link); link = ""; completed() }
+            catch { if !Task.isCancelled { self.error = error.localizedDescription } }
         }
     }
 }

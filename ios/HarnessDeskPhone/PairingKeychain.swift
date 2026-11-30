@@ -13,9 +13,11 @@ enum PairingKeychain {
         request[kSecReturnData as String] = true
         var item: CFTypeRef?
         let status = SecItemCopyMatching(request as CFDictionary, &item)
-        if status == errSecItemNotFound { return nil }
+        // -34018 (missing entitlement) happens in unsigned simulator builds: nothing stored.
+        if status == errSecItemNotFound || status == errSecMissingEntitlement { return nil }
+        if status == errSecInteractionNotAllowed { throw RelayError("暂时无法读取配对信息，请解锁 iPhone 后重试") }
         guard status == errSecSuccess, let bytes = item as? Data, let link = String(data: bytes, encoding: .utf8)
-        else { throw RelayError("暂时无法读取配对信息，请解锁 iPhone 后重试") }
+        else { throw RelayError("无法读取钥匙串中的配对信息（\(status)），请重新配对") }
         return link
     }
 
