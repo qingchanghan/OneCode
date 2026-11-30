@@ -358,13 +358,15 @@ struct ThreadView: View {
         NavigationStack {
             Form {
                 if let info {
-                    Section("模型") {
-                        Picker("模型", selection: Binding(get: { modelID }, set: { modelID = $0; effort = ""; tier = "" })) {
-                            Text("沿用原生设置").tag("")
-                            ForEach(info.models) { model in
-                                Text(model.provider.map { $0 + " / " + model.label } ?? model.label).tag(model.id)
+                    Section {
+                        HStack(spacing: 10) {
+                            AgentMark(agent: session.agent, size: 26)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(currentModel?.label ?? info.model ?? "模型").font(.headline)
+                                Text(modelID.isEmpty && effort.isEmpty && tier.isEmpty ? "沿用会话当前的原生设置" : "已调整，仅对下一条消息生效")
+                                    .font(.caption).foregroundStyle(modelID.isEmpty && effort.isEmpty && tier.isEmpty ? Color.secondary : DeskInk.jade)
                             }
-                        }.pickerStyle(.inline).labelsHidden()
+                        }
                     }
                     if let m = currentModel {
                         if !m.efforts.isEmpty {
@@ -385,14 +387,39 @@ struct ThreadView: View {
                             }
                         }
                     }
-                    if modelID.isEmpty && effort.isEmpty && tier.isEmpty {
-                        Text("当前沿用会话在原生端的设置。").font(.footnote).foregroundStyle(.secondary)
-                    } else {
-                        Button("恢复原生设置", role: .destructive) { modelID = ""; effort = ""; tier = "" }
+                    Section("模型") {
+                        ForEach(info.models) { model in
+                            let native = model.model == info.model && (info.provider == nil || model.provider == info.provider)
+                            let chosen = modelID.isEmpty ? native : modelID == model.id
+                            Button {
+                                modelID = native ? "" : model.id; effort = ""; tier = ""
+                            } label: {
+                                HStack(spacing: 10) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 6) {
+                                            Text(model.label).foregroundStyle(.primary)
+                                            if native {
+                                                Text("当前").font(.caption2.weight(.medium)).foregroundStyle(.secondary)
+                                                    .padding(.horizontal, 5).padding(.vertical, 1)
+                                                    .background(Color.primary.opacity(0.07), in: Capsule())
+                                            }
+                                        }
+                                        if let provider = model.provider {
+                                            Text(provider).font(.caption).foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    Spacer()
+                                    if chosen { Image(systemName: "checkmark").fontWeight(.semibold).foregroundStyle(DeskInk.jade) }
+                                }.contentShape(Rectangle())
+                            }.buttonStyle(.plain)
+                        }
+                    }
+                    if !(modelID.isEmpty && effort.isEmpty && tier.isEmpty) {
+                        Section { Button("恢复原生设置", role: .destructive) { modelID = ""; effort = ""; tier = "" } }
                     }
                 } else { ProgressView() }
             }.navigationTitle("下一轮设置").navigationBarTitleDisplayMode(.inline)
-                .toolbar { Button("完成") { settings = false } }
+                .toolbar { Button("完成") { settings = false }.fontWeight(.semibold) }
                 .task {
                     do { info = try await relay.call(Command(op: "info", agent: session.agent, id: session.id), as: NativeInfo.self) }
                     catch { delivery = Delivery(text: error.localizedDescription, error: true); settings = false }
