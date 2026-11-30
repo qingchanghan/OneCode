@@ -23,7 +23,7 @@ VPS 的 8443 从 Mac 可完成 TLS 并加载页面。H20 出口代理连接同�
 在 Mac 安装 Xcode，打开仓库的 `ios/HarnessDeskPhone.xcodeproj`，选择 `HarnessDeskPhone` scheme。原生 App 支持 iOS 18 及以上。它沿用已有的个人令牌，可跨机器浏览并选择目标机。
 
 1. 将 iPhone 连接 Mac，在 Xcode 的运行目标中选择这台手机。在目标的 **Signing & Capabilities → Team** 选择自己的 Personal Team。首次使用请按 Xcode 和 iPhone 的提示配对设备、开启开发者模式。
-2. 在 Xcode 按 **⌘R**。打开手机上的 HarnessDesk，粘贴 Mac 的「手机连接 → 复制连接令牌」生成的个人令牌，或用现有配对二维码。凭据存放在这部手机的钥匙串。
+2. 在 Xcode 按 **⌘R**。打开手机上的 OneCode，粘贴 Mac 的「手机连接 → 复制连接令牌」生成的个人令牌，或用现有配对二维码。凭据存放在这部手机的钥匙串。
 3. 在顶部依次点选「机器」「Agent」「项目」，编号表示展开顺序；再点已选项可移除该层，至少保留一层，或搜索会话。打开后会在前台轮询原生记录和状态；支持 Markdown、代码块、折叠工具记录和已公开的思考摘要。历史页可翻到更早的消息。手机回到前台时自动刷新。
 4. 空闲时点上箭头发送。原生会话运行中点「引导」补充当前轮要求，DeepSeek 还可在旁边的菜单选择「排到下一轮」。若中途断线，请先核对原生记录再决定是否重发。
 
@@ -38,4 +38,4 @@ VPS 的 8443 从 Mac 可完成 TLS 并加载页面。H20 出口代理连接同�
 
 要在已有配对目录增加一台机器，可运行 `python3 mobile/pair.py 私有目录 --add-host mac --name Mac`，把更新的 relay.json 部署到中转并重启，再将生成的 host-mac.json 作为新机器独占的 host.json 启动 mobile/host.py。原来手机的令牌及 H20 配置继续有效。手机读取 /hosts 查看每台主机的在线状态。每台主机有独立连接凭据；手机与被授权的主机共享内容密钥。中转能见到主机名、在线状态和请求大小。
 
-Android 8 及以上可安装个人开发签名 APK。启动后粘贴个人令牌，下次打开会恢复。Android 页面由已配对 HTTPS 中转提供，使用系统 WebView。返回键可退出或更换中转。构建需要 JDK 17、Android SDK platform 34 与 Build Tools 34.0.0。运行 `android/build.sh`，产物位于 .build/android/HarnessDesk.apk。iOS 和 Android 真机的 0.4 验收状态见[逐项验收](../docs/requirements-status.md)。
+Android 8 及以上可安装个人开发签名 APK。启动后粘贴个人令牌，下次打开会恢复。Android 页面由已配对 HTTPS 中转提供，使用系统 WebView。返回键可退出或更换中转。构建需要 JDK 17、Android SDK platform 34 与 Build Tools 34.0.0。运行 `android/build.sh`，产物位于 .build/android/OneCode.apk。iOS 和 Android 真机的 0.4 验收状态见[逐项验收](../docs/requirements-status.md)。

@@ -1,62 +1,106 @@
-# HarnessDesk
+<p><img src="mobile/web/onecode-192.png" alt="OneCode 应用图标" width="80" height="80"></p>
 
-Mac、iPhone 与 Android 上的原生开发会话管理工具。侧栏顶部可按点选顺序叠加机器、Agent、项目分组，搜索会话标题或目录。初版使用用户现有的 OpenSSH 配置。主机直接读取其本地原生记录，无需安装 Kiteline。
+# OneCode
 
-## 打开 Mac 客户端
+OneCode 是一个跨机器的编码 Agent 会话客户端。在 Mac 上通过 SSH 打开开发机上的原生会话，查看对话和 Git 变更；在 iPhone 上通过自己的中转服务继续同一轮工作。支持 Codex、DeepSeek Harness、Claude Code 和 Antigravity 的历史记录。
 
-在仓库目录执行以下命令。
+## 功能
+
+| Agent | 查看历史 | 新建会话 | 向已有会话发送消息、图片或引导当前轮 |
+| --- | --- | --- | --- |
+| Codex | 本机、SSH | 在所选项目创建 | 支持已接入原生 app-server 的远程会话。本机 Codex Desktop 的已有会话只读 |
+| DeepSeek Harness | 本机、SSH | 在所选项目创建 | 支持运行中的原生 Web Host。执行中可选「引导当前轮」或「排到下一轮」 |
+| Claude Code | 本机、SSH | 已登录的原生 CLI 可创建并处理首条消息 | 已有会话只读 |
+| Antigravity | 本机、SSH | 已接入 `agy` 首轮创建；登录后的端到端验收待完成 | 已有会话只读 |
+
+- **找会话。** Mac 侧栏按「机器 → Agent → 会话」展开，支持搜索、置顶和最近会话。「分组浏览」可以按选择顺序叠加机器、Agent、项目。新建时指定机器、Agent 和项目目录。
+- **看执行过程。** 聊天支持 Markdown、图片、代码和静态 HTML 预览。公开的思考摘要、工具调用与结果默认折叠，有原生 goal 时显示目标和状态。原生端与 OneCode 共用会话记录，更新速度取决于原生落盘和网络。
+- **调下一轮。** 支持写入的会话可以从原生目录选模型和思考强度；Codex 还可选该模型支持的速度档位。引导当前轮会沿用该轮设置。
+- **审查 Git 变更。** Mac 可在对话右侧查看项目所在机器的工作区、暂存区或分支差异，按文件展开增删行，分支比较可切换基准。
+- **查用量。** Mac 输入框下方可分别展开会话统计、Token 用量和上下文占用，查看来源提供的缓存命中率、首 Token 延迟、输出速度及费用。界面区分原生读数、分项估算和缺价调用。Codex、Claude Code、Antigravity 的订阅额度依赖各自可用的额度来源。
+- **从手机接手。** iPhone、手机浏览器和 Android 客户端通过 HTTPS 中转访问已配对的机器。每台开发机独立建立出站 WSS 连接；Mac 离线时，持续在线并运行主机进程的 Linux 开发机仍可访问。
+
+各 Agent 的原生接口、已验证的组合和待验收场景见[功能验收记录](docs/requirements-status.md)。
+
+## 快速开始
+
+### 在 Mac 上打开第一条会话
+
+在 macOS 13 或更高版本准备 Swift 5.9+ 工具链和 Python 3。在要读取历史的每台机器上安装 Node.js，建议使用 22.22 或更高的 22.x 版本，并确保能加载内置的 SQLite 和 Zstandard 模块。以下命令从仓库根目录执行。
 
 ```sh
+node --input-type=module -e "import { DatabaseSync } from 'node:sqlite'; import { zstdDecompressSync } from 'node:zlib'"
 make app
-open .build/HarnessDesk.app
+open .build/OneCode.app
 ```
 
-在左下角选「连接 SSH 主机」，填入已配置并能免交互登录的 SSH 别名，例如 `devbox`。也可以在首次启动时传入别名。
+左侧「连接 → 本机」会列出当前用户已有的 Agent 会话。要添加远程主机，先确认 SSH 别名能免交互登录，并且非交互 shell 能找到 Node.js。下面以 `devbox` 为例。
 
 ```sh
-open .build/HarnessDesk.app --args --ssh devbox
+ssh -o BatchMode=yes devbox 'node --version'
 ```
 
-开发时需要 Swift 5.9 或更新的工具链。读取历史需每台来源主机有 Node.js 22.15 或支持内置 SQLite 与 Zstandard 的更新版本；本次验证版本为 22.22/22.23。Mac 的控制脚本使用系统 Python 3。Codex 和 DeepSeek 的在线控制还需来源主机的 Python 有 aiohttp。SSH 上优先用 python3.9，再尝试 python3。
+在侧栏左下角点「连接 SSH 主机」，输入别名。展开机器与 Agent，点会话即可查看记录。按 **⇧⌘N** 可新建会话。首次启动时也可以用 `open .build/OneCode.app --args --ssh devbox` 直接添加机器。
 
-## Mac 工作区
+需要发送或引导时，在会话所在机器启动并登录对应的原生服务，并让控制脚本使用的 Python 能导入 `aiohttp`。Mac 客户端使用系统 Python 3；SSH 控制优先查找 `python3.9`，其次是 `python3`。仅浏览历史时，Mac 通过现有 SSH 连接下发读取脚本。
 
-打开 Mac 客户端后会回到上次选中的对话。侧栏可搜索最近会话或逐层浏览机器、Agent 和项目。右上角的会话详情显示机器、项目、连接状态及可用的原生用量。
+### 在 iPhone 上连接开发机
 
-点侧栏顶部的写作图标或按 ⇧⌘N 新建会话。选定机器和 Agent 后可选最近项目、直接填写绝对路径或浏览目录。Codex、DeepSeek 创建空会话；Claude Code 和 Antigravity 使用所选主机的原生 CLI 处理首条消息，需要有效登录。SSH Codex 使用所选主机的现有 daemon，DeepSeek 使用原生 Web Host。
+1. **准备中转和主机。** 已有配对的用户可直接进入下一步。首次自建时，在可信机器生成一组配对文件，目录必须是新目录。将下例中的域名换成你自己的 HTTPS 中转地址。
 
-[原始需求的逐项验收和缺口](docs/requirements-status.md)
+   ```sh
+   python3 mobile/pair.py "$HOME/.onecode-pair" --origin https://relay.example.com --name devbox
+   ```
 
-## 当前可用
+   中转使用 `relay.json` 和 TLS 证书。开发机使用 `host.json` 启动 `mobile/host.py`，所用 Python 需要 `aiohttp` 和 `cryptography`。将进程设为常驻后，SSH 断开时也能接受手机请求。部署、证书和添加第二台主机的步骤见[手机远控指南](mobile/README.md)。
+2. **安装 iOS 客户端。** 在 Mac 上运行 `open ios/HarnessDeskPhone.xcodeproj`，选择 `HarnessDeskPhone` scheme 和已连接的 iPhone（iOS 18+）。在 **Signing & Capabilities → Team** 选择自己的开发团队，按 **⌘R** 安装。首次真机调试按系统提示信任 Mac、开启开发者模式。
+3. **配对一次。** 在 Mac 的「手机连接 → 导入配对文件」选取生成的 `phone.url`，再点「复制连接令牌」。打开 iPhone 上的 OneCode，粘贴令牌或扫描配对二维码。验证成功后凭据保存在钥匙串，下次打开即可恢复连接。配对文件和令牌仅保存在自己的设备上。
 
-- 搜索 Claude Code、Codex、DeepSeek Harness、Antigravity 在两类主机上的历史索引，包含已结束会话。侧栏始终展示主机和 Agent。项目按设备及完整目录分组。
-- 浏览对话。选中的会话通过文件变更通知与短时重读更新，SSH 和中转耗时另计。只提取受支持的原生消息类型，包括文本、部分工具事件和 Codex 公开的思考摘要。
-- Mac 的会话详情显示最近一次原生用量。Codex、Claude Code、DeepSeek 可显示输入和输出 token，以及字段足够时的缓存命中率。Codex 上报窗口容量时也会显示。用量对应最近一次原生报告。
-- 向原生服务已经接入的 Codex、DeepSeek 对话发送文字和图片，按原生目录设置模型、思考强度与 Codex 速度。在原生服务报告运行中时可以选择「引导当前轮」。DeepSeek 还支持「排到下一轮」。使用原生服务自身的权限决策。
-- Mac 客户端中的本机 Codex 会话仅供阅读，实时回复和引导在原生 Codex Desktop 中操作。
-- Codex 使用已有 app-server Unix socket；DeepSeek 使用运行中 Web Host 发布给当前用户的实例描述和原生登录流程。实时命令在会话所在的主机执行。
-- 索引由各产品能访问的数据决定。Codex 读取原生 state 数据库，旧 JSONL 缺失时从分页历史数据库读取正文，Claude 读取项目 JSONL，DeepSeek 读取已落盘的会话及标题投影，Antigravity 读取各产品的 summaries 数据库。正文文件缺失时界面会显示原因。
+## 开发说明
 
-Mac 的 DSH 会话支持按 provider 和模型维护价格。「下一轮设置 → 自接模型单价」可通过本机 maas CLI 按服务 ID 导入常规在线价格及上下文阶梯。币种和计量单位在入库前归一化，适用的 5 分钟、60 分钟缓存价可从 RTH 网页补全。会话详情显示费用估算、未完整计价的调用及可用的原生性能指标。
+### Mac 客户端
 
-Claude Code 可选用其官方 statusLine 数据源采集额度。在已有的 statusLine 命令前用 `python3 /绝对路径/claude_meter.py --pass-through |` 串接，沿用后面的原命令；独立使用时省略 `--pass-through`。脚本只存当前窗口的百分比和重置时间。应用还支持本机 OpenUsage 的新鲜额度快照。[Claude Code 状态栏字段](https://code.claude.com/docs/en/statusline)
-
-## 命令行
+Mac 使用 SwiftUI、AppKit 和 Swift Package Manager。界面在 [Sources/HarnessDesk](Sources/HarnessDesk/)，历史索引和 Git 差异由 [host.mjs](Sources/HarnessDesk/Resources/host.mjs) 读取，[hdesk.py](Sources/HarnessDesk/Resources/hdesk.py) 选择本机或 SSH，[live.py](Sources/HarnessDesk/Resources/live.py) 连接原生运行时。
 
 ```sh
-H=Sources/HarnessDesk/Resources/hdesk.py
-python3 "$H" --host local --host devbox list
-python3 "$H" --host devbox history Codex THREAD_ID
-python3 "$H" --host devbox status "DeepSeek Harness" SESSION_ID
-printf %s '补充约束：仅运行单元测试' | python3 "$H" --host devbox steer Codex THREAD_ID
+swift run --jobs 2 OneCode           # 本机调试
+make app                            # 打包 Release，包含图标、读取脚本和临时签名
 ```
 
-`send` 和 `steer` 从标准输入读取文本。投递状态不确定时请先核对原生记录，避免重复发送。
+排查单台主机的索引或连接时，可直接调用同一后端。把示例中的 ID 替换为列表返回的原生会话 ID。
 
-完整能力、原生客户端验收与手机中转协议见 [设计与验收](docs/plans/2026-11-30-harnessdesk-design.md)。
+```sh
+engine=Sources/HarnessDesk/Resources/hdesk.py
+python3 "$engine" --host local --host devbox list
+python3 "$engine" --host devbox history Codex THREAD_ID
+python3 "$engine" --host devbox status "DeepSeek Harness" SESSION_ID
+```
 
-手机网页、中转部署、配对步骤及 H20 网络实测见 [手机远控](mobile/README.md)。
+DeepSeek Harness 的自接模型按 provider 和模型维护单价。Mac 的「下一轮设置 → 自接模型单价」可通过已登录的 `maas` CLI 导入服务价格，缓存时长价可手动补全。Claude Code 可用 [claude_meter.py](Sources/HarnessDesk/Resources/claude_meter.py) 采集 statusLine 额度，或读取已有的 OpenUsage 快照。若已有 statusLine 命令，在它前面串接 `python3 /绝对路径/claude_meter.py --pass-through |` 即可沿用原显示。各来源的覆盖情况见[验收记录](docs/requirements-status.md)。
 
-原生 iPhone 客户端位于 [HarnessDeskPhone.xcodeproj](ios/HarnessDeskPhone.xcodeproj)，支持 iOS 18 及以上。连接自己的 iPhone 时，按[真机运行说明](mobile/README.md#在自己的-iphone-上运行)完成签名与配对。
+### iOS 客户端
 
-Mac 和 iPhone 的会话页支持切换机器、Agent、项目，按最近活动排列分组。聊天中的工具事件、公开的思考内容和已标注的中间进展合并为可展开的执行过程。Mac 侧栏底部的手机按钮可导入配对文件并复制连接令牌。
+使用带 iOS 18 或更高版本 SDK 的 Xcode。项目保留了原工程名 `HarnessDeskPhone`；构建出的应用名为 **OneCode**。[iOS 源码](ios/HarnessDeskPhone/) 包含配对、钥匙串、中转通信和手机会话界面。工程直接引用 Mac 源码目录中的会话模型、分组和消息渲染组件。显示名称、版本与签名配置在 [Phone.xcconfig](ios/Phone.xcconfig)。
+
+以下命令编译设备目标，适用于检查改动或 CI。真机安装使用上面的 Xcode 签名流程；在模拟器运行时，选择一台已安装对应运行时的 iPhone 模拟器，并用连接令牌配对。
+
+```sh
+xcodebuild -project ios/HarnessDeskPhone.xcodeproj -scheme HarnessDeskPhone \
+  -configuration Debug -destination 'generic/platform=iOS' \
+  -derivedDataPath .build/ios -jobs 2 CODE_SIGNING_ALLOWED=NO build
+```
+
+### 测试
+
+以下检查使用临时会话、临时 Git 仓库或模拟服务。Python 测试使用安装了 `aiohttp` 的解释器。
+
+```sh
+node --test tests/history.test.mjs
+python3 -m unittest discover -s tests -p '*_test.py'
+mkdir -p .build/tests
+swiftc -j 2 -parse-as-library Sources/HarnessDesk/{ConversationBrowser,ConversationModels,ConnectionToken}.swift \
+  tests/library.test.swift -o .build/tests/library
+.build/tests/library
+```
+
+公网发送、引导和真机测试使用专用测试会话，实际消息会写入原生历史。中转协议、Android 构建和这些测试的入口见[手机远控指南](mobile/README.md)；早期设计取舍见[设计记录](docs/plans/2026-11-30-harnessdesk-design.md)。

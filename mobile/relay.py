@@ -105,7 +105,9 @@ def make_app(config):
     app.router.add_post("/rpc", relay.exchange)
     async def static(req):
         name = req.match_info.get("name") or "index.html"
-        if name not in {"index.html","app.js","transport.mjs","style.css","manifest.webmanifest","mark.svg"}:
+        if name == "mark.svg":
+            raise web.HTTPFound("/onecode-192.png")
+        if name not in {"index.html","app.js","transport.mjs","style.css","manifest.webmanifest","onecode-192.png","onecode-512.png"}:
             raise web.HTTPNotFound()
         return web.FileResponse(ASSETS/name)
     app.router.add_get("/", static)

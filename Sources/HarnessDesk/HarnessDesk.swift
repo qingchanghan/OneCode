@@ -313,7 +313,7 @@ struct Conversation: View {
         }
     }
     var body: some Scene {
-        WindowGroup("HarnessDesk") { WorkspaceView() }
+        WindowGroup("OneCode") { WorkspaceView() }
             .windowStyle(.hiddenTitleBar)
             .windowToolbarStyle(.unified(showsTitle: false))
             .defaultSize(width: 1180, height: 740)

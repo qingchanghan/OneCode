@@ -33,7 +33,7 @@ public final class DeskActivity extends Activity {
         EditText field = new EditText(this);
         field.setHint("连接令牌或 HTTPS 配对链接");
         field.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("连接 HarnessDesk")
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("连接 OneCode")
             .setMessage("粘贴 Mac 上复制的个人连接令牌。").setView(field)
             .setPositiveButton("连接", null).setNegativeButton("取消",(d,w)->finish()).create();
         dialog.setOnShowListener(d -> dialog.getButton(-1).setOnClickListener(v -> {

@@ -14,8 +14,8 @@ struct PairingView: View {
     var body: some View {
         Form {
             Section {
-                Label("HarnessDesk", systemImage: "terminal.fill").font(.title2.bold())
-                Text("在 Mac 的 HarnessDesk 点侧栏底部的手机按钮，复制连接令牌。首次连接后将存入这部 iPhone 的钥匙串。")
+                Text("OneCode").font(.title2.bold())
+                Text("在 Mac 的 OneCode 点侧栏底部的手机按钮，复制连接令牌。首次连接后将存入这部 iPhone 的钥匙串。")
                     .foregroundStyle(.secondary)
             }
             Section("开发机配对") {

@@ -5,8 +5,10 @@ sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-"$HOME/Library/Android/sdk"}}
 bt="$sdk/build-tools/${ANDROID_BUILD_TOOLS:-34.0.0}"
 platform="$sdk/platforms/android-34/android.jar"
 out=".build/android"
-mkdir -p "$out/classes" "$out/dex"
-"$bt/aapt2" link -I "$platform" --manifest android/AndroidManifest.xml -o "$out/base.apk"
+mkdir -p "$out/classes" "$out/dex" "$out/res/mipmap-xxxhdpi"
+cp mobile/web/onecode-192.png "$out/res/mipmap-xxxhdpi/onecode.png"
+"$bt/aapt2" compile "$out/res/mipmap-xxxhdpi/onecode.png" -o "$out"
+"$bt/aapt2" link -I "$platform" --manifest android/AndroidManifest.xml -o "$out/base.apk" "$out/mipmap-xxxhdpi_onecode.png.flat"
 javac -source 8 -target 8 -encoding UTF-8 -classpath "$platform" -d "$out/classes" android/src/com/qingchanghan/harnessdesk/DeskActivity.java
 jar cf "$out/classes.jar" -C "$out/classes" .
 "$bt/d8" --min-api 26 --lib "$platform" --output "$out/dex" "$out/classes.jar"
@@ -18,5 +20,5 @@ if [ ! -f "$key" ]; then
     mkdir -p "$(dirname "$key")"
     keytool -genkeypair -keystore "$key" -storepass android -keypass android -alias androiddebugkey -keyalg RSA -dname "CN=Android Debug" -validity 10000
 fi
-"$bt/apksigner" sign --ks "$key" --ks-key-alias androiddebugkey --ks-pass pass:android --out "$out/HarnessDesk.apk" "$out/aligned.apk"
-"$bt/apksigner" verify "$out/HarnessDesk.apk"
+"$bt/apksigner" sign --ks "$key" --ks-key-alias androiddebugkey --ks-pass pass:android --out "$out/OneCode.apk" "$out/aligned.apk"
+"$bt/apksigner" verify "$out/OneCode.apk"

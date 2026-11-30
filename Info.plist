@@ -1,12 +1,13 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-<key>CFBundleName</key><string>HarnessDesk</string>
+<key>CFBundleName</key><string>OneCode</string>
+<key>CFBundleDisplayName</key><string>OneCode</string>
 <key>CFBundleIdentifier</key><string>dev.harnessdesk.mac</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleExecutable</key><string>HarnessDesk</string>
-<key>CFBundleShortVersionString</key><string>0.4.6</string>
-<key>CFBundleVersion</key><string>12</string>
-<key>CFBundleIconFile</key><string>HarnessDesk.icns</string>
+<key>CFBundleExecutable</key><string>OneCode</string>
+<key>CFBundleShortVersionString</key><string>0.5.0</string>
+<key>CFBundleVersion</key><string>13</string>
+<key>CFBundleIconFile</key><string>OneCode.icns</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>

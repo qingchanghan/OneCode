@@ -37,11 +37,11 @@
 			dependencies = ();
 			fileSystemSynchronizedGroups = (A00000000000000000000003);
 			name = HarnessDeskPhone;
-			productName = HarnessDesk;
+			productName = OneCode;
 			productReference = A00000000000000000000006;
 			productType = "com.apple.product-type.application";
 		};
-		A00000000000000000000006 = { isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = HarnessDesk.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		A00000000000000000000006 = { isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = OneCode.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		A00000000000000000000007 = { isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (B00000000000000000000003, B00000000000000000000005, B00000000000000000000001, A0000000000000000000000D, A0000000000000000000000E, B00000000000000000000007); runOnlyForDeploymentPostprocessing = 0; };
 		A00000000000000000000008 = { isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
 		A00000000000000000000009 = { isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };

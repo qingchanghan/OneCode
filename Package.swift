@@ -2,7 +2,8 @@
 import PackageDescription
 
 let package = Package(
-    name: "HarnessDesk",
+    name: "OneCode",
     platforms: [.macOS(.v13)],
+    products: [.executable(name: "OneCode", targets: ["HarnessDesk"])],
     targets: [.executableTarget(name: "HarnessDesk", resources: [.copy("Resources")])]
 )
