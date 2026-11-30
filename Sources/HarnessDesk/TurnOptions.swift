@@ -20,6 +20,19 @@ struct DraftImage: Identifiable, Encodable {
     }
 }
 
+extension DraftImage {
+    /// Encodes pasted or dropped pixels as PNG, downscaling very large images.
+    static func png(_ image: NSImage, name: String) -> DraftImage? {
+        guard var cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
+        let longest = max(cg.width, cg.height)
+        if longest > 2400, let source = CGImageSourceCreateWithData(NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:])! as CFData, nil),
+           let thumb = CGImageSourceCreateThumbnailAtIndex(source, 0, [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                                                                      kCGImageSourceThumbnailMaxPixelSize: 2400] as CFDictionary) { cg = thumb }
+        guard let data = NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:]), data.count <= 6 * 1024 * 1024 else { return nil }
+        return DraftImage(name: name, mediaType: "image/png", data: data.base64EncodedString())
+    }
+}
+
 struct TurnOptions: Encodable, Equatable {
     var provider, model, effort, serviceTier: String?
 }

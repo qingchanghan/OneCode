@@ -1,0 +1,498 @@
+import SwiftUI
+import AppKit
+import UniformTypeIdentifiers
+
+struct Conversation: View {
+    let session: Session
+    let sidebarVisible: Bool
+    let toggleSidebar: () -> Void
+    let changesVisible: Bool
+    let toggleChanges: () -> Void
+
+    init(session: Session, sidebarVisible: Bool, toggleSidebar: @escaping () -> Void,
+         changesVisible: Bool = false, toggleChanges: @escaping () -> Void) {
+        self.session = session; self.sidebarVisible = sidebarVisible
+        self.toggleSidebar = toggleSidebar; self.changesVisible = changesVisible; self.toggleChanges = toggleChanges
+        if let cached = ConversationCache.shared.entry(session.key) {
+            let h = cached.history
+            _events = State(initialValue: h.items); _total = State(initialValue: h.total)
+            _pageStart = State(initialValue: h.start); _usage = State(initialValue: h.usage)
+            _metrics = State(initialValue: h.metrics); _goal = State(initialValue: h.goal)
+            _quota = State(initialValue: h.quota); _sourceRevision = State(initialValue: h.revision)
+            _owner = State(initialValue: cached.owner); _nativeInfo = State(initialValue: cached.info)
+            _loading = State(initialValue: false)
+        }
+    }
+    @Environment(\.colorScheme) private var scheme
+    @State private var events: [Event] = []
+    @State private var total = 0
+    @State private var before: Int?
+    @State private var pageStart = 0
+    @State private var owner: Owner?
+    @State private var usage: Usage?
+    @State private var metrics: SessionMetrics?
+    @State private var nativeInfo: NativeInfo?
+    @State private var goal: NativeGoal?
+    @State private var quota: NativeQuota?
+    @State private var settingsOpen = false
+    @State private var infoIssue = ""
+    @State private var options = TurnOptions()
+    @State private var images = [DraftImage]()
+    @State private var showingDetails = false
+    @State private var loading = true
+    @State private var draft = ""
+    @State private var editorHeight: CGFloat = 22
+    @State private var focusToken = 0
+    @State private var sending = false
+    @State private var feedback: Feedback?
+    @State private var trouble = ""
+    @State private var ownerError = ""
+    @State private var historyRequest = 0
+    @State private var sourceRevision: String?
+    @State private var revision = 0
+    @State private var following = true
+    @State private var dropping = false
+
+    private struct Feedback: Equatable { let text: String; let error: Bool }
+    private var args: [String] { ["--host", session.host] }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            header
+            if !trouble.isEmpty && !events.isEmpty {
+                Label(trouble, systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange)
+                    .lineLimit(2).padding(.horizontal, 16).padding(.vertical, 6).frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.orange.opacity(0.08))
+            }
+            transcript
+            composer
+        }
+        .environment(\.sessionImage) { ref in
+            if let native = ref.nativeId { return try await Worker.call(args + ["attachment", session.agent, session.id, native]) }
+            return try await Worker.call(args + ["image", session.agent, session.id, String(ref.index), String(ref.part)])
+        }
+        .task(id: owner?.connected) { if owner?.connected == true { await loadInfo() } }
+        .task {
+            while !Task.isCancelled {
+                await refresh(waitForChange: true)
+                let delay: UInt64 = sourceRevision != nil && before == nil && trouble.isEmpty ? 100_000_000 : 3_000_000_000
+                do { try await Task.sleep(nanoseconds: delay) } catch { return }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .oneCodeTour)) { note in
+            switch note.userInfo?["command"] as? String {
+            case "settings": settingsOpen = true
+            case "details": showingDetails = true
+            case "draft": draft = note.userInfo?["argument"] as? String ?? ""
+            case "close": settingsOpen = false; showingDetails = false
+            default: break
+            }
+        }
+    }
+
+    // MARK: header
+
+    private var header: some View {
+        WorkspaceHeader(sidebarVisible: sidebarVisible, title: session.shortTitle, toggleSidebar: toggleSidebar,
+                        subtitle: {
+                            HStack(spacing: 5) {
+                                AgentMark(agent: session.agent, size: 11)
+                                Text(verbatim: [session.agent, session.machine, session.folder].joined(separator: " · "))
+                                if session.canControl {
+                                    Circle().fill(statusColor).frame(width: 5, height: 5).padding(.leading, 2)
+                                    Text(headerStatus)
+                                }
+                            }
+                        }) {
+            Button(action: toggleChanges) { Image(systemName: "plus.forwardslash.minus") }
+                .buttonStyle(ChromeIconStyle(active: changesVisible)).help("Git 变更 (⇧⌘D)").accessibilityLabel("Git 变更")
+                .disabled(session.project.isEmpty)
+            Button { showingDetails.toggle() } label: { Image(systemName: "info.circle") }
+                .buttonStyle(ChromeIconStyle(active: showingDetails)).help("会话详情").accessibilityLabel("会话详情")
+                .popover(isPresented: $showingDetails, arrowEdge: .bottom) {
+                    SessionDetails(machine: session.machine, project: session.project, agent: session.agent,
+                                   status: connectionStatus, usage: usage, info: nativeInfo, goal: goal, quota: quota,
+                                   issue: infoIssue, contextReading: metrics?.context)
+                        .frame(width: 340).task { await loadInfo() }
+                }
+            Menu {
+                Button("复制本页对话（Markdown）") { Clipboard.copy(transcriptMarkdown) }.disabled(events.isEmpty)
+                Button("复制最后一条回复") {
+                    if let last = events.last(where: { $0.kind == "assistant" && !$0.isActivity }) { Clipboard.copy(last.text) }
+                }.disabled(!events.contains { $0.kind == "assistant" && !$0.isActivity })
+                Divider()
+                Button("复制会话 ID") { Clipboard.copy(session.id) }
+                Button("复制会话标题") { Clipboard.copy(session.shortTitle) }
+                if !session.project.isEmpty {
+                    Button("复制项目路径") { Clipboard.copy(session.project) }
+                    if session.host == "local" {
+                        Button("在访达中显示") { NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: session.project) }
+                    }
+                }
+            } label: { Image(systemName: "ellipsis") }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .frame(width: 28, height: 28).help("更多").accessibilityLabel("更多")
+        }
+    }
+
+    private var statusColor: Color {
+        if !ownerError.isEmpty { return .orange }
+        guard let owner else { return .secondary.opacity(0.5) }
+        return owner.running ? .blue : owner.connected ? .green : .secondary.opacity(0.6)
+    }
+    private var headerStatus: String {
+        if !ownerError.isEmpty { return "连接异常" }
+        guard let owner else { return "检查连接…" }
+        return owner.running ? "正在回复" : owner.connected ? "已连接" : "未连接"
+    }
+
+    // MARK: transcript
+
+    private var transcript: some View {
+        ScrollViewReader { scroll in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 20) {
+                    if pageStart > 0 || before != nil {
+                        HStack(spacing: 10) {
+                            if pageStart > 0 {
+                                Button { before = pageStart; Task { await loadHistory() } } label: {
+                                    Label("加载更早的消息", systemImage: "arrow.up")
+                                }
+                            }
+                            Text("第 \(pageStart + 1)–\(pageStart + events.count) 条，共 \(total) 条").foregroundStyle(.tertiary)
+                            if before != nil {
+                                Button { before = nil; Task { await loadHistory() } } label: { Label("回到最新", systemImage: "arrow.down") }
+                            }
+                        }.font(.system(size: 12)).buttonStyle(.borderless).frame(maxWidth: .infinity)
+                    }
+                    TranscriptView(events: events, start: pageStart, agent: session.agent)
+                    if owner?.running == true && before == nil { RunningIndicator(agent: session.agent) }
+                    Color.clear.frame(height: 1).id("bottom")
+                        .onAppear { following = true }.onDisappear { following = false }
+                }.padding(.top, 28).padding(.bottom, 20).frame(maxWidth: MacChrome.readingWidth)
+                    .padding(.horizontal, 28)
+                    .frame(maxWidth: .infinity)
+            }
+            .defaultScrollAnchor(.bottom)
+            .overlay {
+                if loading && events.isEmpty { ProgressView().controlSize(.small) }
+                else if events.isEmpty { emptyState }
+            }
+            .overlay(alignment: .bottom) {
+                if !following && before == nil && !events.isEmpty {
+                    Button { withAnimation(.easeOut(duration: 0.2)) { scroll.scrollTo("bottom", anchor: .bottom) } } label: {
+                        Image(systemName: "arrow.down").font(.system(size: 13, weight: .semibold))
+                            .frame(width: 32, height: 32)
+                            .background(DeskInk.raised(scheme), in: Circle())
+                            .overlay { Circle().strokeBorder(MacChrome.outline) }
+                            .shadow(color: .black.opacity(0.12), radius: 4, y: 1)
+                    }.buttonStyle(.plain).padding(.bottom, 10).help("回到底部").transition(.opacity)
+                }
+            }
+            .onChange(of: revision) { _, _ in
+                if before == nil && (following || revision == 1) {
+                    withAnimation(.easeOut(duration: 0.15)) { scroll.scrollTo("bottom", anchor: .bottom) }
+                }
+            }
+            .onAppear {
+                guard !events.isEmpty else { return }
+                Task { @MainActor in
+                    scroll.scrollTo("bottom", anchor: .bottom)
+                    try? await Task.sleep(nanoseconds: 60_000_000)
+                    scroll.scrollTo("bottom", anchor: .bottom)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var emptyState: some View {
+        VStack(spacing: 10) {
+            AgentMark(agent: session.agent, size: 44)
+            if !trouble.isEmpty {
+                Text("无法读取会话").font(.system(size: 18, weight: .semibold))
+                Text(trouble).font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                    .frame(maxWidth: 420).textSelection(.enabled)
+                Button("重试") { Task { await loadHistory() } }.controlSize(.large)
+            } else {
+                Text(session.canControl && owner?.connected == true ? "开始对话" : "暂无消息")
+                    .font(.system(size: 20, weight: .semibold))
+                Text([session.agent, session.machine, session.folder].joined(separator: " · "))
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+        }.padding()
+    }
+
+    // MARK: composer
+
+    private var canWrite: Bool {
+        guard let owner else { return false }
+        return owner.connected || owner.canQueue == true && session.archived != true && session.subagent != true
+    }
+    private var operation: String {
+        guard let owner else { return "send" }
+        return !owner.connected ? "queue" : owner.running ? "steer" : "send"
+    }
+    private var canSend: Bool {
+        guard let owner, !sending else { return false }
+        let hasText = !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if operation == "steer" && session.agent == "Codex" && owner.turn == nil { return false }
+        return hasText || (owner.connected && !images.isEmpty)
+    }
+
+    @ViewBuilder private var composer: some View {
+        VStack(spacing: 6) {
+            if session.canControl {
+                if canWrite { composerCard } else { readOnlyBar(connectionStatus, symbol: owner == nil && ownerError.isEmpty ? "ellipsis" : "bolt.horizontal.circle") }
+            } else {
+                readOnlyBar(session.host == "local" && session.agent == "Codex"
+                            ? "本机 Codex Desktop 的会话在这里只读，请在 Codex 中继续"
+                            : "\(session.agent) 的已有会话只能查看", symbol: "eye")
+            }
+            ConversationStatusBar(metrics: metrics, loading: loading)
+                .frame(maxWidth: MacChrome.readingWidth)
+        }.padding(.horizontal, 28).padding(.top, 4).padding(.bottom, 8).frame(maxWidth: .infinity)
+    }
+
+    private func readOnlyBar(_ text: String, symbol: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: symbol).foregroundStyle(.secondary)
+            Text(text).foregroundStyle(.secondary).lineLimit(2)
+            Spacer(minLength: 0)
+        }.font(.system(size: 12.5)).padding(.horizontal, 14).frame(minHeight: 40)
+            .frame(maxWidth: MacChrome.readingWidth)
+            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private var composerCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if operation == "steer" || operation == "queue" || feedback != nil {
+                HStack(spacing: 6) {
+                    if let feedback {
+                        Image(systemName: feedback.error ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
+                            .foregroundStyle(feedback.error ? Color.orange : Color.green)
+                        Text(feedback.text).foregroundStyle(.secondary).lineLimit(2).textSelection(.enabled)
+                        Spacer(minLength: 4)
+                        Button { self.feedback = nil } label: { Image(systemName: "xmark") }.buttonStyle(.plain).foregroundStyle(.tertiary)
+                    } else if operation == "steer" {
+                        ProgressView().controlSize(.mini)
+                        Text("\(session.agent) 正在回复 · 现在发送会引导当前轮").foregroundStyle(.secondary)
+                    } else {
+                        Image(systemName: "tray.and.arrow.down").foregroundStyle(.secondary)
+                        Text("原生服务未连接 · 消息会加入 Codex 原生队列").foregroundStyle(.secondary)
+                    }
+                }.font(.system(size: 11.5)).padding(.horizontal, 2)
+            }
+            if !images.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(images) { image in DraftThumbnail(image: image) { images.removeAll { $0.id == image.id } } }
+                    }
+                }
+            }
+            ComposerEditor(text: $draft, placeholder: placeholder, height: $editorHeight, focus: focusToken,
+                           onSubmit: { if canSend { Task { await send(operation, turn: operation == "steer" ? owner?.turn : nil) } } },
+                           onPasteImage: { image in addPasted(image) })
+                .frame(height: editorHeight)
+            HStack(spacing: 6) {
+                if owner?.connected == true {
+                    Button { chooseImages() } label: { Image(systemName: "plus") }
+                        .buttonStyle(ChromeIconStyle()).help("添加图片（也可直接粘贴或拖入）").disabled(sending)
+                    modelButton
+                }
+                Spacer(minLength: 4)
+                if owner?.running == true && session.agent == "DeepSeek Harness" {
+                    Button { Task { await send("send") } } label: {
+                        Label("排到下一轮", systemImage: "text.append").font(.system(size: 12))
+                    }.buttonStyle(.borderless).disabled(!canSend).help("不打断当前轮，在它结束后发送")
+                }
+                let label = operation == "queue" ? "加入队列" : operation == "steer" ? "引导当前轮" : "发送"
+                Button { Task { await send(operation, turn: operation == "steer" ? owner?.turn : nil) } } label: {
+                    if sending { ProgressView().controlSize(.small).tint(.white) }
+                    else { Image(systemName: operation == "steer" ? "arrow.turn.down.right" : "arrow.up") }
+                }.buttonStyle(SendCircleStyle(active: canSend))
+                    .accessibilityLabel(label).help(label + "（⏎）").disabled(!canSend)
+            }
+        }.padding(.horizontal, 14).padding(.top, 12).padding(.bottom, 9)
+            .frame(maxWidth: MacChrome.readingWidth, alignment: .leading)
+            .background(DeskInk.raised(scheme), in: RoundedRectangle(cornerRadius: 16))
+            .overlay {
+                RoundedRectangle(cornerRadius: 16)
+                    .strokeBorder(dropping ? Color.accentColor : MacChrome.outline.opacity(scheme == .dark ? 0.9 : 0.75), lineWidth: dropping ? 2 : 1)
+                    .allowsHitTesting(false)
+            }
+            .shadow(color: .black.opacity(scheme == .dark ? 0.25 : 0.06), radius: 10, y: 3)
+            .onDrop(of: [.image, .fileURL], isTargeted: $dropping) { providers in accept(providers) }
+            .onTapGesture { focusToken += 1 }
+    }
+
+    private var placeholder: String {
+        switch operation {
+        case "steer": return "补充或纠正当前轮…"
+        case "queue": return "写下要排队的消息…"
+        default: return "给 \(session.agent) 发消息"
+        }
+    }
+
+    private var modelButton: some View {
+        Button { settingsOpen = true } label: {
+            HStack(spacing: 5) {
+                let tier = options.serviceTier ?? nativeInfo?.serviceTier
+                if let tier, tier != "__standard", tier != "default" {
+                    Image(systemName: "bolt.fill").foregroundStyle(.orange).help(TurnSettings.tierName(tier))
+                }
+                let choice = nativeInfo.flatMap { options.selected(in: $0) }
+                Text(choice?.label ?? options.model ?? nativeInfo?.model ?? "模型").lineLimit(1).foregroundStyle(.primary)
+                if let info = nativeInfo, let effort = options.effectiveEffort(info, choice) {
+                    Text(TurnOptions.name(effort)).foregroundStyle(.secondary)
+                }
+                if options != TurnOptions() { Circle().fill(Color.accentColor).frame(width: 5, height: 5).help("已调整下一轮设置") }
+                Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold)).foregroundStyle(.secondary)
+            }.font(.system(size: 12)).padding(.horizontal, 9).frame(height: 28)
+                .background(Color.primary.opacity(settingsOpen ? 0.09 : 0.05), in: Capsule())
+                .contentShape(Capsule())
+        }.buttonStyle(.plain).help(owner?.running == true ? "当前轮结束后可调整" : "下一轮的模型、思考强度和速度")
+            .disabled(owner?.running == true || sending)
+            .popover(isPresented: $settingsOpen, arrowEdge: .top) {
+                Group {
+                    if let nativeInfo { TurnSettings(info: nativeInfo, host: session.host, options: $options) }
+                    else if !infoIssue.isEmpty { Text(infoIssue).padding().frame(width: 280) }
+                    else { ProgressView("读取原生模型目录").padding().frame(width: 280) }
+                }.task { await loadInfo() }
+            }
+    }
+
+    // MARK: data
+
+    private var transcriptMarkdown: String {
+        events.filter { ["user", "assistant"].contains($0.kind) && !$0.isActivity }.map { event in
+            (event.kind == "user" ? "**用户**" : "**" + session.agent + "**") + "\n\n" + (event.kind == "user" ? event.displayText : event.text)
+        }.joined(separator: "\n\n---\n\n")
+    }
+    private var connectionStatus: String {
+        if !session.canControl { return "仅查看历史" }
+        if !ownerError.isEmpty { return ownerError }
+        if let owner, owner.connected { return owner.running ? "正在回复" : "已连接" }
+        return owner?.detail ?? "正在检查实时连接…"
+    }
+    func refresh(waitForChange: Bool = false) async {
+        async let history: Void = loadHistory(waitForChange: waitForChange)
+        if session.canControl {
+            do {
+                let value: Owner = try await Worker.call(args + ["status", session.agent, session.id])
+                owner = value; ownerError = ""
+                ConversationCache.shared.store(session.key, owner: value)
+            } catch { owner = nil; ownerError = error.localizedDescription }
+        }
+        await history
+    }
+    func loadHistory(waitForChange: Bool = false) async {
+        historyRequest += 1
+        let request = historyRequest
+        defer { if request == historyRequest { loading = false } }
+        do {
+            let cursor = before
+            let paging = cursor.map { ["--before", String($0)] } ?? []
+            let watch = waitForChange && cursor == nil ? (sourceRevision.map { ["--after", $0] } ?? []) : []
+            let h: History = try await Worker.call(args + ["history", session.agent, session.id] + paging + watch)
+            guard request == historyRequest, cursor == before, !Task.isCancelled else { return }
+            sourceRevision = h.revision
+            if cursor == nil { ConversationCache.shared.store(session.key, history: h) }
+            pageStart = h.start
+            if events != h.items { events = h.items; revision += 1 }
+            total = h.total; usage = h.usage; metrics = h.metrics; goal = h.goal; quota = h.quota; trouble = ""
+        } catch { if request == historyRequest && !Task.isCancelled { trouble = error.localizedDescription } }
+    }
+    private func loadInfo() async {
+        do {
+            let value: NativeInfo = try await Worker.call(args + ["info", session.agent, session.id])
+            if !Task.isCancelled { nativeInfo = value; infoIssue = ""; ConversationCache.shared.store(session.key, info: value) }
+        } catch { if !Task.isCancelled { infoIssue = error.localizedDescription } }
+    }
+    private func add(_ more: [DraftImage]) {
+        let next = images + more
+        guard next.count <= 4, next.reduce(0, { $0 + $1.data.count }) <= 8 * 1024 * 1024 else {
+            feedback = Feedback(text: "最多四张图片，合计不超过 6 MiB", error: true); return
+        }
+        images = next
+    }
+    private func chooseImages() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.png, .jpeg, .gif, .webP]; panel.allowsMultipleSelection = true
+        guard panel.runModal() == .OK else { return }
+        do { add(try panel.urls.map(DraftImage.read)) } catch { feedback = Feedback(text: error.localizedDescription, error: true) }
+    }
+    private func addPasted(_ image: NSImage) {
+        guard owner?.connected == true else { return }
+        if let draft = DraftImage.png(image, name: "粘贴的图片.png") { add([draft]) }
+    }
+    private func accept(_ providers: [NSItemProvider]) -> Bool {
+        guard owner?.connected == true else { return false }
+        for provider in providers {
+            if provider.canLoadObject(ofClass: URL.self) {
+                _ = provider.loadObject(ofClass: URL.self) { url, _ in
+                    guard let url else { return }
+                    Task { @MainActor in
+                        do { add([try DraftImage.read(url)]) } catch { feedback = Feedback(text: error.localizedDescription, error: true) }
+                    }
+                }
+            } else if provider.canLoadObject(ofClass: NSImage.self) {
+                _ = provider.loadObject(ofClass: NSImage.self) { image, _ in
+                    guard let image = image as? NSImage else { return }
+                    Task { @MainActor in addPasted(image) }
+                }
+            }
+        }
+        return true
+    }
+    func send(_ op: String, turn: String? = nil) async {
+        guard !sending else { return }
+        let text = draft
+        sending = true; defer { sending = false }
+        do {
+            let target = turn.map { ["--turn-id", $0] } ?? []
+            let structured = op != "queue"
+            guard structured || images.isEmpty && options == TurnOptions() else { throw ClientError.message("队列仅接收文本") }
+            let opts = op == "send" && options != TurnOptions() && owner?.running != true ? options : nil
+            let input = structured ? String(decoding: try JSONEncoder().encode(TurnInput(text: text, images: images, options: opts)), as: UTF8.self) : text
+            let r: Receipt = try await Worker.call(args + [op, session.agent, session.id] + target + (structured ? ["--structured"] : []), input: input)
+            if r.accepted {
+                images.removeAll()
+                if opts != nil { options = TurnOptions(); await loadInfo() }
+                if draft == text { draft = "" }
+                feedback = op == "send" ? nil : Feedback(text: op == "queue" ? "已加入 Codex 原生队列" : "已送达当前轮", error: false)
+                following = true
+            } else { feedback = Feedback(text: "原生服务没有确认这条消息，请先核对记录再决定是否重发", error: true) }
+        } catch { feedback = Feedback(text: error.localizedDescription + "。请先核对聊天记录，再决定是否重发。", error: true) }
+    }
+}
+
+/// Animated hint below the transcript while the native agent is working.
+private struct RunningIndicator: View {
+    let agent: String
+    @State private var phase = false
+    var body: some View {
+        HStack(spacing: 8) {
+            AgentMark(agent: agent, size: 16).opacity(phase ? 1 : 0.45)
+            Text("正在处理…").font(.system(size: 13)).foregroundStyle(.secondary)
+        }.onAppear { withAnimation(.easeInOut(duration: 0.9).repeatForever()) { phase = true } }
+    }
+}
+
+private struct DraftThumbnail: View {
+    let image: DraftImage
+    let remove: () -> Void
+    var body: some View {
+        ZStack(alignment: .topTrailing) {
+            Group {
+                if let data = Data(base64Encoded: image.data), let ns = NSImage(data: data) {
+                    Image(nsImage: ns).resizable().scaledToFill()
+                } else { Image(systemName: "photo").foregroundStyle(.secondary) }
+            }.frame(width: 56, height: 56).clipShape(RoundedRectangle(cornerRadius: 8))
+                .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(MacChrome.outline) }
+            Button(action: remove) {
+                Image(systemName: "xmark.circle.fill").font(.system(size: 15)).symbolRenderingMode(.palette)
+                    .foregroundStyle(.white, .black.opacity(0.65))
+            }.buttonStyle(.plain).offset(x: 5, y: -5).help("移除 " + image.name)
+        }.padding(.top, 5).padding(.trailing, 5)
+    }
+}

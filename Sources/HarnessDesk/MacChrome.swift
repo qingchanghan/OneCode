@@ -3,7 +3,7 @@ import SwiftUI
 
 enum MacChrome {
     static let barHeight: CGFloat = 44
-    static let readingWidth: CGFloat = 760
+    static let readingWidth: CGFloat = 780
     static let sidebarInset: CGFloat = 8
     // AppKit positions the stoplights. Reserve their lane when the sidebar is closed.
     static let windowControlsInset: CGFloat = 84
@@ -30,41 +30,56 @@ private struct TitlebarDragArea: NSViewRepresentable {
     func updateNSView(_ view: Surface, context: Context) {}
 }
 
-struct WorkspaceHeader<Trailing: View>: View {
+struct WorkspaceHeader<Subtitle: View, Trailing: View>: View {
     let sidebarVisible: Bool
     var title: String?
-    var context: String?
     let toggleSidebar: () -> Void
-    @ViewBuilder var trailing: () -> Trailing
+    let subtitle: Subtitle
+    let trailing: Trailing
+
+    init(sidebarVisible: Bool, title: String? = nil, toggleSidebar: @escaping () -> Void,
+         @ViewBuilder subtitle: () -> Subtitle, @ViewBuilder trailing: () -> Trailing) {
+        self.sidebarVisible = sidebarVisible; self.title = title; self.toggleSidebar = toggleSidebar
+        self.subtitle = subtitle(); self.trailing = trailing()
+    }
 
     var body: some View {
         HStack(spacing: 10) {
             if !sidebarVisible { Button(action: toggleSidebar) { Image(systemName: "sidebar.left") }
-                .buttonStyle(ChromeIconStyle()).accessibilityLabel("切换侧栏").help("切换侧栏") }
+                .buttonStyle(ChromeIconStyle()).accessibilityLabel("显示侧栏").help("显示侧栏 (⌃⌘S)") }
             if let title {
-                VStack(alignment: .leading, spacing: 1) {
-                    if let context { Text(verbatim: context).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1) }
-                    Text(verbatim: title).font(.system(size: 13, weight: .semibold)).lineLimit(1)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: title).font(.system(size: 13.5, weight: .semibold)).lineLimit(1)
+                    subtitle.font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
                 }.allowsHitTesting(false)
             }
             Spacer(minLength: 8)
-            trailing()
-        }.padding(.leading, sidebarVisible ? 12 : MacChrome.windowControlsInset)
-            .padding(.trailing, 14).frame(height: MacChrome.barHeight)
+            trailing
+        }.padding(.leading, sidebarVisible ? 16 : MacChrome.windowControlsInset)
+            .padding(.trailing, 12).frame(height: MacChrome.barHeight)
             .background { TitlebarDragArea() }
-            .overlay(alignment: .bottom) { Divider().allowsHitTesting(false) }
+            .overlay(alignment: .bottom) { Divider().opacity(0.6).allowsHitTesting(false) }
+    }
+}
+
+extension WorkspaceHeader where Subtitle == EmptyView {
+    init(sidebarVisible: Bool, title: String? = nil, toggleSidebar: @escaping () -> Void, @ViewBuilder trailing: () -> Trailing) {
+        self.init(sidebarVisible: sidebarVisible, title: title, toggleSidebar: toggleSidebar, subtitle: { EmptyView() }, trailing: trailing)
     }
 }
 
 struct ChromeIconStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View { Icon(configuration: configuration) }
+    var active = false
+    func makeBody(configuration: Configuration) -> some View { Icon(configuration: configuration, active: active) }
     private struct Icon: View {
         let configuration: ButtonStyleConfiguration
+        let active: Bool
         @State private var hovering = false
+        @Environment(\.isEnabled) private var enabled
         var body: some View {
             configuration.label.font(.system(size: 14, weight: .medium))
-                .foregroundStyle(.secondary).frame(width: 28, height: 28)
-                .background(Color.primary.opacity(configuration.isPressed ? 0.11 : hovering ? 0.065 : 0),
+                .foregroundStyle(active ? Color.primary : .secondary).opacity(enabled ? 1 : 0.4).frame(width: 28, height: 28)
+                .background(Color.primary.opacity(configuration.isPressed ? 0.11 : active ? 0.085 : hovering ? 0.065 : 0),
                             in: RoundedRectangle(cornerRadius: 6))
                 .contentShape(Rectangle()).onHover { hovering = $0 }
         }
@@ -89,16 +104,16 @@ struct SidebarTitlebar: View {
 }
 
 struct SendCircleStyle: ButtonStyle {
-    @Environment(\.isEnabled) private var enabled
+    var active = true
     @Environment(\.colorScheme) private var scheme
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label.font(.system(size: 15, weight: .semibold))
-            .foregroundStyle(enabled ? Color.white : Color(white: 0.67))
+        let fill: Color = active ? (scheme == .dark ? .white : .black) : Color.primary.opacity(0.12)
+        let ink: Color = active ? (scheme == .dark ? .black : .white) : Color.primary.opacity(0.35)
+        return configuration.label.font(.system(size: 14, weight: .bold))
+            .foregroundStyle(ink)
             .frame(width: 30, height: 30)
-            .background {
-                Circle().fill(Color.black)
-                    .overlay { if scheme == .dark { Circle().strokeBorder(.white.opacity(enabled ? 0.48 : 0.26), lineWidth: 1) } }
-            }
-            .contentShape(Circle()).scaleEffect(configuration.isPressed ? 0.94 : 1)
+            .background(Circle().fill(fill))
+            .contentShape(Circle()).scaleEffect(configuration.isPressed ? 0.92 : 1)
+            .animation(.easeOut(duration: 0.12), value: active)
     }
 }

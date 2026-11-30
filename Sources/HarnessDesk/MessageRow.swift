@@ -130,36 +130,42 @@ struct MessageRow: View {
         VStack(alignment: event.kind == "user" ? .trailing : .leading, spacing: 4) {
             if event.kind == "user" {
                 HStack(alignment: .bottom, spacing: 4) {
-                    Spacer(minLength: 28)
+                    Spacer(minLength: 36)
+                    #if os(macOS)
                     copy.padding(.bottom, 4)
-                    Text(verbatim: event.displayText).textSelection(.enabled)
-                        .padding(.vertical, 10).padding(.horizontal, 14)
-                        .background(Color.primary.opacity(0.065), in: RoundedRectangle(cornerRadius: 16))
+                    #endif
+                    UserBubble(text: event.displayText).contextMenu { copyItems }
                 }
             } else if event.kind == "attachment" {
                 Label(event.text, systemImage: "paperclip").font(.callout).foregroundStyle(.secondary)
             } else {
-                MarkdownView(text: event.text)
+                MarkdownView(text: event.text).contextMenu { copyItems }
             }
             if let images = event.images {
                 ForEach(images, id: \.self) { InlineImage(reference: $0) }
             }
             if event.truncated { Text("内容已截断").font(.caption).foregroundStyle(.secondary) }
+            #if os(macOS)
             if event.kind != "attachment" && event.kind != "user" { copy.padding(.leading, -5) }
+            #endif
         }
         .frame(maxWidth: .infinity, alignment: event.kind == "user" ? .trailing : .leading)
         .contentShape(Rectangle())
+        #if os(macOS)
         .onHover { hovering = $0 }
+        #endif
     }
 
     private var copyText: String { event.kind == "user" ? event.displayText : event.text }
 
+    @ViewBuilder private var copyItems: some View {
+        Button("复制 Markdown 原文", systemImage: "doc.on.doc") { Clipboard.copy(copyText) }
+        Button("复制纯文本", systemImage: "text.alignleft") { Clipboard.copy(Markdown.plainText(copyText)) }
+    }
+
     private var copy: some View {
         CopyButton(label: event.kind == "user" ? "复制消息" : "复制回复（Markdown 原文）") { copyText }
-            .contextMenu {
-                Button("复制 Markdown 原文") { Clipboard.copy(copyText) }
-                Button("复制纯文本") { Clipboard.copy(Markdown.plainText(copyText)) }
-            }
+            .contextMenu { copyItems }
             #if os(macOS)
             .opacity(hovering ? 1 : 0).animation(.easeOut(duration: 0.12), value: hovering)
             #endif
@@ -167,6 +173,29 @@ struct MessageRow: View {
 
     // Kept for callers that render one-line markdown (tables, legacy views).
     static func inline(_ text: String) -> AttributedString { Markdown.inline(text) }
+}
+
+/// The user's own message: a bubble that stays narrower than the reading column,
+/// collapsing very long pastes behind a "show more" control.
+private struct UserBubble: View {
+    let text: String
+    @State private var expanded = false
+    private var lines: [Substring] { text.split(separator: "\n", omittingEmptySubsequences: false) }
+    private var long: Bool { lines.count > 16 || text.count > 1400 }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(verbatim: expanded || !long ? text : lines.prefix(12).joined(separator: "\n") + "\n…")
+                .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            if long {
+                Button(expanded ? "收起" : "展开全文（\(lines.count) 行）") { withAnimation(.easeOut(duration: 0.15)) { expanded.toggle() } }
+                    .buttonStyle(.plain).font(.system(size: 11.5, weight: .medium)).foregroundStyle(.secondary)
+            }
+        }.padding(.vertical, 10).padding(.horizontal, 14)
+            .background(Color.primary.opacity(0.065), in: RoundedRectangle(cornerRadius: 16))
+            #if os(macOS)
+            .frame(maxWidth: MacChrome.readingWidth * 0.82, alignment: .leading)
+            #endif
+    }
 }
 
 extension Markdown {

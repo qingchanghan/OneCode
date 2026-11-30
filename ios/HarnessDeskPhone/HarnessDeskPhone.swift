@@ -10,131 +10,114 @@ final class WorkspaceModel: ObservableObject {
     @Published private(set) var relay: PhoneRelay?
     @Published private(set) var catalog: PhoneCatalog?
     @Published private(set) var machines: [MachineRoute] = []
-    @Published private(set) var allMachines = UserDefaults.standard.object(forKey:"relay.allHosts") as? Bool ?? true
-    func selectMachine(_ id:String) {
-        guard id=="*" || machines.contains(where:{$0.id==id}) else {return}
-        allMachines=id=="*"; UserDefaults.standard.set(allMachines,forKey:"relay.allHosts")
-        latestRead=UUID(); catalog=nil; issue=nil
-        if !allMachines { relay?.target=id; UserDefaults.standard.set(id,forKey:"relay.machine") }
-        Task { await refresh() }
-    }
+    @Published private(set) var allMachines = UserDefaults.standard.object(forKey: "relay.allHosts") as? Bool ?? true
     @Published var issue: String?
     @Published var drafts: [String: String] = [:]
+    @Published private(set) var refreshing = false
     private var latestRead = UUID()
+
+    func selectMachine(_ id: String) {
+        guard id == "*" || machines.contains(where: { $0.id == id }) else { return }
+        allMachines = id == "*"; UserDefaults.standard.set(allMachines, forKey: "relay.allHosts")
+        latestRead = UUID(); catalog = nil; issue = nil
+        if !allMachines { relay?.target = id; UserDefaults.standard.set(id, forKey: "relay.machine") }
+        Task { await refresh() }
+    }
 
     init() { restoreIfNeeded() }
 
     func restoreIfNeeded() {
         guard relay == nil else { return }
+        // Development aid: a pairing passed on launch is used without touching the keychain.
+        if let link = ProcessInfo.processInfo.environment["ONECODE_PAIRING"], let pairing = try? Pairing(link: link) {
+            relay = PhoneRelay(pairing: pairing, target: UserDefaults.standard.string(forKey: "relay.machine") ?? "default")
+            return
+        }
         do {
-            if let link = try PairingKeychain.read() { relay = PhoneRelay(pairing: try Pairing(link: link),target:UserDefaults.standard.string(forKey:"relay.machine") ?? "default") }
+            if let link = try PairingKeychain.read() {
+                relay = PhoneRelay(pairing: try Pairing(link: link), target: UserDefaults.standard.string(forKey: "relay.machine") ?? "default")
+            }
         } catch { issue = error.localizedDescription }
     }
 
     func pair(_ link: String) async throws {
         var candidate = PhoneRelay(pairing: try Pairing(link: link))
-        let hosts=try await candidate.machines()
-        if let online=hosts.first(where:{$0.online}) { candidate.target=online.id }
+        let hosts = try await candidate.machines()
+        if let online = hosts.first(where: { $0.online }) { candidate.target = online.id }
         let list = try await candidate.call(Command(op: "list"), as: PhoneCatalog.self)
         try Task.checkCancellation()
         try PairingKeychain.save(ConnectionToken(link)?.portable ?? link)
         latestRead = UUID()
         drafts.removeAll()
-        machines=hosts; UserDefaults.standard.set(candidate.target,forKey:"relay.machine")
+        machines = hosts; UserDefaults.standard.set(candidate.target, forKey: "relay.machine")
         relay = candidate
-        catalog = PhoneCatalog(host:list.host,sessions:list.routed(candidate.target))
+        catalog = PhoneCatalog(host: list.host, sessions: list.routed(candidate.target))
         issue = nil
     }
+
+    var onlineCount: Int { machines.filter(\.online).count }
+    var machineName: String { allMachines ? "全部机器" : machines.first { $0.id == relay?.target }?.name ?? "开发机" }
 
     func refresh() async {
         guard let relay else { return }
         let revision = UUID()
         latestRead = revision
+        refreshing = true
+        defer { if revision == latestRead { refreshing = false } }
         do {
-            let hosts=try await relay.machines()
-            guard !Task.isCancelled, revision==latestRead else { return }
-            machines=hosts
-            let targets=allMachines ? hosts.filter(\.online) : hosts.filter{$0.id==relay.target}
-            guard !targets.isEmpty else {catalog=nil;issue="开发机离线";return}
-            var rows=[PhoneSession](), failures=[String]()
-            await withTaskGroup(of: ([PhoneSession],String?).self) { group in
+            let hosts = try await relay.machines()
+            guard !Task.isCancelled, revision == latestRead else { return }
+            machines = hosts
+            let targets = allMachines ? hosts.filter(\.online) : hosts.filter { $0.id == relay.target }
+            guard !targets.isEmpty else { catalog = nil; issue = allMachines ? "没有在线的开发机" : "这台开发机当前离线"; return }
+            var rows = [PhoneSession](), failures = [String]()
+            await withTaskGroup(of: ([PhoneSession], String?).self) { group in
                 for route in targets {
                     group.addTask {
                         do {
-                            let list=try await relay.routed(route.id).call(Command(op:"list"),as:PhoneCatalog.self)
-                            return (list.routed(route.id),nil)
-                        } catch { return ([],route.name+" · "+error.localizedDescription) }
+                            let list = try await relay.routed(route.id).call(Command(op: "list"), as: PhoneCatalog.self)
+                            return (list.routed(route.id), nil)
+                        } catch { return ([], route.name + " · " + error.localizedDescription) }
                     }
                 }
-                for await (sessions,error) in group { rows+=sessions; if let error {failures.append(error)} }
+                for await (sessions, error) in group { rows += sessions; if let error { failures.append(error) } }
             }
-            guard !Task.isCancelled, revision==latestRead else { return }
-            catalog=PhoneCatalog(host:allMachines ? "全部机器" : targets[0].name,sessions:rows.sorted{$0.updated>$1.updated})
-            issue=failures.isEmpty ? nil : failures.joined(separator:"\n")
+            guard !Task.isCancelled, revision == latestRead else { return }
+            catalog = PhoneCatalog(host: allMachines ? "全部机器" : targets[0].name, sessions: rows.sorted { $0.updated > $1.updated })
+            issue = failures.isEmpty ? nil : failures.joined(separator: "\n")
         } catch {
             if !Task.isCancelled, revision == latestRead { issue = error.localizedDescription }
         }
     }
 }
 
-private struct PhoneCreate: View {
-    let relay: PhoneRelay
-    let machines: [MachineRoute]
-    let sessions: [PhoneSession]
-    @State private var target=""
-    private var destination:String { target.isEmpty ? (machines.first(where:{$0.id==relay.target && $0.online})?.id ?? machines.first(where:{$0.online})?.id ?? relay.target):target }
-    private var projects:[String] { sessions.filter{$0.target==destination}.map(\.project) }
-    let complete: (PhoneSession,String?)->Void
-    @Environment(\.dismiss) private var dismiss
-    @State private var agent="Codex"
-    @State private var project=""
-    @State private var message=""
-    @State private var error=""
-    @State private var busy=false
-    private var needsPrompt: Bool { agent=="Claude Code" || agent=="Antigravity" }
-    private struct Created: Decodable { let id,project:String; let notice:String? }
-    var body: some View {
-        NavigationStack { Form {
-            Picker("机器",selection:Binding(get:{destination},set:{target=$0;project=""})) { ForEach(machines.filter(\.online)){ machine in Text(machine.name).tag(machine.id) } }
-            Picker("Agent",selection:$agent) { ForEach(["Codex","DeepSeek Harness","Claude Code","Antigravity"],id:\.self){Text($0)} }
-            TextField("目标机上的项目路径",text:$project).textInputAutocapitalization(.never).autocorrectionDisabled()
-            Menu("最近使用的项目") { ForEach(Array(Set(projects.filter{!$0.isEmpty})).sorted(),id:\.self){p in Button(p){project=p}} }
-            if needsPrompt { TextField("首条消息",text:$message,axis:.vertical) }
-            if !error.isEmpty { Text(error).foregroundStyle(.secondary) }
-            Button("创建会话") { Task { await create() } }.disabled(project.isEmpty || (needsPrompt && message.isEmpty))
-            if busy { ProgressView() }
-        }.disabled(busy).interactiveDismissDisabled(busy).navigationTitle("新建会话")
-        .toolbar { Button("关闭"){dismiss()}.disabled(busy) } }
-    }
-    private func create() async {
-        guard !busy else {return}; busy=true;defer{busy=false}
-        do {
-            var cmd=Command(op:"create",agent:agent,text:message);cmd.project=project
-            let created=try await relay.routed(destination).call(cmd,as:Created.self)
-            complete(PhoneSession(id:created.id,agent:agent,title:message.isEmpty ? "新会话":message,project:created.project,updated:Date().timeIntervalSince1970*1000,archived:false,subagent:false,target:destination,machine:machines.first(where:{$0.id==destination})?.name),created.notice)
-        } catch { self.error=error.localizedDescription }
-    }
+enum PhoneBrowse: String, CaseIterable {
+    case recent = "最近", projects = "项目", agents = "Agent"
 }
 
 struct Workspace: View {
     @Environment(\.scenePhase) private var phase
     @StateObject private var model = WorkspaceModel()
     @State private var search = ""
-    @AppStorage("library.mode") private var order = BrowseOrder(rawValue: "机器|Agent")!
+    @AppStorage("phone.browse") private var browse = PhoneBrowse.recent
+    @AppStorage("phone.agentFilter") private var agentFilter = ""
     @Environment(\.colorScheme) private var scheme
     @State private var repairing = false
     @State private var creating = false
-    @State private var grouped = false
     @State private var path = [PhoneSession]()
+    @FocusState private var searchFocused: Bool
+
+    private var sessions: [PhoneSession] {
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (model.catalog?.sessions ?? []).filter {
+            (agentFilter.isEmpty || $0.agent == agentFilter) && $0.matches(query, host: $0.machine ?? "")
+        }
+    }
 
     var body: some View {
         NavigationStack(path: $path) {
             Group {
-                if model.relay == nil {
-                    PairingView(model: model)
-                } else {
-                    library
-                }
+                if model.relay == nil { PairingView(model: model) } else { library }
             }
             .navigationDestination(for: PhoneSession.self) { session in
                 if let relay = model.relay {
@@ -146,11 +129,13 @@ struct Workspace: View {
         }
         .tint(DeskInk.jade)
         .onChange(of: phase) { _, next in if next == .active { model.restoreIfNeeded() } }
-        .sheet(isPresented:$creating) {
-            if let relay=model.relay { PhoneCreate(relay:relay,machines:model.machines,sessions:model.catalog?.sessions ?? []) { item, notice in
-                creating=false; path.append(item)
-                Task { await model.refresh(); if let notice { model.issue=notice } }
-            } }
+        .sheet(isPresented: $creating) {
+            if let relay = model.relay {
+                PhoneCreate(relay: relay, machines: model.machines, sessions: model.catalog?.sessions ?? []) { item, notice in
+                    creating = false; path.append(item)
+                    Task { await model.refresh(); if let notice { model.issue = notice } }
+                }
+            }
         }
         .sheet(isPresented: $repairing) {
             NavigationStack {
@@ -158,6 +143,7 @@ struct Workspace: View {
                     .toolbar { Button("关闭") { repairing = false } }
             }
         }
+        .onChange(of: model.catalog?.sessions.count) { _, _ in openRequestedSession() }
         .task(id: phase == .active && path.isEmpty && model.relay != nil && !repairing) {
             guard phase == .active, path.isEmpty, model.relay != nil, !repairing else { return }
             while !Task.isCancelled {
@@ -167,94 +153,258 @@ struct Workspace: View {
         }
     }
 
+    /// Development aid: open a conversation named on launch, for screenshots.
+    private func openRequestedSession() {
+        guard path.isEmpty, let wanted = ProcessInfo.processInfo.environment["ONECODE_OPEN"], !wanted.isEmpty,
+              let session = (model.catalog?.sessions ?? []).first(where: { $0.title.contains(wanted) || $0.id.contains(wanted) })
+        else { return }
+        path.append(session)
+    }
+
+    // MARK: library
+
     private var library: some View {
-        let host: (PhoneSession)->String = { $0.machine ?? "" }
-        return sessionList(grouped: grouped, host: host)
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                VStack(spacing: 0) {
-                    Divider()
-                    HStack(spacing: 12) {
-                        libraryTab("最近", icon: "clock", isGroup: false)
-                        libraryTab("分组", icon: "square.stack.3d.up", isGroup: true)
-                    }.padding(.horizontal, 16).padding(.vertical, 3)
-                }.background(.bar)
-            }
-        .navigationTitle(grouped ? "分组浏览" : "最近会话")
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
+                searchField
+                filters
+                if let issue = model.issue {
+                    Label(issue, systemImage: "exclamationmark.triangle.fill").font(.footnote).foregroundStyle(.orange)
+                        .padding(.horizontal, 14).padding(.vertical, 9).frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
+                        .padding(.horizontal, 14).padding(.bottom, 8)
+                }
+                content
+            }.padding(.bottom, 90)
+        }
+        .scrollDismissesKeyboard(.interactively)
+        .refreshable { await model.refresh() }
+        .background(DeskInk.shelf(scheme))
+        .navigationTitle("会话")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
+            ToolbarItem(placement: .principal) {
                 Menu {
-                    Button("全部机器", systemImage: model.allMachines ? "checkmark" : "desktopcomputer") {
-                        model.selectMachine("*")
+                    Button { model.selectMachine("*") } label: {
+                        Label("全部机器", systemImage: model.allMachines ? "checkmark" : "rectangle.stack")
                     }
                     ForEach(model.machines) { machine in
-                        Button(machine.name + (machine.online ? "" : " · 离线"),
-                               systemImage: !model.allMachines && model.relay?.target == machine.id ? "checkmark" : "desktopcomputer") {
-                            model.selectMachine(machine.id)
+                        Button { model.selectMachine(machine.id) } label: {
+                            Label(machine.name + (machine.online ? "" : " · 离线"),
+                                  systemImage: !model.allMachines && model.relay?.target == machine.id ? "checkmark" : (machine.online ? "desktopcomputer" : "bolt.horizontal"))
                         }
                     }
                     Divider()
                     Button("连接设置", systemImage: "key") { repairing = true }
                 } label: {
-                    Image(systemName: "server.rack").accessibilityLabel("选择机器与连接设置")
-                }
+                    HStack(spacing: 5) {
+                        Circle().fill(model.onlineCount > 0 ? Color.green : Color.orange).frame(width: 6, height: 6)
+                        Text(model.machineName).font(.subheadline.weight(.semibold))
+                        Image(systemName: "chevron.down").font(.system(size: 9, weight: .bold)).foregroundStyle(.secondary)
+                    }
+                }.accessibilityLabel("选择机器，当前 " + model.machineName)
             }
             ToolbarItem(placement: .topBarTrailing) {
-                Button("新建会话", systemImage: "square.and.pencil") { creating = true }
-                    .disabled(!model.machines.contains(where: \.online))
+                if model.refreshing { ProgressView() }
+                else { Text("\(sessions.count)").font(.footnote.monospacedDigit()).foregroundStyle(.secondary) }
+            }
+        }
+        .safeAreaInset(edge: .bottom) {
+            Button { creating = true } label: {
+                Label("新会话", systemImage: "square.and.pencil").font(.body.weight(.semibold))
+                    .padding(.horizontal, 20).frame(height: 50)
+                    .background(DeskInk.jade, in: Capsule()).foregroundStyle(.white)
+                    .shadow(color: DeskInk.jade.opacity(0.35), radius: 10, y: 4)
+            }.padding(.bottom, 6).disabled(!model.machines.contains(where: \.online))
+                .opacity(model.machines.contains(where: \.online) ? 1 : 0.5)
+        }
+    }
+
+    private var searchField: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+            TextField("搜索会话、项目或 Agent", text: $search)
+                .textInputAutocapitalization(.never).autocorrectionDisabled().focused($searchFocused)
+            if !search.isEmpty {
+                Button { search = "" } label: { Image(systemName: "xmark.circle.fill") }
+                    .foregroundStyle(.tertiary).accessibilityLabel("清除搜索")
+            }
+        }.font(.subheadline).padding(.horizontal, 12).frame(height: 38)
+            .background(DeskInk.raised(scheme), in: RoundedRectangle(cornerRadius: 11))
+            .padding(.horizontal, 14).padding(.top, 8).padding(.bottom, 10)
+    }
+
+    private var filters: some View {
+        VStack(spacing: 8) {
+            Picker("浏览方式", selection: $browse) {
+                ForEach(PhoneBrowse.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }.pickerStyle(.segmented).padding(.horizontal, 14)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 7) {
+                    PhoneChip(title: "全部", selected: agentFilter.isEmpty) { agentFilter = "" }
+                    ForEach(availableAgents, id: \.self) { name in
+                        PhoneChip(title: name, agent: name, selected: agentFilter == name) {
+                            agentFilter = agentFilter == name ? "" : name
+                        }
+                    }
+                }.padding(.horizontal, 14)
+            }
+        }.padding(.bottom, 10)
+    }
+
+    private var availableAgents: [String] {
+        let present = Set((model.catalog?.sessions ?? []).map(\.agent))
+        return ["Codex", "DeepSeek Harness", "Claude Code", "Antigravity"].filter { present.contains($0) }
+    }
+
+    @ViewBuilder private var content: some View {
+        if model.catalog == nil && model.issue == nil {
+            ProgressView("正在读取开发机会话").frame(maxWidth: .infinity).padding(.top, 60)
+        } else if sessions.isEmpty {
+            ContentUnavailableView(search.isEmpty ? "暂无会话" : "没有匹配的会话",
+                                   systemImage: search.isEmpty ? "bubble.left.and.text.bubble.right" : "magnifyingglass",
+                                   description: Text(search.isEmpty ? "点下方「新会话」开始，或切换机器。" : "换个关键词试试。"))
+                .padding(.top, 40)
+        } else {
+            switch browse {
+            case .recent: dateSections
+            case .projects: groupSections(by: { [$0.machine ?? "", $0.project] }, title: { $0.folderName },
+                                          detail: { [$0.machine ?? "", $0.project].filter { !$0.isEmpty }.joined(separator: " · ") },
+                                          symbol: { _ in "folder" })
+            case .agents: groupSections(by: { [$0.agent] }, title: { $0.agent }, detail: { _ in "" }, symbol: { _ in "" })
             }
         }
     }
 
-    private func libraryTab(_ title: String, icon: String, isGroup: Bool) -> some View {
-        Button { grouped = isGroup } label: {
-            Label(title, systemImage: icon).font(.subheadline.weight(grouped == isGroup ? .semibold : .regular))
-                .frame(maxWidth: .infinity, minHeight: 44)
-                .foregroundStyle(grouped == isGroup ? Color.primary : .secondary)
-                .contentShape(Rectangle())
-        }.buttonStyle(.plain).accessibilityAddTraits(grouped == isGroup ? .isSelected : [])
+    private var dateSections: some View {
+        let buckets = Dictionary(grouping: sessions) { PhoneDate.bucket($0.updated) }
+        return ForEach(PhoneDate.order, id: \.self) { name in
+            if let rows = buckets[name] {
+                Section {
+                    card(rows)
+                } header: { sectionHeader(name, count: rows.count) }
+            }
+        }
     }
 
-    private func sessionList(grouped: Bool, host: @escaping (PhoneSession) -> String) -> some View {
-        let sessions = model.catalog?.sessions ?? []
-        let groups = grouped ? LibraryGroup.make(sessions, order: order, search: search, host: host) : []
-        return VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 7) {
-                    Circle().fill(model.issue != nil ? Color.orange : model.catalog == nil ? .secondary : .green)
-                        .frame(width: 6, height: 6)
-                    Text(model.allMachines ? "\(model.machines.filter(\.online).count) 台机器在线" : model.catalog?.host ?? "正在连接")
-                    Spacer()
-                    if model.catalog != nil { Text("\(sessions.count) 条会话").monospacedDigit() }
+    private func groupSections(by key: @escaping (PhoneSession) -> [String], title: @escaping (PhoneSession) -> String,
+                               detail: @escaping (PhoneSession) -> String, symbol: @escaping (PhoneSession) -> String) -> some View {
+        let groups = Dictionary(grouping: sessions) { key($0).joined(separator: "\u{1f}") }
+            .map { (id: $0.key, rows: $0.value) }
+            .sorted { ($0.rows.first?.updated ?? 0) > ($1.rows.first?.updated ?? 0) }
+        return ForEach(groups, id: \.id) { group in
+            if let first = group.rows.first {
+                Section {
+                    card(group.rows)
+                } header: {
+                    HStack(spacing: 7) {
+                        if symbol(first).isEmpty { AgentMark(agent: first.agent, size: 15) }
+                        else { Image(systemName: symbol(first)).font(.system(size: 12)).foregroundStyle(.secondary) }
+                        Text(title(first)).font(.footnote.weight(.semibold))
+                        if !detail(first).isEmpty {
+                            Text(detail(first)).font(.caption2).foregroundStyle(.secondary).lineLimit(1).truncationMode(.head)
+                        }
+                        Spacer()
+                        Text("\(group.rows.count)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    }.padding(.horizontal, 20).padding(.vertical, 7)
+                        .frame(maxWidth: .infinity, alignment: .leading).background(.bar)
+                }
+            }
+        }
+    }
+
+    private func sectionHeader(_ title: String, count: Int) -> some View {
+        HStack {
+            Text(title).font(.footnote.weight(.semibold))
+            Spacer()
+            Text("\(count)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+        }.foregroundStyle(.secondary).padding(.horizontal, 20).padding(.vertical, 7)
+            .frame(maxWidth: .infinity, alignment: .leading).background(.bar)
+    }
+
+    private func card(_ rows: [PhoneSession]) -> some View {
+        VStack(spacing: 0) {
+            ForEach(Array(rows.enumerated()), id: \.element.identity) { index, session in
+                Button { path.append(session) } label: {
+                    PhoneSessionRow(session: session, showsMachine: model.allMachines)
+                }.buttonStyle(PhoneRowStyle())
+                if index < rows.count - 1 {
+                    Divider().padding(.leading, 52)
+                }
+            }
+        }.background(DeskInk.raised(scheme), in: RoundedRectangle(cornerRadius: 14))
+            .padding(.horizontal, 14).padding(.bottom, 14)
+    }
+}
+
+enum PhoneDate {
+    static let order = ["今天", "昨天", "本周", "更早"]
+    static func bucket(_ ms: Double) -> String {
+        let date = Date(timeIntervalSince1970: ms / 1000), cal = Calendar.current
+        if cal.isDateInToday(date) { return "今天" }
+        if cal.isDateInYesterday(date) { return "昨天" }
+        return -date.timeIntervalSinceNow < 7 * 86400 ? "本周" : "更早"
+    }
+    static func stamp(_ ms: Double) -> String {
+        guard ms > 0 else { return "" }
+        let date = Date(timeIntervalSince1970: ms / 1000), cal = Calendar.current
+        let seconds = -date.timeIntervalSinceNow
+        if seconds < 60 { return "刚刚" }
+        if seconds < 3600 { return "\(Int(seconds / 60)) 分钟前" }
+        if cal.isDateInToday(date) { return date.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits)) }
+        if cal.isDateInYesterday(date) { return "昨天" }
+        if cal.isDate(date, equalTo: Date(), toGranularity: .year) { return date.formatted(.dateTime.month(.defaultDigits).day()) }
+        return date.formatted(.dateTime.year(.twoDigits).month(.defaultDigits).day())
+    }
+}
+
+struct PhoneSessionRow: View {
+    let session: PhoneSession
+    var showsMachine = true
+    var body: some View {
+        HStack(spacing: 11) {
+            AgentMark(agent: session.agent, size: 26)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(verbatim: session.shortTitle).font(.callout.weight(.medium)).lineLimit(2)
+                    .foregroundStyle(.primary).multilineTextAlignment(.leading)
+                HStack(spacing: 5) {
+                    if session.subagent == true { Image(systemName: "arrow.triangle.branch") }
+                    if session.archived == true { Image(systemName: "archivebox") }
+                    Text(session.folderName).lineLimit(1)
+                    if showsMachine, let machine = session.machine, !machine.isEmpty {
+                        Text("·")
+                        Text(machine).lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    Text(PhoneDate.stamp(session.updated)).monospacedDigit()
                 }.font(.caption).foregroundStyle(.secondary)
-                HStack(spacing: 8) {
-                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                    TextField("搜索会话、项目或 Agent", text: $search)
-                        .textInputAutocapitalization(.never).autocorrectionDisabled()
-                    if !search.isEmpty {
-                        Button("清除搜索", systemImage: "xmark.circle.fill") { search = "" }.labelStyle(.iconOnly)
-                    }
-                }.font(.subheadline).padding(11)
-                 .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 11))
-                if grouped { BrowseTabs(order: $order) }
-            }.padding(.horizontal, 18).padding(.vertical, 10)
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    if let issue = model.issue {
-                        Label(issue, systemImage: "exclamationmark.circle").font(.callout).foregroundStyle(.secondary).padding(10)
-                    }
-                    if grouped {
-                        LibraryGroups(groups: groups, order: order, searching: !search.isEmpty, machine: host,
-                                      selected: { _ in false }, open: { path.append($0) })
-                    } else {
-                        RecentSessions(sessions: sessions, search: search, machine: host,
-                                       selected: { _ in false }, open: { path.append($0) })
-                    }
-                    if model.catalog != nil && !sessions.contains(where: { $0.matches(search.trimmingCharacters(in: .whitespacesAndNewlines), host: host($0)) }) {
-                        ContentUnavailableView(search.isEmpty ? "暂无会话" : "没有匹配的会话", systemImage: "bubble.left.and.text.bubble.right")
-                    } else if model.catalog == nil && model.issue == nil { ProgressView("正在读取开发机会话").padding() }
-                }.padding(.horizontal, 12).padding(.bottom)
-            }.scrollDismissesKeyboard(.interactively).refreshable { await model.refresh() }
-        }.background(DeskInk.paper(scheme))
+            }
+            Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold)).foregroundStyle(.tertiary)
+        }.padding(.horizontal, 13).padding(.vertical, 11).contentShape(Rectangle())
+    }
+}
+
+struct PhoneChip: View {
+    let title: String
+    var agent: String? = nil
+    let selected: Bool
+    let action: () -> Void
+    @Environment(\.colorScheme) private var scheme
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                if let agent { AgentMark(agent: agent, size: 13) }
+                Text(title).font(.footnote.weight(selected ? .semibold : .regular)).lineLimit(1)
+            }.padding(.horizontal, 11).frame(height: 30)
+                .background(selected ? DeskInk.jade.opacity(0.14) : DeskInk.raised(scheme), in: Capsule())
+                .overlay { Capsule().strokeBorder(selected ? DeskInk.jade.opacity(0.5) : Color.primary.opacity(0.07)) }
+                .foregroundStyle(selected ? DeskInk.jade : Color.primary)
+        }.buttonStyle(.plain)
+    }
+}
+
+struct PhoneRowStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.background(Color.primary.opacity(configuration.isPressed ? 0.06 : 0))
     }
 }

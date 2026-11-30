@@ -17,21 +17,34 @@ struct TranscriptView: View {
     }
 
     var body: some View {
-        ForEach(ActivityBlock.timeline(events, start: start)) { block in
+        let blocks = ActivityBlock.timeline(events, start: start)
+        let headed = Self.headedBlocks(blocks)
+        ForEach(blocks) { block in
             if block.isProcess {
                 processCard(block)
             } else if let event = block.events.first {
                 VStack(alignment: .leading, spacing: 8) {
-                    if event.kind == "assistant" {
-                        HStack(spacing: 6) {
-                            AgentMark(agent: agent, size: 19)
-                            Text(agent).font(.system(size: 12, weight: .semibold))
+                    if event.kind == "assistant" && headed.contains(block.id) {
+                        HStack(spacing: 7) {
+                            AgentMark(agent: agent, size: 18)
+                            Text(agent).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(.secondary)
                         }
                     }
                     MessageRow(event: event)
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }
         }
+    }
+
+    /// The agent name appears once per reply, on its first message after the user spoke.
+    static func headedBlocks(_ blocks: [ActivityBlock]) -> Set<Int> {
+        var result = Set<Int>(), awaiting = true
+        for block in blocks where !block.isProcess {
+            guard let kind = block.events.first?.kind else { continue }
+            if kind == "user" { awaiting = true }
+            else if kind == "assistant" && awaiting { result.insert(block.id); awaiting = false }
+        }
+        return result
     }
 
     @ViewBuilder private func stepDetail(_ step: ActivityStep) -> some View {
@@ -55,9 +68,9 @@ struct TranscriptView: View {
                 if step.event.truncated || step.results.contains(where: { $0.truncated }) {
                     Text("原生记录预览已截断").foregroundStyle(.secondary)
                 }
-            }.padding(10).frame(maxWidth: .infinity, alignment: .leading)
-             .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 6))
-             .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(Color.primary.opacity(0.10)) }
+            }.font(.system(size: 11.5, design: .monospaced)).padding(10).frame(maxWidth: .infinity, alignment: .leading)
+             .background(DeskInk.processSurface(scheme), in: RoundedRectangle(cornerRadius: 8))
+             .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(Color.primary.opacity(0.08)) }
         }
     }
 
@@ -76,54 +89,74 @@ struct TranscriptView: View {
         let steps = ActivityStep.group(block)
         let positions = block.id..<(block.id + block.events.count)
         let open = !expanded.isDisjoint(with: positions)
-        return VStack(alignment: .leading, spacing: 0) {
+        let failed = steps.contains { $0.status == "失败" }
+        return VStack(alignment: .leading, spacing: 4) {
             Button {
-                if open { expanded.subtract(positions) } else { expanded.formUnion(positions) }
+                withAnimation(.easeOut(duration: 0.15)) {
+                    if open { expanded.subtract(positions) } else { expanded.formUnion(positions) }
+                }
             } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "list.bullet.indent")
-                    Text("执行过程").fontWeight(.medium)
-                    Text("\(steps.count) 项").foregroundStyle(.secondary)
-                    Spacer(minLength: 8)
+                HStack(spacing: 6) {
+                    Image(systemName: "chevron.right").font(.system(size: 9, weight: .bold))
+                        .rotationEffect(.degrees(open ? 90 : 0)).frame(width: 12)
+                    Text(ActivityStep.summary(steps)).lineLimit(1)
+                    if failed { Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.orange).font(.system(size: 11)) }
                     if let duration = block.durationText {
-                        Label(duration, systemImage: "clock").foregroundStyle(.secondary)
+                        Text("·").foregroundStyle(.tertiary)
+                        Text(duration).monospacedDigit()
                     }
-                    Image(systemName: open ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
-                }.padding(.horizontal, 12).frame(minHeight: 36).contentShape(Rectangle())
-            }.buttonStyle(.plain).accessibilityValue(open ? "已展开" : "已收起")
+                    Spacer(minLength: 0)
+                }.font(.system(size: 12.5)).foregroundStyle(.secondary)
+                    .padding(.vertical, 5).padding(.horizontal, 6).contentShape(Rectangle())
+            }.buttonStyle(ProcessRowStyle()).accessibilityValue(open ? "已展开" : "已收起")
             if open {
-                Divider()
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 1) {
                     ForEach(steps) { step in
                         let visible = details.contains(step.id)
                         Button {
                             if !details.insert(step.id).inserted { details.remove(step.id) }
                         } label: {
                             HStack(spacing: 7) {
-                                Image(systemName: step.symbol).frame(width: 16)
+                                Image(systemName: step.symbol).font(.system(size: 11)).frame(width: 16).foregroundStyle(.secondary)
                                 if let name = step.name {
-                                    Text(verbatim: name).foregroundStyle(.tertiary).lineLimit(1).layoutPriority(1)
+                                    Text(verbatim: name).font(.system(size: 11.5, design: .monospaced)).foregroundStyle(.tertiary)
+                                        .lineLimit(1).layoutPriority(1)
                                 }
                                 if step.name == nil || step.title != step.name {
-                                    Text(verbatim: step.title).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
+                                    Text(verbatim: step.title).font(.system(size: 12.5)).foregroundStyle(.primary.opacity(0.78))
+                                        .lineLimit(1).truncationMode(.tail)
                                 }
                                 Spacer(minLength: 0)
                                 if step.status == "失败" {
                                     Image(systemName: "exclamationmark.circle").foregroundStyle(.orange).help("调用失败")
                                 } else if step.status == "进行中" {
-                                    Image(systemName: "ellipsis").foregroundStyle(.secondary).help("进行中")
+                                    ProgressView().controlSize(.mini)
                                 }
-                                Image(systemName: visible ? "chevron.down" : "chevron.right").font(.system(size: 9)).foregroundStyle(.secondary)
-                            }.padding(.vertical, 5).contentShape(Rectangle())
-                        }.buttonStyle(.plain).accessibilityValue(visible ? "已展开" : "已收起")
-                        if visible { stepDetail(step) }
+                            }.padding(.vertical, 4).padding(.horizontal, 6).contentShape(Rectangle())
+                        }.buttonStyle(ProcessRowStyle()).accessibilityValue(visible ? "已展开" : "已收起")
+                        if visible { stepDetail(step).padding(.leading, 29).padding(.bottom, 6) }
                     }
-                }.padding(.horizontal, 12).padding(.vertical, 8)
+                }.padding(.leading, 11)
+                    .overlay(alignment: .leading) {
+                        Rectangle().fill(Color.primary.opacity(0.1)).frame(width: 1).padding(.leading, 12).padding(.vertical, 4)
+                    }
             }
-        }.font(.system(size: 12, design: .monospaced))
-            .background(DeskInk.processSurface(scheme), in: RoundedRectangle(cornerRadius: 8))
-            .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(Color.primary.opacity(0.12), lineWidth: 1).allowsHitTesting(false) }
-            .frame(maxWidth: .infinity, alignment: .leading)
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// Quiet row with a hover wash, for process summaries and steps.
+struct ProcessRowStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View { Row(configuration: configuration) }
+    private struct Row: View {
+        let configuration: ButtonStyleConfiguration
+        @State private var hovering = false
+        var body: some View {
+            configuration.label
+                .background(Color.primary.opacity(configuration.isPressed ? 0.08 : hovering ? 0.045 : 0), in: RoundedRectangle(cornerRadius: 6))
+                #if os(macOS)
+                .onHover { hovering = $0 }
+                #endif
+        }
     }
 }

@@ -169,6 +169,30 @@ struct ActivityStep: Identifiable {
         if event.kind == "tool" { return "terminal" }
         return event.kind == "summary" ? "text.alignleft" : "text.bubble"
     }
+    /// One-line description of a run of steps, e.g. "运行 3 条命令 · 读取 2 个文件".
+    static func summary(_ steps: [ActivityStep]) -> String {
+        var commands = 0, reads = 0, edits = 0, searches = 0, web = 0, thoughts = 0, other = 0
+        for step in steps {
+            switch step.symbol {
+            case "terminal": commands += 1
+            case "doc.text": reads += 1
+            case "pencil", "doc.badge.plus": edits += 1
+            case "magnifyingglass", "folder": searches += 1
+            case "globe": web += 1
+            case "text.alignleft": thoughts += 1
+            default: other += 1
+            }
+        }
+        var parts = [String]()
+        if commands > 0 { parts.append("运行 \(commands) 条命令") }
+        if edits > 0 { parts.append("修改 \(edits) 个文件") }
+        if reads > 0 { parts.append("读取 \(reads) 个文件") }
+        if searches > 0 { parts.append("搜索 \(searches) 次") }
+        if web > 0 { parts.append("访问网页 \(web) 次") }
+        if parts.isEmpty && thoughts > 0 { parts.append("思考") }
+        if other > 0 && parts.count < 3 { parts.append(parts.isEmpty ? "\(other) 个步骤" : "其他 \(other) 步") }
+        return parts.prefix(3).joined(separator: " · ")
+    }
     /// Tool name shown before the title, for native tool calls only.
     var name: String? {
         guard event.kind == "tool", event.activityType == nil, let tool = event.toolName, !tool.isEmpty else { return nil }

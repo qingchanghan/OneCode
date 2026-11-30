@@ -49,7 +49,10 @@ class Host:
         self.key = decode(config["key"])
         self.db = sqlite3.connect(state/"commands.sqlite3")
         self.db.execute("CREATE TABLE IF NOT EXISTS commands (id TEXT PRIMARY KEY, ts INTEGER NOT NULL)")
-        self.slots = asyncio.Semaphore(3)
+        # Created once the loop is running: a semaphore built at import time binds
+        # to another loop and then blocks every request that has to wait for a slot.
+        self.slots = None
+        self.slots_loop = None
         self.writing = set()
         self.index = None
         self.index_time = 0
@@ -132,6 +135,14 @@ class Host:
         finally:
             self.writing.discard(target)
 
+    def limiter(self):
+        """Concurrency limit for the loop currently serving the relay."""
+        loop = asyncio.get_running_loop()
+        if self.slots is None or self.slots_loop is not loop:
+            self.slots = asyncio.Semaphore(3)
+            self.slots_loop = loop
+        return self.slots
+
     async def reply(self, socket, packet):
         rid = packet.get("id")
         if not isinstance(rid,str) or not RID.fullmatch(rid):
@@ -140,7 +151,7 @@ class Host:
             request = decrypt(self.key,"request",packet)
         except Exception:
             return
-        async with self.slots:
+        async with self.limiter():
             try:
                 result = {"ok":True, "value":await self.run(rid,request)}
             except (ValueError, RuntimeError) as e:
@@ -164,6 +175,9 @@ class Host:
                         async for msg in ws:
                             if msg.type != aiohttp.WSMsgType.TEXT:
                                 break
+                            for task in [t for t in tasks if t.done()]:
+                                if task.exception() is not None:
+                                    logging.warning("reply failed (%s)", type(task.exception()).__name__)
                             tasks = {t for t in tasks if not t.done()}
                             if len(tasks)<20:
                                 tasks.add(asyncio.create_task(self.reply(ws,json.loads(msg.data))))

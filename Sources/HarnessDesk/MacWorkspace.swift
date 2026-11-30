@@ -1,65 +1,89 @@
 import SwiftUI
 
+enum SidebarMode: String, CaseIterable {
+    case recent = "最近", projects = "项目", tree = "分组"
+    var symbol: String {
+        switch self { case .recent: return "clock"; case .projects: return "folder"; case .tree: return "list.bullet.indent" }
+    }
+}
+
 struct WorkspaceView: View {
     @StateObject private var store = Desk()
     @AppStorage("library.mode") private var order = BrowseOrder(.machine)
-    @AppStorage("library.grouped") private var grouped = false
+    @AppStorage("sidebar.mode") private var mode = SidebarMode.recent
     @AppStorage("library.lastConversation") private var lastConversation = ""
+    @AppStorage("library.pinnedKeys") private var pinData = Data()
+    @AppStorage("sidebar.hostFilter") private var hostFilter = ""
+    @AppStorage("sidebar.agentFilter") private var agentFilter = ""
     @Environment(\.colorScheme) private var scheme
     @FocusState private var searching: Bool
     @State private var creating = false
     @State private var adding = false
     @State private var pairing = false
     @State private var sidebar = true
-    @State private var alias = ""
-
     @State private var showChanges = false
     @State private var expandedChanges = false
-    @State private var searchOpen = false
-    @State private var openAgents = Set<String>()
-    @State private var fullAgentLists = Set<String>()
-    @State private var hiddenHosts = Set<String>()
-    @State private var moreRecent = false
-    @AppStorage("library.pinnedKeys") private var pinData = Data()
     @State private var trail = [String]()
     @State private var cursor = -1
-    @State private var hovered: String?
-    @State private var prefetching: Task<Void, Never>?
     private var pins: [String] { (try? JSONDecoder().decode([String].self, from: pinData)) ?? [] }
 
     var body: some View {
         HSplitView {
-            if sidebar { navigation.frame(minWidth: 254, idealWidth: 300, maxWidth: 370).ignoresSafeArea(.container, edges: .top) }
+            if sidebar {
+                MacSidebar(store: store, mode: $mode, order: $order, hostFilter: $hostFilter, agentFilter: $agentFilter,
+                           searching: $searching, pins: pins, creating: creating,
+                           newChat: { creating = true },
+                           open: { creating = false; store.selected = $0 },
+                           togglePin: togglePin, addHost: { adding = true }, pair: { pairing = true },
+                           hide: { sidebar = false }, back: { navigate(-1) }, forward: { navigate(1) },
+                           canBack: cursor > 0, canForward: cursor >= 0 && cursor + 1 < trail.count)
+                    .frame(minWidth: 240, idealWidth: 288, maxWidth: 380).ignoresSafeArea(.container, edges: .top)
+            }
             GeometryReader { geometry in
                 let overlay = geometry.size.width < 770 || expandedChanges
                 HSplitView {
                     VStack(spacing: 0) {
-                        if let session = store.selected {
+                        if creating {
+                            NewConversationPage(store: store, sidebarVisible: sidebar, toggleSidebar: { sidebar.toggle() },
+                                                close: { creating = false })
+                        } else if let session = store.selected {
                             Conversation(session: session, sidebarVisible: sidebar, toggleSidebar: { sidebar.toggle() },
+                                         changesVisible: showChanges,
                                          toggleChanges: { showChanges.toggle(); expandedChanges = false }).id(session.key)
                         } else {
                             WorkspaceHeader(sidebarVisible: sidebar, toggleSidebar: { sidebar.toggle() }) { EmptyView() }
                             Spacer()
-                            if store.loading { ProgressView("正在读取会话") }
-                            else { Label("选择会话", systemImage: "bubble.left.and.bubble.right").foregroundStyle(.secondary) }
+                            if store.loading { ProgressView("正在读取会话").controlSize(.small) }
+                            else {
+                                VStack(spacing: 10) {
+                                    Image(systemName: "bubble.left.and.text.bubble.right").font(.system(size: 30, weight: .light)).foregroundStyle(.tertiary)
+                                    Text("选择一个会话，或开始新会话").foregroundStyle(.secondary)
+                                    Button("新会话") { creating = true }.buttonStyle(.borderedProminent).controlSize(.large)
+                                }
+                            }
                             Spacer()
                         }
-                    }.frame(minWidth: 350, maxWidth: .infinity, maxHeight: .infinity)
+                    }.frame(minWidth: 380, maxWidth: .infinity, maxHeight: .infinity)
                         .ignoresSafeArea(.container, edges: .top)
-                    if showChanges && !overlay, let session = store.selected {
+                    if showChanges && !overlay && !creating, let session = store.selected {
                         changes(session).frame(minWidth: 320, idealWidth: geometry.size.width * 0.46)
                     }
                 }.overlay {
-                    if showChanges && overlay, let session = store.selected { changes(session, reserveControls: !sidebar) }
+                    if showChanges && overlay && !creating, let session = store.selected { changes(session, reserveControls: !sidebar) }
                 }
             }.frame(minWidth: 440, maxWidth: .infinity, maxHeight: .infinity)
                 .background(DeskInk.paper(scheme)).ignoresSafeArea(.container, edges: .top)
-        }.frame(minWidth: 720, minHeight: 510)
+        }.frame(minWidth: 760, minHeight: 520)
         .ignoresSafeArea(.container, edges: .top)
         .background {
             VStack {
-                Button("搜索会话") { sidebar = true; searchOpen = true; searching = true }.keyboardShortcut("f")
-                Button("新建会话") { creating = true }.keyboardShortcut("n", modifiers: [.command, .shift])
+                Button("搜索会话") { sidebar = true; searching = true }.keyboardShortcut("f")
+                Button("新会话") { creating = true }.keyboardShortcut("n")
+                Button("新会话") { creating = true }.keyboardShortcut("n", modifiers: [.command, .shift])
+                Button("切换侧栏") { sidebar.toggle() }.keyboardShortcut("s", modifiers: [.command, .control])
+                Button("上一个会话") { navigate(-1) }.keyboardShortcut("[")
+                Button("下一个会话") { navigate(1) }.keyboardShortcut("]")
+                Button("查看变更") { if store.selected != nil { showChanges.toggle() } }.keyboardShortcut("d", modifiers: [.command, .shift])
             }.hidden()
         }
         .task {
@@ -74,49 +98,52 @@ struct WorkspaceView: View {
                 await ConversationCache.shared.prefetch(session, freshness: 60)
             }
         }
-        .onChange(of: store.selected?.key) { key in
-            guard let key else { return }
-            if let session = store.selected {
-                hiddenHosts.remove(session.host)
-                openAgents.insert(agentKey(session.host, session.agent))
+        .task {
+            // Keep the list current while the app is open.
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 45_000_000_000)
+                await store.refresh()
             }
+        }
+        .onChange(of: store.selected?.key) { _, key in
+            guard let key else { return }
             lastConversation = key
             if trail.indices.contains(cursor), trail[cursor] == key { return }
             trail = Array(trail.prefix(cursor+1)) + [key]; cursor = trail.count-1
         }
+        .onReceive(NotificationCenter.default.publisher(for: .oneCodeTour)) { note in
+            let command = note.userInfo?["command"] as? String ?? "", argument = note.userInfo?["argument"] as? String ?? ""
+            switch command {
+            case "select":
+                creating = false
+                if let n = Int(argument), store.sessions.indices.contains(n) { store.selected = store.sessions[n] }
+                else { store.selected = store.sessions.first { $0.key.contains(argument) || $0.title.contains(argument) } ?? store.selected }
+            case "mode": mode = SidebarMode(rawValue: argument) ?? .recent
+            case "new": creating = true
+            case "pair": pairing = true
+            case "addHost": adding = true
+            case "changes": showChanges.toggle()
+            case "sidebar": sidebar = argument != "off"
+            case "search": store.search = argument
+            case "dismiss": creating = false; pairing = false; adding = false
+            default: break
+            }
+        }
         .alert("原生会话", isPresented: Binding(get: { store.creationNotice != nil }, set: { if !$0 { store.creationNotice = nil } })) {
             Button("知道了") { store.creationNotice = nil }
         } message: { Text(store.creationNotice ?? "") }
-        .sheet(isPresented: $creating) { NewConversation(store: store) }
         .sheet(isPresented: $pairing) { MacPairingView() }
-        .sheet(isPresented: $adding) {
-            VStack(alignment: .leading, spacing: 16) {
-                Label("连接 SSH 开发机", systemImage: "server.rack").font(.title3.weight(.semibold))
-                TextField("SSH 主机别名", text: $alias)
-                HStack { Spacer(); Button("取消") { adding = false }; Button("连接") {
-                    store.add(alias); adding = false; alias = ""; Task { await store.refresh() }
-                }.disabled(alias.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty).keyboardShortcut(.defaultAction) }
-            }.padding(24).frame(width: 380)
-        }
+        .sheet(isPresented: $adding) { AddHostSheet(store: store) }
     }
 
     private func navigate(_ direction: Int) {
         var i = cursor + direction
         while trail.indices.contains(i) {
             if let session = store.sessions.first(where: { $0.key == trail[i] }) {
-                cursor = i; store.selected = session; return
+                cursor = i; creating = false; store.selected = session; return
             }
             i += direction
         }
-    }
-
-    private struct Entry: Identifiable {
-        let section: String
-        let session: Session
-        var id: String { section + "\u{1e}" + session.key }
-    }
-    private func sectionRows<S: Sequence>(_ sessions: S, _ section: String, indent: CGFloat = 0) -> some View where S.Element == Session {
-        ForEach(sessions.map { Entry(section:section,session:$0) }) { entry in row(entry.session, indent:indent) }
     }
 
     private func changes(_ session: Session, reserveControls: Bool = false) -> some View {
@@ -125,184 +152,384 @@ struct WorkspaceView: View {
             .id(session.key).ignoresSafeArea(.container, edges: .top)
     }
 
-    private var navigation: some View {
-        VStack(spacing: 0) {
-            SidebarTitlebar(hide: { sidebar = false }, back: { navigate(-1) }, forward: { navigate(1) },
-                            canBack: cursor > 0, canForward: cursor >= 0 && cursor+1 < trail.count)
-            HStack(spacing: 0) {
-                VStack(spacing: 7) {
-                    rail("house", "会话", !grouped) { grouped = false }
-                    rail("square.grid.2x2", "分组浏览", grouped) { grouped = true }
-                    Divider().padding(.horizontal, 7)
-                    rail("point.3.connected.trianglepath.dotted", "查看变更", showChanges) {
-                        guard store.selected != nil else { return }
-                        showChanges.toggle(); expandedChanges = false
-                    }
-                    Spacer()
-                    rail("server.rack", "连接 SSH 主机") { adding = true }
-                    rail("iphone", "手机连接") { pairing = true }
-                }.padding(.vertical, 8).frame(width: 42)
-                Divider()
-                VStack(alignment: .leading, spacing: 0) {
-                    HStack {
-                        Text(grouped ? "分组浏览" : "会话").font(.system(size: 17, weight: .semibold))
-                        Spacer()
-                        Button { searchOpen.toggle(); if searchOpen { searching = true } else { store.search = "" } }
-                            label: { Image(systemName: "magnifyingglass") }.buttonStyle(ChromeIconStyle()).help("搜索会话 (⌘F)")
-                    }.padding(.leading, 12).padding(.trailing, 5).frame(height: 35)
-                    Button { creating = true } label: {
-                        Label("新聊天", systemImage: "square.and.pencil").frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 10).frame(height: 32).contentShape(Rectangle())
-                    }.buttonStyle(.plain).padding(.horizontal, 3)
-                    if searchOpen {
-                        TextField("搜索会话",text:$store.search).textFieldStyle(.roundedBorder)
-                            .focused($searching).padding(.horizontal,8).padding(.vertical,5)
-                    }
-                    if grouped { BrowseTabs(order:$order).padding(.horizontal,6).padding(.vertical,5) }
-                    ScrollView {
-                        LazyVStack(alignment:.leading,spacing:2) {
-                            if grouped {
-                                let groups = LibraryGroup.make(store.sessions, order: order, search: store.search, host: { $0.machine })
-                                LibraryGroups(groups: groups, order: order, searching: !store.search.isEmpty, machine: { $0.machine },
-                                              selected: { $0.key == store.selected?.key }, open: { store.selected = $0 },
-                                              pinTitle: { pins.contains($0.key) ? "取消置顶" : "置顶会话" }, togglePin: togglePin)
-                            } else if !store.search.isEmpty {
-                                let matches = store.sessions.filter { $0.matches(store.search, host:$0.machine) }
-                                heading("搜索结果 · "+String(matches.count))
-                                sectionRows(matches,"search")
-                            } else {
-                                let pinned = pins.compactMap { key in store.sessions.first { $0.key == key } }
-                                if !pinned.isEmpty {
-                                    heading("置顶")
-                                    sectionRows(pinned,"pinned")
-                                }
-                                heading("连接")
-                                let hosts = Dictionary(grouping: store.sessions, by: \.host)
-                                ForEach(store.hosts, id: \.self) { host in
-                                    connection(host, sessions: hosts[host] ?? [])
-                                }
-                                heading("最近")
-                                sectionRows(store.sessions.prefix(moreRecent ? store.sessions.count : 8),"recent")
-                                if store.sessions.count > 8 { more(moreRecent) { moreRecent.toggle() } }
-                            }
-                            if !store.warnings.isEmpty { Text(store.warnings.joined(separator:"\n")).font(.caption).foregroundStyle(.orange).textSelection(.enabled) }
-                        }.padding(.horizontal, 8).padding(.bottom, 12)
-                    }
-                    HStack {
-                        Text("\(store.online.count) 台在线").font(.caption).foregroundStyle(.secondary)
-                        Spacer()
-                        Button { Task { await store.refresh() } } label: { Image(systemName:"arrow.clockwise") }
-                            .buttonStyle(ChromeIconStyle()).help("刷新会话")
-                    }.padding(.horizontal,10).frame(height:30)
-                }
-            }
-        }.background(DeskInk.shelf(scheme))
-    }
-
-    private func agentKey(_ host: String, _ agent: String) -> String { host + "\u{1f}" + agent }
-
-    @ViewBuilder private func connection(_ host: String, sessions: [Session]) -> some View {
-        let visible = !hiddenHosts.contains(host)
-        Button {
-            if visible { hiddenHosts.insert(host) } else { hiddenHosts.remove(host) }
-        } label: {
-            HStack(spacing: 5) {
-                Image(systemName: host == "local" ? "laptopcomputer" : "globe").frame(width: 16)
-                Text(host == "local" ? "本机" : host).lineLimit(1)
-                Spacer()
-                if store.online.contains(host) { Circle().fill(Color.green.opacity(0.72)).frame(width: 5, height: 5) }
-                Image(systemName: visible ? "chevron.down" : "chevron.right").font(.system(size: 8))
-            }.font(.system(size: 12, weight: .medium)).padding(.horizontal, 6)
-                .frame(height: 28).contentShape(Rectangle())
-        }.buttonStyle(.plain).accessibilityValue(visible ? "已展开" : "已收起")
-        if visible {
-            let groups = Dictionary(grouping: sessions, by: \.agent)
-            let names = Session.supportedAgents.filter { groups[$0] != nil }
-                + groups.keys.filter { !Session.supportedAgents.contains($0) }.sorted()
-            ForEach(names, id: \.self) { agent in
-                if let items = groups[agent] { agentSection(host: host, agent: agent, sessions: items) }
-            }
-        }
-    }
-
-    @ViewBuilder private func agentSection(host: String, agent: String, sessions: [Session]) -> some View {
-        let key = agentKey(host, agent)
-        let open = openAgents.contains(key)
-        Button {
-            if open { openAgents.remove(key) } else { openAgents.insert(key) }
-        } label: {
-            HStack(spacing: 6) {
-                AgentMark(agent: agent, size: 16)
-                Text(verbatim: agent).lineLimit(1)
-                Spacer(minLength: 3)
-                Text(sessions.count.formatted()).monospacedDigit().foregroundStyle(.secondary)
-                Image(systemName: open ? "chevron.down" : "chevron.right").font(.system(size: 8)).foregroundStyle(.secondary)
-            }.font(.system(size: 12)).padding(.leading, 20).padding(.trailing, 6)
-                .frame(height: 26).contentShape(Rectangle())
-        }.buttonStyle(.plain).accessibilityLabel(agent)
-            .accessibilityValue("\(sessions.count) 个会话，" + (open ? "已展开" : "已收起"))
-        if open {
-            let full = fullAgentLists.contains(key)
-            let prefix = sessions.prefix(full ? sessions.count : 5)
-            sectionRows(prefix, key, indent: 28)
-            if !full, let selected = store.selected, selected.host == host, selected.agent == agent,
-               !prefix.contains(where: { $0.key == selected.key }), sessions.contains(where: { $0.key == selected.key }) {
-                sectionRows([selected], key, indent: 28)
-            }
-            if sessions.count > 5 {
-                more(full) {
-                    if full { fullAgentLists.remove(key) } else { fullAgentLists.insert(key) }
-                }.padding(.leading, 16)
-            }
-        }
-    }
-
     private func togglePin(_ session: Session) {
         var next = pins.filter { $0 != session.key }
         if next.count == pins.count { next.insert(session.key, at: 0) }
         if let data = try? JSONEncoder().encode(next) { pinData = data }
     }
-    private func heading(_ title: String) -> some View {
-        Text(title).font(.system(size:11,weight:.medium)).foregroundStyle(.secondary).padding(.leading,6).padding(.top,14).padding(.bottom,4)
+}
+
+private struct AddHostSheet: View {
+    @ObservedObject var store: Desk
+    @Environment(\.dismiss) private var dismiss
+    @State private var alias = ""
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                Image(systemName: "server.rack").font(.system(size: 20)).foregroundStyle(.secondary)
+                    .frame(width: 38, height: 38).background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 9))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("连接 SSH 开发机").font(.headline)
+                    Text("使用 ~/.ssh/config 中已能免密登录的主机别名").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            TextField("例如 devbox", text: $alias).textFieldStyle(.roundedBorder).controlSize(.large)
+                .onSubmit(connect)
+            Text("OneCode 通过 SSH 读取对方机器上的 Codex、DeepSeek Harness、Claude Code 与 Antigravity 会话，无需在对方安装任何服务。")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("连接", action: connect).keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent)
+                    .disabled(alias.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }.padding(22).frame(width: 420)
     }
-    private func more(_ expanded: Bool,_ action: @escaping () -> Void) -> some View {
-        Button(expanded ? "收起" : "展开显示",action:action).buttonStyle(.plain).font(.caption).foregroundStyle(.secondary).padding(.leading,18).padding(.vertical,4)
+    private func connect() {
+        guard !alias.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        store.add(alias); dismiss(); Task { await store.refresh() }
     }
-    private func rail(_ symbol:String,_ label:String,_ active:Bool = false,_ action:@escaping () -> Void) -> some View {
-        Button(action:action) { Image(systemName:symbol).frame(width:31,height:31)
-                .background(Color.primary.opacity(active ? 0.095 : 0), in:RoundedRectangle(cornerRadius:7)) }
-            .buttonStyle(.plain).foregroundStyle(active ? Color.primary : .secondary).help(label).accessibilityLabel(label)
+}
+
+// MARK: - Sidebar
+
+struct MacSidebar: View {
+    @ObservedObject var store: Desk
+    @Binding var mode: SidebarMode
+    @Binding var order: BrowseOrder
+    @Binding var hostFilter: String
+    @Binding var agentFilter: String
+    var searching: FocusState<Bool>.Binding
+    let pins: [String]
+    let creating: Bool
+    let newChat: () -> Void
+    let open: (Session) -> Void
+    let togglePin: (Session) -> Void
+    let addHost: () -> Void
+    let pair: () -> Void
+    let hide: () -> Void
+    let back: () -> Void
+    let forward: () -> Void
+    let canBack: Bool
+    let canForward: Bool
+    @Environment(\.colorScheme) private var scheme
+    @State private var recentLimit = 80
+    @State private var collapsed = Set<String>()
+    @State private var expandedProjects = Set<String>()
+    @State private var hostsOpen = false
+    @State private var prefetching: Task<Void, Never>?
+    @State private var hovered: String?
+
+    private var filtered: [Session] {
+        store.sessions.filter {
+            (hostFilter.isEmpty || $0.host == hostFilter) && (agentFilter.isEmpty || $0.agent == agentFilter)
+                && $0.matches(store.search.trimmingCharacters(in: .whitespaces), host: $0.machine)
+        }
     }
-    private func row(_ session:Session, indent:CGFloat=0) -> some View {
-        Button { store.selected = session } label: {
-            HStack(spacing:6) {
-                AgentMark(agent:session.agent,size:16)
-                Text(verbatim:session.shortTitle).lineLimit(1)
-                Spacer(minLength:2)
-            }.font(.system(size:12)).padding(.leading,6+indent).padding(.trailing,5).frame(height:28)
-             .background(Color.primary.opacity(session.key == store.selected?.key ? 0.085 : 0), in:RoundedRectangle(cornerRadius:6))
-             .contentShape(Rectangle())
-        }.buttonStyle(.plain).help([session.agent,session.machine,session.project,session.title].joined(separator:" · "))
-         .onHover { inside in
-             if inside {
-                 hovered = session.key
-                 prefetching?.cancel()
-                 guard session.key != store.selected?.key else { return }
-                 prefetching = Task {
-                     try? await Task.sleep(nanoseconds: 120_000_000)
-                     guard !Task.isCancelled else { return }
-                     await ConversationCache.shared.prefetch(session)
-                 }
-             } else if hovered == session.key {
-                 hovered = nil; prefetching?.cancel()
-             }
-         }
-         .contextMenu {
-             Button(pins.contains(session.key) ? "取消置顶" : "置顶会话") { togglePin(session) }
-             Divider()
-             Button("复制会话标题") { Clipboard.copy(session.shortTitle) }
-             Button("复制会话 ID") { Clipboard.copy(session.id) }
-             if !session.project.isEmpty { Button("复制项目路径") { Clipboard.copy(session.project) } }
-         }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            SidebarTitlebar(hide: hide, back: back, forward: forward, canBack: canBack, canForward: canForward)
+            VStack(spacing: 6) {
+                Button(action: newChat) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "square.and.pencil").font(.system(size: 13, weight: .medium))
+                        Text("新会话").font(.system(size: 13, weight: .medium))
+                        Spacer()
+                        Text("⌘N").font(.system(size: 11)).foregroundStyle(.tertiary)
+                    }.padding(.horizontal, 10).frame(height: 32)
+                        .background(creating ? Color.primary.opacity(0.085) : .clear, in: RoundedRectangle(cornerRadius: 7))
+                        .contentShape(Rectangle())
+                }.buttonStyle(SidebarRowStyle())
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass").font(.system(size: 12)).foregroundStyle(.secondary)
+                    TextField("搜索会话", text: $store.search).textFieldStyle(.plain).font(.system(size: 13))
+                        .focused(searching)
+                    if !store.search.isEmpty {
+                        Button { store.search = "" } label: { Image(systemName: "xmark.circle.fill") }
+                            .buttonStyle(.plain).foregroundStyle(.tertiary)
+                    } else {
+                        Text("⌘F").font(.system(size: 11)).foregroundStyle(.tertiary)
+                    }
+                }.padding(.horizontal, 10).frame(height: 30)
+                    .background(Color.primary.opacity(scheme == .dark ? 0.08 : 0.05), in: RoundedRectangle(cornerRadius: 7))
+            }.padding(.horizontal, 10).padding(.top, 2)
+            HStack(spacing: 4) {
+                Picker("", selection: $mode) {
+                    ForEach(SidebarMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }.pickerStyle(.segmented).labelsHidden().controlSize(.small)
+                filterMenu
+            }.padding(.horizontal, 10).padding(.top, 10).padding(.bottom, 4)
+            if mode == .tree {
+                BrowseTabs(order: $order).controlSize(.small).padding(.horizontal, 10).padding(.bottom, 4)
+            }
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 1) {
+                    switch mode {
+                    case .recent: recentList
+                    case .projects: projectList
+                    case .tree:
+                        LibraryGroups(groups: LibraryGroup.make(filtered, order: order, search: "", host: { $0.machine }),
+                                      order: order, searching: !store.search.isEmpty, machine: { $0.machine },
+                                      selected: { $0.key == store.selected?.key && !creating }, open: open,
+                                      pinTitle: { pins.contains($0.key) ? "取消置顶" : "置顶" }, togglePin: togglePin)
+                    }
+                    if filtered.isEmpty && !store.loading {
+                        VStack(spacing: 6) {
+                            Image(systemName: store.search.isEmpty ? "tray" : "magnifyingglass").font(.system(size: 20)).foregroundStyle(.tertiary)
+                            Text(store.search.isEmpty ? "没有会话" : "没有匹配「\(store.search)」的会话").font(.callout).foregroundStyle(.secondary)
+                        }.frame(maxWidth: .infinity).padding(.top, 40)
+                    }
+                    if !store.warnings.isEmpty {
+                        Label(store.warnings.joined(separator: "\n"), systemImage: "exclamationmark.triangle")
+                            .font(.caption).foregroundStyle(.orange).textSelection(.enabled).padding(10)
+                    }
+                }.padding(.horizontal, 8).padding(.bottom, 12)
+            }
+            Divider().opacity(0.6)
+            footer
+        }.background(DeskInk.shelf(scheme))
+    }
+
+    private var filterMenu: some View {
+        Menu {
+            Section("机器") {
+                Picker("机器", selection: $hostFilter) {
+                    Text("全部机器").tag("")
+                    ForEach(store.hosts, id: \.self) { Text($0 == "local" ? "本机" : $0).tag($0) }
+                }.pickerStyle(.inline).labelsHidden()
+            }
+            Section("Agent") {
+                Picker("Agent", selection: $agentFilter) {
+                    Text("全部 Agent").tag("")
+                    ForEach(Session.supportedAgents, id: \.self) { Text($0).tag($0) }
+                }.pickerStyle(.inline).labelsHidden()
+            }
+        } label: {
+            Image(systemName: hostFilter.isEmpty && agentFilter.isEmpty ? "line.3.horizontal.decrease" : "line.3.horizontal.decrease.circle.fill")
+                .foregroundStyle(hostFilter.isEmpty && agentFilter.isEmpty ? Color.secondary : Color.accentColor)
+        }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().frame(width: 26)
+            .help("按机器或 Agent 筛选")
+    }
+
+    // MARK: recent
+
+    private enum Bucket: Int, CaseIterable {
+        case today, yesterday, week, month, older
+        var title: String { ["今天", "昨天", "近 7 天", "近 30 天", "更早"][rawValue] }
+        static func of(_ ms: Double) -> Bucket {
+            let date = Date(timeIntervalSince1970: ms / 1000), cal = Calendar.current
+            if cal.isDateInToday(date) { return .today }
+            if cal.isDateInYesterday(date) { return .yesterday }
+            let days = -date.timeIntervalSinceNow / 86400
+            return days < 7 ? .week : days < 30 ? .month : .older
+        }
+    }
+
+    @ViewBuilder private var recentList: some View {
+        let rows = filtered
+        let pinned = store.search.isEmpty ? pins.compactMap { key in rows.first { $0.key == key } } : []
+        if !pinned.isEmpty {
+            heading("置顶", symbol: "pin")
+            ForEach(pinned, id: \.key) { row($0, keyPrefix: "pin") }
+        }
+        let visible = Array(rows.prefix(recentLimit))
+        let buckets = Dictionary(grouping: visible) { Bucket.of($0.updated) }
+        ForEach(Bucket.allCases, id: \.self) { bucket in
+            if let items = buckets[bucket] {
+                heading(bucket.title)
+                ForEach(items, id: \.key) { row($0) }
+            }
+        }
+        if rows.count > recentLimit {
+            Button("显示更多（还有 \(rows.count - recentLimit) 个）") { recentLimit += 120 }
+                .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(.secondary).padding(.leading, 10).padding(.vertical, 8)
+        }
+    }
+
+    // MARK: projects
+
+    private struct ProjectGroup: Identifiable {
+        let id: String
+        let host: String
+        let project: String
+        let sessions: [Session]
+        var name: String { project.isEmpty ? "无项目" : URL(fileURLWithPath: project).lastPathComponent }
+    }
+
+    @ViewBuilder private var projectList: some View {
+        let groups = Dictionary(grouping: filtered) { $0.host + "\u{1f}" + $0.project }
+            .map { ProjectGroup(id: $0.key, host: $0.value[0].host, project: $0.value[0].project, sessions: $0.value) }
+            .sorted { ($0.sessions.first?.updated ?? 0) > ($1.sessions.first?.updated ?? 0) }
+        ForEach(groups) { group in
+            let open = !collapsed.contains(group.id) || !store.search.isEmpty
+            Button {
+                if collapsed.contains(group.id) { collapsed.remove(group.id) } else { collapsed.insert(group.id) }
+            } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: open ? "folder" : "folder.fill").font(.system(size: 12)).foregroundStyle(.secondary).frame(width: 16)
+                    Text(verbatim: group.name).font(.system(size: 13, weight: .medium)).lineLimit(1)
+                    if group.host != "local" { HostTag(host: group.host) }
+                    Spacer(minLength: 4)
+                    Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(.tertiary)
+                        .rotationEffect(.degrees(open ? 90 : 0))
+                }.padding(.horizontal, 8).frame(height: 28).contentShape(Rectangle())
+            }.buttonStyle(SidebarRowStyle()).padding(.top, 6).help(group.project)
+                .contextMenu {
+                    Button("在此项目新建会话") { newChat() }
+                    if !group.project.isEmpty { Button("复制项目路径") { Clipboard.copy(group.project) } }
+                }
+            if open {
+                let all = expandedProjects.contains(group.id)
+                ForEach(group.sessions.prefix(all ? group.sessions.count : 5), id: \.key) { row($0, indent: 16, showsProject: false) }
+                if group.sessions.count > 5 {
+                    Button(all ? "收起" : "显示全部 \(group.sessions.count) 个") {
+                        if all { expandedProjects.remove(group.id) } else { expandedProjects.insert(group.id) }
+                    }.buttonStyle(.plain).font(.system(size: 11.5)).foregroundStyle(.secondary).padding(.leading, 40).padding(.vertical, 4)
+                }
+            }
+        }
+    }
+
+    // MARK: rows
+
+    private func heading(_ title: String, symbol: String? = nil) -> some View {
+        HStack(spacing: 4) {
+            if let symbol { Image(systemName: symbol).font(.system(size: 9)) }
+            Text(title)
+        }.font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
+            .padding(.leading, 10).padding(.top, 14).padding(.bottom, 3)
+    }
+
+    private func row(_ session: Session, keyPrefix: String = "", indent: CGFloat = 0, showsProject: Bool = true) -> some View {
+        let selected = session.key == store.selected?.key && !creating
+        return Button { open(session) } label: {
+            HStack(spacing: 8) {
+                AgentMark(agent: session.agent, size: 15)
+                Text(verbatim: session.shortTitle).font(.system(size: 13)).lineLimit(1)
+                    .foregroundStyle(session.archived == true ? .secondary : .primary)
+                Spacer(minLength: 4)
+                if session.host != "local" && hostFilter.isEmpty { HostTag(host: session.host) }
+                Text(RelativeStamp.short(session.updated)).font(.system(size: 11)).foregroundStyle(.tertiary)
+                    .monospacedDigit().fixedSize()
+            }.padding(.leading, 8 + indent).padding(.trailing, 8).frame(height: 30)
+                .background(selected ? Color.primary.opacity(scheme == .dark ? 0.12 : 0.085) : .clear, in: RoundedRectangle(cornerRadius: 7))
+                .contentShape(Rectangle())
+        }.buttonStyle(SidebarRowStyle())
+            .help([session.title, session.agent + " · " + session.machine, session.project].filter { !$0.isEmpty }.joined(separator: "\n"))
+            .onHover { inside in
+                if inside {
+                    hovered = session.key
+                    prefetching?.cancel()
+                    guard session.key != store.selected?.key else { return }
+                    prefetching = Task {
+                        try? await Task.sleep(nanoseconds: 120_000_000)
+                        guard !Task.isCancelled else { return }
+                        await ConversationCache.shared.prefetch(session)
+                    }
+                } else if hovered == session.key { hovered = nil; prefetching?.cancel() }
+            }
+            .contextMenu {
+                Button(pins.contains(session.key) ? "取消置顶" : "置顶") { togglePin(session) }
+                Divider()
+                Button("复制会话标题") { Clipboard.copy(session.shortTitle) }
+                Button("复制会话 ID") { Clipboard.copy(session.id) }
+                if !session.project.isEmpty { Button("复制项目路径") { Clipboard.copy(session.project) } }
+            }
+    }
+
+    // MARK: footer
+
+    private var footer: some View {
+        HStack(spacing: 4) {
+            Button { hostsOpen.toggle() } label: {
+                HStack(spacing: 6) {
+                    Circle().fill(store.online.isEmpty ? Color.orange : Color.green).frame(width: 7, height: 7)
+                    Text(store.loading ? "正在同步…" : "\(store.online.count)/\(store.hosts.count) 台机器在线")
+                        .font(.system(size: 12)).foregroundStyle(.secondary)
+                    Image(systemName: "chevron.up").font(.system(size: 8, weight: .semibold)).foregroundStyle(.tertiary)
+                }.padding(.horizontal, 8).frame(height: 28).contentShape(Rectangle())
+            }.buttonStyle(SidebarRowStyle())
+                .popover(isPresented: $hostsOpen, arrowEdge: .top) { hostsPanel }
+            Spacer()
+            Button(action: pair) { Image(systemName: "iphone") }.buttonStyle(ChromeIconStyle()).help("手机连接")
+            Button { Task { await store.refresh() } } label: {
+                Image(systemName: "arrow.clockwise").rotationEffect(.degrees(store.loading ? 360 : 0))
+                    .animation(store.loading ? .linear(duration: 0.9).repeatForever(autoreverses: false) : .default, value: store.loading)
+            }.buttonStyle(ChromeIconStyle()).help("刷新会话列表").disabled(store.loading)
+        }.padding(.horizontal, 6).frame(height: 40)
+    }
+
+    private var hostsPanel: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text("机器").font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary).padding(.horizontal, 10).padding(.top, 10).padding(.bottom, 4)
+            ForEach(store.hosts, id: \.self) { host in
+                let online = store.online.contains(host)
+                let count = store.sessions.filter { $0.host == host }.count
+                HStack(spacing: 8) {
+                    Image(systemName: host == "local" ? "laptopcomputer" : "server.rack").frame(width: 18).foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(host == "local" ? "本机" : host).font(.system(size: 13))
+                        Text(online ? "在线 · \(count) 个会话" : "离线或无法连接").font(.system(size: 11)).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Circle().fill(online ? Color.green : Color.orange).frame(width: 7, height: 7)
+                    if host != "local" {
+                        Button { store.remove(host) } label: { Image(systemName: "minus.circle") }
+                            .buttonStyle(.plain).foregroundStyle(.tertiary).help("移除这台机器")
+                    }
+                }.padding(.horizontal, 10).frame(height: 40)
+            }
+            Divider().padding(.vertical, 4)
+            Button { hostsOpen = false; addHost() } label: {
+                Label("连接 SSH 开发机…", systemImage: "plus").frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 10).frame(height: 28).contentShape(Rectangle())
+            }.buttonStyle(SidebarRowStyle())
+            Button { hostsOpen = false; pair() } label: {
+                Label("手机连接…", systemImage: "iphone").frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 10).frame(height: 28).contentShape(Rectangle())
+            }.buttonStyle(SidebarRowStyle()).padding(.bottom, 6)
+        }.font(.system(size: 13)).frame(width: 280).padding(.horizontal, 4)
+    }
+}
+
+struct HostTag: View {
+    let host: String
+    var body: some View {
+        Text(verbatim: host).font(.system(size: 10, weight: .medium)).foregroundStyle(.secondary)
+            .lineLimit(1).truncationMode(.middle).frame(maxWidth: 76)
+            .padding(.horizontal, 5).padding(.vertical, 1.5)
+            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 4))
+            .fixedSize(horizontal: true, vertical: false)
+    }
+}
+
+enum RelativeStamp {
+    static func short(_ ms: Double) -> String {
+        guard ms > 0 else { return "" }
+        let date = Date(timeIntervalSince1970: ms / 1000)
+        let seconds = -date.timeIntervalSinceNow
+        if seconds < 60 { return "刚刚" }
+        if seconds < 3600 { return "\(Int(seconds / 60)) 分钟" }
+        let cal = Calendar.current
+        if cal.isDateInToday(date) { return date.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits)) }
+        if cal.isDateInYesterday(date) { return "昨天" }
+        if seconds < 7 * 86400 { return "\(Int(seconds / 86400)) 天" }
+        if cal.isDate(date, equalTo: Date(), toGranularity: .year) { return date.formatted(.dateTime.month(.defaultDigits).day()) }
+        return date.formatted(.dateTime.year(.twoDigits).month(.defaultDigits).day())
+    }
+}
+
+/// Sidebar rows: hover highlight without the default button chrome.
+struct SidebarRowStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View { Row(configuration: configuration) }
+    private struct Row: View {
+        let configuration: ButtonStyleConfiguration
+        @State private var hovering = false
+        var body: some View {
+            configuration.label
+                .background(Color.primary.opacity(configuration.isPressed ? 0.1 : hovering ? 0.05 : 0), in: RoundedRectangle(cornerRadius: 7))
+                .onHover { hovering = $0 }
+        }
     }
 }
