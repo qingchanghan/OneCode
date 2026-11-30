@@ -145,11 +145,20 @@ struct MessageRow: View {
                 ForEach(images, id: \.self) { InlineImage(reference: $0) }
             }
             if event.truncated { Text("内容已截断").font(.caption).foregroundStyle(.secondary) }
-            #if os(macOS)
-            if event.kind != "attachment" && event.kind != "user" { copy.padding(.leading, -5) }
-            #endif
         }
         .frame(maxWidth: .infinity, alignment: event.kind == "user" ? .trailing : .leading)
+        #if os(macOS)
+        // Floats over the reply's top-right corner on hover; takes no space in the column.
+        .overlay(alignment: .topTrailing) {
+            if event.kind != "attachment" && event.kind != "user" {
+                CopyButton(label: "复制回复（Markdown 原文）") { copyText }
+                    .contextMenu { copyItems }
+                    .padding(2).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 7))
+                    .offset(y: -6)
+                    .opacity(hovering ? 1 : 0).animation(.easeOut(duration: 0.12), value: hovering)
+            }
+        }
+        #endif
         .contentShape(Rectangle())
         #if os(macOS)
         .onHover { hovering = $0 }

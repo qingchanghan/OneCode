@@ -69,7 +69,7 @@ struct ConversationStatusBar: View {
         #else
         GeometryReader { geometry in
             HStack(spacing: geometry.size.width < 420 ? 4 : 10) {
-                ForEach(Meter.allCases) { meter in
+                ForEach(visibleMeters) { meter in
                     Button {
                         opened = opened == meter ? nil : meter
                     } label: {
@@ -100,6 +100,12 @@ struct ConversationStatusBar: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }.frame(height: 24)
         #endif
+    }
+
+    /// Meters that have something to show; the context ring is dropped when the
+    /// native record gives no window or occupancy.
+    private var visibleMeters: [Meter] {
+        Meter.allCases.filter { $0 != .context || metrics?.context?.ratio != nil || loading }
     }
 
     private var contextRing: some View {
