@@ -24,6 +24,8 @@ struct WorkspaceView: View {
     @State private var showChanges = false
     @State private var expandedChanges = false
     @State private var trail = [String]()
+    @State private var switching = false
+    @State private var switchQuery = ""
     @State private var cursor = -1
     private var pins: [String] { (try? JSONDecoder().decode([String].self, from: pinData)) ?? [] }
 
@@ -68,6 +70,16 @@ struct WorkspaceView: View {
             }.frame(minWidth: 440, maxWidth: .infinity, maxHeight: .infinity)
                 .background(DeskInk.paper(scheme)).ignoresSafeArea(.container, edges: .top)
         }.frame(minWidth: 760, minHeight: 520)
+        .overlay(alignment: .top) {
+            if switching {
+                ZStack(alignment: .top) {
+                    Color.black.opacity(0.12).ignoresSafeArea().onTapGesture { switching = false }
+                    QuickSwitcher(store: store, initialQuery: switchQuery, open: { session in
+                        switching = false; creating = false; store.selected = session
+                    }, close: { switching = false }).padding(.top, 90)
+                }.transition(.opacity)
+            }
+        }
         .ignoresSafeArea(.container, edges: .top)
         .background {
             VStack {
@@ -123,6 +135,8 @@ struct WorkspaceView: View {
             case "dismiss": creating = false; pairing = false; adding = false
             case "focusSearch": sidebar = true; searching = true
             case "deselect": creating = false; store.selected = nil
+            case "quickOpen": switchQuery = ""; withAnimation(.easeOut(duration: 0.1)) { switching.toggle() }
+            case "quickQuery": switchQuery = argument; switching = true
             case "step":
                 let rows = store.sessions.filter { (hostFilter.isEmpty || $0.host == hostFilter) && (agentFilter.isEmpty || $0.agent == agentFilter) }
                 guard !rows.isEmpty else { break }
