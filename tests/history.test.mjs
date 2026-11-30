@@ -51,3 +51,34 @@ test('DeepSeek progress and tool output remain distinct from the final reply', t
     ['user','','start'],['assistant','commentary','looking'],['tool','','read'],['tool','result','result'],['summary','reasoning','shown summary'],['assistant','','finished']
   ])
 })
+
+test('Codex database-only conversations can be opened and paged with public reasoning only', async t => {
+  const {DatabaseSync} = await import('node:sqlite')
+  const home = mkdtempSync(join(tmpdir(), 'harnessdesk-codex-'))
+  t.after(() => rmSync(home,{recursive:true,force:true}))
+  const state = new DatabaseSync(join(home,'state_5.sqlite'))
+  state.exec("CREATE TABLE threads(id,title,cwd,updated_at,rollout_path,archived)")
+  state.prepare('INSERT INTO threads VALUES(?,?,?,?,?,?)').run('target','example','/repo',1,join(home,'removed.jsonl'),0)
+  state.close()
+  const db = new DatabaseSync(join(home,'thread_history_1.sqlite'))
+  db.exec("CREATE TABLE thread_items(thread_id,rollout_ordinal,item_type,item_json); CREATE TABLE thread_turns(thread_id)")
+  const insert = db.prepare('INSERT INTO thread_items VALUES(?,?,?,?)')
+  const sequence = [
+    {type:'userMessage',content:[{type:'text',text:'start'}]},
+    {type:'reasoning',summary:[],content:['private']},
+    {type:'reasoning',summary:['visible'],content:['private']},
+    {type:'commandExecution',command:'pwd',aggregatedOutput:'/repo'},
+    {type:'agentMessage',text:'finished',phase:'final_answer'}
+  ]
+  sequence.forEach((v,i) => insert.run('target',i,v.type,JSON.stringify(v)))
+  insert.run('other',0,'agentMessage',JSON.stringify({type:'agentMessage',text:'other thread'}))
+  db.close()
+  const run = before => JSON.parse(execFileSync(process.execPath,['--no-warnings',worker,
+    Buffer.from(JSON.stringify({op:'history',agent:'Codex',id:'target',limit:2,before})).toString('base64')],
+    {env:{...process.env,CODEX_HOME:home}}))
+  const last = run()
+  assert.equal(last.total,4)
+  assert.equal(last.start,2)
+  assert.deepEqual(last.items.map(v=>v.text),['pwd\n/repo','finished'])
+  assert.deepEqual(run(last.start).items.map(v=>v.text),['start','visible'])
+})

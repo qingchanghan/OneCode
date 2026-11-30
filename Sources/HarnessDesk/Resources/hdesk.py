@@ -56,7 +56,7 @@ def main():
     history.add_argument("agent")
     history.add_argument("id")
     history.add_argument("--before",type=int)
-    for op in ("status","send","steer"):
+    for op in ("status","send","steer","queue"):
         command = sub.add_parser(op)
         command.add_argument("agent")
         command.add_argument("id")
@@ -64,7 +64,7 @@ def main():
             command.add_argument("--turn-id", help="Codex 界面所显示的活动轮次 ID")
     args = ap.parse_args()
     hosts = list(dict.fromkeys(args.host or ["local"]))
-    if args.op in ("status","send","steer"):
+    if args.op in ("status","send","steer","queue"):
         if len(hosts)!=1: ap.error("实时操作需要指定一台主机")
         text = sys.stdin.read() if args.op!="status" else ""
         request = dict(op=args.op, agent=args.agent, id=args.id, text=text)

@@ -21,5 +21,5 @@ struct Usage: Decodable {
     }
 }
 struct History: Decodable { let items: [Event]; let total, start: Int; let usage: Usage? }
-struct Owner: Decodable { let connected, running: Bool; let detail, turn: String? }
+struct Owner: Decodable { let connected, running: Bool; let detail, turn: String?; var canQueue: Bool? = nil }
 struct Receipt: Decodable { let accepted: Bool }

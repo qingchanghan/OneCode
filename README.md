@@ -25,8 +25,9 @@ open .build/HarnessDesk.app --args --ssh devbox
 - 浏览对话。客户端选中一条会话后约每三秒轮询，SSH 耗时另计。只提取受支持的原生消息类型，包括文本、部分工具事件和 Codex 公开的思考摘要。
 - 标题下显示最近一次原生用量。Codex、Claude Code、DeepSeek 可显示输入和输出 token，以及字段足够时的缓存命中率。Codex 上报窗口容量时也会显示。用量对应最近一次原生报告。
 - 向原生服务已经接入的 Codex、DeepSeek 对话发文本。在原生服务报告运行中时可以选择「引导当前轮」。DeepSeek 还支持「排到下一轮」。使用原生服务自身的权限决策。
+- Mac 上的 Codex 实时接口未开放时仍可浏览历史。支持原生队列的本地 Codex 可通过「加入 Codex 队列」保存下一条留言，打开历史不会启动新一轮。
 - Codex 使用已有 app-server Unix socket；DeepSeek 使用运行中 Web Host 发布给当前用户的实例描述和原生登录流程。实时命令在会话所在的主机执行。
-- 索引由各产品能访问的数据决定。Codex 读取原生 state 数据库，Claude 读取项目 JSONL，DeepSeek 读取已落盘的会话及标题投影，Antigravity 读取各产品的 summaries 数据库。正文文件缺失时界面会显示原因。
+- 索引由各产品能访问的数据决定。Codex 读取原生 state 数据库，旧 JSONL 缺失时从分页历史数据库读取正文，Claude 读取项目 JSONL，DeepSeek 读取已落盘的会话及标题投影，Antigravity 读取各产品的 summaries 数据库。正文文件缺失时界面会显示原因。
 
 ## 命令行
 

@@ -152,7 +152,23 @@ struct Conversation: View {
                                 Button(o.running ? "排到下一轮":"发送"){Task{await send("send")}}.buttonStyle(.borderedProminent)
                             }
                         }.disabled(sending || draft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
-                    } else { Text(ownerError.isEmpty ? (owner?.detail ?? "正在检查原生连接…"):ownerError).font(.caption).foregroundStyle(.secondary) }
+                    } else if let owner {
+                        let canQueue = owner.canQueue == true && session.archived != true && session.subagent != true
+                        Label(canQueue ? "等待 Codex 接入" : "历史会话", systemImage: canQueue ? "clock" : "book")
+                            .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                        Text(owner.detail ?? "实时连接暂不可用。").font(.caption).foregroundStyle(.secondary)
+                        if canQueue {
+                            TextField("为这条会话留言…", text:$draft, axis:.vertical).lineLimit(2...6).textFieldStyle(.plain)
+                            HStack {
+                                Text("消息保存在原生队列，处理时间由 Codex 决定。").font(.caption).foregroundStyle(.secondary)
+                                Spacer()
+                                Button("加入 Codex 队列") { Task { await send("queue") } }
+                                    .disabled(sending || draft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
+                            }
+                        }
+                    } else {
+                        Text(ownerError.isEmpty ? "正在检查原生连接…" : ownerError).font(.caption).foregroundStyle(.secondary)
+                    }
                     if !feedback.isEmpty { Text(feedback).font(.caption).foregroundStyle(.secondary).textSelection(.enabled) }
                 }.padding(14)
                     .background(DeskInk.raised(scheme), in: RoundedRectangle(cornerRadius: 16))
@@ -194,7 +210,7 @@ struct Conversation: View {
         do {
             let target = turn.map { ["--turn-id",$0] } ?? []
             let r:Receipt=try await Worker.call(args+[op,session.agent,session.id]+target,input:text)
-            if r.accepted { if draft==text { draft="" };feedback=op=="steer" ? "原生服务已接收引导":"原生服务已接收消息" }
+            if r.accepted { if draft==text { draft="" };feedback=op=="queue" ? "已加入 Codex 原生队列" : (op=="steer" ? "原生服务已接收引导":"原生服务已接收消息") }
         } catch {feedback=error.localizedDescription}
     }
 }

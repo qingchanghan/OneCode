@@ -30,13 +30,12 @@ function add(agent, id, title, project, time, file, archived = null, subagent = 
   catalog.push({ agent, id, title: String(title || id).slice(0, 180),
     project: project || '', updated: Number(time) || 0, archived, subagent })
 }
-function rows(file, query) {
-  if (!fs.existsSync(file)) return []
+function withDatabase(file, operation) {
   // Some retired WAL databases no longer have sidecars. Immutable reads are
   // only used if normal read-only access fails and there is no live WAL.
   function read(location) {
     const db = new DatabaseSync(location, { readOnly: true })
-    try { return db.prepare(query).all() } finally { db.close() }
+    try { return operation(db) } finally { db.close() }
   }
   try { return read(file) }
   catch (e) {
@@ -44,6 +43,9 @@ function rows(file, query) {
     const uri = pathToFileURL(file); uri.search = 'immutable=1'
     return read(uri.href)
   }
+}
+function rows(file, query) {
+  return fs.existsSync(file) ? withDatabase(file, db => db.prepare(query).all()) : []
 }
 // DSH appends independent Zstandard frames. Node 22 stops after the first
 // frame. Walk RFC 8878 frame/block headers so memory scales with one frame.
@@ -238,6 +240,57 @@ function publicItems(agent,r) {
   return items
 }
 
+// Newer Codex versions retain completed conversations in the paginated store
+// after retiring their JSONL. Only read fields shown in the native transcript.
+function codexStoredHistory(id, limit, before) {
+  const versions = entries(codex).map(e => e.name).filter(n => /^thread_history_\d+\.sqlite$/.test(n))
+    .sort((a,b) => Number(b.match(/\d+/)[0]) - Number(a.match(/\d+/)[0]))
+  if (!versions.length) return null
+  return withDatabase(path.join(codex, versions[0]), db => {
+    db.exec('BEGIN')
+    const exists = db.prepare('SELECT 1 FROM thread_items WHERE thread_id=? LIMIT 1').get(id)
+    if (!exists) {
+      if (db.prepare('SELECT 1 FROM thread_turns WHERE thread_id=? LIMIT 1').get(id)) return {items:[],total:0,start:0,warnings}
+      return null
+    }
+    const kinds = ['userMessage','agentMessage','plan','commandExecution','mcpToolCall','dynamicToolCall',
+      'webSearch','fileChange','imageView','imageGeneration','collabAgentToolCall','subAgentActivity','contextCompaction']
+    const where = "thread_id=? AND (item_type IN (" + kinds.map(() => '?').join(',') +
+      ") OR (item_type='reasoning' AND json_array_length(item_json,'$.summary')>0))"
+    const params = [id,...kinds]
+    const {total} = db.prepare('SELECT count(*) AS total FROM thread_items WHERE '+where).get(...params)
+    const end = Math.min(total,before), start = Math.max(0,end-limit)
+    // Binary image data and private reasoning content never leave the database.
+    const page = db.prepare("SELECT CASE WHEN item_type='reasoning' THEN json_object('type',item_type,'summary',json_extract(item_json,'$.summary')) " +
+      "WHEN item_type IN ('imageView','imageGeneration') THEN json_object('type',item_type) " +
+      "ELSE item_json END AS item FROM thread_items WHERE "+where+" ORDER BY rollout_ordinal LIMIT ? OFFSET ?")
+    const items = page.all(...params,end-start,start).map(row => codexStoredItem(JSON.parse(row.item)))
+    return {items,total,start,warnings}
+  })
+}
+function codexStoredItem(item) {
+  const textOf = content => (Array.isArray(content) ? content : []).map(block =>
+    ['image','localImage'].includes(block?.type) ? '图片附件' : block?.text).filter(t => typeof t === 'string').join('\n')
+  let kind = 'tool', text, activityType
+  switch (item.type) {
+    case 'userMessage': kind='user'; text=textOf(item.content); break
+    case 'agentMessage': kind='assistant'; text=item.text; if (item.phase==='commentary') activityType='commentary'; break
+    case 'reasoning': kind='summary'; text=item.summary.filter(t => typeof t==='string').join('\n'); break
+    case 'plan': kind='summary'; text=item.text; break
+    case 'commandExecution': text=[item.command,item.aggregatedOutput].filter(Boolean).join('\n'); break
+    case 'fileChange': text=(item.changes || []).map(f=>[f.path,f.diff].filter(Boolean).join('\n')).join('\n'); break
+    case 'mcpToolCall': text=[item.tool,textOf(item.result?.content),item.error?.message].filter(Boolean).join('\n'); break
+    case 'dynamicToolCall': text=[item.tool,textOf(item.contentItems)].filter(Boolean).join('\n'); break
+    case 'webSearch': text=item.query || '网页搜索'; break
+    case 'imageView': case 'imageGeneration': kind='attachment'; text='图片附件'; break
+    case 'collabAgentToolCall': text=item.tool; break
+    case 'subAgentActivity': text=item.kind; break
+    case 'contextCompaction': text='压缩上下文'; break
+  }
+  if (typeof text!=='string' || !text.trim()) text = item.type
+  return {kind,text:text.slice(0,12000),truncated:text.length>12000,...(activityType ? {activityType} : {})}
+}
+
 async function main() {
   const request = JSON.parse(Buffer.from(process.argv.at(-1),'base64').toString())
   const viewing = request.op==='history'
@@ -249,12 +302,19 @@ async function main() {
   }
   if (!viewing) return {sessions:catalog.sort((a,b)=>b.updated-a.updated),warnings}
   const file = locations.get(request.agent+'/'+request.id)
-  if (!file) throw new Error('会话不在这台主机的索引中')
-  if (!fs.existsSync(file)) throw new Error('原生索引中有此会话，当前找不到可读取的正文文件')
+  if (!locations.has(request.agent+'/'+request.id)) throw new Error('会话不在这台主机的索引中')
   // Keep the newest page; only public display fields leave the host.
   const limit = Number.isInteger(request.limit) ? Math.max(1, Math.min(request.limit, 300)) : 300
   const items = []
   const before = Number.isSafeInteger(request.before) && request.before >= 0 ? request.before : Infinity
+  if (!file || !fs.existsSync(file)) {
+    if (request.agent === 'Codex') {
+      const stored = codexStoredHistory(request.id,limit,before)
+      if (stored) return stored
+      throw new Error('Codex 有此会话的索引，但当前主机没有保存可读取的正文。')
+    }
+    throw new Error('原生索引中有此会话，当前找不到可读取的正文文件')
+  }
   let total = 0, usage
   for await (const r of records(file,file.endsWith('.zstd'))) {
     const sample = reportedUsage(request.agent,r)
