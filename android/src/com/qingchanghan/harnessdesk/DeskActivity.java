@@ -33,14 +33,100 @@ public final class DeskActivity extends Activity {
         else connect(URI.create(saved), "");
     }
 
+    private int dp(float v) { return Math.round(v * getResources().getDisplayMetrics().density); }
+    private boolean night() {
+        return (getResources().getConfiguration().uiMode & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
+            == android.content.res.Configuration.UI_MODE_NIGHT_YES;
+    }
+
+    /** First-run screen: what OneCode is, where the token comes from, and a paste field. */
     private void pair() {
+        boolean dark = night();
+        int ink = dark ? 0xFFF2F1EF : 0xFF202124, muted = dark ? 0xFFA6A7AD : 0xFF63676D;
+        int paper = dark ? 0xFF18191B : 0xFFFAFAF9, card = dark ? 0xFF232427 : 0xFFFFFFFF, accent = 0xFF4370CC;
+        android.widget.ScrollView scroll = new android.widget.ScrollView(this);
+        scroll.setBackgroundColor(paper);
+        scroll.setFillViewport(true);
+        android.widget.LinearLayout column = new android.widget.LinearLayout(this);
+        column.setOrientation(android.widget.LinearLayout.VERTICAL);
+        column.setGravity(android.view.Gravity.CENTER_HORIZONTAL);
+        column.setPadding(dp(24), dp(56), dp(24), dp(32));
+        scroll.addView(column);
+
+        android.widget.ImageView icon = new android.widget.ImageView(this);
+        icon.setImageResource(getApplicationInfo().icon);
+        icon.setClipToOutline(true);
+        icon.setOutlineProvider(new android.view.ViewOutlineProvider() {
+            @Override public void getOutline(android.view.View view, android.graphics.Outline outline) {
+                outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), dp(18));
+            }
+        });
+        column.addView(icon, new android.widget.LinearLayout.LayoutParams(dp(76), dp(76)));
+
+        android.widget.TextView title = new android.widget.TextView(this);
+        title.setText("连接你的开发机");
+        title.setTextSize(24); title.setTextColor(ink); title.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        title.setPadding(0, dp(16), 0, dp(8)); title.setGravity(android.view.Gravity.CENTER);
+        column.addView(title);
+
+        android.widget.TextView intro = new android.widget.TextView(this);
+        intro.setText("在手机上继续 Mac 和 SSH 开发机里的 Codex、DeepSeek Harness、Claude Code 与 Antigravity 会话。");
+        intro.setTextSize(15); intro.setTextColor(muted); intro.setGravity(android.view.Gravity.CENTER);
+        intro.setLineSpacing(0, 1.2f);
+        column.addView(intro);
+
+        android.widget.TextView steps = new android.widget.TextView(this);
+        steps.setText("1  在 Mac 上打开 OneCode，点侧栏底部的手机图标\n2  点「复制连接令牌」，发到这部手机后粘贴到下面");
+        steps.setTextSize(14); steps.setTextColor(ink); steps.setLineSpacing(dp(6), 1f);
+        steps.setPadding(dp(16), dp(14), dp(16), dp(14));
+        android.graphics.drawable.GradientDrawable stepsBg = new android.graphics.drawable.GradientDrawable();
+        stepsBg.setColor(card); stepsBg.setCornerRadius(dp(14));
+        steps.setBackground(stepsBg);
+        android.widget.LinearLayout.LayoutParams stepsLp = new android.widget.LinearLayout.LayoutParams(-1, -2);
+        stepsLp.topMargin = dp(24);
+        column.addView(steps, stepsLp);
+
         EditText field = new EditText(this);
-        field.setHint("连接令牌或 HTTPS 配对链接");
+        field.setHint("HD1.… 或 https://…");
         field.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("连接 OneCode")
-            .setMessage("粘贴 Mac 上复制的个人连接令牌。").setView(field)
-            .setPositiveButton("连接", null).setNegativeButton("取消",(d,w)->finish()).create();
-        dialog.setOnShowListener(d -> dialog.getButton(-1).setOnClickListener(v -> {
+        field.setTextColor(ink); field.setHintTextColor(muted); field.setSingleLine(true);
+        field.setTypeface(android.graphics.Typeface.DEFAULT);
+        field.setPadding(dp(14), 0, dp(14), 0);
+        android.graphics.drawable.GradientDrawable fieldBg = new android.graphics.drawable.GradientDrawable();
+        fieldBg.setColor(card); fieldBg.setCornerRadius(dp(12)); fieldBg.setStroke(dp(1), dark ? 0xFF37383B : 0xFFE0E1E2);
+        field.setBackground(fieldBg);
+        android.widget.LinearLayout.LayoutParams fieldLp = new android.widget.LinearLayout.LayoutParams(-1, dp(50));
+        fieldLp.topMargin = dp(20);
+        column.addView(field, fieldLp);
+
+        android.widget.Button paste = new android.widget.Button(this);
+        paste.setText("从剪贴板粘贴"); paste.setAllCaps(false); paste.setTextColor(accent);
+        paste.setBackgroundColor(0x00000000);
+        paste.setOnClickListener(v -> {
+            android.content.ClipboardManager board = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            if (board != null && board.hasPrimaryClip() && board.getPrimaryClip().getItemCount() > 0) {
+                CharSequence text = board.getPrimaryClip().getItemAt(0).coerceToText(this);
+                if (text != null) field.setText(text.toString().trim());
+            }
+        });
+        column.addView(paste, new android.widget.LinearLayout.LayoutParams(-2, dp(44)));
+
+        android.widget.Button go = new android.widget.Button(this);
+        go.setText("连接"); go.setAllCaps(false); go.setTextColor(0xFFFFFFFF); go.setTextSize(16);
+        android.graphics.drawable.GradientDrawable goBg = new android.graphics.drawable.GradientDrawable();
+        goBg.setColor(accent); goBg.setCornerRadius(dp(14));
+        go.setBackground(goBg);
+        android.widget.LinearLayout.LayoutParams goLp = new android.widget.LinearLayout.LayoutParams(-1, dp(52));
+        goLp.topMargin = dp(8);
+        column.addView(go, goLp);
+
+        android.widget.TextView note = new android.widget.TextView(this);
+        note.setText("令牌只保存在这台设备上，下次打开会自动连接。");
+        note.setTextSize(12); note.setTextColor(muted); note.setGravity(android.view.Gravity.CENTER);
+        note.setPadding(0, dp(18), 0, 0);
+        column.addView(note);
+
+        go.setOnClickListener(v -> {
             try {
                 String input = field.getText().toString().trim(), fragment;
                 URI uri;
@@ -60,10 +146,10 @@ public final class DeskActivity extends Activity {
                     throw new IllegalArgumentException();
                 URI origin = new URI("https",null,uri.getHost(),uri.getPort(),"/",null,null);
                 getPreferences(MODE_PRIVATE).edit().putString("relay",origin.toString()).apply();
-                field.setText(""); dialog.dismiss(); connect(origin, "#"+fragment);
-            } catch (Exception e) { field.setError("配对信息无效"); }
-        }));
-        dialog.show();
+                field.setText(""); connect(origin, "#"+fragment);
+            } catch (Exception e) { field.setError("令牌或配对链接无效，请从 Mac 重新复制"); }
+        });
+        setContentView(scroll);
     }
 
     private void connect(URI origin, String fragment) {
