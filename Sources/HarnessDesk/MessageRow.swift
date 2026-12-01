@@ -170,6 +170,7 @@ struct MessageRow: View {
     /// Attachments sent by the user sit on the user's side of the column.
     var fromUser = false
     @State private var hovering = false
+    @State private var chipHover = false
 
     var body: some View {
         VStack(alignment: trailing ? .trailing : .leading, spacing: 4) {
@@ -217,8 +218,9 @@ struct MessageRow: View {
                 CopyButton(label: "复制回复（Markdown 原文）") { copyText }
                     .contextMenu { copyItems }
                     .padding(2).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 7))
-                    .offset(y: -6)
-                    .opacity(hovering ? 1 : 0).animation(.easeOut(duration: 0.12), value: hovering)
+                    .onHover { chipHover = $0 }
+                    .offset(x: 34, y: -4)  // in the margin beside the column, so it never covers text
+                    .opacity(hovering || chipHover ? 1 : 0).animation(.easeOut(duration: 0.12), value: hovering || chipHover)
             }
         }
         #endif
