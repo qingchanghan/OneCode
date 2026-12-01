@@ -59,7 +59,16 @@ struct Conversation: View {
     @State private var findText = ""
     @State private var hitIndex = 0
     @FocusState private var findFocused: Bool
-    private var hits: [Int] { TranscriptView.matches(events, start: pageStart, query: findText) }
+    /// Matches across the whole conversation (event indices, from the host) merged with the loaded page.
+    @State private var allHits: [Int]?
+    @State private var searchingAll = false
+    @State private var pendingJump: Int?
+    @State private var jumpToken = 0
+    private var hits: [Int] {
+        let local = TranscriptView.matches(events, start: pageStart, query: findText)
+        guard let allHits else { return local }
+        return Array(Set(allHits).union(local)).sorted()
+    }
     @State private var scrollRequest = 0
     @State private var viewport: CGFloat = 600
     @State private var dropping = false
@@ -116,6 +125,7 @@ struct Conversation: View {
             switch note.userInfo?["command"] as? String {
             case "settings": settingsOpen = true
             case "details": inspector = true
+            case "findFirst": hitIndex = 0
             case "find":
                 withAnimation(.easeOut(duration: 0.12)) { finding = true }
                 findFocused = true
@@ -225,7 +235,34 @@ struct Conversation: View {
     private func jump(_ scroll: ScrollViewProxy) {
         guard finding, !hits.isEmpty else { return }
         let id = hits[min(hitIndex, hits.count - 1)]
-        withAnimation(.easeOut(duration: 0.2)) { scroll.scrollTo("block-\(id)", anchor: .center) }
+        if id >= pageStart && id < pageStart + events.count {
+            withAnimation(.easeOut(duration: 0.2)) { scroll.scrollTo("block-\(id)", anchor: .center) }
+            return
+        }
+        // An older (or newer) match outside the loaded page: load the page that holds it, then scroll.
+        pendingJump = id
+        before = id + 150 >= total ? nil : id + 150
+        Task {
+            await loadHistory()
+            jumpToken += 1
+        }
+    }
+
+    private func searchWholeConversation() async {
+        let query = findText.trimmingCharacters(in: .whitespaces)
+        guard finding, !query.isEmpty else { allHits = nil; return }
+        try? await Task.sleep(nanoseconds: 350_000_000)
+        guard !Task.isCancelled, query == findText.trimmingCharacters(in: .whitespaces) else { return }
+        searchingAll = true
+        defer { searchingAll = false }
+        struct Found: Decodable { struct Hit: Decodable { let index: Int }; let hits: [Hit] }
+        do {
+            let found: Found = try await Worker.call(args + ["search", session.agent, session.id, query])
+            guard !Task.isCancelled, query == findText.trimmingCharacters(in: .whitespaces) else { return }
+            allHits = found.hits.map(\.index)
+            hitIndex = max(0, hits.count - 1)
+            if SnapshotTour.requested { print("tour find hits", hits.count, "loaded from", pageStart, "count", events.count, "oldest", hits.first ?? -1) }
+        } catch { allHits = nil }   // e.g. Codex database-only sessions: keep the page search
     }
 
     private var findBar: some View {
@@ -233,15 +270,16 @@ struct Conversation: View {
             Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
             TextField("在此会话中查找", text: $findText).textFieldStyle(.plain).focused($findFocused)
                 .onSubmit { if !hits.isEmpty { hitIndex = (hitIndex - 1 + hits.count) % hits.count } }
+            if searchingAll { ProgressView().controlSize(.mini).help("正在搜索整个会话") }
             if !findText.isEmpty {
-                Text(hits.isEmpty ? "无结果" : "\(min(hitIndex, hits.count - 1) + 1)/\(hits.count)")
+                Text(hits.isEmpty ? (searchingAll ? "" : "无结果") : "\(min(hitIndex, hits.count - 1) + 1)/\(hits.count)")
                     .font(.system(size: 11)).foregroundStyle(.secondary).monospacedDigit()
             }
             Button { if !hits.isEmpty { hitIndex = (hitIndex - 1 + hits.count) % hits.count } } label: { Image(systemName: "chevron.up") }.accessibilityLabel("上一个匹配")
                 .buttonStyle(ChromeIconStyle()).disabled(hits.isEmpty).help("上一个 (⏎)")
             Button { if !hits.isEmpty { hitIndex = (hitIndex + 1) % hits.count } } label: { Image(systemName: "chevron.down") }.accessibilityLabel("下一个匹配")
                 .buttonStyle(ChromeIconStyle()).disabled(hits.isEmpty).help("下一个")
-            Button { finding = false; findText = "" } label: { Image(systemName: "xmark") }.accessibilityLabel("关闭查找")
+            Button { finding = false; findText = ""; allHits = nil } label: { Image(systemName: "xmark") }.accessibilityLabel("关闭查找")
                 .buttonStyle(ChromeIconStyle()).help("关闭 (Esc)").keyboardShortcut(.cancelAction)
         }.font(.system(size: 13)).padding(.horizontal, 14).frame(height: 38)
             .background(DeskInk.shelf(scheme))
@@ -340,7 +378,20 @@ struct Conversation: View {
                     scroll.scrollTo("bottom", anchor: .bottom)
                 }
             }
+            .task(id: finding ? findText : "") { await searchWholeConversation() }
+            .onChange(of: jumpToken) { _, _ in
+                guard let target = pendingJump else { return }
+                pendingJump = nil
+                if SnapshotTour.requested {
+                    print("tour jumped to", target, "page", pageStart, "..<", pageStart + events.count, "contains", target >= pageStart && target < pageStart + events.count)
+                }
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 150_000_000)
+                    withAnimation(.easeOut(duration: 0.2)) { scroll.scrollTo("block-\(target)", anchor: .center) }
+                }
+            }
             .onChange(of: revision) { _, _ in
+                if pendingJump != nil { return }
                 if before == nil && (following || revision == 1) {
                     withAnimation(.easeOut(duration: 0.15)) { scroll.scrollTo("bottom", anchor: .bottom) }
                 }

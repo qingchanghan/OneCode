@@ -880,7 +880,8 @@ async function main() {
       .map(e => e.name).sort((a,b) => a.localeCompare(b))
     return {path:dir,parent:path.dirname(dir),folders}
   }
-  const viewing = ['image','history'].includes(request.op)
+  const viewing = ['image','history','search'].includes(request.op)
+  if (request.op==='search' && (typeof request.query!=='string' || !request.query.trim() || request.query.length>200)) throw new Error('请输入 200 字以内的搜索词')
   if (request.op==='image' && (!Number.isSafeInteger(request.index) || request.index<0 || !Number.isSafeInteger(request.part) || request.part<0)) throw new Error('附件序号无效')
   if (!viewing && request.op!=='list') throw new Error('Unknown operation')
   if (viewing && !Object.hasOwn(scanners,request.agent)) throw new Error('Unknown agent')
@@ -898,6 +899,7 @@ async function main() {
   const before = Number.isSafeInteger(request.before) && request.before >= 0 ? request.before : Infinity
   if (!file || !fs.existsSync(file)) {
     if (request.agent === 'Codex') {
+      if (request.op==='search') throw new Error('此会话的正文保存在 Codex 数据库中，暂不支持全文搜索')
       const stored = codexStoredHistory(request.id,request.op==='image'?1:limit,request.op==='image'?request.index+1:before,request)
       if (stored) return request.op==='history'?{...stored,revision}:stored
       throw new Error('Codex 有此会话的索引，但当前主机没有保存可读取的正文。')
@@ -905,6 +907,7 @@ async function main() {
     throw new Error('原生索引中有此会话，当前找不到可读取的正文文件')
   }
   let total=0, usage, timing, route, lastStep, quota, goal, dshWindow, ownedFrom=0
+  const hits=[], needle=request.op==='search'?request.query.trim().toLowerCase():''
   let activeTurn, turnStart, lastPrompt, emptyAttempt=false
   const durations=new Map()
   const costs=new Map(), turns=new Set(), calls=new Map(), claudeUsage=new Map()
@@ -1062,6 +1065,14 @@ async function main() {
     }
     for (const item of publicItems(request.agent,r)) {
       const index=total++
+      if (request.op==='search') {
+        // Whole-conversation search over what the transcript shows as messages.
+        if ((item.kind==='user' || item.kind==='assistant') && !item.activityType && hits.length<500) {
+          const at=item.text.toLowerCase().indexOf(needle)
+          if (at>=0) hits.push({index,kind:item.kind,snippet:item.text.slice(Math.max(0,at-30),at+needle.length+50).replace(/\s+/g,' ')})
+        }
+        continue
+      }
       if (request.op==='image') {
         if (index===request.index) {
           const result=imagePage(item,index,request)
@@ -1076,6 +1087,7 @@ async function main() {
       items.push({...imagePage(item,index,request),text:item.text.slice(0,12000),truncated:item.text.length>12000})
     }
   }
+  if (request.op==='search') return {hits,total,truncated:hits.length>=500}
   if (request.op==='image') throw new Error('找不到图片事件')
   // Save before the derived fields below are applied; skip files that end mid-line (still being written).
   if (resumable && !pos.partial && pos.offset>from) saveHistoryCheckpoint(request.agent,file,pos.offset,snapshot())

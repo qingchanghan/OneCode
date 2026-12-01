@@ -130,6 +130,8 @@ def main():
     sub = ap.add_subparsers(dest="op", required=True)
     sub.add_parser("list")
     sub.add_parser("priceLookup").add_argument("service_id")
+    searcher = sub.add_parser("search")
+    searcher.add_argument("agent"); searcher.add_argument("id"); searcher.add_argument("query")
     history = sub.add_parser("history")
     history.add_argument("agent")
     history.add_argument("id")
@@ -215,6 +217,10 @@ def main():
     if args.op == "image":
         if len(hosts)!=1: ap.error("读取附件需要一台主机")
         print(json.dumps(query(hosts[0],dict(op="image",agent=args.agent,id=args.id,index=args.index,part=args.part))))
+        return
+    if args.op == "search":
+        if len(hosts) != 1: ap.error("搜索会话需选择一台主机")
+        print(json.dumps(query(hosts[0], {"op":"search", "agent":args.agent, "id":args.id, "query":args.query}), ensure_ascii=False))
         return
     if args.op == "history":
         if len(hosts) != 1:
