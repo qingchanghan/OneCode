@@ -750,12 +750,12 @@ struct Conversation: View {
 /// Animated hint below the transcript while the native agent is working.
 private struct RunningIndicator: View {
     let agent: String
-    @State private var phase = false
     var body: some View {
         HStack(spacing: 8) {
-            AgentMark(agent: agent, size: 16).opacity(phase ? 1 : 0.45)
+            AgentMark(agent: agent, size: 16)
+            ProgressView().controlSize(.small)
             Text("正在处理…").font(.system(size: 13)).foregroundStyle(.secondary)
-        }.onAppear { if Theme.reduceMotion { phase = true } else { withAnimation(.easeInOut(duration: 0.9).repeatForever()) { phase = true } } }
+        }
     }
 }
 
@@ -885,18 +885,12 @@ private struct HeaderChip: View {
     }
 }
 
-/// Status dot; breathes while the agent is replying.
+/// Status dot; a native spinner while the agent is replying (no SwiftUI animation loop).
 private struct LiveDot: View {
     let color: Color
     let pulsing: Bool
-    @State private var phase = false
     var body: some View {
-        Circle().fill(color).frame(width: 6, height: 6)
-            .overlay { if pulsing { Circle().stroke(color.opacity(phase ? 0 : 0.6), lineWidth: 1.5).scaleEffect(phase ? 2.2 : 1) } }
-            .onAppear { if pulsing && !Theme.reduceMotion { withAnimation(.easeOut(duration: 1.2).repeatForever(autoreverses: false)) { phase = true } } }
-            .onChange(of: pulsing) { _, on in
-                phase = false
-                if on && !Theme.reduceMotion { withAnimation(.easeOut(duration: 1.2).repeatForever(autoreverses: false)) { phase = true } }
-            }
+        if pulsing { ProgressView().controlSize(.mini).scaleEffect(0.55).frame(width: 9, height: 9) }
+        else { Circle().fill(color).frame(width: 6, height: 6) }
     }
 }

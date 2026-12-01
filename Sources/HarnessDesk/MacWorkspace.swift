@@ -612,8 +612,8 @@ struct MacSidebar: View {
             Spacer()
             Button(action: pair) { Image(systemName: "iphone") }.buttonStyle(ChromeIconStyle()).help("手机连接")
             Button { Task { await store.refresh() } } label: {
-                Image(systemName: "arrow.clockwise").rotationEffect(.degrees(store.loading ? 360 : 0))
-                    .animation(store.loading ? .linear(duration: 0.9).repeatForever(autoreverses: false) : .default, value: store.loading)
+                if store.loading { ProgressView().controlSize(.small).frame(width: 16, height: 16) }
+                else { Image(systemName: "arrow.clockwise") }
             }.buttonStyle(ChromeIconStyle()).help("刷新会话列表").disabled(store.loading)
         }.padding(.horizontal, 6).frame(height: 40)
     }
@@ -673,15 +673,12 @@ struct AgentTile: View {
             .frame(width: 20, height: 20)
             .background(scheme == .dark ? Color.white.opacity(0.07) : Color.white, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(Theme.border(scheme), lineWidth: 0.6))
-            .overlay {
+            .overlay(alignment: .bottomTrailing) {
                 if running {
-                    // An accent arc running around the tile: the busiest state is the most visible one.
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .trim(from: 0, to: 0.3)
-                        .stroke(Theme.running(scheme), style: StrokeStyle(lineWidth: 2, lineCap: .round))
-                        .frame(width: 23, height: 23)
-                        .rotationEffect(.degrees(pulse ? 360 : 0))
-                        .onAppear { if !Theme.reduceMotion { withAnimation(.linear(duration: 1.1).repeatForever(autoreverses: false)) { pulse = true } } }
+                    // The native spinner: animated by AppKit, so a running conversation costs no SwiftUI frames.
+                    ProgressView().controlSize(.mini).scaleEffect(0.6).frame(width: 11, height: 11)
+                        .background(Circle().fill(Theme.sidebar(scheme)))
+                        .offset(x: 4, y: 4)
                         .help("正在回复")
                 }
             }
