@@ -16,6 +16,13 @@ enum Theme {
         scheme == .dark ? Color(red: 0.58, green: 0.64, blue: 0.86).opacity(0.16) : Color(red: 0.20, green: 0.24, blue: 0.42).opacity(0.09)
     }
 
+    #if os(macOS)
+    /// The accent for AppKit text (links, file chips), following light and dark mode.
+    static let inkNS = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor(red: 0.62, green: 0.68, blue: 0.90, alpha: 1) : NSColor(red: 0.24, green: 0.30, blue: 0.55, alpha: 1)
+    }
+    #endif
     /// The accent as one colour that follows light and dark mode (for tint and Color.accentColor uses).
     static let ink: Color = {
         #if os(macOS)

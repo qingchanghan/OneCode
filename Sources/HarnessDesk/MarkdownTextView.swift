@@ -23,7 +23,8 @@ struct SelectableMarkdown: NSViewRepresentable {
         view.textContainer?.widthTracksTextView = true
         view.isVerticallyResizable = false
         view.isHorizontallyResizable = false
-        view.linkTextAttributes = [.foregroundColor: NSColor.linkColor, .cursor: NSCursor.pointingHand]
+        view.linkTextAttributes = [.foregroundColor: Theme.inkNS, .cursor: NSCursor.pointingHand,
+                                   .underlineStyle: NSUnderlineStyle.single.rawValue, .underlineColor: Theme.inkNS.withAlphaComponent(0.3)]
         view.delegate = context.coordinator
         view.setAccessibilityRole(.staticText)
         return view
@@ -140,7 +141,7 @@ final class ReplyTextView: NSTextView {
                 guard !piece.isEmpty else { return }
                 let font = attrs[.font] as? NSFont
                 let traits = font?.fontDescriptor.symbolicTraits ?? []
-                if font?.isFixedPitch == true {
+                if font?.isFixedPitch == true && attrs[.mdFileChip] == nil {
                     piece = "`" + piece + "`"
                 } else {
                     if traits.contains(.italic) { piece = "*" + piece + "*" }
@@ -198,6 +199,42 @@ final class ReplyTextView: NSTextView {
         super.drawBackground(in: rect)
         guard let storage = textStorage, let layout = layoutManager, let container = textContainer else { return }
         let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        // Tables: one rounded card around all the cells.
+        var tables = [ObjectIdentifier: (frame: NSRect, header: NSRect)]()
+        var location = 0
+        while location < storage.length {
+            var range = NSRange()
+            let mark = storage.attribute(.tableFrame, at: location, effectiveRange: &range) as? TableMark
+            defer { location = NSMaxRange(range) }
+            guard let mark, let style = storage.attribute(.paragraphStyle, at: range.location, effectiveRange: nil) as? NSParagraphStyle else { continue }
+            // Each cell is its own paragraph; take every cell block's laid-out bounds (padding included).
+            var cellStart = range.location
+            while cellStart < NSMaxRange(range) {
+                let paragraph = (storage.string as NSString).paragraphRange(for: NSRange(location: cellStart, length: 0))
+                defer { cellStart = NSMaxRange(paragraph) }
+                guard let cellStyle = storage.attribute(.paragraphStyle, at: paragraph.location, effectiveRange: nil) as? NSParagraphStyle,
+                      let cell = cellStyle.textBlocks.compactMap({ $0 as? NSTextTableBlock }).last else { continue }
+                let glyphs = layout.glyphRange(forCharacterRange: paragraph, actualCharacterRange: nil)
+                let bounds = layout.boundsRect(for: cell, glyphRange: glyphs)
+                var entry = tables[ObjectIdentifier(mark)] ?? (.null, .null)
+                entry.frame = entry.frame.union(bounds)
+                if storage.attribute(.tableHeader, at: paragraph.location, effectiveRange: nil) != nil { entry.header = entry.header.union(bounds) }
+                tables[ObjectIdentifier(mark)] = entry
+            }
+            _ = style
+        }
+        for entry in tables.values where !entry.frame.isNull {
+            let card = entry.frame.offsetBy(dx: textContainerOrigin.x, dy: textContainerOrigin.y).insetBy(dx: 0.5, dy: 0.5)
+            let path = NSBezierPath(roundedRect: card, xRadius: 10, yRadius: 10)
+            if !entry.header.isNull {
+                NSGraphicsContext.saveGraphicsState(); path.addClip()
+                NSColor.labelColor.withAlphaComponent(dark ? 0.06 : 0.035).setFill()
+                entry.header.offsetBy(dx: textContainerOrigin.x, dy: textContainerOrigin.y).fill()
+                NSGraphicsContext.restoreGraphicsState()
+            }
+            NSColor.separatorColor.setStroke(); path.lineWidth = 0.8; path.stroke()
+            if SnapshotTour.requested { print("tour table", Int(card.minX), Int(card.minY), Int(card.width), Int(card.height), "header h", Int(entry.header.height)) }
+        }
         storage.enumerateAttribute(.codeBlock, in: NSRange(location: 0, length: storage.length)) { value, range, _ in
             guard value is CodeBlockMark else { return }
             let glyphs = layout.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
@@ -283,6 +320,9 @@ final class ReplyTextView: NSTextView {
     }
 }
 
+/// Identifies the cells of one table, so its rounded frame can be drawn around all of them.
+final class TableMark: NSObject {}
+
 final class CodeBlockMark: NSObject {
     let code: String
     let language: String
@@ -291,6 +331,10 @@ final class CodeBlockMark: NSObject {
 
 extension NSAttributedString.Key {
     static let codeBlock = NSAttributedString.Key("OneCodeCodeBlock")
+    static let tableFrame = NSAttributedString.Key("OneCodeTableFrame")
+    static let tableHeader = NSAttributedString.Key("OneCodeTableHeader")
+    /// A file link shown in monospace; copied back as a plain link, not code.
+    static let mdFileChip = NSAttributedString.Key("OneCodeFileChip")
     /// Markdown written before this paragraph's text when copied ("## ", "- ", "> 1. ").
     static let mdPrefix = NSAttributedString.Key("OneCodeMarkdownPrefix")
     /// Visual-only text (list bullets) left out of copied Markdown.
@@ -373,6 +417,21 @@ enum MarkdownAttributed {
                     }
                 }
                 if let link = run.link { attrs[.link] = link }
+                // Local file references read as files: a document glyph and monospaced name.
+                if let link = run.link, !["http", "https", "mailto"].contains(link.scheme?.lowercased() ?? "") {
+                    f = .monospacedSystemFont(ofSize: font.pointSize - 1, weight: .regular)
+                    attrs[.foregroundColor] = Theme.inkNS
+                    attrs[.mdFileChip] = true
+                    if let symbol = NSImage(systemSymbolName: "doc.text", accessibilityDescription: nil)?
+                        .withSymbolConfiguration(.init(pointSize: font.pointSize - 2, weight: .regular)) {
+                        let attachment = NSTextAttachment(); attachment.image = symbol
+                        let icon = NSMutableAttributedString(attachment: attachment)
+                        icon.append(NSAttributedString(string: "\u{2009}"))
+                        icon.addAttributes([.mdSkip: true, .foregroundColor: NSColor.secondaryLabelColor,
+                                            .baselineOffset: -1], range: NSRange(location: 0, length: icon.length))
+                        out.append(icon)
+                    }
+                }
                 attrs[.font] = f
                 out.append(NSAttributedString(string: piece, attributes: attrs))
             }
@@ -510,23 +569,37 @@ enum MarkdownAttributed {
                     table.collapsesBorders = true
                     table.setWidth(indent, type: .absoluteValueType, for: .margin, edge: .minX)
                     table.setWidth(10, type: .absoluteValueType, for: .margin, edge: .maxY)
-                    for (r, cells) in ([header] + rows).enumerated() {
+                    // Columns whose body cells are all numbers are right-aligned with tabular digits.
+                    let numeric = (0..<table.numberOfColumns).map { column in
+                        let values = rows.compactMap { column < $0.count ? $0[column].trimmingCharacters(in: .whitespaces) : nil }.filter { !$0.isEmpty }
+                        return !values.isEmpty && values.allSatisfy { $0.range(of: #"^[-+−~≈]?[\d.,]+\s*(%|ms|s|x|×|GB|MB|KB|K|M|B|tok/s)?$"#, options: .regularExpression) != nil }
+                    }
+                    let mark = TableMark()
+                    let all = [header] + rows
+                    for (r, cells) in all.enumerated() {
                         for column in 0..<table.numberOfColumns {
                             let cell = NSTextTableBlock(table: table, startingRow: r, rowSpan: 1, startingColumn: column, columnSpan: 1)
-                            cell.setWidth(0.5, type: .absoluteValueType, for: .border)
-                            cell.setBorderColor(NSColor.separatorColor)
-                            cell.setWidth(8, type: .absoluteValueType, for: .padding)
-                            cell.setWidth(5, type: .absoluteValueType, for: .padding, edge: .minY)
-                            cell.setWidth(5, type: .absoluteValueType, for: .padding, edge: .maxY)
-                            if r == 0 { cell.backgroundColor = NSColor.labelColor.withAlphaComponent(0.05) }
-                            let font = r == 0 ? NSFont.systemFont(ofSize: size - 0.5, weight: .semibold) : NSFont.systemFont(ofSize: size - 0.5)
-                            let text = inline(column < cells.count ? cells[column] : "", font: font, color: color)
+                            // Row lines only; the rounded frame is drawn around the whole table.
+                            if r < all.count - 1 {
+                                cell.setWidth(0.5, type: .absoluteValueType, for: .border, edge: .maxY)
+                                cell.setBorderColor(NSColor.separatorColor.withAlphaComponent(r == 0 ? 0.9 : 0.55), for: .maxY)
+                            }
+                            cell.setWidth(12, type: .absoluteValueType, for: .padding)
+                            cell.setWidth(7, type: .absoluteValueType, for: .padding, edge: .minY)
+                            cell.setWidth(7, type: .absoluteValueType, for: .padding, edge: .maxY)
+
+                            let number = r > 0 && numeric[column]
+                            let font = r == 0 ? NSFont.systemFont(ofSize: size - 1, weight: .medium)
+                                : number ? NSFont.monospacedDigitSystemFont(ofSize: size - 0.5, weight: .regular) : NSFont.systemFont(ofSize: size - 0.5)
+                            let text = inline(column < cells.count ? cells[column] : "", font: font, color: r == 0 ? .secondaryLabelColor : color)
+                            text.addAttribute(.tableFrame, value: mark, range: NSRange(location: 0, length: text.length))
+                            if r == 0 { text.addAttribute(.tableHeader, value: true, range: NSRange(location: 0, length: text.length)) }
                             text.append(NSAttributedString(string: "\n"))
                             let p = style(indent: 0, after: 0, blocks: [cell] + wrap)
                             if r == 0 { text.addAttribute(.mdPlainBold, value: true, range: NSRange(location: 0, length: text.length)) }
                             text.addAttribute(.mdPrefix, value: lead, range: NSRange(location: 0, length: text.length))
                             let align = column < alignments.count ? alignments[column] : 0
-                            p.alignment = align == 1 ? .center : align == 2 ? .right : .left
+                            p.alignment = align == 1 ? .center : align == 2 || numeric[column] ? .right : .left
                             text.addAttribute(.paragraphStyle, value: p, range: NSRange(location: 0, length: text.length))
                             out.append(text)
                         }

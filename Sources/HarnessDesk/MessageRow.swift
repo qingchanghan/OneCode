@@ -348,6 +348,8 @@ extension Markdown {
             guard let link = run.link else { continue }
             let shown = String(value[run.range].characters)
             var keep = shown
+            // A bare URL ends at the first non-ASCII character (CJK text or full-width punctuation).
+            if shown.hasPrefix("http"), let cut = shown.firstIndex(where: { !$0.isASCII }) { keep = String(shown[..<cut]) }
             while let last = keep.unicodeScalars.last, closingMarks.contains(last) { keep.removeLast() }
             guard keep.count < shown.count, !keep.isEmpty,
                   link.absoluteString.removingPercentEncoding?.hasSuffix(shown) == true || link.absoluteString == shown else { continue }
