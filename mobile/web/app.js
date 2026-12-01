@@ -332,9 +332,39 @@ function disclosure(id,title,cls) {
   }
   return d
 }
+// "06:26" today, "昨天 22:10", "11月30日 14:05" otherwise.
+function replyStamp(ms) {
+  const d=new Date(ms), now=new Date(), y=new Date(now); y.setDate(now.getDate()-1)
+  const hm=d.toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit',hour12:false})
+  if (d.toDateString()===now.toDateString()) return hm
+  if (d.toDateString()===y.toDateString()) return '昨天 '+hm
+  return (d.getFullYear()===now.getFullYear()?'':d.getFullYear()+'年')+(d.getMonth()+1)+'月'+d.getDate()+'日 '+hm
+}
+/// Under the last message of each reply: copy the whole reply as Markdown, and when it was written.
+function addReplyFooters(nodes, runs) {
+  let texts=[], last=null
+  const close=()=>{
+    if (last!=null && texts.length) {
+      const el=nodes[last.index], foot=node('div',null,'replyFoot'), all=texts.join('\n\n')
+      foot.append(copyButton(()=>all,'复制整段回复（Markdown）'))
+      if (last.at) { const t=node('time',replyStamp(last.at)); t.title=new Date(last.at).toLocaleString('zh-CN'); foot.append(t) }
+      el.append(foot); el.querySelector(':scope > .msgactions')?.remove()
+    }
+    texts=[]; last=null
+  }
+  runs.forEach((run,index)=>{
+    if (run.process) return
+    const e=run.items[0]
+    if (e.kind==='user') close()
+    else if (e.kind==='assistant') { texts.push(e.text); last={index,at:e.at} }
+  })
+  close()
+  return nodes
+}
 function timelineItems(events,start) {
   let awaitingByline = true
-  return activityRuns(events,start).map(run=>{
+  const runs=activityRuns(events,start)
+  return addReplyFooters(runs.map(run=>{
     if (!run.process) {
       const event=run.items[0]
       if (event.kind==='user') awaitingByline=true
@@ -361,7 +391,7 @@ function timelineItems(events,start) {
       card.append(detail)
     }
     return card
-  })
+  }), runs)
 }
 function drawMeters() {
   const panels=meters(lastHistory,nativeInfo)

@@ -28,13 +28,9 @@ struct TranscriptView: View {
                 processCard(block)
             } else if let event = block.events.first {
                 Group {
-                    #if os(macOS)
                     if let reply = replies[block.id] {
                         ReplyEnd(text: reply.text, at: reply.at) { messageColumn(block, event, headed: headed, userSide: userSide) }
                     } else { messageColumn(block, event, headed: headed, userSide: userSide) }
-                    #else
-                    messageColumn(block, event, headed: headed, userSide: userSide)
-                    #endif
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background {
@@ -226,15 +222,18 @@ struct ProcessRowStyle: ButtonStyle {
     }
 }
 
-#if os(macOS)
 /// Wraps the last message of a reply so hovering anywhere over it reveals the footer below:
 /// copy the whole reply as Markdown, and when it was written (like DeepSeek Harness).
 private struct ReplyEnd<Content: View>: View {
     let text: String
     let at: Double?
     @ViewBuilder let content: Content
-    /// ONECODE_TOUR_HOVER shows every footer, for screenshots that cannot hover.
+    /// ONECODE_TOUR_HOVER shows every footer, for screenshots that cannot hover. Touch screens always show it.
+    #if os(macOS)
     @State private var hovering = ProcessInfo.processInfo.environment["ONECODE_TOUR_HOVER"] != nil
+    #else
+    @State private var hovering = true
+    #endif
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             content
@@ -249,8 +248,10 @@ private struct ReplyEnd<Content: View>: View {
             .opacity(hovering ? 1 : 0)
             .animation(.easeOut(duration: 0.12), value: hovering)
         }
+        #if os(macOS)
         .contentShape(Rectangle())
         .onHover { hovering = $0 }
+        #endif
     }
 }
 
@@ -267,4 +268,4 @@ enum ReplyStamp {
         return (sameYear ? day : dayYear).string(from: date)
     }
 }
-#endif
+

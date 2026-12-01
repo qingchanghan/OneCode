@@ -209,3 +209,6 @@ textarea {resize:none;field-sizing:content}
 .projectChip.on {background:#4370cc14}
 .projectChip.on strong:before {content:"✓ ";color:#4370cc}
 #create label[hidden] {display:none}
+.replyFoot {display:flex;align-items:center;gap:10px;margin-top:6px;color:var(--muted);font-size:12px}
+.replyFoot time {font-variant-numeric:tabular-nums;opacity:.75}
+@media(pointer:fine) {.message .replyFoot {opacity:0;transition:opacity .12s}.message:hover .replyFoot {opacity:1}}
