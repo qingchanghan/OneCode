@@ -9,6 +9,7 @@ import os
 import re
 import sqlite3
 import sys
+import zlib
 import time
 from pathlib import Path
 import aiohttp
@@ -33,9 +34,14 @@ def decode(value):
     return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
 
 
-def encrypt(key, direction, rid, value):
+def encrypt(key, direction, rid, value, deflate=False):
     nonce = os.urandom(12)
     plaintext = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
+    if deflate and len(plaintext) > 2048:
+        # Clients that sent "zip" get raw DEFLATE behind a NUL marker (JSON never starts with NUL);
+        # transcripts shrink several times, which matters on slow relay links.
+        packer = zlib.compressobj(6, zlib.DEFLATED, -15)
+        plaintext = b"\0" + packer.compress(plaintext) + packer.flush()
     cipher = AESGCM(key).encrypt(nonce, plaintext, (direction+"."+rid).encode())
     return {"id":rid, "box":encode(nonce+cipher)}
 
@@ -167,7 +173,7 @@ class Host:
             except Exception as e:
                 result = {"ok":False, "error":"原生服务未完成请求（"+type(e).__name__+"），请核对会话"}
             if not socket.closed:
-                await socket.send_json(encrypt(self.key,"response",rid,result))
+                await socket.send_json(encrypt(self.key,"response",rid,result,deflate=request.get("zip")==1))
 
     async def watch_code(self):
         """Restart in place when this script or the engine it serves is replaced, so a

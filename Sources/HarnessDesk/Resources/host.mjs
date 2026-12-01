@@ -930,7 +930,9 @@ async function main() {
     Object.assign(cx,{boundary:st.cx.boundary,start:st.cx.start,end:st.cx.end}); for (const [k,v] of st.cx.calls) cx.calls.set(k,v)
   }
   // Only the default newest page of an uncompressed file is checkpointed.
-  const resumable=request.op==='history' && before===Infinity && limit===300 && !file.endsWith('.zstd') && !process.env.ONECODE_NO_HISTORY_CACHE
+  const resumable=request.op==='history' && before===Infinity && !file.endsWith('.zstd') && !process.env.ONECODE_NO_HISTORY_CACHE
+  // A checkpoint always holds the newest 300 events, so phones asking for fewer share it.
+  const keep=resumable?300:limit
   const pos={offset:0}
   let from=0
   if (resumable) {
@@ -1069,7 +1071,7 @@ async function main() {
         continue
       }
       if (index>=before) continue
-      if (items.length===limit) items.shift()
+      if (items.length===keep) items.shift()
       if (activeTurn!=null) item.turnId=String(activeTurn)
       items.push({...imagePage(item,index,request),text:item.text.slice(0,12000),truncated:item.text.length>12000})
     }
@@ -1077,6 +1079,7 @@ async function main() {
   if (request.op==='image') throw new Error('找不到图片事件')
   // Save before the derived fields below are applied; skip files that end mid-line (still being written).
   if (resumable && !pos.partial && pos.offset>from) saveHistoryCheckpoint(request.agent,file,pos.offset,snapshot())
+  if (items.length>limit) items.splice(0,items.length-limit)
   for (const item of items) {
     if (durations.has(item.turnId)) item.turnDurationMs=durations.get(item.turnId)
   }

@@ -379,3 +379,20 @@ test('the newest page resumes from a checkpoint after the transcript grows, matc
   writeFileSync(file,turn(9).map(e=>JSON.stringify(e)).join('\n')+'\n')  // rewritten: the checkpoint must not apply
   assert.deepEqual(shape(read(true)),shape(read(false)))
 })
+
+test('a smaller page shares the checkpoint and equals a full read of that size', t => {
+  const home=mkdtempSync(join(tmpdir(),'harnessdesk-resume-limit-'))
+  t.after(()=>rmSync(home,{recursive:true,force:true}))
+  const dir=join(home,'projects','example'), file=join(dir,'session.jsonl')
+  mkdirSync(dir,{recursive:true})
+  const lines=n=>Array.from({length:n},(_,i)=>[{type:'user',cwd:'/p',uuid:'u'+i,message:{content:'q'+i}},{type:'assistant',message:{id:'m'+i,content:'a'+i}}]).flat()
+  writeFileSync(file,lines(40).map(e=>JSON.stringify(e)).join('\n')+'\n')
+  const read=(limit,cache)=>JSON.parse(execFileSync(process.execPath,['--no-warnings',worker,Buffer.from(JSON.stringify({op:'history',agent:'Claude Code',id:'session',limit})).toString('base64')],
+    {env:{...process.env,CLAUDE_CONFIG_DIR:home,XDG_CACHE_HOME:join(home,'cache'),...(cache?{}:{ONECODE_NO_HISTORY_CACHE:'1'})}}))
+  read(undefined,true)
+  for (const limit of [10,60]) {
+    const a=read(limit,true), b=read(limit,false)
+    assert.deepEqual([a.items,a.total,a.start],[b.items,b.total,b.start])
+    assert.equal(a.items.length,limit)
+  }
+})

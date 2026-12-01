@@ -69,6 +69,8 @@ struct Command: Encodable {
     var attachmentId: String?
     var index, part: Int?
     var ts = Int(Date().timeIntervalSince1970)
+    /// Ask the host for compressed replies (understood by hosts from 0.6.1; older ones ignore it).
+    var zip = 1
 }
 
 private struct Envelope: Codable { let id, box: String }
@@ -134,7 +136,15 @@ struct PhoneRelay {
         guard packet.id == id, let encoded = Data(base64URL: packet.box) else { throw RelayError("中转响应编号或格式无效") }
         let result = try AES.GCM.open(AES.GCM.SealedBox(combined: encoded), using: pairing.key,
                                       authenticating: Data(("response." + id).utf8))
-        let body = try JSONDecoder().decode(ResultBody<T>.self, from: result)
+        // Replies to "zip" requests may be raw DEFLATE behind a NUL byte.
+        var plain = result
+        if plain.first == 0 {
+            guard let inflated = try? (plain.dropFirst() as NSData).decompressed(using: .zlib) as Data else {
+                throw RelayError("回复解压失败")
+            }
+            plain = inflated
+        }
+        let body = try JSONDecoder().decode(ResultBody<T>.self, from: plain)
         guard body.ok, let value = body.value else { throw RelayError(body.error ?? "开发机未确认请求") }
         return value
     }
