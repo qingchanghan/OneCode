@@ -155,20 +155,20 @@ struct Conversation: View {
     private var header: some View {
         WorkspaceHeader(sidebarVisible: sidebarVisible, title: session.shortTitle, toggleSidebar: toggleSidebar, scrolled: scrolledDown,
                         subtitle: {
+                            // One style for every fact: small chips, the state last with a live dot.
                             HStack(spacing: 6) {
-                                AgentMark(agent: session.agent, size: 11)
-                                Text(verbatim: session.agent).foregroundStyle(Theme.text2(scheme))
+                                HeaderChip(agent: session.agent, text: session.agent)
                                 HeaderChip(symbol: session.host == "local" ? "laptopcomputer" : "server.rack", text: session.machine)
                                 if !session.project.isEmpty { HeaderChip(symbol: "folder", text: session.folder).help(session.project) }
                                 if session.canControl {
                                     HStack(spacing: 4) {
-                                        Circle().fill(statusColor).frame(width: 6, height: 6)
+                                        LiveDot(color: statusColor, pulsing: owner?.running == true)
                                         Text(headerStatus)
-                                    }.foregroundStyle(Theme.text2(scheme))
+                                    }.foregroundStyle(owner?.running == true ? Theme.running(scheme) : Theme.text2(scheme))
                                 }
                             }
                         }) {
-            Button(action: toggleChanges) { Image(systemName: "plus.forwardslash.minus") }
+            Button(action: toggleChanges) { Image(systemName: "arrow.triangle.branch") }
                 .buttonStyle(ChromeIconStyle(active: changesVisible)).help("Git 变更 (⇧⌘D)").accessibilityLabel("Git 变更")
                 .disabled(session.project.isEmpty)
             Button { withAnimation(.easeOut(duration: 0.18)) { inspector.toggle() } } label: { Image(systemName: "sidebar.right") }
@@ -537,20 +537,22 @@ struct Conversation: View {
                     Button { Task { await interrupt() } } label: {
                         if stopping { ProgressView().controlSize(.small) }
                         else { Image(systemName: "stop.fill").font(.system(size: 10)) }
-                    }.buttonStyle(StopStyle()).help("停止当前轮（⌘.）").accessibilityLabel("停止当前轮")
+                    }.buttonStyle(StopStyle(primary: !canSend)).help("停止当前轮（⌘.）").accessibilityLabel("停止当前轮")
                         .keyboardShortcut(".", modifiers: .command).disabled(stopping)
                 }
                 if owner?.running == true && session.agent == "DeepSeek Harness" {
                     Button { Task { await send("send") } } label: {
-                        Label("排到下一轮", systemImage: "text.append").font(.system(size: 12))
-                    }.buttonStyle(.borderless).disabled(!canSend).help("不打断当前轮，在它结束后发送")
+                        Text("排到下一轮").font(.system(size: 12)).foregroundStyle(canSend ? Theme.text2(scheme) : Theme.text3(scheme))
+                    }.buttonStyle(.plain).disabled(!canSend).help("不打断当前轮，在它结束后发送")
                 }
                 let label = operation == "queue" ? "加入队列" : operation == "steer" ? "引导当前轮" : "发送"
+                if !(owner?.running == true && owner?.connected == true && !canSend) {
                 Button { Task { await send(operation, turn: operation == "steer" ? owner?.turn : nil) } } label: {
                     if sending { ProgressView().controlSize(.small).tint(.white) }
                     else { Image(systemName: operation == "steer" ? "arrow.turn.down.right" : "arrow.up") }
                 }.buttonStyle(SendCircleStyle(active: canSend))
                     .accessibilityLabel(label).help(label + "（⏎）").disabled(!canSend)
+                }
             }
         }.padding(.horizontal, 14).padding(.top, 12).padding(.bottom, 9)
             .frame(maxWidth: MacChrome.readingWidth, alignment: .leading)
@@ -558,7 +560,7 @@ struct Conversation: View {
             .background(DeskInk.raised(scheme).opacity(0.75), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             .overlay {
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .strokeBorder(dropping || composerFocused ? Theme.accent(scheme).opacity(dropping ? 1 : 0.55) : Theme.borderStrong(scheme),
+                    .strokeBorder(dropping || composerFocused ? Theme.accent(scheme).opacity(dropping ? 1 : 0.55) : Theme.border(scheme),
                                   lineWidth: dropping ? 2 : 1)
                     .allowsHitTesting(false)
             }
@@ -797,12 +799,20 @@ private struct FollowSizeChanges: ViewModifier {
 }
 
 /// Square stop control shown next to send while a turn runs.
+/// Stop is the main action while a reply runs and nothing is typed: solid then, outlined otherwise.
 private struct StopStyle: ButtonStyle {
+    var primary = true
+    @Environment(\.colorScheme) private var scheme
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label.foregroundStyle(.primary)
+        configuration.label
+            .foregroundStyle(primary ? (scheme == .dark ? Color(red: 0.06, green: 0.08, blue: 0.14) : .white) : Theme.text1(scheme))
             .frame(width: 30, height: 30)
-            .background(Circle().strokeBorder(Color.primary.opacity(0.35), lineWidth: 1.5))
-            .contentShape(Circle()).scaleEffect(configuration.isPressed ? 0.92 : 1)
+            .background {
+                if primary { Circle().fill(Theme.accent(scheme)) }
+                else { Circle().strokeBorder(Theme.borderStrong(scheme), lineWidth: 1) }
+            }
+            .contentShape(Circle()).scaleEffect(configuration.isPressed ? 0.88 : 1)
+            .animation(Theme.quick, value: configuration.isPressed)
     }
 }
 
@@ -859,16 +869,34 @@ enum ProjectOpener {
 
 /// Small labelled chip in the conversation header (machine, project).
 private struct HeaderChip: View {
-    let symbol: String
+    var symbol: String? = nil
+    var agent: String? = nil
     let text: String
     @Environment(\.colorScheme) private var scheme
     var body: some View {
         HStack(spacing: 3) {
-            Image(systemName: symbol).font(.system(size: 9))
+            if let agent { AgentMark(agent: agent, size: 10) }
+            if let symbol { Image(systemName: symbol).font(.system(size: 9)) }
             Text(verbatim: text).lineLimit(1)
         }
         .foregroundStyle(Theme.text2(scheme))
         .padding(.horizontal, 6).frame(height: 18)
         .background(Theme.subtle(scheme), in: RoundedRectangle(cornerRadius: Theme.Radius.chip, style: .continuous))
+    }
+}
+
+/// Status dot; breathes while the agent is replying.
+private struct LiveDot: View {
+    let color: Color
+    let pulsing: Bool
+    @State private var phase = false
+    var body: some View {
+        Circle().fill(color).frame(width: 6, height: 6)
+            .overlay { if pulsing { Circle().stroke(color.opacity(phase ? 0 : 0.6), lineWidth: 1.5).scaleEffect(phase ? 2.2 : 1) } }
+            .onAppear { if pulsing && !Theme.reduceMotion { withAnimation(.easeOut(duration: 1.2).repeatForever(autoreverses: false)) { phase = true } } }
+            .onChange(of: pulsing) { _, on in
+                phase = false
+                if on && !Theme.reduceMotion { withAnimation(.easeOut(duration: 1.2).repeatForever(autoreverses: false)) { phase = true } }
+            }
     }
 }

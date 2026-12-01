@@ -98,6 +98,7 @@ struct WorkspaceView: View {
         }
         .task {
             // Open the last conversation from the saved index before the live refresh lands.
+            if mode == .projects { mode = .tree; order = BrowseOrder(.project) }   // the old 项目 tab
             if store.selected == nil, let saved = store.sessions.first(where: { $0.key == lastConversation }) {
                 store.selected = saved
             }
@@ -134,7 +135,9 @@ struct WorkspaceView: View {
                 creating = false
                 if let n = Int(argument), store.sessions.indices.contains(n) { store.selected = store.sessions[n] }
                 else { store.selected = store.sessions.first { $0.key.contains(argument) || $0.title.contains(argument) } ?? store.selected }
-            case "mode": mode = SidebarMode(rawValue: argument) ?? .recent
+            case "mode":
+                let chosen = SidebarMode(rawValue: argument) ?? .recent
+                if chosen == .projects { mode = .tree; order = BrowseOrder(.project) } else { mode = chosen }
             case "new": creating = true
             case "pair": pairing = true
             case "addHost": adding = true
@@ -330,12 +333,12 @@ struct MacSidebar: View {
                     .background(Color.primary.opacity(scheme == .dark ? 0.08 : 0.05), in: RoundedRectangle(cornerRadius: 7))
             }.padding(.horizontal, 10).padding(.top, 2)
             HStack(spacing: 4) {
-                Picker("", selection: $mode) {
-                    ForEach(SidebarMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                }.pickerStyle(.segmented).labelsHidden().controlSize(.small)
+                // Two views: by time, or grouped (machine / Agent / project, in the order chosen below).
+                SegmentedPills(options: [(SidebarMode.recent, "最近"), (SidebarMode.tree, "分组")],
+                               selection: Binding(get: { mode == .recent ? .recent : .tree }, set: { mode = $0 }))
                 filterMenu
             }.padding(.horizontal, 10).padding(.top, 10).padding(.bottom, 4)
-            if mode == .tree {
+            if mode != .recent {
                 BrowseTabs(order: $order).controlSize(.small).padding(.horizontal, 10).padding(.bottom, 4)
             }
             if !store.warnings.isEmpty {
@@ -358,6 +361,7 @@ struct MacSidebar: View {
                     switch mode {
                     case .recent: recentList
                     case .projects: projectList
+                    case .tree where order.levels == [.project]: projectList
                     case .tree:
                         LibraryGroups(groups: LibraryGroup.make(filtered, order: order, search: "", host: { $0.machine }),
                                       order: order, searching: !store.search.isEmpty, machine: { $0.machine },
@@ -547,12 +551,14 @@ struct MacSidebar: View {
                 Text(verbatim: session.shortTitle).font(.system(size: 13, weight: selected ? .medium : .regular)).lineLimit(1)
                     .foregroundStyle(selected ? Theme.accent(scheme)
                                      : session.archived == true || hidden.contains(session.key) ? Theme.text3(scheme) : Theme.text1(scheme))
-                if session.host != "local" && hostFilter.isEmpty && showsProject { HostDot(host: session.host) }
                 Spacer(minLength: Theme.Space.xs)
                 if drafted.contains(session.key) && !selected {
                     Image(systemName: "pencil.line").font(.system(size: 10)).foregroundStyle(Theme.accent(scheme)).help("有未发送的草稿")
                 }
-                Text(runs.running.contains(session.key) ? "回复中" : RelativeStamp.short(session.updated))
+                // Machine marker in a fixed column, so it lines up from row to row.
+                Group { if session.host != "local" && hostFilter.isEmpty && showsProject { HostDot(host: session.host) } }
+                    .frame(width: 8)
+                Text(runs.running.contains(session.key) ? "回复中" : RelativeStamp.short(session.updated, grouped: mode == .recent && showsProject))
                     .font(.system(size: 11)).foregroundStyle(runs.running.contains(session.key) ? Theme.accent(scheme) : Theme.text3(scheme))
                     .monospacedDigit().fixedSize()
             }.padding(.leading, Theme.Space.s + indent).padding(.trailing, Theme.Space.s).frame(height: 30)
@@ -667,13 +673,15 @@ struct AgentTile: View {
             .frame(width: 20, height: 20)
             .background(scheme == .dark ? Color.white.opacity(0.07) : Color.white, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(Theme.border(scheme), lineWidth: 0.6))
-            .overlay(alignment: .bottomTrailing) {
+            .overlay {
                 if running {
-                    Circle().fill(Theme.running(scheme)).frame(width: 8, height: 8)
-                        .overlay(Circle().stroke(Theme.sidebar(scheme), lineWidth: 1.5))
-                        .scaleEffect(pulse ? 1.0 : 0.7).opacity(pulse ? 1 : 0.6)
-                        .offset(x: 2.5, y: 2.5)
-                        .onAppear { if Theme.reduceMotion { pulse = true } else { withAnimation(.easeInOut(duration: 0.9).repeatForever()) { pulse = true } } }
+                    // An accent arc running around the tile: the busiest state is the most visible one.
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .trim(from: 0, to: 0.3)
+                        .stroke(Theme.running(scheme), style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                        .frame(width: 23, height: 23)
+                        .rotationEffect(.degrees(pulse ? 360 : 0))
+                        .onAppear { if !Theme.reduceMotion { withAnimation(.linear(duration: 1.1).repeatForever(autoreverses: false)) { pulse = true } } }
                         .help("正在回复")
                 }
             }
@@ -688,9 +696,10 @@ struct HostDot: View {
     }
     /// A stable, muted colour per machine name.
     static func color(_ host: String) -> Color {
-        let palette: [Color] = [Color(red: 0.36, green: 0.55, blue: 0.80), Color(red: 0.55, green: 0.42, blue: 0.75),
-                                Color(red: 0.30, green: 0.62, blue: 0.55), Color(red: 0.80, green: 0.55, blue: 0.30),
-                                Color(red: 0.75, green: 0.40, blue: 0.50), Color(red: 0.45, green: 0.50, blue: 0.60)]
+        // Calm hues only: nothing that reads as an error or an unread badge.
+        let palette: [Color] = [Color(red: 0.42, green: 0.55, blue: 0.72), Color(red: 0.50, green: 0.46, blue: 0.70),
+                                Color(red: 0.36, green: 0.60, blue: 0.58), Color(red: 0.55, green: 0.58, blue: 0.64),
+                                Color(red: 0.62, green: 0.56, blue: 0.42)]
         let sum = host.unicodeScalars.reduce(0) { ($0 &* 31 &+ Int($1.value)) & 0xffff }
         return palette[sum % palette.count]
     }
@@ -708,16 +717,19 @@ struct HostTag: View {
 }
 
 enum RelativeStamp {
-    static func short(_ ms: Double) -> String {
+    private static let clock: DateFormatter = { let f = DateFormatter(); f.dateFormat = "HH:mm"; return f }()
+    private static let weekday: DateFormatter = { let f = DateFormatter(); f.locale = Locale(identifier: "zh_CN"); f.dateFormat = "EEE"; return f }()
+    /// `grouped`: the row sits under a 今天 / 昨天 / 近 7 天 heading, so the day is not repeated.
+    static func short(_ ms: Double, grouped: Bool = false) -> String {
         guard ms > 0 else { return "" }
         let date = Date(timeIntervalSince1970: ms / 1000)
         let seconds = -date.timeIntervalSinceNow
         if seconds < 60 { return "刚刚" }
-        if seconds < 3600 { return "\(Int(seconds / 60)) 分钟" }
+        if seconds < 3600 { return "\(Int(seconds / 60)) 分钟前" }
         let cal = Calendar.current
-        if cal.isDateInToday(date) { return date.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits)) }
-        if cal.isDateInYesterday(date) { return "昨天" }
-        if seconds < 7 * 86400 { return "\(Int(seconds / 86400)) 天" }
+        if cal.isDateInToday(date) { return clock.string(from: date) }
+        if cal.isDateInYesterday(date) { return grouped ? clock.string(from: date) : "昨天" }
+        if seconds < 7 * 86400 { return grouped ? weekday.string(from: date) : "\(Int(seconds / 86400)) 天前" }
         if cal.isDate(date, equalTo: Date(), toGranularity: .year) { return date.formatted(.dateTime.month(.defaultDigits).day()) }
         return date.formatted(.dateTime.year(.twoDigits).month(.defaultDigits).day())
     }
@@ -797,5 +809,37 @@ private struct Welcome: View {
                 .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(MacChrome.outline.opacity(0.7)) }
                 .contentShape(Rectangle())
         }.buttonStyle(.plain)
+    }
+}
+
+/// macOS-style segmented control: the chosen segment on a white (or raised) pill with a soft shadow,
+/// the others transparent. Not filled with the accent, so it does not outshine the list.
+struct SegmentedPills<Value: Hashable>: View {
+    let options: [(Value, String)]
+    @Binding var selection: Value
+    @Environment(\.colorScheme) private var scheme
+    @Namespace private var pill
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(options, id: \.0) { value, title in
+                let on = value == selection
+                Button { withAnimation(Theme.quick) { selection = value } } label: {
+                    Text(title).font(.system(size: 12, weight: on ? .medium : .regular))
+                        .foregroundStyle(on ? Theme.text1(scheme) : Theme.text2(scheme))
+                        .frame(maxWidth: .infinity).frame(height: 22)
+                        .background {
+                            if on {
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(scheme == .dark ? Color.white.opacity(0.12) : .white)
+                                    .shadow(color: .black.opacity(scheme == .dark ? 0.3 : 0.08), radius: 1.5, y: 1)
+                                    .matchedGeometryEffect(id: "pill", in: pill)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                }.buttonStyle(.plain).accessibilityAddTraits(on ? .isSelected : [])
+            }
+        }
+        .padding(2)
+        .background(Theme.subtle(scheme), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 }

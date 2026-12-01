@@ -42,7 +42,7 @@ extension LibrarySession {
     var shortTitle: String {
         let clean = title.trimmingCharacters(in: .whitespacesAndNewlines)
         if clean.isEmpty || clean == id { return "未命名会话 · " + id.suffix(8) }
-        return clean.split(whereSeparator: \.isNewline).first.map(String.init) ?? clean
+        return TitleSpacing.apply(clean.split(whereSeparator: \.isNewline).first.map(String.init) ?? clean)
     }
     func matches(_ query: String, host: String) -> Bool {
         query.isEmpty || [title, id, project, agent, host].contains { $0.localizedCaseInsensitiveContains(query) }
@@ -540,4 +540,57 @@ enum MessageSpan {
             (event.kind == "user" ? "**你：**" : "**" + agent + "：**") + "\n\n" + (event.kind == "user" ? event.displayText : event.text)
         }.joined(separator: "\n\n---\n\n")
     }
+}
+
+enum PastedText {
+    static func isCodeLike(_ text: String) -> Bool {
+        // An argv dump ("['--model', 'x', '--tp', '8']") is code even on one line.
+        if text.components(separatedBy: "'--").count > 3 || text.components(separatedBy: " --").count > 4 { return true }
+        let rows = text.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        guard rows.count >= 2 || text.count > 160 else { return false }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if (trimmed.hasPrefix("{") && trimmed.hasSuffix("}")) || (trimmed.hasPrefix("[") && trimmed.hasSuffix("]")) { return true }
+        let logLike = rows.filter { row in
+            row.hasPrefix("[") || row.hasPrefix("$ ") || row.hasPrefix("--") || row.hasPrefix("+ ")
+                || row.range(of: #"^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}"#, options: .regularExpression) != nil
+                || row.range(of: #"\b(INFO|WARN|WARNING|ERROR|DEBUG|Traceback)\b"#, options: .regularExpression) != nil
+                || row.range(of: #"'--[a-z][\w-]+'"#, options: .regularExpression) != nil
+        }.count
+        return Double(logLike) >= Double(rows.count) * 0.4
+    }
+}
+
+enum ModelName {
+    /// "claude-opus-5-5" → "Claude Opus 5.5", "gpt-6.2-astra" → "GPT-6.2 Astra"; unknown shapes pass through.
+    static func pretty(_ raw: String) -> String {
+        let name = raw.split(separator: "/").last.map(String.init) ?? raw
+        if name.lowercased().hasPrefix("gpt-") {
+            let parts = name.split(separator: "-").map(String.init)
+            guard parts.count >= 2 else { return name.uppercased() }
+            return "GPT-" + parts[1] + parts.dropFirst(2).map { " " + $0.prefix(1).uppercased() + $0.dropFirst() }.joined()
+        }
+        if name.lowercased().hasPrefix("claude-") {
+            let parts = name.split(separator: "-").map(String.init).dropFirst()
+            let words = parts.filter { Int($0) == nil }.map { $0.prefix(1).uppercased() + $0.dropFirst() }
+            let numbers = parts.filter { Int($0) != nil && $0.count <= 2 }
+            return (["Claude"] + words).joined(separator: " ") + (numbers.isEmpty ? "" : " " + numbers.joined(separator: "."))
+        }
+        return name
+    }
+}
+
+enum TitleSpacing {
+    /// A space between Chinese and Latin letters or digits, as in most of the titles.
+    static func apply(_ text: String) -> String {
+        var out = "", previous: Character?
+        for c in text {
+            if let p = previous, (isHan(p) && isLatin(c)) || (isLatin(p) && isHan(c)) { out.append(" ") }
+            out.append(c); previous = c
+        }
+        return out
+    }
+    private static func isHan(_ c: Character) -> Bool {
+        c.unicodeScalars.allSatisfy { (0x4E00...0x9FFF).contains($0.value) || (0x3400...0x4DBF).contains($0.value) }
+    }
+    private static func isLatin(_ c: Character) -> Bool { c.isASCII && (c.isLetter || c.isNumber) }
 }

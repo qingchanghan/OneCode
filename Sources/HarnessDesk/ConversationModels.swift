@@ -36,6 +36,8 @@ struct Event: Decodable, Hashable {
     var summary: String? = nil
     /// Epoch milliseconds when the native record wrote this event, if known.
     var at: Double? = nil
+    /// Model that wrote this reply, from the native record.
+    var model: String? = nil
     /// DeepSeek Harness reports finished background jobs as a user-role message; it is not the user speaking.
     struct BackgroundNotice: Equatable { let job: String; let command: String; let status: String; let exitCode: String? }
     var backgroundNotice: BackgroundNotice? {

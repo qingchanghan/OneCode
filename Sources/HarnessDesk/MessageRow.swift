@@ -311,19 +311,38 @@ private struct UserBubble: View {
     @Environment(\.colorScheme) private var scheme
     @State private var expanded = false
     private var lines: [Substring] { text.split(separator: "\n", omittingEmptySubsequences: false) }
-    private var long: Bool { lines.count > 16 || text.count > 1400 }
+    /// Pasted logs, commands and JSON read better in monospace, without word-justified wrapping.
+    private var looksLikeCode: Bool { PastedText.isCodeLike(text) }
+    /// Folding goes by how tall the text will be on screen, not by its raw line count:
+    /// a long line wraps into several. About 64 characters fit per line in the bubble.
+    private var displayLines: Int {
+        lines.reduce(0) { $0 + max(1, Int(ceil(Double($1.count) / (looksLikeCode ? 72 : 40)))) }
+    }
+    private var long: Bool { displayLines > 10 }
+    private var preview: String {
+        var budget = 6, out = [Substring]()
+        for line in lines where budget > 0 {
+            let rows = max(1, Int(ceil(Double(line.count) / (looksLikeCode ? 72 : 40))))
+            if rows <= budget { out.append(line); budget -= rows }
+            else { out.append(line.prefix(budget * (looksLikeCode ? 72 : 40))); budget = 0 }
+        }
+        return out.joined(separator: "\n")
+    }
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(verbatim: expanded || !long ? text : lines.prefix(12).joined(separator: "\n") + "\n…")
+            Text(verbatim: expanded || !long ? text : preview + " …")
+                .font(looksLikeCode ? .system(size: 12, design: .monospaced) : nil)
+                .lineSpacing(looksLikeCode ? 2 : 0)
                 .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
             if long {
-                Button(expanded ? "收起" : "展开全文（\(lines.count) 行）") { withAnimation(.easeOut(duration: 0.15)) { expanded.toggle() } }
-                    .buttonStyle(.plain).font(.system(size: 11.5, weight: .medium)).foregroundStyle(.secondary)
+                Button(expanded ? "收起" : "展开剩余约 \(max(1, displayLines - 6)) 行") { withAnimation(Theme.spring) { expanded.toggle() } }
+                    .buttonStyle(.plain).font(.system(size: 11.5, weight: .medium)).foregroundStyle(Theme.accent(scheme))
             }
         }.padding(.vertical, 10).padding(.horizontal, 14)
             .foregroundStyle(Theme.text1(scheme))
             .background(Theme.accentSoft(scheme), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
+
 }
 
 extension Markdown {

@@ -498,7 +498,7 @@ function firstToken(stream) {
 
 // Latest-page reads of large append-only transcripts resume from a checkpoint saved at the
 // end of the previous read, instead of parsing the whole file again.
-const HISTORY_CACHE_VERSION = 1
+const HISTORY_CACHE_VERSION = 2
 let historyCacheDir
 /// First writable of $XDG_CACHE_HOME, ~/.cache and a private folder in the temp directory
 /// (some shared machines give users a home they cannot write to).
@@ -907,6 +907,7 @@ async function main() {
     throw new Error('原生索引中有此会话，当前找不到可读取的正文文件')
   }
   let total=0, usage, timing, route, lastStep, quota, goal, dshWindow, ownedFrom=0
+  let replyModel
   const hits=[], needle=request.op==='search'?request.query.trim().toLowerCase():''
   let activeTurn, turnStart, lastPrompt, emptyAttempt=false
   const durations=new Map()
@@ -919,11 +920,11 @@ async function main() {
   // its output tokens arrive in the following per-response usage record. The
   // resulting speed includes time-to-first-token, so it is labelled an estimate.
   const cx={boundary:undefined,start:undefined,end:undefined,calls:new Map()}
-  const snapshot=()=>({total,usage,timing,route,lastStep,quota,goal,dshWindow,ownedFrom,activeTurn,turnStart,lastPrompt,emptyAttempt,
+  const snapshot=()=>({replyModel,total,usage,timing,route,lastStep,quota,goal,dshWindow,ownedFrom,activeTurn,turnStart,lastPrompt,emptyAttempt,
     tokens,maxSeq,activity,items,durations:[...durations],costs:[...costs],turns:[...turns],calls:[...calls],claudeUsage:[...claudeUsage],
     cx:{boundary:cx.boundary,start:cx.start,end:cx.end,calls:[...cx.calls]}})
   const restore=st=>{
-    ({total,usage,timing,route,lastStep,quota,goal,dshWindow,ownedFrom,activeTurn,turnStart,lastPrompt,emptyAttempt,tokens,maxSeq}=st)
+    ({replyModel,total,usage,timing,route,lastStep,quota,goal,dshWindow,ownedFrom,activeTurn,turnStart,lastPrompt,emptyAttempt,tokens,maxSeq}=st)
     Object.assign(activity,st.activity); items.splice(0,items.length,...st.items)
     for (const [k,v] of st.durations) durations.set(k,v)
     for (const [k,v] of st.costs) costs.set(k,v)
@@ -1021,6 +1022,10 @@ async function main() {
     if (r.type==='step/start') timing={turn:r.data?.turn,step:r.data?.step,start:r.time}
     if (r.type==='session') ownedFrom=r.inheritedEventCount ?? 0
     if (r.type==='request/header') route=r.data?.header?.config ?? r.data?.config
+    // The model behind each reply: DSH request headers, Codex turn contexts, Claude assistant records.
+    if (route?.model) replyModel=route.model
+    if (r.type==='turn_context' && typeof r.payload?.model==='string') replyModel=r.payload.model
+    if (r.type==='assistant' && typeof r.message?.model==='string' && !r.message.model.startsWith('<')) replyModel=r.message.model
     if (r.type==='llm/retry-started' && lastStep?.step===JSON.stringify([r.data?.turn,r.data?.step])) lastStep=null
     if (r.type==='assistant/attempt' && timing && timing.turn===r.data?.turn && timing.step===r.data?.step)
       timing.first ??= firstToken(r.data?.stream)
@@ -1064,6 +1069,7 @@ async function main() {
       quota={plan:'Claude Code',detail:[x.rateLimitType,x.status].filter(Boolean).join(' · ')}
     }
     for (const item of publicItems(request.agent,r)) {
+      if (item.kind==='assistant' && replyModel) item.model=String(replyModel).slice(0,80)
       const index=total++
       if (request.op==='search') {
         // Whole-conversation search over what the transcript shows as messages.

@@ -25,11 +25,12 @@ struct TranscriptView: View {
         let headed = Self.headedBlocks(blocks)
         let userSide = Self.userAttachments(blocks)
         let replies = Self.replyEnds(blocks)
+        let models = Self.turnModels(blocks, headed: headed)
         let range = self.range
         ForEach(blocks) { block in
             if block.isProcess {
                 VStack(alignment: .leading, spacing: 8) {
-                    if headed.contains(block.id) { byline }
+                    if headed.contains(block.id) { byline(models[block.id]) }
                     processCard(block)
                 }
             } else if let event = block.events.first, let notice = event.backgroundNotice {
@@ -37,8 +38,8 @@ struct TranscriptView: View {
             } else if let event = block.events.first {
                 Group {
                     if let reply = replies[block.id] {
-                        ReplyEnd(text: reply.text, at: reply.at) { messageColumn(block, event, headed: headed, userSide: userSide) }
-                    } else { messageColumn(block, event, headed: headed, userSide: userSide) }
+                        ReplyEnd(text: reply.text, at: reply.at) { messageColumn(block, event, headed: headed, userSide: userSide, models: models) }
+                    } else { messageColumn(block, event, headed: headed, userSide: userSide, models: models) }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background {
@@ -67,16 +68,22 @@ struct TranscriptView: View {
         }
     }
 
-    private var byline: some View {
+    private func byline(_ model: String?) -> some View {
         HStack(spacing: 7) {
             AgentMark(agent: agent, size: 18)
             Text(agent).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Theme.text2(scheme))
+            if let model, !model.isEmpty {
+                Text(verbatim: ModelName.pretty(model)).font(.system(size: 11, weight: .medium)).foregroundStyle(Theme.text2(scheme))
+                    .padding(.horizontal, 6).frame(height: 18)
+                    .background(Theme.subtle(scheme), in: RoundedRectangle(cornerRadius: Theme.Radius.chip, style: .continuous))
+                    .help(model)
+            }
         }
     }
 
-    @ViewBuilder private func messageColumn(_ block: ActivityBlock, _ event: Event, headed: Set<Int>, userSide: Set<Int>) -> some View {
+    @ViewBuilder private func messageColumn(_ block: ActivityBlock, _ event: Event, headed: Set<Int>, userSide: Set<Int>, models: [Int: String] = [:]) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            if event.kind == "assistant" && headed.contains(block.id) { byline }
+            if event.kind == "assistant" && headed.contains(block.id) { byline(models[block.id] ?? event.model) }
             MessageRow(event: event, position: block.id, fromUser: event.kind == "attachment" && userSide.contains(block.id))
         }.frame(maxWidth: .infinity, alignment: .leading)
         .overlay(alignment: .leading) {
@@ -121,6 +128,20 @@ struct TranscriptView: View {
     }
 
     /// The agent name appears once per reply, on its first message after the user spoke.
+    /// The model of each turn, keyed by the block that carries the byline: the first reply that names one.
+    static func turnModels(_ blocks: [ActivityBlock], headed: Set<Int>) -> [Int: String] {
+        var result = [Int: String](), current: Int?
+        for block in blocks {
+            if headed.contains(block.id) { current = block.id }
+            guard let first = block.events.first else { continue }
+            if !block.isProcess && first.kind == "user" && first.backgroundNotice == nil { current = nil; continue }
+            if let id = current, result[id] == nil, let model = block.events.first(where: { $0.kind == "assistant" && $0.model != nil })?.model {
+                result[id] = model
+            }
+        }
+        return result
+    }
+
     /// The first block of each agent turn (tool steps or a reply) carries the agent's name,
     /// so the steps read as the agent's work rather than part of the message above.
     static func headedBlocks(_ blocks: [ActivityBlock]) -> Set<Int> {

@@ -35,8 +35,8 @@ struct OneCodeCommands: Commands {
             Button("显示或隐藏 Git 变更") { post("changes") }.keyboardShortcut("d", modifiers: [.command, .shift])
             Divider()
             Button("按时间浏览") { post("mode", SidebarMode.recent.rawValue) }.keyboardShortcut("1")
-            Button("按项目浏览") { post("mode", SidebarMode.projects.rawValue) }.keyboardShortcut("2")
-            Button("分组浏览") { post("mode", SidebarMode.tree.rawValue) }.keyboardShortcut("3")
+            Button("按项目分组") { post("mode", SidebarMode.projects.rawValue) }.keyboardShortcut("2")
+            Button("多级分组") { post("mode", SidebarMode.tree.rawValue) }.keyboardShortcut("3")
             Divider()
             Menu("外观") {
                 Button("跟随系统") { AppAppearance.set("system") }
