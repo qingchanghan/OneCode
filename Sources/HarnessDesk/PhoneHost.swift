@@ -40,6 +40,39 @@ enum PhoneHost {
         return changed
     }
 
+    struct RemoteResult: Decodable { let host: String; let running: Bool; let root, args: String?; let updated: [String]?; let restarted: Bool? }
+
+    /// Same for SSH dev machines that run a phone service: send changed files, the service restarts itself.
+    static func syncRemotes(_ hosts: [String]) async {
+        guard let resources = Bundle.main.resourceURL else { return }
+        // hdesk.py expects the repository layout; stage the bundled files that way.
+        let stage = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("OneCode/phone-source")
+        let fm = FileManager.default
+        try? fm.removeItem(at: stage)
+        let engine = stage.appendingPathComponent("Sources/HarnessDesk/Resources"), mobile = stage.appendingPathComponent("mobile")
+        try? fm.createDirectory(at: engine, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: mobile, withIntermediateDirectories: true)
+        for name in ["host.mjs", "live.py", "hdesk.py", "claude_meter.py", "rthprice.py"] {
+            try? fm.copyItem(at: resources.appendingPathComponent("Engine/" + name), to: engine.appendingPathComponent(name))
+        }
+        try? fm.copyItem(at: resources.appendingPathComponent("MobileHost/host.py"), to: mobile.appendingPathComponent("host.py"))
+        var notes = [String: String]()
+        // Where each machine's service lives, so a stopped service can still be repaired next time.
+        var known = (UserDefaults.standard.dictionary(forKey: "phone.remoteRoots") as? [String: [String]]) ?? [:]
+        for host in hosts where host != "local" {
+            do {
+                let hint = known[host].map { ["--root", $0[0], "--args", $0.count > 1 ? $0[1] : ""] } ?? []
+                let result: RemoteResult = try await Worker.call(["--host", host, "sync-phone-host", stage.path] + hint)
+                if let root = result.root { known[host] = [root, result.args ?? ""] }
+                notes[host] = !result.running ? "未运行手机服务"
+                    : (result.updated ?? []).isEmpty ? "手机服务已是最新" : "已更新 \(result.updated!.count) 个文件"
+            } catch { notes[host] = "检查失败：" + error.localizedDescription.prefix(120) }
+        }
+        UserDefaults.standard.set(notes, forKey: "phone.remoteSync")
+        UserDefaults.standard.set(known, forKey: "phone.remoteRoots")
+    }
+
     static func restart() {
         run("/bin/launchctl", ["kickstart", "-k", "gui/\(getuid())/\(label)"])
     }

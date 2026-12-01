@@ -134,6 +134,16 @@ private struct PhoneSettings: View {
                     Button("重启") { PhoneHost.restart(); note = "已重启"; Task { try? await Task.sleep(nanoseconds: 1_500_000_000); refresh() } }
                 }
             }
+            let remote = (UserDefaults.standard.dictionary(forKey: "phone.remoteSync") as? [String: String]) ?? [:]
+            if !remote.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("开发机上的手机服务").font(.callout.weight(.medium))
+                    ForEach(remote.keys.sorted(), id: \.self) { host in
+                        HStack { Text(host); Spacer(); Text(remote[host] ?? "").foregroundStyle(.secondary) }.font(.caption)
+                    }
+                    Text("OneCode 启动时会把更新同步到这些机器，服务会自动重启。").font(.caption).foregroundStyle(.tertiary)
+                }
+            }
         }.padding(20).frame(maxHeight: .infinity, alignment: .top)
             .task { refresh() }
     }

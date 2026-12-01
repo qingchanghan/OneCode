@@ -167,7 +167,11 @@ final class ConversationCache: @unchecked Sendable {
     init() {
         NSApplication.shared.setActivationPolicy(.regular)
         SnapshotTour.startIfRequested()
-        if !SnapshotTour.requested { DispatchQueue.global(qos: .utility).async { PhoneHost.sync() } }
+        if !SnapshotTour.requested {
+            DispatchQueue.global(qos: .utility).async { PhoneHost.sync() }
+            let hosts = UserDefaults.standard.stringArray(forKey: "hosts") ?? []
+            Task.detached(priority: .utility) { await PhoneHost.syncRemotes(hosts) }
+        }
         let args = CommandLine.arguments
         if let index = args.firstIndex(of: "--import-phone-pairing"), index + 1 < args.count {
             do { try MacPairing.save(String(contentsOfFile: args[index + 1], encoding: .utf8)) }

@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -26,6 +27,72 @@ def ssh(host, *remote):
         except OSError:
             pass
     return cmd + ["--", host, *remote]
+
+PHONE_FILES = ["Sources/HarnessDesk/Resources/" + n for n in ("host.mjs", "live.py", "hdesk.py", "claude_meter.py", "rthprice.py")] + ["mobile/host.py"]
+
+def sync_phone_host(host, source, known_root=None, known_args=None):
+    """Bring the phone service running on an SSH host up to date with `source` (a folder laid out
+    like the repository). Only changed files are sent. A service from before self-restart is
+    restarted once with its own arguments."""
+    import hashlib, io, tarfile
+    probe = r"""set -e
+line=$(ps -eo pid=,args= | grep -E '[m]obile/host[.]py' | grep -v grep | head -1)
+running=true
+if [ -z "$line" ]; then
+  # Not running: fall back to where it was last seen, if the caller knows.
+  [ -n "$KNOWN_ROOT" ] && [ -f "$KNOWN_ROOT/mobile/host.py" ] || { echo '{"running":false}'; exit 0; }
+  running=false; root=$KNOWN_ROOT; cwd=$KNOWN_ROOT; args=$KNOWN_ARGS
+else
+  pid=$(echo $line | cut -d' ' -f1); args=$(echo $line | cut -d' ' -f2-)
+  cwd=$(readlink /proc/$pid/cwd 2>/dev/null || lsof -a -p $pid -d cwd -Fn 2>/dev/null | sed -n 's/^n//p')
+  script=$(printf '%s\n' $args | grep -E 'mobile/host[.]py$' | head -1)
+  case "$script" in /*) ;; *) script="$cwd/$script";; esac
+  root=$(cd "$(dirname "$script")/.." && pwd)
+fi
+printf '{"running":%s,"root":"%s","cwd":"%s","args":"%s","sums":{' "$running" "$root" "$cwd" "$(printf '%s' "$args" | sed 's/"/\\"/g')"
+first=1
+for f in """ + " ".join(PHONE_FILES) + r"""; do
+  [ $first = 1 ] || printf ','; first=0
+  if [ -f "$root/$f" ]; then printf '"%s":"%s"' "$f" "$(sha256sum "$root/$f" 2>/dev/null | cut -c1-64 || shasum -a 256 "$root/$f" | cut -c1-64)"; else printf '"%s":""' "$f"; fi
+done
+printf '},"watch":%s}\n' "$(grep -q watch_code "$root/mobile/host.py" && echo true || echo false)"
+"""
+    env = "KNOWN_ROOT=" + shlex.quote(known_root or "") + " KNOWN_ARGS=" + shlex.quote(known_args or "") + " sh -s"
+    found = subprocess.run(ssh(host, "sh", "-c", shlex.quote(env)), input=probe.encode(), capture_output=True, timeout=60)
+    if found.returncode:
+        raise RuntimeError(found.stderr.decode(errors="replace").strip()[-400:] or "无法检查手机服务")
+    state = json.loads(found.stdout)
+    if not state.get("root"):
+        return {"host": host, "running": False, "updated": []}
+    changed = []
+    for name in PHONE_FILES:
+        local = Path(source) / name
+        if local.is_file() and hashlib.sha256(local.read_bytes()).hexdigest() != state["sums"].get(name):
+            changed.append(name)
+    if not changed and state.get("running"):
+        return {"host": host, "running": True, "root": state["root"], "args": state.get("args"), "updated": []}
+    bundle = io.BytesIO()
+    with tarfile.open(fileobj=bundle, mode="w") as tar:
+        for name in changed:
+            tar.add(Path(source) / name, arcname=name)
+    root = state["root"]
+    # Unpack beside the deployment, then move each file into place so none is ever half-written.
+    install = ("set -e; root=" + shlex.quote(root) + "; tmp=$(mktemp -d \"$root/.onecode-sync.XXXXXX\"); "
+               "tar -xf - -C \"$tmp\"; cd \"$tmp\"; for f in $(find . -type f); do mkdir -p \"$root/$(dirname \"$f\")\"; "
+               "mv \"$f\" \"$root/$f\"; done; cd /; rm -rf \"$tmp\"")
+    sent = subprocess.run(ssh(host, "sh", "-c", shlex.quote(install)), input=bundle.getvalue(), capture_output=True, timeout=120)
+    if sent.returncode:
+        raise RuntimeError(sent.stderr.decode(errors="replace").strip()[-400:] or "上传手机服务失败")
+    restarted = False
+    if not state.get("watch") or not state.get("running"):
+        # Older service: stop it and start it again with the same arguments (a supervisor may beat us to it).
+        # The bracket keeps pkill/pgrep from matching this very command line.
+        restart = ("pkill -f '[m]obile/host[.]py' || true; sleep 2; "
+                   "pgrep -f '[m]obile/host[.]py' >/dev/null || (cd " + shlex.quote(state.get("cwd") or root) + " && nohup " + state["args"] +
+                   " >/dev/null 2>&1 &)")
+        subprocess.run(ssh(host, "sh", "-c", shlex.quote(restart)), capture_output=True, timeout=60)
+        restarted = True
+    return {"host": host, "running": True, "root": root, "args": state.get("args"), "updated": changed, "restarted": restarted}
 
 def query(host, request):
     encoded = base64.b64encode(json.dumps(request).encode()).decode()
@@ -82,6 +149,10 @@ def main():
     changes.add_argument("--context",type=int,choices=[3,20,10000],default=3)
     folders = sub.add_parser("folders")
     folders.add_argument("path",nargs="?",default="")
+    syncer = sub.add_parser("sync-phone-host")
+    syncer.add_argument("source", help="与仓库目录结构相同的源目录")
+    syncer.add_argument("--root", help="上次见到的部署目录（服务未运行时使用）")
+    syncer.add_argument("--args", help="上次见到的启动参数")
     create = sub.add_parser("create")
     create.add_argument("agent")
     create.add_argument("project")
@@ -98,6 +169,10 @@ def main():
     if args.op == "priceLookup":
         from rthprice import lookup
         print(json.dumps(lookup(args.service_id),ensure_ascii=False))
+        return
+    if args.op == "sync-phone-host":
+        if len(hosts) != 1 or hosts[0] == "local": ap.error("请指定一台 SSH 开发机")
+        print(json.dumps(sync_phone_host(hosts[0], args.source, args.root, args.args), ensure_ascii=False))
         return
     if args.op == "changes":
         if len(hosts)!=1: ap.error("请选择一台开发机")

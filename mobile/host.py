@@ -15,6 +15,8 @@ import aiohttp
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 ENGINE = Path(__file__).resolve().parents[1]/"Sources/HarnessDesk/Resources"
+# Files whose replacement makes the running host restart itself (see Host.watch_code).
+CODE = [Path(__file__).resolve()] + [ENGINE/name for name in ("host.mjs","live.py","hdesk.py","claude_meter.py","rthprice.py")]
 sys.path.insert(0, str(ENGINE))
 from hdesk import query
 from live import dispatch
@@ -167,9 +169,27 @@ class Host:
             if not socket.closed:
                 await socket.send_json(encrypt(self.key,"response",rid,result))
 
+    async def watch_code(self):
+        """Restart in place when this script or the engine it serves is replaced, so a
+        deployment only has to copy files (OneCode does that when it starts)."""
+        def stamp():
+            return [f.stat().st_mtime_ns if f.exists() else 0 for f in CODE]
+        seen = stamp()
+        while True:
+            await asyncio.sleep(15)
+            if stamp() == seen:
+                continue
+            await asyncio.sleep(3)               # let a multi-file copy finish
+            while self.writing:
+                await asyncio.sleep(1)
+            logging.info("code updated, restarting")
+            logging.shutdown()
+            os.execv(sys.executable, [sys.executable, *sys.argv])
+
     async def listen(self):
         config = self.config
         delay = 1
+        asyncio.create_task(self.watch_code())
         while True:
             tasks = set()
             try:
