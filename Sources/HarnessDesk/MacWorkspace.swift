@@ -137,6 +137,16 @@ struct WorkspaceView: View {
             case "focusSearch": sidebar = true; searching = true
             case "deselect": creating = false; store.selected = nil
             case "preferences": openSettings()
+            case "selectReplies":
+                // Tour check: select across the visible replies and copy, as a drag would.
+                func find(_ view: NSView) -> [ReplyTextView] { (view as? ReplyTextView).map { [$0] } ?? view.subviews.flatMap(find) }
+                if let root = NSApp.windows.first(where: { $0.isVisible && $0.contentView != nil })?.contentView,
+                   let reply = find(root).first(where: { ($0.textStorage?.length ?? 0) > 200 }) {
+                    reply.window?.makeFirstResponder(reply)
+                    reply.setSelectedRange(NSRange(location: 0, length: reply.textStorage?.length ?? 0))
+                    reply.copy(nil)
+                    print("tour copied", NSPasteboard.general.string(forType: .string)?.count ?? 0)
+                }
             case "quickOpen": switchQuery = ""; withAnimation(.easeOut(duration: 0.1)) { switching.toggle() }
             case "quickQuery": switchQuery = argument; switching = true
             case "step":

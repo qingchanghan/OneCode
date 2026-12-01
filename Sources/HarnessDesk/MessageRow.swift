@@ -203,7 +203,11 @@ struct MessageRow: View {
                     Label(event.text, systemImage: "paperclip").font(.callout).foregroundStyle(.secondary)
                 }
             } else {
+                #if os(macOS)
+                MarkdownView(text: event.text, menu: macMenu)
+                #else
                 MarkdownView(text: event.text).contextMenu { copyItems }
+                #endif
             }
             if let images = event.images {
                 ForEach(images, id: \.self) { InlineImage(reference: $0) }
@@ -232,6 +236,21 @@ struct MessageRow: View {
 
     private var trailing: Bool { event.kind == "user" || (event.kind == "attachment" && fromUser) }
     private var copyText: String { event.kind == "user" ? event.displayText : event.text }
+
+    #if os(macOS)
+    /// Right-click items for the native text view (it shows its own menu, not SwiftUI's).
+    private var macMenu: [(String, () -> Void)] {
+        let source = copyText
+        var items: [(String, () -> Void)] = [("复制整条回复（Markdown）", { Clipboard.copy(source) }),
+                                             ("复制整条回复（纯文本）", { Clipboard.copy(Markdown.plainText(source)) })]
+        if let compose {
+            items.append(("引用到输入框", {
+                compose(source.split(separator: "\n", omittingEmptySubsequences: false).map { "> " + $0 }.joined(separator: "\n") + "\n\n")
+            }))
+        }
+        return items
+    }
+    #endif
 
     @ViewBuilder private var copyItems: some View {
         Button("复制 Markdown 原文", systemImage: "doc.on.doc") { Clipboard.copy(copyText) }
@@ -410,13 +429,48 @@ enum InlineImageSize {
 
 struct MarkdownView: View {
     let text: String
+    var menu: [(String, () -> Void)] = []
+    @Environment(\.readingSize) private var readingSize
     var body: some View {
+        #if os(macOS)
+        // One native text view per run of blocks, so selection spans the whole reply.
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach(Array(Self.segments(Markdown.blocks(text)).enumerated()), id: \.offset) { _, segment in
+                switch segment {
+                case .text(let blocks): SelectableMarkdown(blocks: blocks, size: readingSize ?? 13, menu: menu)
+                case .block(let block): MarkdownBlocks(blocks: [block], depth: 0).textSelection(.enabled)
+                }
+            }
+        }
+        .environment(\.openURL, OpenURLAction { url in
+            ["https", "http"].contains(url.scheme?.lowercased() ?? "") ? .systemAction : .discarded
+        })
+        .frame(maxWidth: .infinity, alignment: .leading)
+        #else
         MarkdownBlocks(blocks: Markdown.blocks(text), depth: 0)
             .textSelection(.enabled)
             .environment(\.openURL, OpenURLAction { url in
                 ["https", "http"].contains(url.scheme?.lowercased() ?? "") ? .systemAction : .discarded
             })
             .frame(maxWidth: .infinity, alignment: .leading)
+        #endif
+    }
+
+    enum Segment { case text([Markdown.Block]), block(Markdown.Block) }
+    /// Images and HTML (which has a live preview) stay SwiftUI views; everything else is selectable text.
+    static func segments(_ blocks: [Markdown.Block]) -> [Segment] {
+        var out = [Segment](), run = [Markdown.Block]()
+        for block in blocks {
+            var special = false
+            if case .image = block { special = true }
+            if case .code(let language, _) = block, language.lowercased() == "html" { special = true }
+            if special {
+                if !run.isEmpty { out.append(.text(run)); run = [] }
+                out.append(.block(block))
+            } else { run.append(block) }
+        }
+        if !run.isEmpty { out.append(.text(run)) }
+        return out
     }
 }
 
