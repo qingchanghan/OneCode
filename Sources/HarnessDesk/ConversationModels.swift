@@ -34,6 +34,16 @@ struct Event: Decodable, Hashable {
     var callID, toolName, command, toolStatus: String?
     var subject: String? = nil
     var summary: String? = nil
+    /// "第 20/256 轮" when this user message is DeepSeek Harness's automatic goal continuation.
+    var goalRound: String? {
+        guard kind == "user" else { return nil }
+        let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard value.hasPrefix("<goal_round>"), value.hasSuffix("</goal_round>") else { return nil }
+        let round = value.components(separatedBy: "\n").first { $0.hasPrefix("Round:") }?
+            .replacingOccurrences(of: "Round:", with: "").trimmingCharacters(in: .whitespaces)
+        return round.map { "第 \($0) 轮" } ?? ""
+    }
+
     var displayText: String {
         guard kind == "user" else { return text }
         let value = text.trimmingCharacters(in: .whitespacesAndNewlines)

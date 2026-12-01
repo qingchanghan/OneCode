@@ -106,6 +106,8 @@ enum LibraryChecks {
                      && kinds.contains { $0 == ("// return 1", .comment) } && kinds.contains { $0 == ("42", .number) }
                      && !kinds.contains { $0.0 == "if" || $0.0 == "1" }, "code tokens: \(kinds)")
         precondition(CodeTokens.tokens("anything", language: "text").isEmpty)
+        let goal = Event(kind: "user", text: "<goal_round>\nObjective: \"x\"\nRound: 20/256\n\nContinue.\n</goal_round>", truncated: false)
+        precondition(goal.goalRound == "第 20/256 轮" && Event(kind: "user", text: "hi", truncated: false).goalRound == nil, "goal round")
         let token = ConnectionToken.encode(Data(repeating: 0x05, count: 32))
         let key = ConnectionToken.encode(Data(repeating: 0x2a, count: 32))
         let url = "https://example.com:8443/#t=\(token)&k=\(key)"

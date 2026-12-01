@@ -183,7 +183,19 @@ struct MessageRow: View {
                     #if os(macOS)
                     copy.padding(.bottom, 4)
                     #endif
-                    UserBubble(text: event.displayText).contextMenu { copyItems }
+                    if let round = event.goalRound {
+                        // The native client continues a goal by itself; show it as a marker, not as something the user typed.
+                        HStack(spacing: 6) {
+                            Image(systemName: "arrow.triangle.2.circlepath").font(.system(size: 10, weight: .semibold))
+                            Text("自动继续目标" + (round.isEmpty ? "" : " · " + round))
+                        }.font(.system(size: 11.5, weight: .medium)).foregroundStyle(.secondary)
+                            .padding(.horizontal, 10).padding(.vertical, 4)
+                            .background(Color.primary.opacity(0.05), in: Capsule())
+                            .frame(maxWidth: .infinity)
+                            .help(event.text).contextMenu { copyItems }
+                    } else {
+                        UserBubble(text: event.displayText).contextMenu { copyItems }
+                    }
                 }
             } else if event.kind == "attachment" {
                 if event.images?.isEmpty ?? true {

@@ -390,6 +390,13 @@ byId('viewChanges').onclick=()=>{
   byId('changes').showModal()
 }
 function renderEvent(event) {
+  const goal = event.kind==='user' && /^<goal_round>[\s\S]*<\/goal_round>$/.test((event.text||'').trim())
+  if (goal) {
+    // Automatic goal continuation from the native client: a marker, not a typed message.
+    const round=(event.text.match(/^Round:\s*(\S+)/m)||[])[1]
+    const chip=node('div','↻ 自动继续目标'+(round?' · 第 '+round+' 轮':''),'goalRound'); chip.title=event.text
+    return chip
+  }
   const el = node('div',null,'message '+(event.kind==='user'?'user':'assistant'))
   if (event.kind === 'assistant' && event.showsByline !== false) {
     const author = node('div',null,'byline'); author.append(agentMark(active.agent),document.createTextNode(active.agent)); el.append(author)
