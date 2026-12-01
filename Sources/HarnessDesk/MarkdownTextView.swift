@@ -72,6 +72,45 @@ final class ReplyTextView: NSTextView {
     // Scrolling belongs to the transcript, not to this view.
     override func scrollWheel(with event: NSEvent) { nextResponder?.scrollWheel(with: event) }
 
+    // MARK: table row hover
+
+    private var hoverRow: NSRect? { didSet { if oldValue != hoverRow { needsDisplay = true } } }
+    private var tracking: NSTrackingArea?
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: bounds, options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self)
+        addTrackingArea(area); tracking = area
+    }
+    override func mouseExited(with event: NSEvent) { super.mouseExited(with: event); hoverRow = nil }
+    override func mouseMoved(with event: NSEvent) {
+        super.mouseMoved(with: event)
+        hoverRow = tableRow(at: convert(event.locationInWindow, from: nil))
+    }
+    /// The laid-out rectangle of the body row under the point (not the header).
+    private func tableRow(at point: NSPoint) -> NSRect? {
+        guard let storage = textStorage, let layout = layoutManager, let container = textContainer, storage.length > 0 else { return nil }
+        let local = NSPoint(x: point.x - textContainerOrigin.x, y: point.y - textContainerOrigin.y)
+        let index = layout.characterIndex(for: local, in: container, fractionOfDistanceBetweenInsertionPoints: nil)
+        guard index < storage.length, storage.attribute(.tableHeader, at: index, effectiveRange: nil) == nil,
+              let style = storage.attribute(.paragraphStyle, at: index, effectiveRange: nil) as? NSParagraphStyle,
+              let cell = style.textBlocks.compactMap({ $0 as? NSTextTableBlock }).last else { return nil }
+        var row = NSRect.null
+        let ns = storage.string as NSString
+        var location = 0
+        while location < storage.length {
+            let paragraph = ns.paragraphRange(for: NSRange(location: location, length: 0))
+            defer { location = NSMaxRange(paragraph) }
+            guard let other = (storage.attribute(.paragraphStyle, at: paragraph.location, effectiveRange: nil) as? NSParagraphStyle)?
+                    .textBlocks.compactMap({ $0 as? NSTextTableBlock }).last,
+                  other.table === cell.table, other.startingRow == cell.startingRow else { continue }
+            let glyphs = layout.glyphRange(forCharacterRange: paragraph, actualCharacterRange: nil)
+            row = row.union(layout.boundsRect(for: other, glyphRange: glyphs))
+        }
+        guard !row.isNull, row.offsetBy(dx: textContainerOrigin.x, dy: textContainerOrigin.y).contains(point) else { return nil }
+        return row.offsetBy(dx: textContainerOrigin.x, dy: textContainerOrigin.y)
+    }
+
     override func menu(for event: NSEvent) -> NSMenu? {
         let menu = NSMenu()
         let copy = NSMenuItem(title: "复制", action: #selector(copy(_:)), keyEquivalent: "")
@@ -199,6 +238,10 @@ final class ReplyTextView: NSTextView {
         super.drawBackground(in: rect)
         guard let storage = textStorage, let layout = layoutManager, let container = textContainer else { return }
         let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        if let hoverRow {
+            Theme.inkNS.withAlphaComponent(dark ? 0.10 : 0.05).setFill()
+            hoverRow.insetBy(dx: 1, dy: 0.5).fill()
+        }
         // Quotes: a callout with a soft fill and an accent bar.
         storage.enumerateAttribute(.quoteBlock, in: NSRange(location: 0, length: storage.length)) { value, range, _ in
             guard value is QuoteMark else { return }
