@@ -33,6 +33,7 @@ struct SelectableMarkdown: NSViewRepresentable {
             view.textStorage?.setAttributedString(MarkdownAttributed.make(key))
             view.renderedKey = key
             view.invalidateIntrinsicContentSize()
+            view.needsLayout = true
         }
         view.extraMenu = menu
     }
@@ -78,15 +79,93 @@ final class ReplyTextView: NSTextView {
     }
 
     /// Plain text on the pasteboard alongside rich text, so pasting into a terminal or editor is clean.
+    /// Table rows come out tab-separated, one row per line, so they paste into a spreadsheet.
     override func writeSelection(to board: NSPasteboard, types: [NSPasteboard.PasteboardType]) -> Bool {
         let range = selectedRange()
         guard range.length > 0, let storage = textStorage else { return false }
         let slice = storage.attributedSubstring(from: range)
         board.clearContents()
         board.writeObjects([slice])
-        board.setString(slice.string.replacingOccurrences(of: "\u{2028}", with: "\n"), forType: .string)
+        board.setString(Self.plain(slice), forType: .string)
         return true
     }
+
+    static func plain(_ text: NSAttributedString) -> String {
+        let ns = text.string as NSString
+        var lines = [String](), row: (ObjectIdentifier, Int)?, cells = [String]()
+        func flush() { if !cells.isEmpty { lines.append(cells.joined(separator: "\t")); cells = [] }; row = nil }
+        var location = 0
+        while location < ns.length {
+            let paragraph = ns.paragraphRange(for: NSRange(location: location, length: 0))
+            let line = ns.substring(with: paragraph).trimmingCharacters(in: .newlines)
+            let style = text.attribute(.paragraphStyle, at: paragraph.location, effectiveRange: nil) as? NSParagraphStyle
+            if let cell = style?.textBlocks.compactMap({ $0 as? NSTextTableBlock }).last {
+                let key = (ObjectIdentifier(cell.table), cell.startingRow)
+                if let current = row, current != key { flush() }
+                row = key; cells.append(line)
+            } else {
+                // List markers are separated from the text by a layout tab; code keeps its own tabs.
+                let code = text.attribute(.codeBlock, at: paragraph.location, effectiveRange: nil) != nil
+                flush(); lines.append(code ? line : line.replacingOccurrences(of: "\t", with: " "))
+            }
+            location = NSMaxRange(paragraph)
+        }
+        flush()
+        return lines.joined(separator: "\n")
+    }
+
+    // MARK: code copy buttons
+
+    private var copyButtons = [NSButton]()
+    override func layout() { super.layout(); placeCopyButtons() }
+    override func setFrameSize(_ size: NSSize) { super.setFrameSize(size); placeCopyButtons() }
+
+    /// A small copy button on the top-right of each code block, as before the switch to one text view.
+    func placeCopyButtons() {
+        guard let storage = textStorage, let layout = layoutManager, let container = textContainer else { return }
+        var marks = [(NSRange, String)]()
+        storage.enumerateAttribute(.codeBlock, in: NSRange(location: 0, length: storage.length)) { value, range, _ in
+            if let mark = value as? CodeBlockMark { marks.append((range, mark.code)) }
+        }
+        while copyButtons.count > marks.count { copyButtons.removeLast().removeFromSuperview() }
+        while copyButtons.count < marks.count {
+            let button = NSButton(image: NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: "复制代码") ?? NSImage(),
+                                  target: self, action: #selector(copyCode(_:)))
+            button.isBordered = false
+            button.contentTintColor = .secondaryLabelColor
+            button.toolTip = "复制代码"
+            button.frame.size = NSSize(width: 22, height: 22)
+            addSubview(button); copyButtons.append(button)
+        }
+        for (index, (range, code)) in marks.enumerated() {
+            let glyphs = layout.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+            let rect = layout.boundingRect(forGlyphRange: glyphs, in: container)
+            let button = copyButtons[index]
+            button.identifier = NSUserInterfaceItemIdentifier(code)
+            button.frame.origin = NSPoint(x: bounds.width - 28, y: rect.minY - 4)
+        }
+    }
+
+    @objc private func copyCode(_ sender: NSButton) {
+        guard let code = sender.identifier?.rawValue else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(code, forType: .string)
+        sender.image = NSImage(systemSymbolName: "checkmark", accessibilityDescription: "已复制")
+        sender.contentTintColor = .systemGreen
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { [weak sender] in
+            sender?.image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: "复制代码")
+            sender?.contentTintColor = .secondaryLabelColor
+        }
+    }
+}
+
+final class CodeBlockMark: NSObject {
+    let code: String
+    init(_ code: String) { self.code = code }
+}
+
+extension NSAttributedString.Key {
+    static let codeBlock = NSAttributedString.Key("OneCodeCodeBlock")
 }
 
 private final class MenuAction: NSMenuItem {
@@ -202,7 +281,8 @@ enum MarkdownAttributed {
                     block.setBorderColor(NSColor.separatorColor)
                     block.setWidth(indent, type: .absoluteValueType, for: .margin, edge: .minX)
                     block.setWidth(10, type: .absoluteValueType, for: .margin, edge: .maxY)
-                    let text = NSMutableAttributedString(string: code + "\n", attributes: [.font: mono, .foregroundColor: NSColor.labelColor])
+                    let text = NSMutableAttributedString(string: code + "\n", attributes: [.font: mono, .foregroundColor: NSColor.labelColor,
+                                                                                         .codeBlock: CodeBlockMark(code)])
                     let highlighted = CodePanel.highlighted(code, language: language, dark: dark)
                     for run in highlighted.runs {
                         guard let color = run.swiftUI.foregroundColor else { continue }

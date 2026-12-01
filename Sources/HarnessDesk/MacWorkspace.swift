@@ -8,6 +8,14 @@ enum SidebarMode: String, CaseIterable {
 }
 
 struct WorkspaceView: View {
+    static func hasTable(_ view: ReplyTextView) -> Bool {
+        guard let storage = view.textStorage else { return false }
+        var found = false
+        storage.enumerateAttribute(.paragraphStyle, in: NSRange(location: 0, length: storage.length)) { value, _, stop in
+            if (value as? NSParagraphStyle)?.textBlocks.contains(where: { $0 is NSTextTableBlock }) == true { found = true; stop.pointee = true }
+        }
+        return found
+    }
     @StateObject private var store = Desk()
     @AppStorage("library.mode") private var order = BrowseOrder(.machine)
     @AppStorage("sidebar.mode") private var mode = SidebarMode.recent
@@ -137,15 +145,24 @@ struct WorkspaceView: View {
             case "focusSearch": sidebar = true; searching = true
             case "deselect": creating = false; store.selected = nil
             case "preferences": openSettings()
+            case "plainCheck":
+                // Tour check: how a rendered reply turns into pasted plain text.
+                let sample = "说明\n\n| 名称 | 值 |\n|---|--:|\n| a | 1 |\n| b | 2 |\n\n- 第一项\n- 第二项\n\n```py\nif x:\n\treturn 1\n```"
+                let rendered = MarkdownAttributed.make(.init(blocks: Markdown.parse(sample.components(separatedBy: "\n")), size: 13, dark: false))
+                try? ReplyTextView.plain(rendered).write(toFile: "/tmp/onecode-plain.txt", atomically: true, encoding: .utf8)
             case "selectReplies":
                 // Tour check: select across the visible replies and copy, as a drag would.
                 func find(_ view: NSView) -> [ReplyTextView] { (view as? ReplyTextView).map { [$0] } ?? view.subviews.flatMap(find) }
                 if let root = NSApp.windows.first(where: { $0.isVisible && $0.contentView != nil })?.contentView,
-                   let reply = find(root).first(where: { ($0.textStorage?.length ?? 0) > 200 }) {
+                   let reply = find(root).first(where: { ($0.textStorage?.length ?? 0) > 200 && (argument.isEmpty || ($0.textStorage?.string.contains(argument) ?? false) || (argument == "table" && Self.hasTable($0))) }) {
                     reply.window?.makeFirstResponder(reply)
                     reply.setSelectedRange(NSRange(location: 0, length: reply.textStorage?.length ?? 0))
-                    reply.copy(nil)
-                    print("tour copied", NSPasteboard.general.string(forType: .string)?.count ?? 0)
+                    // Write to a private pasteboard so tours never clobber the user's clipboard.
+                    let board = NSPasteboard(name: NSPasteboard.Name("OneCodeTour"))
+                    _ = reply.writeSelection(to: board, types: [.string])
+                    let copied = board.string(forType: .string) ?? ""
+                    try? copied.write(toFile: "/tmp/onecode-tour-copy.txt", atomically: true, encoding: .utf8)
+                    print("tour copied", copied.count)
                 }
             case "quickOpen": switchQuery = ""; withAnimation(.easeOut(duration: 0.1)) { switching.toggle() }
             case "quickQuery": switchQuery = argument; switching = true
