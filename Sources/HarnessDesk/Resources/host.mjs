@@ -88,8 +88,8 @@ function* decompressedFrames(file) {
     }
   } finally { fs.closeSync(fd) }
 }
-async function* records(file, compressed = false, light = null) {
-  if (!compressed) { yield* plainRecords(file, light); return }
+async function* records(file, compressed = false, light = null, from = 0, pos = null) {
+  if (!compressed) { yield* plainRecords(file, light, from, pos); return }
   const input = Readable.from(decompressedFrames(file))
   const lines = createInterface({ input, crlfDelay: Infinity })
   try {
@@ -108,14 +108,16 @@ async function* records(file, compressed = false, light = null) {
 // multi-megabyte lines, so split on newline bytes and let `light` look at a line's
 // head before the whole line is decoded.
 const SECRET = Buffer.from(',"encrypted_content":')
-async function* plainRecords(file, light) {
+/// `from` starts at a byte offset (a line start); `pos.offset` tracks the end of the last
+/// complete line handed out, and `pos.partial` is set if the file ends mid-line.
+async function* plainRecords(file, light, from = 0, pos = null) {
   const handle = await fs.promises.open(file, 'r')
   const size = 8 << 20
-  let carry = Buffer.alloc(0)
+  let carry = Buffer.alloc(0), base = from
   try {
     for (;;) {
       const chunk = Buffer.allocUnsafe(size)
-      const {bytesRead} = await handle.read(chunk, 0, size, null)
+      const {bytesRead} = await handle.read(chunk, 0, size, base + carry.length)
       const data = carry.length ? Buffer.concat([carry, chunk.subarray(0, bytesRead)]) : chunk.subarray(0, bytesRead)
       let start = 0
       for (;;) {
@@ -123,11 +125,16 @@ async function* plainRecords(file, light) {
         if (end < 0) break
         const record = line(data, start, end)
         start = end + 1
+        if (pos) pos.offset = base + start
         if (record !== undefined) yield record
       }
+      base += start
       carry = Buffer.from(data.subarray(start))
       if (bytesRead === 0) {
-        if (carry.length) { const record = line(carry, 0, carry.length); if (record !== undefined) yield record }
+        if (carry.length) {
+          if (pos) pos.partial = true
+          const record = line(carry, 0, carry.length); if (record !== undefined) yield record
+        }
         return
       }
     }
@@ -489,6 +496,68 @@ function firstToken(stream) {
   }
 }
 
+// Latest-page reads of large append-only transcripts resume from a checkpoint saved at the
+// end of the previous read, instead of parsing the whole file again.
+const HISTORY_CACHE_VERSION = 1
+let historyCacheDir
+/// First writable of $XDG_CACHE_HOME, ~/.cache and a private folder in the temp directory
+/// (some shared machines give users a home they cannot write to).
+function cacheDir() {
+  if (historyCacheDir !== undefined) return historyCacheDir
+  const uid = typeof process.getuid === 'function' ? process.getuid() : 'user'
+  const candidates = [process.env.XDG_CACHE_HOME, path.join(os.homedir(), '.cache'), path.join(os.tmpdir(), 'onecode-' + uid)]
+  for (const base of candidates.filter(Boolean)) {
+    const dir = path.join(base, base.includes('onecode-') ? 'history' : path.join('onecode', 'history'))
+    try {
+      fs.mkdirSync(dir, {recursive: true, mode: 0o700})
+      fs.accessSync(dir, fs.constants.W_OK)
+      if (base.includes('onecode-') && fs.statSync(base).uid !== uid) continue   // not ours: someone else's folder
+      return historyCacheDir = dir
+    } catch {}
+  }
+  return historyCacheDir = null
+}
+function historyCachePath(agent, file) {
+  const dir = cacheDir()
+  return dir && path.join(dir, createHash('sha1').update(agent + '\0' + file).digest('hex') + '.json')
+}
+function fileFingerprint(file, offset) {
+  // The first and last 4 KB before the offset: a rewritten or truncated file will not match.
+  const fd = fs.openSync(file, 'r')
+  try {
+    const head = Buffer.alloc(Math.min(4096, offset)), tail = Buffer.alloc(Math.min(4096, offset))
+    fs.readSync(fd, head, 0, head.length, 0)
+    fs.readSync(fd, tail, 0, tail.length, offset - tail.length)
+    return createHash('sha1').update(head).update(tail).digest('hex')
+  } finally { fs.closeSync(fd) }
+}
+function loadHistoryCheckpoint(agent, file) {
+  try {
+    const where = historyCachePath(agent, file)
+    if (!where) return null
+    const saved = JSON.parse(fs.readFileSync(where, 'utf8'))
+    if (saved.version !== HISTORY_CACHE_VERSION) return null
+    const size = fs.statSync(file).size
+    if (size < saved.offset || fileFingerprint(file, saved.offset) !== saved.fingerprint) return null
+    return saved
+  } catch { return null }
+}
+function saveHistoryCheckpoint(agent, file, offset, state) {
+  try {
+    const target = historyCachePath(agent, file)
+    if (!target) return
+    const staging = target + '.' + process.pid
+    fs.writeFileSync(staging, JSON.stringify({version: HISTORY_CACHE_VERSION, offset, fingerprint: fileFingerprint(file, offset), state}), {mode: 0o600})
+    fs.renameSync(staging, target)
+    // Keep the 300 most recently used checkpoints.
+    const dir = path.dirname(target), files = fs.readdirSync(dir).filter(n => n.endsWith('.json'))
+    if (files.length > 300) {
+      files.map(n => [n, fs.statSync(path.join(dir, n)).mtimeMs]).sort((a, b) => a[1] - b[1])
+        .slice(0, files.length - 300).forEach(([n]) => fs.rmSync(path.join(dir, n), {force: true}))
+    }
+  } catch {}
+}
+
 function imagePage(event, index, request) {
   const {images, ...rest} = event
   if (!images?.length) return rest
@@ -847,6 +916,27 @@ async function main() {
   // its output tokens arrive in the following per-response usage record. The
   // resulting speed includes time-to-first-token, so it is labelled an estimate.
   const cx={boundary:undefined,start:undefined,end:undefined,calls:new Map()}
+  const snapshot=()=>({total,usage,timing,route,lastStep,quota,goal,dshWindow,ownedFrom,activeTurn,turnStart,lastPrompt,emptyAttempt,
+    tokens,maxSeq,activity,items,durations:[...durations],costs:[...costs],turns:[...turns],calls:[...calls],claudeUsage:[...claudeUsage],
+    cx:{boundary:cx.boundary,start:cx.start,end:cx.end,calls:[...cx.calls]}})
+  const restore=st=>{
+    ({total,usage,timing,route,lastStep,quota,goal,dshWindow,ownedFrom,activeTurn,turnStart,lastPrompt,emptyAttempt,tokens,maxSeq}=st)
+    Object.assign(activity,st.activity); items.splice(0,items.length,...st.items)
+    for (const [k,v] of st.durations) durations.set(k,v)
+    for (const [k,v] of st.costs) costs.set(k,v)
+    for (const v of st.turns) turns.add(v)
+    for (const [k,v] of st.calls) calls.set(k,v)
+    for (const [k,v] of st.claudeUsage) claudeUsage.set(k,v)
+    Object.assign(cx,{boundary:st.cx.boundary,start:st.cx.start,end:st.cx.end}); for (const [k,v] of st.cx.calls) cx.calls.set(k,v)
+  }
+  // Only the default newest page of an uncompressed file is checkpointed.
+  const resumable=request.op==='history' && before===Infinity && limit===300 && !file.endsWith('.zstd') && !process.env.ONECODE_NO_HISTORY_CACHE
+  const pos={offset:0}
+  let from=0
+  if (resumable) {
+    const saved=loadHistoryCheckpoint(request.agent,file)
+    if (saved) { restore(saved.state); from=saved.offset; pos.offset=from }
+  }
   const codexOutputs=new Set(['reasoning','function_call','custom_tool_call','local_shell_call','web_search_call'])
   function codexTiming(r) {
     const t=safeTime(r.timestamp), p=r.payload || {}
@@ -876,7 +966,7 @@ async function main() {
       cx.end=t
     }
   }
-  for await (const r of records(file,file.endsWith('.zstd'),request.agent==='Codex'?codexLight:null)) {
+  for await (const r of records(file,file.endsWith('.zstd'),request.agent==='Codex'?codexLight:null,from,pos)) {
     if (validCount(r.seq)) maxSeq=Math.max(maxSeq,r.seq)
     if (request.agent==='Codex') {
       const all=r.type==='event_msg' && r.payload?.type==='token_count' && r.payload.info?.total_token_usage
@@ -985,6 +1075,8 @@ async function main() {
     }
   }
   if (request.op==='image') throw new Error('找不到图片事件')
+  // Save before the derived fields below are applied; skip files that end mid-line (still being written).
+  if (resumable && !pos.partial && pos.offset>from) saveHistoryCheckpoint(request.agent,file,pos.offset,snapshot())
   for (const item of items) {
     if (durations.has(item.turnId)) item.turnDurationMs=durations.get(item.turnId)
   }

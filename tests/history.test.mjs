@@ -354,3 +354,28 @@ test('unnamed sessions are titled by their first real message, and empty ones sa
   assert.equal(titles['session-named'],'修复登录页')
   assert.equal(titles['session-empty'],'新会话（尚无消息）')
 })
+
+test('the newest page resumes from a checkpoint after the transcript grows, matching a full read', t => {
+  const home=mkdtempSync(join(tmpdir(),'harnessdesk-resume-'))
+  t.after(()=>rmSync(home,{recursive:true,force:true}))
+  const dir=join(home,'projects','example'), file=join(dir,'session.jsonl')
+  mkdirSync(dir,{recursive:true})
+  const turn=(n)=>[
+    {type:'user',cwd:'/project',uuid:'u'+n,timestamp:'2026-12-01T00:00:0'+(n%10)+'Z',message:{content:'question '+n}},
+    {type:'assistant',message:{id:'m'+n,content:[{type:'text',text:'answer '+n},{type:'tool_use',id:'t'+n,name:'Bash',input:{command:'ls '+n}}],
+      usage:{input_tokens:1,cache_read_input_tokens:2,cache_creation_input_tokens:0,output_tokens:n}}},
+    {type:'user',message:{content:[{type:'tool_result',tool_use_id:'t'+n,content:'out '+n}]}},
+    {type:'system',subtype:'turn_duration',durationMs:1000+n}]
+  const write=(turns)=>writeFileSync(file,turns.flatMap(turn).map(e=>JSON.stringify(e)).join('\n')+'\n')
+  const read=(cache)=>JSON.parse(execFileSync(process.execPath,['--no-warnings',worker,Buffer.from(JSON.stringify({op:'history',agent:'Claude Code',id:'session'})).toString('base64')],
+    {env:{...process.env,CLAUDE_CONFIG_DIR:home,XDG_CACHE_HOME:join(home,'cache'),...(cache?{}:{ONECODE_NO_HISTORY_CACHE:'1'})}}))
+  const shape=d=>({items:d.items,total:d.total,start:d.start,metrics:d.metrics,usage:d.usage})
+  write([1,2,3])
+  assert.deepEqual(shape(read(true)),shape(read(false)))          // first read writes the checkpoint
+  write([1,2,3,4,5])                                                // the transcript grows
+  const resumed=read(true)
+  assert.deepEqual(shape(resumed),shape(read(false)))
+  assert.equal(resumed.total,20)
+  writeFileSync(file,turn(9).map(e=>JSON.stringify(e)).join('\n')+'\n')  // rewritten: the checkpoint must not apply
+  assert.deepEqual(shape(read(true)),shape(read(false)))
+})
