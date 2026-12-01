@@ -484,18 +484,29 @@ struct MacSidebar: View {
         var name: String { project.isEmpty ? "无项目" : URL(fileURLWithPath: project).lastPathComponent }
     }
 
+    /// "worktrees/review-mr-1180" for ".../worktrees/review-mr-1180/sglang-hilab".
+    static func parentHint(_ path: String) -> String? {
+        let parts = path.split(separator: "/").map(String.init)
+        guard parts.count >= 2 else { return nil }
+        return parts.dropLast().suffix(2).joined(separator: "/")
+    }
+
     @ViewBuilder private var projectList: some View {
         let groups = Dictionary(grouping: filtered) { $0.host + "\u{1f}" + $0.project }
             .map { ProjectGroup(id: $0.key, host: $0.value[0].host, project: $0.value[0].project, sessions: $0.value) }
             .sorted { ($0.sessions.first?.updated ?? 0) > ($1.sessions.first?.updated ?? 0) }
+        let names = Dictionary(grouping: groups, by: \.name).filter { $0.value.count > 1 }.keys
         ForEach(groups) { group in
             let open = !collapsed.contains(group.id) || !store.search.isEmpty
+            // Same folder name in two places (e.g. a worktree): add the parent folder so they can be told apart.
+            let hint = names.contains(group.name) ? Self.parentHint(group.project) : nil
             Button {
                 if collapsed.contains(group.id) { collapsed.remove(group.id) } else { collapsed.insert(group.id) }
             } label: {
                 HStack(spacing: 7) {
                     Image(systemName: open ? "folder" : "folder.fill").font(.system(size: 12)).foregroundStyle(.secondary).frame(width: 16)
-                    Text(verbatim: group.name).font(.system(size: 13, weight: .medium)).lineLimit(1)
+                    Text(verbatim: group.name).font(.system(size: 13, weight: .medium)).lineLimit(1).layoutPriority(1)
+                    if let hint { Text(verbatim: hint).font(.system(size: 11)).foregroundStyle(.tertiary).lineLimit(1).truncationMode(.head) }
                     if group.host != "local" { HostTag(host: group.host) }
                     Spacer(minLength: 4)
                     Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(.tertiary)
@@ -536,7 +547,7 @@ struct MacSidebar: View {
                 Text(verbatim: session.shortTitle).font(.system(size: 13)).lineLimit(1)
                     .foregroundStyle(session.archived == true || hidden.contains(session.key) ? .secondary : .primary)
                 Spacer(minLength: 4)
-                if session.host != "local" && hostFilter.isEmpty { HostTag(host: session.host) }
+                if session.host != "local" && hostFilter.isEmpty && showsProject { HostTag(host: session.host) }
                 if drafted.contains(session.key) && !selected {
                     Image(systemName: "pencil.line").font(.system(size: 10)).foregroundStyle(Color.accentColor).help("有未发送的草稿")
                 }
