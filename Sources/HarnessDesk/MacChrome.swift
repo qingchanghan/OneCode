@@ -36,10 +36,12 @@ struct WorkspaceHeader<Subtitle: View, Trailing: View>: View {
     let toggleSidebar: () -> Void
     let subtitle: Subtitle
     let trailing: Trailing
+    /// Content is scrolled beneath: show a hairline and a faint shadow; otherwise the bar blends in.
+    var scrolled = true
 
-    init(sidebarVisible: Bool, title: String? = nil, toggleSidebar: @escaping () -> Void,
+    init(sidebarVisible: Bool, title: String? = nil, toggleSidebar: @escaping () -> Void, scrolled: Bool = true,
          @ViewBuilder subtitle: () -> Subtitle, @ViewBuilder trailing: () -> Trailing) {
-        self.sidebarVisible = sidebarVisible; self.title = title; self.toggleSidebar = toggleSidebar
+        self.sidebarVisible = sidebarVisible; self.title = title; self.toggleSidebar = toggleSidebar; self.scrolled = scrolled
         self.subtitle = subtitle(); self.trailing = trailing()
     }
 
@@ -49,7 +51,7 @@ struct WorkspaceHeader<Subtitle: View, Trailing: View>: View {
                 .buttonStyle(ChromeIconStyle()).accessibilityLabel("显示侧栏").help("显示侧栏 (⌃⌘S)") }
             if let title {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(verbatim: title).font(.system(size: 13.5, weight: .semibold)).lineLimit(1)
+                    Text(verbatim: title).font(Theme.Font.title).lineLimit(1)
                     subtitle.font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
                 }.allowsHitTesting(false)
             }
@@ -58,7 +60,9 @@ struct WorkspaceHeader<Subtitle: View, Trailing: View>: View {
         }.padding(.leading, sidebarVisible ? 16 : MacChrome.windowControlsInset)
             .padding(.trailing, 12).frame(height: MacChrome.barHeight)
             .background { TitlebarDragArea() }
-            .overlay(alignment: .bottom) { Divider().opacity(0.6).allowsHitTesting(false) }
+            .overlay(alignment: .bottom) { Divider().opacity(scrolled ? 0.7 : 0).allowsHitTesting(false) }
+            .shadow(color: .black.opacity(scrolled ? 0.04 : 0), radius: 3, y: 2)
+            .zIndex(1)
     }
 }
 

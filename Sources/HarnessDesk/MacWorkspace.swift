@@ -673,7 +673,7 @@ struct AgentTile: View {
                         .overlay(Circle().stroke(Theme.sidebar(scheme), lineWidth: 1.5))
                         .scaleEffect(pulse ? 1.0 : 0.7).opacity(pulse ? 1 : 0.6)
                         .offset(x: 2.5, y: 2.5)
-                        .onAppear { withAnimation(.easeInOut(duration: 0.9).repeatForever()) { pulse = true } }
+                        .onAppear { if Theme.reduceMotion { pulse = true } else { withAnimation(.easeInOut(duration: 0.9).repeatForever()) { pulse = true } } }
                         .help("正在回复")
                 }
             }

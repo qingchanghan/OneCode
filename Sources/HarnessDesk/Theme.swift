@@ -114,8 +114,16 @@ enum Theme {
     // MARK: motion
 
     /// One spring for every state change: 180–240 ms, slight overshoot.
-    static let spring = Animation.timingCurve(0.2, 0.8, 0.2, 1, duration: 0.22)
-    static let quick = Animation.timingCurve(0.2, 0.8, 0.2, 1, duration: 0.16)
+    /// Nil (no animation) when the system asks to reduce motion.
+    static var spring: Animation? { reduceMotion ? nil : .timingCurve(0.2, 0.8, 0.2, 1, duration: 0.22) }
+    static var quick: Animation? { reduceMotion ? nil : .timingCurve(0.2, 0.8, 0.2, 1, duration: 0.16) }
+    static var reduceMotion: Bool {
+        #if os(macOS)
+        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        #else
+        UIAccessibility.isReduceMotionEnabled
+        #endif
+    }
 }
 
 extension View {

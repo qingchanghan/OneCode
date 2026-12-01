@@ -58,6 +58,10 @@ struct Conversation: View {
     @State private var stopping = false
     @State private var findText = ""
     @State private var composerFocused = false
+    /// Content has scrolled under the header: show its hairline.
+    @State private var scrolledDown = false
+    /// How many events existed when the reader left the bottom; more than that means new messages below.
+    @State private var seenCount: Int?
     @State private var hitIndex = 0
     @FocusState private var findFocused: Bool
     /// Matches across the whole conversation (event indices, from the host) merged with the loaded page.
@@ -149,14 +153,18 @@ struct Conversation: View {
     // MARK: header
 
     private var header: some View {
-        WorkspaceHeader(sidebarVisible: sidebarVisible, title: session.shortTitle, toggleSidebar: toggleSidebar,
+        WorkspaceHeader(sidebarVisible: sidebarVisible, title: session.shortTitle, toggleSidebar: toggleSidebar, scrolled: scrolledDown,
                         subtitle: {
-                            HStack(spacing: 5) {
+                            HStack(spacing: 6) {
                                 AgentMark(agent: session.agent, size: 11)
-                                Text(verbatim: [session.agent, session.machine, session.folder].joined(separator: " · "))
+                                Text(verbatim: session.agent).foregroundStyle(Theme.text2(scheme))
+                                HeaderChip(symbol: session.host == "local" ? "laptopcomputer" : "server.rack", text: session.machine)
+                                if !session.project.isEmpty { HeaderChip(symbol: "folder", text: session.folder).help(session.project) }
                                 if session.canControl {
-                                    Circle().fill(statusColor).frame(width: 5, height: 5).padding(.leading, 2)
-                                    Text(headerStatus)
+                                    HStack(spacing: 4) {
+                                        Circle().fill(statusColor).frame(width: 6, height: 6)
+                                        Text(headerStatus)
+                                    }.foregroundStyle(Theme.text2(scheme))
                                 }
                             }
                         }) {
@@ -202,9 +210,9 @@ struct Conversation: View {
     }
 
     private var statusColor: Color {
-        if !ownerError.isEmpty { return .orange }
-        guard let owner else { return .secondary.opacity(0.5) }
-        return owner.running ? .blue : owner.connected ? .green : .secondary.opacity(0.6)
+        if !ownerError.isEmpty { return Theme.warn(scheme) }
+        guard let owner else { return Theme.text3(scheme) }
+        return owner.running ? Theme.running(scheme) : owner.connected ? Theme.ok(scheme) : Theme.text3(scheme)
     }
     private var headerStatus: String {
         if !ownerError.isEmpty { return "连接异常" }
@@ -294,6 +302,10 @@ struct Conversation: View {
         ScrollViewReader { scroll in
             ScrollView {
                 VStack(spacing: 0) {
+                Color.clear.frame(height: 0)
+                    .background { GeometryReader { marker in
+                        Color.clear.preference(key: TopEdge.self, value: marker.frame(in: .named("transcript")).minY)
+                    } }
                 LazyVStack(alignment: .leading, spacing: 20) {
                     if pageStart > 0 || before != nil {
                         HStack(spacing: 10) {
@@ -342,10 +354,17 @@ struct Conversation: View {
             .modifier(FollowSizeChanges(active: following && before == nil))
             .coordinateSpace(name: "transcript")
             .background { GeometryReader { box in Color.clear.onAppear { viewport = box.size.height }.onChange(of: box.size.height) { _, h in viewport = h } } }
+            .onPreferenceChange(TopEdge.self) { top in
+                let moved = top < -6
+                if moved != scrolledDown { withAnimation(Theme.quick) { scrolledDown = moved } }
+            }
             .onPreferenceChange(BottomEdge.self) { edge in
                 // The end marker is lazily created: when it is gone we are far from the bottom.
                 let near = edge < viewport + 60
-                if near != following { following = near }
+                if near != following {
+                    withAnimation(Theme.quick) { following = near }
+                    seenCount = near ? nil : events.count
+                }
             }
             .overlay {
                 if loading && events.isEmpty { ProgressView().controlSize(.small) }
@@ -353,13 +372,19 @@ struct Conversation: View {
             }
             .overlay(alignment: .bottom) {
                 if !following && before == nil && !events.isEmpty {
-                    Button { withAnimation(.easeOut(duration: 0.2)) { scroll.scrollTo("bottom", anchor: .bottom) } } label: {
-                        Image(systemName: "arrow.down").font(.system(size: 13, weight: .semibold))
-                            .frame(width: 32, height: 32)
-                            .background(DeskInk.raised(scheme), in: Circle())
-                            .overlay { Circle().strokeBorder(MacChrome.outline) }
-                            .shadow(color: .black.opacity(0.12), radius: 4, y: 1)
-                    }.buttonStyle(.plain).padding(.bottom, 10).help("回到底部").transition(.opacity)
+                    let fresh = seenCount.map { events.count > $0 } ?? false
+                    Button { withAnimation(Theme.spring) { scroll.scrollTo("bottom", anchor: .bottom) } } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "arrow.down").font(.system(size: 11, weight: .semibold))
+                            Text(fresh ? "新消息" : "回到底部").font(.system(size: 12, weight: .medium))
+                        }
+                        .foregroundStyle(fresh ? Theme.accent(scheme) : Theme.text2(scheme))
+                        .padding(.horizontal, 12).frame(height: 28)
+                        .background(.regularMaterial, in: Capsule())
+                        .overlay { Capsule().strokeBorder(fresh ? Theme.accent(scheme).opacity(0.35) : Theme.border(scheme), lineWidth: 0.8) }
+                        .shadow(color: Theme.Shadow.float(scheme).color, radius: 12, y: 4)
+                    }.buttonStyle(.plain).padding(.bottom, 12).help("回到底部").accessibilityLabel(fresh ? "有新消息，回到底部" : "回到底部")
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
             .onChange(of: inspector) { _, _ in
@@ -724,7 +749,7 @@ private struct RunningIndicator: View {
         HStack(spacing: 8) {
             AgentMark(agent: agent, size: 16).opacity(phase ? 1 : 0.45)
             Text("正在处理…").font(.system(size: 13)).foregroundStyle(.secondary)
-        }.onAppear { withAnimation(.easeInOut(duration: 0.9).repeatForever()) { phase = true } }
+        }.onAppear { if Theme.reduceMotion { phase = true } else { withAnimation(.easeInOut(duration: 0.9).repeatForever()) { phase = true } } }
     }
 }
 
@@ -745,6 +770,11 @@ private struct DraftThumbnail: View {
             }.buttonStyle(.plain).offset(x: 5, y: -5).help("移除 " + image.name)
         }.padding(.top, 5).padding(.trailing, 5)
     }
+}
+
+private struct TopEdge: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
 }
 
 private struct BottomEdge: PreferenceKey {
@@ -820,5 +850,21 @@ enum ProjectOpener {
             try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
             NSWorkspace.shared.open(url)
         } catch {}
+    }
+}
+
+/// Small labelled chip in the conversation header (machine, project).
+private struct HeaderChip: View {
+    let symbol: String
+    let text: String
+    @Environment(\.colorScheme) private var scheme
+    var body: some View {
+        HStack(spacing: 3) {
+            Image(systemName: symbol).font(.system(size: 9))
+            Text(verbatim: text).lineLimit(1)
+        }
+        .foregroundStyle(Theme.text2(scheme))
+        .padding(.horizontal, 6).frame(height: 18)
+        .background(Theme.subtle(scheme), in: RoundedRectangle(cornerRadius: Theme.Radius.chip, style: .continuous))
     }
 }

@@ -46,6 +46,13 @@ struct ConversationStatusBar: View {
     @Environment(\.colorScheme) private var scheme
     @State private var opened: Meter?
     @State private var hovering: Meter?
+    @State private var showAll = false
+    @State private var hoveringBar = false
+
+    private var costText: String? {
+        guard let tokens = metrics?.tokens, let cost = tokens.cost, let currency = tokens.currency else { return nil }
+        return MetricFormat.money(cost, currency) + ((tokens.unpriced ?? 0) > 0 ? "+" : "")
+    }
 
     var body: some View {
         #if os(iOS)
@@ -67,38 +74,43 @@ struct ConversationStatusBar: View {
                  .presentationDetents([.medium, .large]).presentationDragIndicator(.visible)
          }
         #else
-        GeometryReader { geometry in
-            HStack(spacing: geometry.size.width < 420 ? 4 : 10) {
-                ForEach(visibleMeters) { meter in
-                    Button {
-                        opened = opened == meter ? nil : meter
-                    } label: {
-                        HStack(spacing: 5) {
-                            if meter == .context { contextRing }
-                            else { Image(systemName: meter.icon).font(.system(size: 11)) }
-                            Text(verbatim: summary(meter, width: geometry.size.width))
-                                .lineLimit(1).monospacedDigit()
-                        }
-                        .padding(.horizontal, 6).frame(height: 22)
-                        .background(Color.primary.opacity(opened == meter || hovering == meter ? 0.065 : 0),
-                                    in: RoundedRectangle(cornerRadius: 5))
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .onHover { inside in
-                        if inside { hovering = meter } else if hovering == meter { hovering = nil }
-                    }
-                    .accessibilityLabel(meter.rawValue)
-                    .accessibilityValue(summary(meter, width: 1000))
-                    .help(meter.rawValue)
-                    .popover(isPresented: Binding(get: { opened == meter }, set: { if !$0 && opened == meter { opened = nil } }),
-                             arrowEdge: .top) {
-                        panel(meter)
+        // Two quiet figures — context and cost (or tokens) — and everything else one click away.
+        Button { showAll.toggle() } label: {
+            HStack(spacing: 10) {
+                if metrics?.context?.ratio != nil || loading {
+                    HStack(spacing: 5) {
+                        contextRing
+                        Text(verbatim: summary(.context, width: 1000)).monospacedDigit()
                     }
                 }
-            }.font(.system(size: 11)).foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }.frame(height: 24)
+                if let money = costText {
+                    Text(verbatim: money).monospacedDigit()
+                } else if let n = metrics?.tokens?.total {
+                    Text(verbatim: MetricFormat.compact(n) + " tok").monospacedDigit()
+                }
+                if metrics?.activity?.turns != nil {
+                    Image(systemName: "chevron.up").font(.system(size: 8, weight: .semibold)).foregroundStyle(Theme.text3(scheme))
+                }
+            }
+            .font(.system(size: 11)).foregroundStyle(Theme.text3(scheme))
+            .padding(.horizontal, 8).frame(height: 22)
+            .background(Theme.subtle(scheme).opacity(showAll || hoveringBar ? 1 : 0), in: Capsule())
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .onHover { hoveringBar = $0 }
+        .help(Meter.allCases.map { summary($0, width: 1000) }.joined(separator: "  ·  "))
+        .accessibilityLabel("会话统计")
+        .accessibilityValue(Meter.allCases.map { summary($0, width: 1000) }.joined(separator: "，"))
+        .popover(isPresented: $showAll, arrowEdge: .top) {
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(Array(visibleMeters.enumerated()), id: \.element) { index, meter in
+                    if index > 0 { Divider().padding(.vertical, 2) }
+                    panel(meter)
+                }
+            }.frame(width: 340)
+        }
+        .frame(maxWidth: .infinity).frame(height: 24)
         #endif
     }
 
@@ -110,9 +122,12 @@ struct ConversationStatusBar: View {
 
     private var contextRing: some View {
         ZStack {
-            Circle().stroke(Color.secondary.opacity(0.26), lineWidth: 2)
+            Circle().stroke(Color.secondary.opacity(0.22), lineWidth: 2)
             if let ratio = metrics?.context?.ratio {
-                Circle().trim(from: 0, to: ratio).stroke(.secondary, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                // Accent while there is room; warning colours as the window fills up.
+                Circle().trim(from: 0, to: ratio)
+                    .stroke(ratio > 0.9 ? Theme.error(scheme) : ratio > 0.75 ? Theme.warn(scheme) : Theme.accent(scheme),
+                            style: StrokeStyle(lineWidth: 2, lineCap: .round))
                     .rotationEffect(.degrees(-90))
             }
         }.frame(width: 11, height: 11)
