@@ -420,6 +420,20 @@ function renderEvent(event) {
   const asText=node('button','纯文本','copy');asText.type='button'
   asText.onclick=async()=>{try{await navigator.clipboard.writeText(plainText(source));notice('已复制纯文本')}catch{notice('复制失败')}}
   actions.append(asText)
+  const compose=text=>{
+    if(!owner?.connected || textarea.hidden) {notice('这条会话现在不能发送');return}
+    textarea.value=textarea.value.trim()?textarea.value+'\n'+text:text
+    textarea.dispatchEvent(new Event('input'));textarea.focus()
+    textarea.setSelectionRange(textarea.value.length,textarea.value.length)
+  }
+  const quote=node('button','引用','copy');quote.type='button';quote.title='引用到输入框'
+  quote.onclick=e=>{e.stopPropagation();compose(source.split('\n').map(l=>'> '+l).join('\n')+'\n\n')}
+  actions.append(quote)
+  if(event.kind==='user') {
+    const edit=node('button','重新编辑','copy');edit.type='button'
+    edit.onclick=e=>{e.stopPropagation();compose(source)}
+    actions.append(edit)
+  }
   el.append(actions)
   return el
 }
