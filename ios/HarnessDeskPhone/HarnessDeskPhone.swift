@@ -114,6 +114,8 @@ struct Workspace: View {
     @State private var search = ""
     @AppStorage("phone.browse") private var browse = PhoneBrowse.recent
     @AppStorage("phone.agentFilter") private var agentFilter = ""
+    /// Hidden from OneCode's list only; search still finds them.
+    @AppStorage("phone.hidden") private var hiddenRaw = ""
     @AppStorage("library.mode") private var order = BrowseOrder(rawValue: "机器|Agent")!
     @Environment(\.colorScheme) private var scheme
     @State private var repairing = false
@@ -127,6 +129,7 @@ struct Workspace: View {
         return (model.catalog?.sessions ?? []).filter {
             // Sessions created but never used only clutter the list after the first hour.
             (!$0.title.hasPrefix("新会话（尚无消息）") || $0.updated > hour || !query.isEmpty)
+            && (!query.isEmpty || !hiddenRaw.contains($0.identity))
             && (agentFilter.isEmpty || $0.agent == agentFilter) && $0.matches(query, host: $0.machine ?? "")
         }
     }
@@ -202,6 +205,11 @@ struct Workspace: View {
                         .padding(.horizontal, 14).padding(.bottom, 8)
                 }
                 content
+                if !hiddenRaw.isEmpty {
+                    let count = hiddenRaw.split(separator: "\n").count
+                    Button("显示已隐藏的 \(count) 条会话") { hiddenRaw = "" }
+                        .font(.footnote).frame(maxWidth: .infinity).padding(.top, 14)
+                }
             }.padding(.bottom, 90)
         }
         .scrollDismissesKeyboard(.interactively)
@@ -366,6 +374,9 @@ struct Workspace: View {
                                     drafted: !(model.drafts[session.identity] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }.buttonStyle(PhoneRowStyle())
                     .contextMenu {
+                        Button("从列表隐藏", systemImage: "eye.slash") {
+                            hiddenRaw = (Set(hiddenRaw.split(separator: "\n").map(String.init)).union([session.identity])).sorted().joined(separator: "\n")
+                        }
                         Button("复制标题", systemImage: "doc.on.doc") { Clipboard.copy(session.shortTitle) }
                         Button("复制会话 ID", systemImage: "number") { Clipboard.copy(session.id) }
                         if !session.project.isEmpty { Button("复制项目路径", systemImage: "folder") { Clipboard.copy(session.project) } }

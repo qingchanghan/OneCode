@@ -137,8 +137,9 @@ function renderList() {
   const list = document.createDocumentFragment()
   const q = byId('search').value.trim().toLowerCase()
   byId('clearSearch').hidden = !q
-  const hour=Date.now()-3600000
+  const hour=Date.now()-3600000, hiddenSet=hiddenChats()
   const matches=sessions.filter(s=>(!String(s.title).startsWith('新会话（尚无消息）') || s.updated>hour || q) &&
+    (q || !hiddenSet.has(draftKey(s))) &&
     (!agentFilter || s.agent===agentFilter) &&
     (!q || [s.title,s.project,s.agent,s.machine].join(' ').toLowerCase().includes(q)))
   renderAgentFilter()
@@ -192,6 +193,11 @@ function renderList() {
   }
   append(list,matches,0,[])
   if (!list.childNodes.length) list.append(node('p',q ? '没有匹配的会话' : '暂无会话','day'))
+  if (!q && hiddenSet.size) {
+    const more=node('button','显示已隐藏的 '+hiddenSet.size+' 条会话','showHidden');more.type='button'
+    more.onclick=()=>{localStorage.removeItem('harnessdesk.hidden');renderList()}
+    list.append(more)
+  }
   byId('sessions').replaceChildren(list)
 }
 async function loadList() {
@@ -740,4 +746,13 @@ byId('renameChat').onclick=async()=>{
     s.title=title.trim(); if(active===s) byId('title').textContent=s.title
     byId('detailsPanel').close(); notice('已重命名'); void loadList()
   } catch(e) {notice(e.message)}
+}
+
+// Hidden from OneCode's list only; search still finds them.
+function hiddenChats() {try {return new Set(JSON.parse(localStorage.getItem('harnessdesk.hidden')||'[]'))} catch {return new Set()}}
+byId('hideChat').onclick=()=>{
+  if(!active) return
+  const all=hiddenChats(); all.add(draftKey(active))
+  localStorage.setItem('harnessdesk.hidden',JSON.stringify([...all]))
+  byId('detailsPanel').close(); byId('back').click(); notice('已从列表隐藏')
 }
