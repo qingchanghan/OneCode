@@ -161,6 +161,17 @@ public final class DeskActivity extends Activity {
         settings.setAllowFileAccess(false);
         settings.setAllowContentAccess(false);
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+        web.addJavascriptInterface(new Object() {
+            /** Called by the page's 断开此设备: forget the relay and return to the welcome screen. */
+            @android.webkit.JavascriptInterface public void unpair() {
+                runOnUiThread(() -> {
+                    getPreferences(MODE_PRIVATE).edit().remove("relay").apply();
+                    android.webkit.WebStorage.getInstance().deleteAllData();
+                    if (web != null) { web.destroy(); web = null; }
+                    pair();
+                });
+            }
+        }, "OneCodeNative");
         web.setWebViewClient(new WebViewClient() {
             @Override public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
                 Uri uri = request.getUrl();
@@ -202,6 +213,25 @@ public final class DeskActivity extends Activity {
                 Intent file=new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("image/*");
                 try { startActivityForResult(file,1); }
                 catch (android.content.ActivityNotFoundException e) { picker.onReceiveValue(null); picker=null; }
+                return true;
+            }
+            // Native-looking dialogs instead of "The page at https://… says:".
+            @Override public boolean onJsConfirm(WebView view, String url, String message, android.webkit.JsResult result) {
+                new AlertDialog.Builder(DeskActivity.this).setMessage(message)
+                    .setPositiveButton("确定", (d, w) -> result.confirm()).setNegativeButton("取消", (d, w) -> result.cancel())
+                    .setOnCancelListener(d -> result.cancel()).show();
+                return true;
+            }
+            @Override public boolean onJsAlert(WebView view, String url, String message, android.webkit.JsResult result) {
+                new AlertDialog.Builder(DeskActivity.this).setMessage(message)
+                    .setPositiveButton("好", (d, w) -> result.confirm()).setOnCancelListener(d -> result.confirm()).show();
+                return true;
+            }
+            @Override public boolean onJsPrompt(WebView view, String url, String message, String value, android.webkit.JsPromptResult result) {
+                EditText input = new EditText(DeskActivity.this); input.setText(value); input.setSingleLine(true);
+                new AlertDialog.Builder(DeskActivity.this).setTitle(message).setView(input)
+                    .setPositiveButton("确定", (d, w) -> result.confirm(input.getText().toString()))
+                    .setNegativeButton("取消", (d, w) -> result.cancel()).setOnCancelListener(d -> result.cancel()).show();
                 return true;
             }
         });

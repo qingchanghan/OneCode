@@ -756,3 +756,27 @@ byId('hideChat').onclick=()=>{
   localStorage.setItem('harnessdesk.hidden',JSON.stringify([...all]))
   byId('detailsPanel').close(); byId('back').click(); notice('已从列表隐藏')
 }
+
+// Settings: reachable machines, hidden conversations, forget this device.
+byId('settingsOpen').onclick=async()=>{
+  const list=byId('settingsMachines'); list.replaceChildren(node('p','正在读取机器…','hint'))
+  byId('settingsPanel').showModal()
+  try {await refreshHosts()} catch {}
+  list.replaceChildren(...machines.map(m=>{
+    const row=node('div',null,'machineRow')
+    const dot=node('span',null,'led'+(m.online?' on':''))
+    const count=sessions.filter(s=>s.target===m.id).length
+    row.append(dot,node('span',m.name),node('small',m.online?count+' 个会话':'离线'))
+    return row
+  }))
+  try {byId('settingsRelay').textContent='通过中转 '+new URL(location.href).host+' 连接。'} catch {}
+  const hidden=hiddenChats().size
+  byId('settingsShowHidden').textContent='显示已隐藏的会话（'+hidden+' 条）'; byId('settingsShowHidden').disabled=!hidden
+}
+byId('settingsShowHidden').onclick=()=>{localStorage.removeItem('harnessdesk.hidden');renderList();byId('settingsPanel').close()}
+byId('settingsUnpair').onclick=()=>{
+  if(!confirm('断开此设备？之后需要重新配对。')) return
+  for(const k of [storageKey,'harnessdesk.catalog','harnessdesk.drafts','harnessdesk.hidden']) localStorage.removeItem(k)
+  if(window.OneCodeNative?.unpair) {window.OneCodeNative.unpair();return}
+  location.replace(location.origin+'/')
+}

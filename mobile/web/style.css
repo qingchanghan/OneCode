@@ -193,3 +193,8 @@ textarea {resize:none;field-sizing:content}
 .showHidden {display:block;margin:14px auto;border:0;background:none;color:var(--muted);font:inherit;font-size:13px}
 .message.findHit {background:#f5d54a1f;box-shadow:0 0 0 8px #f5d54a1f, -11px 0 0 0 #f5c400d9}
 @media(prefers-color-scheme:dark) {.message.findHit {background:#f5d54a10;box-shadow:0 0 0 8px #f5d54a10, -11px 0 0 0 #f5c400d9}}
+.machineRow {display:flex;align-items:center;gap:10px;padding:10px 2px;border-bottom:1px solid var(--line)}
+.machineRow small {margin-left:auto;color:var(--muted)}
+#settingsPanel .hint {font-size:12px;color:var(--muted);margin:8px 0}
+#settingsPanel button {display:block;width:100%;margin-top:8px}
+#settingsPanel .danger {color:#d93025}
