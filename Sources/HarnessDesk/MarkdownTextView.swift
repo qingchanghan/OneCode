@@ -207,10 +207,31 @@ final class ReplyTextView: NSTextView {
             guard !box.isNull else { return }
             let style = storage.attribute(.paragraphStyle, at: range.location, effectiveRange: nil) as? NSParagraphStyle
             let left = max(0, (style?.headIndent ?? 14) - 14)
-            let panel = NSRect(x: left, y: box.minY - 9, width: container.size.width - left, height: box.height + 18)
-            let path = NSBezierPath(roundedRect: panel.offsetBy(dx: textContainerOrigin.x, dy: textContainerOrigin.y), xRadius: 8, yRadius: 8)
-            NSColor.labelColor.withAlphaComponent(dark ? 0.07 : 0.04).setFill(); path.fill()
+            let header: CGFloat = 28
+            let panel = NSRect(x: left, y: box.minY - 10 - header, width: container.size.width - left, height: box.height + 20 + header)
+                .offsetBy(dx: textContainerOrigin.x, dy: textContainerOrigin.y)
+            let path = NSBezierPath(roundedRect: panel, xRadius: 10, yRadius: 10)
+            NSColor.labelColor.withAlphaComponent(dark ? 0.06 : 0.03).setFill(); path.fill()
+            // Header strip: a slightly deeper band with the language, divided from the code by a hairline.
+            NSGraphicsContext.saveGraphicsState()
+            path.addClip()
+            NSColor.labelColor.withAlphaComponent(dark ? 0.05 : 0.035).setFill()
+            NSRect(x: panel.minX, y: panel.minY, width: panel.width, height: header).fill()
+            NSColor.separatorColor.withAlphaComponent(0.6).setFill()
+            NSRect(x: panel.minX, y: panel.minY + header - 0.5, width: panel.width, height: 0.5).fill()
+            NSGraphicsContext.restoreGraphicsState()
+            let mark = value as! CodeBlockMark
+            let label = mark.language.isEmpty ? "代码" : mark.language
+            (label as NSString).draw(at: NSPoint(x: panel.minX + 14, y: panel.minY + 7),
+                                     withAttributes: [.font: NSFont.systemFont(ofSize: 11, weight: .medium), .foregroundColor: NSColor.secondaryLabelColor])
             NSColor.separatorColor.setStroke(); path.lineWidth = 0.5; path.stroke()
+            if SnapshotTour.requested {
+                let firstLine = layout.lineFragmentUsedRect(forGlyphAt: glyphs.location, effectiveRange: nil).offsetBy(dx: textContainerOrigin.x, dy: textContainerOrigin.y)
+                let button = copyButtons.first { $0.identifier?.rawValue == mark.code }?.frame
+                print("tour codepanel", label, "panel y", Int(panel.minY), "h", Int(panel.height), "code top", Int(firstLine.minY),
+                      "code inset", Int(firstLine.minX - panel.minX + 14), "last bottom", Int(box.maxY + textContainerOrigin.y),
+                      "button y", button.map { Int($0.minY) } ?? -1)
+            }
         }
     }
 
@@ -244,7 +265,8 @@ final class ReplyTextView: NSTextView {
             button.identifier = NSUserInterfaceItemIdentifier(code)
             var used = NSRect.null
             layout.enumerateLineFragments(forGlyphRange: glyphs) { _, u, _, _, _ in used = used.union(u) }
-            button.frame.origin = NSPoint(x: bounds.width - 30, y: (used.isNull ? rect.minY : used.minY) - 5)
+            // Centred in the header strip.
+            button.frame.origin = NSPoint(x: bounds.width - 30, y: (used.isNull ? rect.minY : used.minY) - 10 - 28 + 3)
         }
     }
 
@@ -413,7 +435,8 @@ enum MarkdownAttributed {
                     let lines = (code as NSString).components(separatedBy: "\n").count
                     var offset = 0
                     for (n, line) in (code + "\n").split(separator: "\n", omittingEmptySubsequences: false).dropLast().enumerated() {
-                        let p = style(indent: indent + 14, before: n == 0 ? 10 : 0, after: n == lines - 1 ? 20 : 0, blocks: wrap)
+                        // The first line leaves room above for the panel's header strip (language + copy).
+                        let p = style(indent: indent + 14, before: n == 0 ? 42 : 0, after: n == lines - 1 ? 20 : 0, blocks: wrap)
                         p.tailIndent = -14
                         p.lineSpacing = 2
                         let length = (String(line) as NSString).length + 1
