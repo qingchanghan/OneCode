@@ -602,10 +602,33 @@ byId('createAgent').onchange=updateFirst
 byId('newchat').onclick=()=>{
   byId('createHost').replaceChildren(...machines.filter(h=>h.online).map(h=>new Option(h.name,h.id)))
   if(machine!=='*') byId('createHost').value=machine
-  byId('createHost').onchange=()=>{byId('projectPath').value='';updateProjects()};updateProjects();updateFirst();byId('create').showModal()
+  byId('createHost').onchange=()=>{byId('projectPath').value='';updateProjects()};byId('projectPath').value='';updateProjects();updateFirst();drawAgentCards();byId('create').showModal()
 }
 function updateProjects(){
-  byId('paths').replaceChildren(...[...new Set(sessions.filter(s=>s.target===byId('createHost').value).map(s=>s.project).filter(Boolean))].sort().map(p=>new Option(p,p)))
+  const here=sessions.filter(s=>s.target===byId('createHost').value && s.project).sort((a,b)=>b.updated-a.updated)
+  const recent=[...new Set(here.map(s=>s.project))]
+  byId('paths').replaceChildren(...[...recent].sort().map(p=>new Option(p,p)))
+  if(!byId('projectPath').value && recent[0]) byId('projectPath').value=recent[0]
+  // Most recently used projects on this machine, one tap to choose.
+  const box=byId('recentProjects'); box.replaceChildren()
+  for(const path of recent.slice(0,6)) {
+    const b=node('button',null,'projectChip'+(byId('projectPath').value===path?' on':'')); b.type='button'
+    // Keep the end of long paths, where the distinguishing folders are.
+    b.append(node('strong',path.split('/').filter(Boolean).pop()||path),node('small',path.length>52?'…'+path.slice(-51):path))
+    b.title=path
+    b.onclick=()=>{byId('projectPath').value=path;updateProjects()}
+    box.append(b)
+  }
+}
+function drawAgentCards(){
+  const box=byId('agentCards'), select=byId('createAgent'); box.replaceChildren()
+  for(const option of select.options) {
+    const b=node('button',null,'agentCard'+(select.value===option.value?' on':'')); b.type='button'
+    b.setAttribute('role','radio'); b.setAttribute('aria-checked',String(select.value===option.value))
+    b.append(agentMark(option.value),node('span',option.value))
+    b.onclick=()=>{select.value=option.value;updateFirst();drawAgentCards()}
+    box.append(b)
+  }
 }
 byId('createForm').onsubmit=async e=>{
   e.preventDefault()
