@@ -72,7 +72,12 @@ enum SnapshotTour {
                   let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { continue }
             view.cacheDisplay(in: view.bounds, to: rep)
             let origin = CGPoint(x: window.frame.minX - bounds.minX, y: window.frame.minY - bounds.minY)
-            if window != main, !window.isSheet, window.level.rawValue <= main.level.rawValue, !window.className.contains("Popover") { continue }
+            if window != main, !window.isSheet, window.level.rawValue <= main.level.rawValue, !window.className.contains("Popover") {
+                // A separate window (Settings): saved on its own next to the main shot.
+                let extra = url.deletingPathExtension().appendingPathExtension("window\(windows.firstIndex(of: window) ?? 0).png")
+                try? rep.representation(using: .png, properties: [:])?.write(to: extra)
+                continue
+            }
             rep.draw(in: CGRect(origin: origin, size: window.frame.size), from: .zero, operation: .sourceOver, fraction: 1,
                      respectFlipped: true, hints: nil)
         }

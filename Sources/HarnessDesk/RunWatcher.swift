@@ -8,7 +8,10 @@ import UserNotifications
     static let shared = RunWatcher()
     @Published private(set) var running = Set<String>() {
         // The Dock icon shows how many conversations are still working.
-        didSet { NSApp.dockTile.badgeLabel = running.isEmpty ? nil : String(running.count) }
+        didSet {
+            let show = UserDefaults.standard.object(forKey: "dock.badge") as? Bool ?? true
+            NSApp.dockTile.badgeLabel = running.isEmpty || !show ? nil : String(running.count)
+        }
     }
     private var sessions = [String: Session]()
     private var visible: String?
@@ -61,7 +64,7 @@ import UserNotifications
 
     private func finished(_ session: Session, reply: String?) {
         let onScreen = NSApp.isActive && visible == session.key
-        guard !onScreen else { return }
+        guard !onScreen, UserDefaults.standard.object(forKey: "notify.replies") as? Bool ?? true else { return }
         if SnapshotTour.requested { print("tour notify", session.shortTitle, "|", (reply ?? "").prefix(40)); return }
         let content = UNMutableNotificationContent()
         content.title = session.shortTitle

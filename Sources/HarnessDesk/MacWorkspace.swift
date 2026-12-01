@@ -25,6 +25,7 @@ struct WorkspaceView: View {
     @State private var expandedChanges = false
     @State private var trail = [String]()
     @State private var switching = false
+    @Environment(\.openSettings) private var openSettings
     @State private var switchQuery = ""
     @State private var cursor = -1
     private var pins: [String] { (try? JSONDecoder().decode([String].self, from: pinData)) ?? [] }
@@ -135,6 +136,7 @@ struct WorkspaceView: View {
             case "dismiss": creating = false; pairing = false; adding = false
             case "focusSearch": sidebar = true; searching = true
             case "deselect": creating = false; store.selected = nil
+            case "preferences": openSettings()
             case "quickOpen": switchQuery = ""; withAnimation(.easeOut(duration: 0.1)) { switching.toggle() }
             case "quickQuery": switchQuery = argument; switching = true
             case "step":

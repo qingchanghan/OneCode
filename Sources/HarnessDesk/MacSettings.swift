@@ -46,9 +46,10 @@ struct OneCodeCommands: Commands {
 struct OneCodeSettings: View {
     var body: some View {
         TabView {
+            GeneralSettings().tabItem { Label("通用", systemImage: "gearshape") }
             MachinesSettings().tabItem { Label("机器", systemImage: "server.rack") }
             PhoneSettings().tabItem { Label("手机", systemImage: "iphone") }
-        }.frame(width: 520, height: 420)
+        }.frame(width: 520, height: 500)
     }
 }
 
@@ -184,4 +185,52 @@ enum ReadingSize {
         UserDefaults.standard.set(min(20, max(11, now + delta)), forKey: "reading.size")
     }
     static func reset() { UserDefaults.standard.set(13.0, forKey: "reading.size") }
+}
+
+private struct GeneralSettings: View {
+    @AppStorage("reading.size") private var readingSize = 13.0
+    @AppStorage("notify.replies") private var notify = true
+    @AppStorage("dock.badge") private var badge = true
+    @AppStorage("sidebar.showEmpty") private var showEmpty = false
+    @AppStorage("sidebar.showHidden") private var showHidden = false
+    @AppStorage("sidebar.hidden") private var hiddenRaw = ""
+    @State private var cleared = false
+    var body: some View {
+        Form {
+            Section("对话") {
+                LabeledContent("文字大小") {
+                    HStack(spacing: 10) {
+                        Text("A").font(.system(size: 11))
+                        Slider(value: $readingSize, in: 11...20, step: 1).frame(width: 180)
+                        Text("A").font(.system(size: 17))
+                        Text("\(Int(readingSize)) pt").monospacedDigit().foregroundStyle(.secondary).frame(width: 40, alignment: .trailing)
+                    }
+                }
+                Text("也可以用 ⌘+ / ⌘− / ⌘0 调整。").font(.caption).foregroundStyle(.secondary)
+            }
+            Section("回复完成时") {
+                Toggle("发送系统通知", isOn: $notify)
+                Toggle("在 Dock 图标上显示进行中的会话数", isOn: $badge)
+            }
+            Section("会话列表") {
+                Toggle("显示没有消息的会话", isOn: $showEmpty)
+                Toggle("显示已隐藏的会话", isOn: $showHidden)
+                if !hiddenRaw.isEmpty {
+                    Button("取消隐藏全部（\(hiddenRaw.split(separator: "\n").count) 条）") { hiddenRaw = "" }
+                }
+            }
+            Section("本地数据") {
+                HStack {
+                    Text("会话列表和草稿缓存在本机，用于秒开。")
+                    Spacer()
+                    Button(cleared ? "已清除" : "清除缓存") {
+                        if let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+                            try? FileManager.default.removeItem(at: base.appendingPathComponent("OneCode/sessions.json"))
+                        }
+                        cleared = true
+                    }.disabled(cleared)
+                }
+            }
+        }.formStyle(.grouped)
+    }
 }
