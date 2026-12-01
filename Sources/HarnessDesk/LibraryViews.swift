@@ -1,18 +1,12 @@
 import SwiftUI
 
+/// Older names for surfaces; they now resolve to the design tokens in Theme.
 enum DeskInk {
-    #if os(macOS)
-    static let jade = Color.primary
-    static func shelf(_ scheme: ColorScheme) -> Color { scheme == .dark ? Color(white: 0.135) : Color(white: 0.966) }
-    #else
-    static let jade = Color(red: 0.26, green: 0.43, blue: 0.80)
-    static func shelf(_ scheme: ColorScheme) -> Color { scheme == .dark ? Color(white: 0.139) : Color(red: 0.956, green: 0.962, blue: 0.971) }
-    #endif
-    static func paper(_ scheme: ColorScheme) -> Color { scheme == .dark ? Color(white: 0.105) : Color(white: 0.998) }
-    static func raised(_ scheme: ColorScheme) -> Color { scheme == .dark ? Color(white: 0.18) : .white }
-    static func processSurface(_ scheme: ColorScheme) -> Color {
-        scheme == .dark ? Color(white: 0.15) : Color(.sRGB, red: 248/255, green: 249/255, blue: 250/255)
-    }
+    static let jade = Theme.ink
+    static func shelf(_ scheme: ColorScheme) -> Color { Theme.sidebar(scheme) }
+    static func paper(_ scheme: ColorScheme) -> Color { Theme.canvas(scheme) }
+    static func raised(_ scheme: ColorScheme) -> Color { scheme == .dark ? Color(red: 0.11, green: 0.125, blue: 0.16) : .white }
+    static func processSurface(_ scheme: ColorScheme) -> Color { Theme.raised(scheme) }
     static let edge = Color.primary.opacity(0.09)
 }
 

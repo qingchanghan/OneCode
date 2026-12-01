@@ -200,7 +200,7 @@ final class ConversationCache: @unchecked Sendable {
         }
     }
     var body: some Scene {
-        WindowGroup("OneCode") { WorkspaceView() }
+        WindowGroup("OneCode") { WorkspaceView().tint(Theme.ink) }
             .windowStyle(.hiddenTitleBar)
             .windowToolbarStyle(.unified(showsTitle: false))
             .defaultSize(width: 1180, height: 740)

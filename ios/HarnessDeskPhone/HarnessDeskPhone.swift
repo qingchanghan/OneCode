@@ -2,7 +2,7 @@ import SwiftUI
 
 @main
 struct HarnessDeskPhoneApp: App {
-    var body: some Scene { WindowGroup { Workspace() } }
+    var body: some Scene { WindowGroup { Workspace().tint(Theme.ink) } }
 }
 
 @MainActor

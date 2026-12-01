@@ -308,6 +308,7 @@ struct MessageRow: View {
 /// collapsing very long pastes behind a "show more" control.
 private struct UserBubble: View {
     let text: String
+    @Environment(\.colorScheme) private var scheme
     @State private var expanded = false
     private var lines: [Substring] { text.split(separator: "\n", omittingEmptySubsequences: false) }
     private var long: Bool { lines.count > 16 || text.count > 1400 }
@@ -320,7 +321,8 @@ private struct UserBubble: View {
                     .buttonStyle(.plain).font(.system(size: 11.5, weight: .medium)).foregroundStyle(.secondary)
             }
         }.padding(.vertical, 10).padding(.horizontal, 14)
-            .background(Color.primary.opacity(0.065), in: RoundedRectangle(cornerRadius: 16))
+            .foregroundStyle(Theme.text1(scheme))
+            .background(Theme.accentSoft(scheme), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 }
 

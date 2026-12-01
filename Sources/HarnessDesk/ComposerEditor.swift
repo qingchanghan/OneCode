@@ -8,6 +8,8 @@ struct ComposerEditor: NSViewRepresentable {
     var placeholder: String
     @Binding var height: CGFloat
     var focus: Int = 0
+    /// Whether the text view has keyboard focus (for the focus ring around the card).
+    var focused: Binding<Bool>? = nil
     var onSubmit: () -> Void
     var onPasteImage: ((NSImage) -> Void)? = nil
 
@@ -15,6 +17,12 @@ struct ComposerEditor: NSViewRepresentable {
         var placeholder = ""
         var submit: (() -> Void)?
         var pasteImage: ((NSImage) -> Void)?
+        var focusChanged: ((Bool) -> Void)?
+        override func resignFirstResponder() -> Bool {
+            let done = super.resignFirstResponder()
+            if done { focusChanged?(false) }
+            return done
+        }
         override func keyDown(with event: NSEvent) {
             let isReturn = event.keyCode == 36 || event.keyCode == 76
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
@@ -40,7 +48,12 @@ struct ComposerEditor: NSViewRepresentable {
                 NSString(string: placeholder).draw(at: NSPoint(x: textContainerInset.width + 5, y: textContainerInset.height), withAttributes: attributes)
             }
         }
-        override func becomeFirstResponder() -> Bool { needsDisplay = true; return super.becomeFirstResponder() }
+        override func becomeFirstResponder() -> Bool {
+            needsDisplay = true
+            let done = super.becomeFirstResponder()
+            if done { focusChanged?(true) }
+            return done
+        }
     }
 
     final class Coordinator: NSObject, NSTextViewDelegate {
@@ -85,6 +98,7 @@ struct ComposerEditor: NSViewRepresentable {
         view.placeholder = placeholder
         view.submit = onSubmit
         view.pasteImage = onPasteImage
+        view.focusChanged = { [focused] value in DispatchQueue.main.async { if focused?.wrappedValue != value { focused?.wrappedValue = value } } }
         view.string = text
         scroll.documentView = view
         DispatchQueue.main.async { view.window?.makeFirstResponder(view) }
@@ -96,6 +110,7 @@ struct ComposerEditor: NSViewRepresentable {
         guard let view = scroll.documentView as? TextView else { return }
         view.submit = onSubmit
         view.pasteImage = onPasteImage
+        view.focusChanged = { [focused] value in DispatchQueue.main.async { if focused?.wrappedValue != value { focused?.wrappedValue = value } } }
         if view.placeholder != placeholder { view.placeholder = placeholder; view.needsDisplay = true }
         if view.string != text {
             view.string = text

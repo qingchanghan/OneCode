@@ -57,6 +57,7 @@ struct Conversation: View {
     @State private var finding = false
     @State private var stopping = false
     @State private var findText = ""
+    @State private var composerFocused = false
     @State private var hitIndex = 0
     @FocusState private var findFocused: Bool
     /// Matches across the whole conversation (event indices, from the host) merged with the loaded page.
@@ -491,7 +492,7 @@ struct Conversation: View {
                     }
                 }
             }
-            ComposerEditor(text: $draft, placeholder: placeholder, height: $editorHeight, focus: focusToken,
+            ComposerEditor(text: $draft, placeholder: placeholder, height: $editorHeight, focus: focusToken, focused: $composerFocused,
                            onSubmit: { if canSend { Task { await send(operation, turn: operation == "steer" ? owner?.turn : nil) } } },
                            onPasteImage: { image in addPasted(image) })
                 .frame(height: editorHeight)
@@ -523,13 +524,22 @@ struct Conversation: View {
             }
         }.padding(.horizontal, 14).padding(.top, 12).padding(.bottom, 9)
             .frame(maxWidth: MacChrome.readingWidth, alignment: .leading)
-            .background(DeskInk.raised(scheme), in: RoundedRectangle(cornerRadius: 16))
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .background(DeskInk.raised(scheme).opacity(0.75), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             .overlay {
-                RoundedRectangle(cornerRadius: 16)
-                    .strokeBorder(dropping ? Color.accentColor : MacChrome.outline.opacity(scheme == .dark ? 0.9 : 0.75), lineWidth: dropping ? 2 : 1)
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(dropping || composerFocused ? Theme.accent(scheme).opacity(dropping ? 1 : 0.55) : Theme.borderStrong(scheme),
+                                  lineWidth: dropping ? 2 : 1)
                     .allowsHitTesting(false)
             }
-            .shadow(color: .black.opacity(scheme == .dark ? 0.25 : 0.06), radius: 10, y: 3)
+            // Focus glow: a soft accent ring outside the card.
+            .background {
+                RoundedRectangle(cornerRadius: 19, style: .continuous).fill(Theme.accentSoft(scheme)).padding(-3)
+                    .opacity(composerFocused ? 1 : 0)
+            }
+            .shadow(color: Theme.Shadow.float(scheme).color, radius: Theme.Shadow.float(scheme).radius, y: Theme.Shadow.float(scheme).y)
+            .shadow(color: .black.opacity(scheme == .dark ? 0.3 : 0.04), radius: 1, y: 1)
+            .animation(Theme.quick, value: composerFocused)
             .onDrop(of: [.image, .fileURL], isTargeted: $dropping) { providers in accept(providers) }
             .onTapGesture { focusToken += 1 }
     }

@@ -532,33 +532,31 @@ struct MacSidebar: View {
     // MARK: rows
 
     private func heading(_ title: String, symbol: String? = nil) -> some View {
-        HStack(spacing: 4) {
+        HStack(spacing: Theme.Space.xs) {
             if let symbol { Image(systemName: symbol).font(.system(size: 9)) }
-            Text(title)
-        }.font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
-            .padding(.leading, 10).padding(.top, 14).padding(.bottom, 3)
+            Text(title).kerning(0.6)
+        }.font(.system(size: 11, weight: .medium)).foregroundStyle(Theme.text3(scheme))
+            .padding(.leading, Theme.Space.m).padding(.top, Theme.Space.l).padding(.bottom, Theme.Space.xs)
     }
 
     private func row(_ session: Session, keyPrefix: String = "", indent: CGFloat = 0, showsProject: Bool = true) -> some View {
         let selected = session.key == store.selected?.key && !creating
         return Button { open(session) } label: {
-            HStack(spacing: 8) {
-                AgentMark(agent: session.agent, size: 15)
-                Text(verbatim: session.shortTitle).font(.system(size: 13)).lineLimit(1)
-                    .foregroundStyle(session.archived == true || hidden.contains(session.key) ? .secondary : .primary)
-                Spacer(minLength: 4)
-                if session.host != "local" && hostFilter.isEmpty && showsProject { HostTag(host: session.host) }
+            HStack(spacing: Theme.Space.s) {
+                AgentTile(agent: session.agent, running: runs.running.contains(session.key))
+                Text(verbatim: session.shortTitle).font(.system(size: 13, weight: selected ? .medium : .regular)).lineLimit(1)
+                    .foregroundStyle(selected ? Theme.accent(scheme)
+                                     : session.archived == true || hidden.contains(session.key) ? Theme.text3(scheme) : Theme.text1(scheme))
+                if session.host != "local" && hostFilter.isEmpty && showsProject { HostDot(host: session.host) }
+                Spacer(minLength: Theme.Space.xs)
                 if drafted.contains(session.key) && !selected {
-                    Image(systemName: "pencil.line").font(.system(size: 10)).foregroundStyle(Color.accentColor).help("有未发送的草稿")
+                    Image(systemName: "pencil.line").font(.system(size: 10)).foregroundStyle(Theme.accent(scheme)).help("有未发送的草稿")
                 }
-                if runs.running.contains(session.key) {
-                    ProgressView().controlSize(.mini).help("正在回复")
-                } else {
-                    Text(RelativeStamp.short(session.updated)).font(.system(size: 11)).foregroundStyle(.tertiary)
-                        .monospacedDigit().fixedSize()
-                }
-            }.padding(.leading, 8 + indent).padding(.trailing, 8).frame(height: 30)
-                .background(selected ? Color.primary.opacity(scheme == .dark ? 0.12 : 0.085) : .clear, in: RoundedRectangle(cornerRadius: 7))
+                Text(runs.running.contains(session.key) ? "回复中" : RelativeStamp.short(session.updated))
+                    .font(.system(size: 11)).foregroundStyle(runs.running.contains(session.key) ? Theme.accent(scheme) : Theme.text3(scheme))
+                    .monospacedDigit().fixedSize()
+            }.padding(.leading, Theme.Space.s + indent).padding(.trailing, Theme.Space.s).frame(height: 30)
+                .background(selected ? Theme.accentSoft(scheme) : .clear, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
                 .contentShape(Rectangle())
         }.buttonStyle(SidebarRowStyle())
             .id(keyPrefix + session.key)
@@ -594,13 +592,16 @@ struct MacSidebar: View {
         HStack(spacing: 4) {
             Button { hostsOpen.toggle() } label: {
                 HStack(spacing: 6) {
-                    Circle().fill(store.online.isEmpty ? Color.red : store.online.count < store.hosts.count ? Color.orange : Color.green)
-                        .frame(width: 7, height: 7)
-                    Text(store.loading ? "正在同步…" : "\(store.online.count)/\(store.hosts.count) 台机器在线")
-                        .font(.system(size: 12)).foregroundStyle(.secondary)
-                    Image(systemName: "chevron.up").font(.system(size: 8, weight: .semibold)).foregroundStyle(.tertiary)
-                }.padding(.horizontal, 8).frame(height: 28).contentShape(Rectangle())
-            }.buttonStyle(SidebarRowStyle())
+                    Circle().fill(store.online.isEmpty ? Theme.error(scheme) : store.online.count < store.hosts.count ? Theme.warn(scheme) : Theme.ok(scheme))
+                        .frame(width: 6, height: 6)
+                    Text(store.loading ? "正在同步…" : "\(store.online.count)/\(store.hosts.count) 在线")
+                        .font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.text2(scheme)).monospacedDigit()
+                    Image(systemName: "chevron.up").font(.system(size: 8, weight: .semibold)).foregroundStyle(Theme.text3(scheme))
+                }.padding(.horizontal, 10).frame(height: 26)
+                    .background(Theme.subtle(scheme), in: Capsule())
+                    .overlay(Capsule().strokeBorder(Theme.border(scheme), lineWidth: 0.6))
+                    .contentShape(Capsule())
+            }.buttonStyle(.plain)
                 .popover(isPresented: $hostsOpen, arrowEdge: .top) { hostsPanel }
             Spacer()
             Button(action: pair) { Image(systemName: "iphone") }.buttonStyle(ChromeIconStyle()).help("手机连接")
@@ -655,6 +656,46 @@ struct MacSidebar: View {
     }
 }
 
+/// Agent icon on a small rounded tile, with a running badge in its corner.
+struct AgentTile: View {
+    let agent: String
+    var running = false
+    @Environment(\.colorScheme) private var scheme
+    @State private var pulse = false
+    var body: some View {
+        AgentMark(agent: agent, size: 13)
+            .frame(width: 20, height: 20)
+            .background(scheme == .dark ? Color.white.opacity(0.07) : Color.white, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(Theme.border(scheme), lineWidth: 0.6))
+            .overlay(alignment: .bottomTrailing) {
+                if running {
+                    Circle().fill(Theme.running(scheme)).frame(width: 8, height: 8)
+                        .overlay(Circle().stroke(Theme.sidebar(scheme), lineWidth: 1.5))
+                        .scaleEffect(pulse ? 1.0 : 0.7).opacity(pulse ? 1 : 0.6)
+                        .offset(x: 2.5, y: 2.5)
+                        .onAppear { withAnimation(.easeInOut(duration: 0.9).repeatForever()) { pulse = true } }
+                        .help("正在回复")
+                }
+            }
+    }
+}
+
+/// A machine as a small coloured dot after the title; its name on hover.
+struct HostDot: View {
+    let host: String
+    var body: some View {
+        Circle().fill(Self.color(host)).frame(width: 6, height: 6).help(host).accessibilityLabel(host)
+    }
+    /// A stable, muted colour per machine name.
+    static func color(_ host: String) -> Color {
+        let palette: [Color] = [Color(red: 0.36, green: 0.55, blue: 0.80), Color(red: 0.55, green: 0.42, blue: 0.75),
+                                Color(red: 0.30, green: 0.62, blue: 0.55), Color(red: 0.80, green: 0.55, blue: 0.30),
+                                Color(red: 0.75, green: 0.40, blue: 0.50), Color(red: 0.45, green: 0.50, blue: 0.60)]
+        let sum = host.unicodeScalars.reduce(0) { ($0 &* 31 &+ Int($1.value)) & 0xffff }
+        return palette[sum % palette.count]
+    }
+}
+
 struct HostTag: View {
     let host: String
     var body: some View {
@@ -690,7 +731,8 @@ struct SidebarRowStyle: ButtonStyle {
         @State private var hovering = false
         var body: some View {
             configuration.label
-                .background(Color.primary.opacity(configuration.isPressed ? 0.1 : hovering ? 0.05 : 0), in: RoundedRectangle(cornerRadius: 7))
+                .background(Color.primary.opacity(configuration.isPressed ? 0.08 : hovering ? 0.045 : 0),
+                            in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
                 .onHover { hovering = $0 }
         }
     }

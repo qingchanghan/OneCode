@@ -107,13 +107,16 @@ struct SendCircleStyle: ButtonStyle {
     var active = true
     @Environment(\.colorScheme) private var scheme
     func makeBody(configuration: Configuration) -> some View {
-        let fill: Color = active ? (scheme == .dark ? .white : .black) : Color.primary.opacity(0.12)
-        let ink: Color = active ? (scheme == .dark ? .black : .white) : Color.primary.opacity(0.35)
-        return configuration.label.font(.system(size: 14, weight: .bold))
+        // Accent fill when there is something to send; a quiet disc otherwise. Springs back when pressed.
+        let fill: Color = active ? Theme.accent(scheme) : Color.primary.opacity(0.09)
+        let ink: Color = active ? (scheme == .dark ? Color(red: 0.06, green: 0.08, blue: 0.14) : .white) : Color.primary.opacity(0.32)
+        return configuration.label.font(.system(size: 14, weight: .semibold))
             .foregroundStyle(ink)
             .frame(width: 30, height: 30)
             .background(Circle().fill(fill))
-            .contentShape(Circle()).scaleEffect(configuration.isPressed ? 0.92 : 1)
-            .animation(.easeOut(duration: 0.12), value: active)
+            .shadow(color: active ? Theme.accent(scheme).opacity(scheme == .dark ? 0 : 0.28) : .clear, radius: 6, y: 2)
+            .contentShape(Circle()).scaleEffect(configuration.isPressed ? 0.88 : 1)
+            .animation(Theme.quick, value: configuration.isPressed)
+            .animation(Theme.quick, value: active)
     }
 }
