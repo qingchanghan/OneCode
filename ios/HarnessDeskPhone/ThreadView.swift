@@ -243,7 +243,7 @@ struct ThreadView: View {
     private var statusColor: Color {
         if statusError != nil { return .orange }
         guard let owner else { return .secondary.opacity(0.5) }
-        return owner.running ? .blue : owner.connected ? .green : .secondary.opacity(0.6)
+        return owner.running ? Theme.running(scheme) : owner.connected ? Theme.ok(scheme) : Theme.text3(scheme)
     }
     private var statusText: String {
         if statusError != nil { return "连接异常" }

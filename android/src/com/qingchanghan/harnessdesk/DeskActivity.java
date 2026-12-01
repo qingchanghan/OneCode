@@ -42,8 +42,9 @@ public final class DeskActivity extends Activity {
     /** First-run screen: what OneCode is, where the token comes from, and a paste field. */
     private void pair() {
         boolean dark = night();
-        int ink = dark ? 0xFFF2F1EF : 0xFF202124, muted = dark ? 0xFFA6A7AD : 0xFF63676D;
-        int paper = dark ? 0xFF18191B : 0xFFFAFAF9, card = dark ? 0xFF232427 : 0xFFFFFFFF, accent = 0xFF4370CC;
+        // Same tokens as the other clients: deep ink accent, neutrals with a trace of blue.
+        int ink = dark ? 0xFFEDEFF5 : 0xFF0F1729, muted = dark ? 0xFFADB5C4 : 0xFF5F6A7C;
+        int paper = dark ? 0xFF0F1017 : 0xFFF6F7FA, card = dark ? 0xFF1A1D26 : 0xFFFFFFFF, accent = dark ? 0xFF94A3DB : 0xFF333D6B;
         android.widget.ScrollView scroll = new android.widget.ScrollView(this);
         scroll.setBackgroundColor(paper);
         scroll.setFillViewport(true);
@@ -93,7 +94,7 @@ public final class DeskActivity extends Activity {
         field.setTypeface(android.graphics.Typeface.DEFAULT);
         field.setPadding(dp(14), 0, dp(14), 0);
         android.graphics.drawable.GradientDrawable fieldBg = new android.graphics.drawable.GradientDrawable();
-        fieldBg.setColor(card); fieldBg.setCornerRadius(dp(12)); fieldBg.setStroke(dp(1), dark ? 0xFF37383B : 0xFFE0E1E2);
+        fieldBg.setColor(card); fieldBg.setCornerRadius(dp(12)); fieldBg.setStroke(dp(1), dark ? 0xFF2A2E3A : 0xFFE3E6EC);
         field.setBackground(fieldBg);
         android.widget.LinearLayout.LayoutParams fieldLp = new android.widget.LinearLayout.LayoutParams(-1, dp(50));
         fieldLp.topMargin = dp(20);
@@ -112,7 +113,7 @@ public final class DeskActivity extends Activity {
         column.addView(paste, new android.widget.LinearLayout.LayoutParams(-2, dp(44)));
 
         android.widget.Button go = new android.widget.Button(this);
-        go.setText("连接"); go.setAllCaps(false); go.setTextColor(0xFFFFFFFF); go.setTextSize(16);
+        go.setText("连接"); go.setAllCaps(false); go.setTextColor(dark ? 0xFF0F1424 : 0xFFFFFFFF); go.setTextSize(16);
         android.graphics.drawable.GradientDrawable goBg = new android.graphics.drawable.GradientDrawable();
         goBg.setColor(accent); goBg.setCornerRadius(dp(14));
         go.setBackground(goBg);
