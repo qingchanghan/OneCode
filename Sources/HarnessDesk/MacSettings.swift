@@ -17,6 +17,10 @@ struct OneCodeCommands: Commands {
             Button("在会话中查找") { post("find") }.keyboardShortcut("f")
             Button("跳转到会话…") { post("quickOpen") }.keyboardShortcut("k")
             Divider()
+            Button("放大文字") { ReadingSize.step(1) }.keyboardShortcut("+")
+            Button("缩小文字") { ReadingSize.step(-1) }.keyboardShortcut("-")
+            Button("实际大小") { ReadingSize.reset() }.keyboardShortcut("0")
+            Divider()
             Button("显示或隐藏会话详情") { post("toggleDetails") }.keyboardShortcut("i", modifiers: [.command, .option])
             Button("显示或隐藏 Git 变更") { post("changes") }.keyboardShortcut("d", modifiers: [.command, .shift])
             Divider()
@@ -171,4 +175,13 @@ struct PairingPanel: View {
         image.addRepresentation(rep)
         return image
     }
+}
+
+/// Conversation text size, 11–20 pt, shared through @AppStorage("reading.size").
+enum ReadingSize {
+    static func step(_ delta: Double) {
+        let now = UserDefaults.standard.object(forKey: "reading.size") as? Double ?? 13
+        UserDefaults.standard.set(min(20, max(11, now + delta)), forKey: "reading.size")
+    }
+    static func reset() { UserDefaults.standard.set(13.0, forKey: "reading.size") }
 }

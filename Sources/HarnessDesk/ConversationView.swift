@@ -53,6 +53,7 @@ struct Conversation: View {
     @State private var revision = 0
     @State private var following = true
     @State private var pending = [String]()
+    @AppStorage("reading.size") private var readingSize = 13.0
     @State private var finding = false
     @State private var stopping = false
     @State private var findText = ""
@@ -93,6 +94,7 @@ struct Conversation: View {
             }
         }
         .environment(\.localFiles, session.host == "local")
+        .environment(\.readingSize, CGFloat(readingSize))
         .environment(\.compose, canWrite ? { text in
             draft = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? text : draft + "\n" + text
             focusToken += 1
@@ -269,6 +271,7 @@ struct Conversation: View {
                     }
                     TranscriptView(events: events, start: pageStart, agent: session.agent,
                                    highlight: finding && !hits.isEmpty ? hits[min(hitIndex, hits.count - 1)] : nil)
+                        .font(.system(size: readingSize))
                     if before == nil {
                         // Sent messages show at once; the native record replaces them when it lands.
                         ForEach(pending, id: \.self) { text in

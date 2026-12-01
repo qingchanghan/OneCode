@@ -334,6 +334,15 @@ extension EnvironmentValues {
     }
 }
 
+private struct ReadingSizeKey: EnvironmentKey { static let defaultValue: CGFloat? = nil }
+extension EnvironmentValues {
+    /// Base point size chosen with ⌘+ / ⌘−; nil keeps the system text styles (Dynamic Type on iPhone).
+    var readingSize: CGFloat? {
+        get { self[ReadingSizeKey.self] }
+        set { self[ReadingSizeKey.self] = newValue }
+    }
+}
+
 private struct LocalFilesKey: EnvironmentKey { static let defaultValue = false }
 extension EnvironmentValues {
     /// True when the conversation lives on this device, so absolute file paths in
@@ -413,10 +422,11 @@ private struct MarkdownBlock: View {
     let block: Markdown.Block
     let depth: Int
     let first: Bool
+    @Environment(\.readingSize) private var size
     var body: some View {
         switch block {
         case .heading(let level, let title):
-            Text(Markdown.inline(title)).font(Self.font(level)).fixedSize(horizontal: false, vertical: true)
+            Text(Markdown.inline(title)).font(Self.font(level, base: size)).fixedSize(horizontal: false, vertical: true)
                 .padding(.top, first ? 0 : (level <= 2 ? 8 : 4))
         case .paragraph(let text):
             Text(Markdown.inline(text)).lineSpacing(4).fixedSize(horizontal: false, vertical: true)
@@ -454,7 +464,11 @@ private struct MarkdownBlock: View {
             }
         }
     }
-    static func font(_ level: Int) -> Font {
+    static func font(_ level: Int, base: CGFloat? = nil) -> Font {
+        if let base {
+            let scale: CGFloat = [1: 1.45, 2: 1.25, 3: 1.1][level] ?? 1.0
+            return .system(size: base * scale, weight: level <= 1 ? .bold : .semibold)
+        }
         switch level {
         case 1: return .title2.weight(.bold)
         case 2: return .title3.weight(.semibold)
@@ -493,6 +507,7 @@ private struct MessageTable: View {
 struct CodePanel: View {
     let tag: String
     let code: String
+    @Environment(\.readingSize) private var size
     @Environment(\.colorScheme) private var scheme
 
     static func highlighted(_ code: String, language: String, dark: Bool) -> AttributedString {
@@ -538,7 +553,7 @@ struct CodePanel: View {
                             }
                         }
                     } else { Text(Self.highlighted(code, language: tag, dark: scheme == .dark)) }
-                }.font(.system(.callout, design: .monospaced))
+                }.font(size.map { .system(size: $0 - 1, design: .monospaced) } ?? .system(.callout, design: .monospaced))
                     .fixedSize(horizontal: true, vertical: false).textSelection(.enabled).padding(12)
             }
             }
