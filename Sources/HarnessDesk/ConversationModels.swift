@@ -34,6 +34,8 @@ struct Event: Decodable, Hashable {
     var callID, toolName, command, toolStatus: String?
     var subject: String? = nil
     var summary: String? = nil
+    /// Epoch milliseconds when the native record wrote this event, if known.
+    var at: Double? = nil
     /// "第 20/256 轮" when this user message is DeepSeek Harness's automatic goal continuation.
     var goalRound: String? {
         guard kind == "user" else { return nil }

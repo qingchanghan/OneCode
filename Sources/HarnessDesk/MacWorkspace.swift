@@ -147,9 +147,11 @@ struct WorkspaceView: View {
             case "preferences": openSettings()
             case "plainCheck":
                 // Tour check: how a rendered reply turns into pasted plain text.
-                let sample = "说明\n\n| 名称 | 值 |\n|---|--:|\n| a | 1 |\n| b | 2 |\n\n- 第一项\n- 第二项\n\n```py\nif x:\n\treturn 1\n```"
+                let sample = "## 说明\n\n见 **重点** 和 `code`，链接 [文档](https://example.com/a) 与 https://example.com/b。\n\n| 名称 | 值 |\n|---|--:|\n| **a** | 1 |\n| b | 2 |\n\n- 第一项\n- 第二项\n  1. 子项\n- [x] 完成\n\n> 引用一段\n\n```py\nif x:\n\treturn 1\n```\n\n---\n\n结尾"
                 let rendered = MarkdownAttributed.make(.init(blocks: Markdown.parse(sample.components(separatedBy: "\n")), size: 13, dark: false))
-                try? ReplyTextView.plain(rendered).write(toFile: "/tmp/onecode-plain.txt", atomically: true, encoding: .utf8)
+                // Copy a slice from the middle (not the whole reply) so the rebuilt Markdown is exercised.
+                let slice = rendered.attributedSubstring(from: NSRange(location: 1, length: rendered.length - 1))
+                try? ReplyTextView.markdown(slice).write(toFile: "/tmp/onecode-plain.txt", atomically: true, encoding: .utf8)
             case "selectReplies":
                 // Tour check: select across the visible replies and copy, as a drag would.
                 func find(_ view: NSView) -> [ReplyTextView] { (view as? ReplyTextView).map { [$0] } ?? view.subviews.flatMap(find) }

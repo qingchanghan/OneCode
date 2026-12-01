@@ -7,6 +7,8 @@ import SwiftUI
 /// one paragraph, which made copying part of a long answer impossible.
 struct SelectableMarkdown: NSViewRepresentable {
     let blocks: [Markdown.Block]
+    /// Original Markdown, when these blocks are the whole reply.
+    var source: String? = nil
     var size: CGFloat = 13
     var menu: [(String, () -> Void)] = []
     @Environment(\.colorScheme) private var scheme
@@ -32,6 +34,7 @@ struct SelectableMarkdown: NSViewRepresentable {
         if view.renderedKey != key {
             view.textStorage?.setAttributedString(MarkdownAttributed.make(key))
             view.renderedKey = key
+            view.source = source
             view.invalidateIntrinsicContentSize()
             view.needsLayout = true
         }
@@ -78,40 +81,111 @@ final class ReplyTextView: NSTextView {
         return menu
     }
 
-    /// Plain text on the pasteboard alongside rich text, so pasting into a terminal or editor is clean.
-    /// Table rows come out tab-separated, one row per line, so they paste into a spreadsheet.
+    /// The reply's Markdown source, used when the whole reply is selected.
+    var source: String?
+
+    /// Copies Markdown (tables, links, emphasis, lists, code fences intact) as the plain-text
+    /// flavour, plus rich text for editors that take it.
     override func writeSelection(to board: NSPasteboard, types: [NSPasteboard.PasteboardType]) -> Bool {
         let range = selectedRange()
         guard range.length > 0, let storage = textStorage else { return false }
         let slice = storage.attributedSubstring(from: range)
+        let whole = range.location == 0 && range.length >= storage.length - 1
         board.clearContents()
         board.writeObjects([slice])
-        board.setString(Self.plain(slice), forType: .string)
+        board.setString(whole ? (source ?? Self.markdown(slice)) : Self.markdown(slice), forType: .string)
         return true
     }
 
-    static func plain(_ text: NSAttributedString) -> String {
+    /// Rebuilds Markdown from the rendered text using the marks the renderer left on each paragraph.
+    static func markdown(_ text: NSAttributedString) -> String {
         let ns = text.string as NSString
-        var lines = [String](), row: (ObjectIdentifier, Int)?, cells = [String]()
-        func flush() { if !cells.isEmpty { lines.append(cells.joined(separator: "\t")); cells = [] }; row = nil }
+        var out = [String]()
+        var previous = ""          // kind of the last emitted block: p, list, table, code
+        var code: (mark: CodeBlockMark, lines: [String], prefix: String)?
+        var row: (ObjectIdentifier, Int)?, cells = [String](), aligns = [NSTextAlignment](), rowPrefix = "", tableRows = 0, table: ObjectIdentifier?
+
+        func separate(_ kind: String) {
+            if !out.isEmpty && !(kind == "list" && previous == "list") && !(kind == "table" && previous == "table") { out.append("") }
+            previous = kind
+        }
+        func flushRow() {
+            guard !cells.isEmpty else { return }
+            separate("table")
+            out.append(rowPrefix + "| " + cells.map { $0.replacingOccurrences(of: "|", with: "\\|") }.joined(separator: " | ") + " |")
+            tableRows += 1
+            if tableRows == 1 {
+                out.append(rowPrefix + "|" + aligns.map { $0 == .right ? " ---: |" : $0 == .center ? " :---: |" : " --- |" }.joined())
+            }
+            cells = []; aligns = []; row = nil
+        }
+        func flushCode() {
+            guard let block = code else { return }
+            separate("code")
+            out.append(block.prefix + "```" + block.mark.language)
+            out.append(contentsOf: block.lines.map { block.prefix + $0 })
+            out.append(block.prefix + "```")
+            code = nil
+        }
+        func inline(_ range: NSRange) -> String {
+            var result = ""
+            let plainBold = text.attribute(.mdPlainBold, at: range.location, effectiveRange: nil) != nil
+            text.enumerateAttributes(in: range) { attrs, run, _ in
+                if attrs[.mdSkip] != nil { return }
+                var piece = ns.substring(with: run).replacingOccurrences(of: "\n", with: "")
+                guard !piece.isEmpty else { return }
+                let font = attrs[.font] as? NSFont
+                let traits = font?.fontDescriptor.symbolicTraits ?? []
+                if font?.isFixedPitch == true {
+                    piece = "`" + piece + "`"
+                } else {
+                    if traits.contains(.italic) { piece = "*" + piece + "*" }
+                    if traits.contains(.bold) && !plainBold { piece = "**" + piece + "**" }
+                    if attrs[.strikethroughStyle] != nil { piece = "~~" + piece + "~~" }
+                }
+                if let link = attrs[.link] {
+                    let url = (link as? URL)?.absoluteString ?? (link as? String) ?? ""
+                    if !url.isEmpty && url != ns.substring(with: run) { piece = "[" + piece + "](" + url + ")" }
+                }
+                result += piece
+            }
+            return result
+        }
+
         var location = 0
         while location < ns.length {
             let paragraph = ns.paragraphRange(for: NSRange(location: location, length: 0))
-            let line = ns.substring(with: paragraph).trimmingCharacters(in: .newlines)
-            let style = text.attribute(.paragraphStyle, at: paragraph.location, effectiveRange: nil) as? NSParagraphStyle
+            defer { location = NSMaxRange(paragraph) }
+            let attrs = text.attributes(at: paragraph.location, effectiveRange: nil)
+            let prefix = attrs[.mdPrefix] as? String ?? ""
+            if let mark = attrs[.codeBlock] as? CodeBlockMark {
+                flushRow()
+                let line = ns.substring(with: paragraph).trimmingCharacters(in: .newlines)
+                if let current = code, current.mark === mark { code?.lines.append(line) }
+                else { flushCode(); code = (mark, [line], prefix) }
+                continue
+            }
+            flushCode()
+            let style = attrs[.paragraphStyle] as? NSParagraphStyle
             if let cell = style?.textBlocks.compactMap({ $0 as? NSTextTableBlock }).last {
                 let key = (ObjectIdentifier(cell.table), cell.startingRow)
-                if let current = row, current != key { flush() }
-                row = key; cells.append(line)
-            } else {
-                // List markers are separated from the text by a layout tab; code keeps its own tabs.
-                let code = text.attribute(.codeBlock, at: paragraph.location, effectiveRange: nil) != nil
-                flush(); lines.append(code ? line : line.replacingOccurrences(of: "\t", with: " "))
+                if table != ObjectIdentifier(cell.table) { flushRow(); table = ObjectIdentifier(cell.table); tableRows = 0 }
+                if let current = row, current != key { flushRow() }
+                row = key; rowPrefix = prefix
+                cells.append(inline(paragraph).trimmingCharacters(in: .whitespaces))
+                aligns.append(style?.alignment ?? .left)
+                continue
             }
-            location = NSMaxRange(paragraph)
+            flushRow(); table = nil
+            if attrs[.mdSkip] != nil && attrs[.mdPrefix] == nil { continue }
+            if let raw = attrs[.mdRaw] as? String { separate("p"); out.append(raw); continue }
+            let body = inline(paragraph)
+            if body.trimmingCharacters(in: .whitespaces).isEmpty && prefix.isEmpty { continue }
+            separate(attrs[.mdList] != nil ? "list" : "p")
+            out.append(prefix + body)
         }
-        flush()
-        return lines.joined(separator: "\n")
+        flushRow(); flushCode()
+        return out.joined(separator: "\n")
     }
 
     // MARK: code copy buttons
@@ -161,11 +235,22 @@ final class ReplyTextView: NSTextView {
 
 final class CodeBlockMark: NSObject {
     let code: String
-    init(_ code: String) { self.code = code }
+    let language: String
+    init(_ code: String, language: String = "") { self.code = code; self.language = language }
 }
 
 extension NSAttributedString.Key {
     static let codeBlock = NSAttributedString.Key("OneCodeCodeBlock")
+    /// Markdown written before this paragraph's text when copied ("## ", "- ", "> 1. ").
+    static let mdPrefix = NSAttributedString.Key("OneCodeMarkdownPrefix")
+    /// Visual-only text (list bullets) left out of copied Markdown.
+    static let mdSkip = NSAttributedString.Key("OneCodeMarkdownSkip")
+    /// Paragraph belongs to a list, so no blank line separates it from its neighbours.
+    static let mdList = NSAttributedString.Key("OneCodeMarkdownList")
+    /// Paragraph text is already emphasised by its role (heading, table header); do not add **.
+    static let mdPlainBold = NSAttributedString.Key("OneCodeMarkdownPlainBold")
+    /// Literal Markdown for the paragraph (images).
+    static let mdRaw = NSAttributedString.Key("OneCodeMarkdownRaw")
 }
 
 private final class MenuAction: NSMenuItem {
@@ -190,7 +275,7 @@ enum MarkdownAttributed {
         if let hit = cache.object(forKey: id) { return hit.value }
         let out = NSMutableAttributedString()
         var builder = Builder(size: key.size, dark: key.dark)
-        builder.append(key.blocks, indent: 0, quote: nil, into: out)
+        builder.append(key.blocks, indent: 0, quote: nil, lead: "", into: out)
         // No trailing paragraph gap at the very end.
         while out.string.hasSuffix("\n") { out.deleteCharacters(in: NSRange(location: out.length - 1, length: 1)) }
         cache.setObject(Box(out), forKey: id)
@@ -253,7 +338,14 @@ enum MarkdownAttributed {
             return b
         }
 
-        mutating func append(_ blocks: [Markdown.Block], indent: CGFloat, quote: NSTextBlock?, into out: NSMutableAttributedString) {
+        mutating func append(_ blocks: [Markdown.Block], indent: CGFloat, quote: NSTextBlock?, lead: String, inList: Bool = false,
+                             into out: NSMutableAttributedString) {
+            func tag(_ line: NSMutableAttributedString, _ prefix: String, plainBold: Bool = false) {
+                let all = NSRange(location: 0, length: line.length)
+                line.addAttribute(.mdPrefix, value: prefix, range: all)
+                if inList { line.addAttribute(.mdList, value: true, range: all) }
+                if plainBold { line.addAttribute(.mdPlainBold, value: true, range: all) }
+            }
             let wrap = quote.map { [$0] } ?? []
             let color: NSColor = quote == nil ? .labelColor : .secondaryLabelColor
             for (index, block) in blocks.enumerated() {
@@ -265,11 +357,13 @@ enum MarkdownAttributed {
                     line.append(NSAttributedString(string: "\n"))
                     line.addAttribute(.paragraphStyle, value: style(indent: indent, before: index == 0 ? 0 : (level <= 2 ? 8 : 4), after: 6, blocks: wrap),
                                       range: NSRange(location: 0, length: line.length))
+                    tag(line, lead + String(repeating: "#", count: max(1, level)) + " ", plainBold: true)
                     out.append(line)
                 case .paragraph(let text):
                     let line = inline(text, font: body, color: color)
                     line.append(NSAttributedString(string: "\n"))
                     line.addAttribute(.paragraphStyle, value: style(indent: indent, blocks: wrap), range: NSRange(location: 0, length: line.length))
+                    tag(line, lead)
                     out.append(line)
                 case .code(let language, let code):
                     let block = NSTextBlock()
@@ -282,7 +376,7 @@ enum MarkdownAttributed {
                     block.setWidth(indent, type: .absoluteValueType, for: .margin, edge: .minX)
                     block.setWidth(10, type: .absoluteValueType, for: .margin, edge: .maxY)
                     let text = NSMutableAttributedString(string: code + "\n", attributes: [.font: mono, .foregroundColor: NSColor.labelColor,
-                                                                                         .codeBlock: CodeBlockMark(code)])
+                                                                                         .codeBlock: CodeBlockMark(code, language: language)])
                     let highlighted = CodePanel.highlighted(code, language: language, dark: dark)
                     for run in highlighted.runs {
                         guard let color = run.swiftUI.foregroundColor else { continue }
@@ -298,21 +392,23 @@ enum MarkdownAttributed {
                     let p = style(indent: 0, after: 0, blocks: [block] + wrap)
                     p.lineSpacing = 2
                     text.addAttribute(.paragraphStyle, value: p, range: NSRange(location: 0, length: text.length))
+                    tag(text, lead)
                     out.append(text)
                 case .quote(let inner):
-                    append(inner, indent: indent, quote: quoteBlock(), into: out)
+                    append(inner, indent: indent, quote: quoteBlock(), lead: lead + "> ", inList: inList, into: out)
                 case .rule:
                     let b = NSTextBlock()
                     b.setWidth(1, type: .absoluteValueType, for: .border, edge: .maxY)
                     b.setBorderColor(NSColor.separatorColor, for: .maxY)
                     b.setWidth(10, type: .absoluteValueType, for: .margin, edge: .maxY)
-                    let line = NSMutableAttributedString(string: "\n", attributes: [.font: NSFont.systemFont(ofSize: 4)])
+                    let line = NSMutableAttributedString(string: "\n", attributes: [.font: NSFont.systemFont(ofSize: 4), .mdRaw: lead + "---"])
                     line.addAttribute(.paragraphStyle, value: style(indent: indent, after: 0, blocks: [b]), range: NSRange(location: 0, length: 1))
                     out.append(line)
                 case .image(let alt, let source):
                     let line = NSMutableAttributedString(string: "🖼 " + (alt.isEmpty ? (source as NSString).lastPathComponent : alt) + "\n",
                                                          attributes: [.font: body, .foregroundColor: NSColor.secondaryLabelColor])
                     line.addAttribute(.paragraphStyle, value: style(indent: indent, blocks: wrap), range: NSRange(location: 0, length: line.length))
+                    line.addAttribute(.mdRaw, value: lead + "![" + alt + "](" + source + ")", range: NSRange(location: 0, length: line.length))
                     out.append(line)
                 case .list(let ordered, let start, let items):
                     let digits = String(start + items.count - 1).count
@@ -323,22 +419,30 @@ enum MarkdownAttributed {
                         else if ordered { bullet = "\(start + n)." }
                         else { bullet = ["•", "◦", "▪"][Int(indent / 18) % 3] }
                         let inner = indent + marker
+                        let source = ordered ? "\(start + n). " : "- "
+                        let check = item.checked.map { $0 ? "[x] " : "[ ] " } ?? ""
+                        let continuation = lead + String(repeating: " ", count: source.count)
                         var rest = item.blocks
                         // The first paragraph carries the marker on its first line.
                         if case .paragraph(let text) = rest.first {
                             rest.removeFirst()
-                            let line = NSMutableAttributedString(string: bullet + "\t", attributes: [.font: body, .foregroundColor: NSColor.secondaryLabelColor])
+                            let line = NSMutableAttributedString(string: bullet + "\t", attributes: [.font: body, .foregroundColor: NSColor.secondaryLabelColor,
+                                                                                                    .mdSkip: true])
                             line.append(inline(text, font: body, color: color))
                             line.append(NSAttributedString(string: "\n"))
                             line.addAttribute(.paragraphStyle, value: style(indent: inner, first: indent, after: 4, blocks: wrap, tabs: [inner]),
                                               range: NSRange(location: 0, length: line.length))
+                            let all = NSRange(location: 0, length: line.length)
+                            line.addAttribute(.mdPrefix, value: lead + source + check, range: all)
+                            line.addAttribute(.mdList, value: true, range: all)
                             out.append(line)
                         } else {
-                            let line = NSMutableAttributedString(string: bullet + "\n", attributes: [.font: body, .foregroundColor: NSColor.secondaryLabelColor])
+                            let line = NSMutableAttributedString(string: bullet + "\n", attributes: [.font: body, .foregroundColor: NSColor.secondaryLabelColor,
+                                                                                                    .mdSkip: true, .mdPrefix: lead + source + check, .mdList: true])
                             line.addAttribute(.paragraphStyle, value: style(indent: indent, after: 2, blocks: wrap), range: NSRange(location: 0, length: line.length))
                             out.append(line)
                         }
-                        append(rest, indent: inner, quote: quote, into: out)
+                        append(rest, indent: inner, quote: quote, lead: continuation, inList: true, into: out)
                     }
                     if let last = out.string.last, last == "\n", out.length > 0 {
                         // A little air after the whole list.
@@ -368,6 +472,8 @@ enum MarkdownAttributed {
                             let text = inline(column < cells.count ? cells[column] : "", font: font, color: color)
                             text.append(NSAttributedString(string: "\n"))
                             let p = style(indent: 0, after: 0, blocks: [cell] + wrap)
+                            if r == 0 { text.addAttribute(.mdPlainBold, value: true, range: NSRange(location: 0, length: text.length)) }
+                            text.addAttribute(.mdPrefix, value: lead, range: NSRange(location: 0, length: text.length))
                             let align = column < alignments.count ? alignments[column] : 0
                             p.alignment = align == 1 ? .center : align == 2 ? .right : .left
                             text.addAttribute(.paragraphStyle, value: p, range: NSRange(location: 0, length: text.length))
@@ -375,7 +481,7 @@ enum MarkdownAttributed {
                         }
                     }
                     // Breathing room below the table (table margins are not drawn by TextKit).
-                    out.append(NSAttributedString(string: "\n", attributes: [.font: NSFont.systemFont(ofSize: 6),
+                    out.append(NSAttributedString(string: "\n", attributes: [.font: NSFont.systemFont(ofSize: 6), .mdSkip: true,
                                                                               .paragraphStyle: style(indent: indent, after: 0, blocks: wrap)]))
                 }
             }

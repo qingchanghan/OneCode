@@ -475,10 +475,12 @@ function toolMeta(name,args,id) {
 }
 function publicItems(agent,r) {
   const items = []
+  // When the record was written (DeepSeek Harness: ms in `time`; Codex/Claude: ISO `timestamp`).
+  const at = Number.isFinite(r.time) && r.time > 0 ? r.time : (safeTime(r.timestamp) || undefined)
   const push = (kind,text,activityType,meta={}) => {
     if (typeof text !== 'string' || !text.trim()) return
     if (agent === 'Codex' && kind === 'user') activityType = codexContextKind(text) || activityType
-    items.push({kind,text,...meta,...(activityType ? {activityType} : {})})
+    items.push({kind,text,...meta,...(activityType ? {activityType} : {}),...(at ? {at} : {})})
   }
   function blocks(role,content,activityType) {
     if (typeof content === 'string') { push(role,content,activityType); return }

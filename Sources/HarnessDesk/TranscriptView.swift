@@ -22,29 +22,31 @@ struct TranscriptView: View {
         let blocks = ActivityBlock.timeline(events, start: start)
         let headed = Self.headedBlocks(blocks)
         let userSide = Self.userAttachments(blocks)
+        let replies = Self.replyEnds(blocks)
         ForEach(blocks) { block in
             if block.isProcess {
                 processCard(block)
             } else if let event = block.events.first {
-                VStack(alignment: .leading, spacing: 8) {
-                    if event.kind == "assistant" && headed.contains(block.id) {
-                        HStack(spacing: 7) {
-                            AgentMark(agent: agent, size: 18)
-                            Text(agent).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(.secondary)
-                        }
+                Group {
+                    #if os(macOS)
+                    if let reply = replies[block.id] {
+                        ReplyEnd(text: reply.text, at: reply.at) { messageColumn(block, event, headed: headed, userSide: userSide) }
+                    } else { messageColumn(block, event, headed: headed, userSide: userSide) }
+                    #else
+                    messageColumn(block, event, headed: headed, userSide: userSide)
+                    #endif
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background {
+                    if highlight == block.id {
+                        // A light tint and a marker bar: findable at a glance without flooding long replies.
+                        RoundedRectangle(cornerRadius: 10).fill(Color.yellow.opacity(scheme == .dark ? 0.06 : 0.12)).padding(-8)
+                            .overlay(alignment: .leading) {
+                                Capsule().fill(Color.yellow.opacity(0.85)).frame(width: 3).padding(.leading, -14).padding(.vertical, -4)
+                            }
                     }
-                    MessageRow(event: event, fromUser: event.kind == "attachment" && userSide.contains(block.id))
-                }.frame(maxWidth: .infinity, alignment: .leading)
-                    .background {
-                        if highlight == block.id {
-                            // A light tint and a marker bar: findable at a glance without flooding long replies.
-                            RoundedRectangle(cornerRadius: 10).fill(Color.yellow.opacity(scheme == .dark ? 0.06 : 0.12)).padding(-8)
-                                .overlay(alignment: .leading) {
-                                    Capsule().fill(Color.yellow.opacity(0.85)).frame(width: 3).padding(.leading, -14).padding(.vertical, -4)
-                                }
-                        }
-                    }
-                    .id("block-\(block.id)")
+                }
+                .id("block-\(block.id)")
             }
         }
     }
@@ -58,6 +60,34 @@ struct TranscriptView: View {
             let shown = e.goalRound.map { "自动继续目标 " + $0 } ?? (e.kind == "user" ? e.displayText : e.text)
             return shown.localizedCaseInsensitiveContains(q) ? block.id : nil
         }
+    }
+
+    @ViewBuilder private func messageColumn(_ block: ActivityBlock, _ event: Event, headed: Set<Int>, userSide: Set<Int>) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if event.kind == "assistant" && headed.contains(block.id) {
+                HStack(spacing: 7) {
+                    AgentMark(agent: agent, size: 18)
+                    Text(agent).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(.secondary)
+                }
+            }
+            MessageRow(event: event, fromUser: event.kind == "attachment" && userSide.contains(block.id))
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// The last message block of each reply, with the reply's full Markdown and the time it finished.
+    static func replyEnds(_ blocks: [ActivityBlock]) -> [Int: (text: String, at: Double?)] {
+        var result = [Int: (text: String, at: Double?)](), texts = [String](), last: (id: Int, at: Double?)?
+        func close() {
+            if let last, !texts.isEmpty { result[last.id] = (texts.joined(separator: "\n\n"), last.at) }
+            texts = []; last = nil
+        }
+        for block in blocks where !block.isProcess {
+            guard let event = block.events.first else { continue }
+            if event.kind == "user" { close(); continue }
+            if event.kind == "assistant" { texts.append(event.text); last = (block.id, event.at) }
+        }
+        close()
+        return result
     }
 
     /// Attachments that directly follow a user message belong to that message.
@@ -195,3 +225,46 @@ struct ProcessRowStyle: ButtonStyle {
         }
     }
 }
+
+#if os(macOS)
+/// Wraps the last message of a reply so hovering anywhere over it reveals the footer below:
+/// copy the whole reply as Markdown, and when it was written (like DeepSeek Harness).
+private struct ReplyEnd<Content: View>: View {
+    let text: String
+    let at: Double?
+    @ViewBuilder let content: Content
+    /// ONECODE_TOUR_HOVER shows every footer, for screenshots that cannot hover.
+    @State private var hovering = ProcessInfo.processInfo.environment["ONECODE_TOUR_HOVER"] != nil
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            content
+            HStack(spacing: 10) {
+                CopyButton(label: "复制整段回复（Markdown）", size: 12) { text }
+                if let at {
+                    Text(ReplyStamp.stamp(at)).font(.system(size: 11)).foregroundStyle(.tertiary).monospacedDigit()
+                        .help(ReplyStamp.full.string(from: Date(timeIntervalSince1970: at / 1000)))
+                }
+            }
+            .frame(height: 20)
+            .opacity(hovering ? 1 : 0)
+            .animation(.easeOut(duration: 0.12), value: hovering)
+        }
+        .contentShape(Rectangle())
+        .onHover { hovering = $0 }
+    }
+}
+
+enum ReplyStamp {
+    static let clock: DateFormatter = { let f = DateFormatter(); f.dateFormat = "HH:mm"; return f }()
+    static let day: DateFormatter = { let f = DateFormatter(); f.dateFormat = "M月d日 HH:mm"; return f }()
+    static let dayYear: DateFormatter = { let f = DateFormatter(); f.dateFormat = "yyyy年M月d日 HH:mm"; return f }()
+    static let full: DateFormatter = { let f = DateFormatter(); f.dateStyle = .full; f.timeStyle = .medium; return f }()
+    static func stamp(_ ms: Double) -> String {
+        let date = Date(timeIntervalSince1970: ms / 1000), calendar = Calendar.current
+        if calendar.isDateInToday(date) { return clock.string(from: date) }
+        if calendar.isDateInYesterday(date) { return "昨天 " + clock.string(from: date) }
+        let sameYear = calendar.component(.year, from: date) == calendar.component(.year, from: Date())
+        return (sameYear ? day : dayYear).string(from: date)
+    }
+}
+#endif

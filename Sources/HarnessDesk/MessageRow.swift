@@ -215,19 +215,6 @@ struct MessageRow: View {
             if event.truncated { Text("内容已截断").font(.caption).foregroundStyle(.secondary) }
         }
         .frame(maxWidth: .infinity, alignment: trailing ? .trailing : .leading)
-        #if os(macOS)
-        // Floats over the reply's top-right corner on hover; takes no space in the column.
-        .overlay(alignment: .topTrailing) {
-            if event.kind != "attachment" && event.kind != "user" {
-                CopyButton(label: "复制回复（Markdown 原文）") { copyText }
-                    .contextMenu { copyItems }
-                    .padding(2).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 7))
-                    .onHover { chipHover = $0 }
-                    .offset(x: 34, y: -4)  // in the margin beside the column, so it never covers text
-                    .opacity(hovering || chipHover ? 1 : 0).animation(.easeOut(duration: 0.12), value: hovering || chipHover)
-            }
-        }
-        #endif
         .contentShape(Rectangle())
         #if os(macOS)
         .onHover { hovering = $0 }
@@ -314,12 +301,31 @@ extension Markdown {
             guard let intent = run.inlinePresentationIntent else { continue }
             if intent.contains(.code) { value[run.range].swiftUI.backgroundColor = Color.primary.opacity(0.075) }
         }
+        // The parser autolinks bare URLs and keeps CJK punctuation that follows them; give it back to the text.
+        let closingMarks = CharacterSet(charactersIn: "。，、；：！？）」』】》”’…")
+        for run in value.runs.reversed() {
+            guard let link = run.link else { continue }
+            let shown = String(value[run.range].characters)
+            var keep = shown
+            while let last = keep.unicodeScalars.last, closingMarks.contains(last) { keep.removeLast() }
+            guard keep.count < shown.count, !keep.isEmpty,
+                  link.absoluteString.removingPercentEncoding?.hasSuffix(shown) == true || link.absoluteString == shown else { continue }
+            let cut = value.index(run.range.lowerBound, offsetByCharacters: keep.count)
+            value[cut..<run.range.upperBound].link = nil
+            if let fixed = URL(string: keep) { value[run.range.lowerBound..<cut].link = fixed }
+        }
         // Bare URLs become links too, unless they are inside code or already linked.
         let plain = String(value.characters)
         if let detector = linkDetector, plain.contains("://") || plain.contains("www.") {
             for match in detector.matches(in: plain, range: NSRange(plain.startIndex..., in: plain)) {
-                guard let url = match.url, ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
-                      let range = Range(match.range, in: plain),
+                // The detector swallows trailing CJK punctuation ("见 https://a.b/c。"); trim it off.
+                var nsRange = match.range
+                let closing = CharacterSet(charactersIn: "。，、；：！？）」』】》”’…")
+                while nsRange.length > 0, let scalar = (plain as NSString).substring(with: NSRange(location: NSMaxRange(nsRange) - 1, length: 1)).unicodeScalars.first,
+                      closing.contains(scalar) { nsRange.length -= 1 }
+                guard nsRange.length > 0, let trimmed = Range(nsRange, in: plain), let url = URL(string: String(plain[trimmed])) ?? match.url,
+                      ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+                      let range = Range(nsRange, in: plain),
                       let lower = AttributedString.Index(range.lowerBound, within: value),
                       let upper = AttributedString.Index(range.upperBound, within: value) else { continue }
                 let slice = value[lower..<upper]
@@ -435,9 +441,10 @@ struct MarkdownView: View {
         #if os(macOS)
         // One native text view per run of blocks, so selection spans the whole reply.
         VStack(alignment: .leading, spacing: 10) {
-            ForEach(Array(Self.segments(Markdown.blocks(text)).enumerated()), id: \.offset) { _, segment in
+            let parts = Self.segments(Markdown.blocks(text))
+            ForEach(Array(parts.enumerated()), id: \.offset) { _, segment in
                 switch segment {
-                case .text(let blocks): SelectableMarkdown(blocks: blocks, size: readingSize ?? 13, menu: menu)
+                case .text(let blocks): SelectableMarkdown(blocks: blocks, source: parts.count == 1 ? text : nil, size: readingSize ?? 13, menu: menu)
                 case .block(let block): MarkdownBlocks(blocks: [block], depth: 0).textSelection(.enabled)
                 }
             }
