@@ -60,6 +60,8 @@ struct WorkspaceHeader<Subtitle: View, Trailing: View>: View {
         }.padding(.leading, sidebarVisible ? 16 : MacChrome.windowControlsInset)
             .padding(.trailing, 12).frame(height: MacChrome.barHeight)
             .background { TitlebarDragArea() }
+            // Opaque, so nothing scrolled beneath shows through the title.
+            .background(HeaderFill())
             .overlay(alignment: .bottom) { Divider().opacity(scrolled ? 0.7 : 0).allowsHitTesting(false) }
             .shadow(color: .black.opacity(scrolled ? 0.04 : 0), radius: 3, y: 2)
             .zIndex(1)
@@ -123,4 +125,9 @@ struct SendCircleStyle: ButtonStyle {
             .animation(Theme.quick, value: configuration.isPressed)
             .animation(Theme.quick, value: active)
     }
+}
+
+private struct HeaderFill: View {
+    @Environment(\.colorScheme) private var scheme
+    var body: some View { Theme.canvas(scheme) }
 }

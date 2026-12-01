@@ -220,7 +220,17 @@ struct ActivityStep: Identifiable {
             if let candidate, let line = Self.firstLine(candidate) { return line }
         }
         if let tool = event.toolName, event.text == tool { return tool }
-        return Self.firstLine(event.text) ?? event.activityLabel
+        let line = Self.firstLine(event.text) ?? event.activityLabel
+        // Reasoning summaries start with a Markdown heading ("**Comparing logs**"); show it as text.
+        return event.kind == "summary" ? Self.unmarked(line) : line
+    }
+    static func unmarked(_ line: String) -> String {
+        var text = line
+        for mark in ["**", "__"] where text.hasPrefix(mark) && text.hasSuffix(mark) && text.count > 2 * mark.count {
+            text = String(text.dropFirst(mark.count).dropLast(mark.count))
+        }
+        if text.hasPrefix("#") { text = String(text.drop { $0 == "#" }).trimmingCharacters(in: .whitespaces) }
+        return text.replacingOccurrences(of: "**", with: "").replacingOccurrences(of: "`", with: "")
     }
     /// Text the call produced, without repeating its name or command.
     var output: String {
@@ -519,7 +529,8 @@ enum MessageSpan {
         let low = min(a, b), high = max(a, b)
         return events.enumerated().compactMap { offset, event in
             let index = start + offset
-            guard index >= low, index <= high, ["user", "assistant"].contains(event.kind), !event.isActivity else { return nil }
+            guard index >= low, index <= high, ["user", "assistant"].contains(event.kind), !event.isActivity,
+                  event.backgroundNotice == nil else { return nil }
             return event
         }
     }

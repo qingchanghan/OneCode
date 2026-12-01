@@ -36,6 +36,20 @@ struct Event: Decodable, Hashable {
     var summary: String? = nil
     /// Epoch milliseconds when the native record wrote this event, if known.
     var at: Double? = nil
+    /// DeepSeek Harness reports finished background jobs as a user-role message; it is not the user speaking.
+    struct BackgroundNotice: Equatable { let job: String; let command: String; let status: String; let exitCode: String? }
+    var backgroundNotice: BackgroundNotice? {
+        guard kind == "user", text.hasPrefix("background job ") else { return nil }
+        let pattern = #"^background job (\S+) \((?:\w+): ([\s\S]*)\) finished \[status: ([^,\]]+)(?:, exit code: (-?\d+))?\]"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let m = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) else {
+            let job = text.dropFirst("background job ".count).split(separator: " ").first.map(String.init) ?? ""
+            return BackgroundNotice(job: job, command: "", status: "", exitCode: nil)
+        }
+        func group(_ i: Int) -> String? { Range(m.range(at: i), in: text).map { String(text[$0]) } }
+        return BackgroundNotice(job: group(1) ?? "", command: group(2) ?? "", status: group(3) ?? "", exitCode: group(4))
+    }
+
     /// "第 20/256 轮" when this user message is DeepSeek Harness's automatic goal continuation.
     var goalRound: String? {
         guard kind == "user" else { return nil }

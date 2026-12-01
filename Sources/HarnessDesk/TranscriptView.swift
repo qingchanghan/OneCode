@@ -28,7 +28,12 @@ struct TranscriptView: View {
         let range = self.range
         ForEach(blocks) { block in
             if block.isProcess {
-                processCard(block)
+                VStack(alignment: .leading, spacing: 8) {
+                    if headed.contains(block.id) { byline }
+                    processCard(block)
+                }
+            } else if let event = block.events.first, let notice = event.backgroundNotice {
+                NoticeRow(notice: notice, at: event.at).id("block-\(block.id)")
             } else if let event = block.events.first {
                 Group {
                     if let reply = replies[block.id] {
@@ -62,14 +67,16 @@ struct TranscriptView: View {
         }
     }
 
+    private var byline: some View {
+        HStack(spacing: 7) {
+            AgentMark(agent: agent, size: 18)
+            Text(agent).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Theme.text2(scheme))
+        }
+    }
+
     @ViewBuilder private func messageColumn(_ block: ActivityBlock, _ event: Event, headed: Set<Int>, userSide: Set<Int>) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            if event.kind == "assistant" && headed.contains(block.id) {
-                HStack(spacing: 7) {
-                    AgentMark(agent: agent, size: 18)
-                    Text(agent).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(.secondary)
-                }
-            }
+            if event.kind == "assistant" && headed.contains(block.id) { byline }
             MessageRow(event: event, position: block.id, fromUser: event.kind == "attachment" && userSide.contains(block.id))
         }.frame(maxWidth: .infinity, alignment: .leading)
         .overlay(alignment: .leading) {
@@ -114,12 +121,15 @@ struct TranscriptView: View {
     }
 
     /// The agent name appears once per reply, on its first message after the user spoke.
+    /// The first block of each agent turn (tool steps or a reply) carries the agent's name,
+    /// so the steps read as the agent's work rather than part of the message above.
     static func headedBlocks(_ blocks: [ActivityBlock]) -> Set<Int> {
         var result = Set<Int>(), awaiting = true
-        for block in blocks where !block.isProcess {
-            guard let kind = block.events.first?.kind else { continue }
-            if kind == "user" { awaiting = true }
-            else if kind == "assistant" && awaiting { result.insert(block.id); awaiting = false }
+        for block in blocks {
+            guard let first = block.events.first else { continue }
+            if !block.isProcess && first.kind == "user" { awaiting = true; continue }
+            if !block.isProcess && first.kind != "assistant" { continue }
+            if awaiting { result.insert(block.id); awaiting = false }
         }
         return result
     }
@@ -307,5 +317,45 @@ private struct StepNode: View {
         .help(status == "失败" ? "调用失败" : status == "进行中" ? "进行中" : "已完成")
         .transition(.scale.combined(with: .opacity))
         .animation(Theme.spring, value: status)
+    }
+}
+
+/// A finished background job, as DeepSeek Harness shows it: one quiet line that opens to the command.
+private struct NoticeRow: View {
+    let notice: Event.BackgroundNotice
+    let at: Double?
+    @State private var open = false
+    @Environment(\.colorScheme) private var scheme
+    private var ok: Bool { notice.status == "completed" && (notice.exitCode ?? "0") == "0" }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button { withAnimation(Theme.spring) { open.toggle() } } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: ok ? "checkmark.circle" : "exclamationmark.circle")
+                        .foregroundStyle(ok ? Theme.ok(scheme) : Theme.warn(scheme))
+                    Text("后台任务状态更新").foregroundStyle(Theme.text2(scheme))
+                    Text(verbatim: summary).foregroundStyle(Theme.text3(scheme)).lineLimit(1).truncationMode(.middle)
+                    Spacer(minLength: 8)
+                    if let at { Text(ReplyStamp.stamp(at)).foregroundStyle(Theme.text3(scheme)).monospacedDigit() }
+                    Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(Theme.text3(scheme))
+                        .rotationEffect(.degrees(open ? 180 : 0))
+                }
+                .font(.system(size: 12)).padding(.horizontal, 12).frame(height: 34).contentShape(Rectangle())
+            }.buttonStyle(.plain).accessibilityValue(open ? "已展开" : "已收起")
+            if open && !notice.command.isEmpty {
+                Divider().padding(.horizontal, 12)
+                Text(verbatim: "$ " + notice.command).font(.system(size: 11.5, design: .monospaced)).foregroundStyle(Theme.text2(scheme))
+                    .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                    .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .background(Theme.raised(scheme), in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous).strokeBorder(Theme.border(scheme), lineWidth: 0.8))
+        .frame(maxWidth: .infinity)
+    }
+    private var summary: String {
+        let short = notice.job.count > 16 ? String(notice.job.prefix(13)) + "…" : notice.job
+        let state = notice.status == "completed" ? "已完成" : notice.status == "failed" ? "失败" : notice.status
+        return [short, state, notice.exitCode.map { "退出码 " + $0 }].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
     }
 }

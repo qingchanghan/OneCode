@@ -353,6 +353,7 @@ struct Conversation: View {
             .defaultScrollAnchor(.bottom)
             .modifier(FollowSizeChanges(active: following && before == nil))
             .coordinateSpace(name: "transcript")
+            .clipped()
             .background { GeometryReader { box in Color.clear.onAppear { viewport = box.size.height }.onChange(of: box.size.height) { _, h in viewport = h } } }
             .onPreferenceChange(TopEdge.self) { top in
                 let moved = top < -6
@@ -373,6 +374,9 @@ struct Conversation: View {
             .overlay(alignment: .bottom) {
                 if !following && before == nil && !events.isEmpty {
                     let fresh = seenCount.map { events.count > $0 } ?? false
+                    // A fade under the capsule so text runs out of sight instead of under the button.
+                    LinearGradient(colors: [Theme.canvas(scheme).opacity(0), Theme.canvas(scheme)], startPoint: .top, endPoint: .bottom)
+                        .frame(height: 56).allowsHitTesting(false).transition(.opacity)
                     Button { withAnimation(Theme.spring) { scroll.scrollTo("bottom", anchor: .bottom) } } label: {
                         HStack(spacing: 5) {
                             Image(systemName: "arrow.down").font(.system(size: 11, weight: .semibold))

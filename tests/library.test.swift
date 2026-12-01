@@ -116,6 +116,10 @@ enum LibraryChecks {
         precondition(MessageSpan.messages(talk, start: 10, 14, 10).count == 3, "span keeps user and final replies only")
         precondition(MessageSpan.rangeMarkdown(talk, start: 10, agent: "Codex", 10, 13)
                      == "**你：**\n\n问题\n\n---\n\n**Codex：**\n\n| a | b |\n|---|---|\n| 1 | 2 |", "span markdown")
+        precondition(ActivityStep.unmarked("**Comparing Log Snippets**") == "Comparing Log Snippets" && ActivityStep.unmarked("### 对比 `log`") == "对比 log", "reasoning titles")
+        let notice = Event(kind: "user", text: "background job bash-07ba73d51ba64fc2 (bash: cd /x && tail -n 15 a.log; ps -p $(cat p) || echo \"chain exited\") finished [status: completed, exit code: 0]. Read its output with job_output.", truncated: false).backgroundNotice
+        precondition(notice == .init(job: "bash-07ba73d51ba64fc2", command: "cd /x && tail -n 15 a.log; ps -p $(cat p) || echo \"chain exited\"", status: "completed", exitCode: "0"), "notice \(String(describing: notice))")
+        precondition(Event(kind: "user", text: "hello", truncated: false).backgroundNotice == nil)
         let token = ConnectionToken.encode(Data(repeating: 0x05, count: 32))
         let key = ConnectionToken.encode(Data(repeating: 0x2a, count: 32))
         let url = "https://example.com:8443/#t=\(token)&k=\(key)"

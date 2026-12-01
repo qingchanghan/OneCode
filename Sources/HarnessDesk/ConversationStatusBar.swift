@@ -31,7 +31,9 @@ private enum MetricFormat {
     }
     static func duration(_ ms: Int) -> String {
         if ms < 60_000 { return number(Double(ms) / 1000) + " 秒" }
-        return "\(ms / 60_000) 分 \((ms / 1000) % 60) 秒"
+        if ms < 3_600_000 { return "\(ms / 60_000) 分 \((ms / 1000) % 60) 秒" }
+        if ms < 86_400_000 { return "\(ms / 3_600_000) 小时 \((ms / 60_000) % 60) 分" }
+        return "\(ms / 86_400_000) 天 \((ms / 3_600_000) % 24) 小时"
     }
     static func percent(_ ratio: Double) -> String {
         if ratio > 0 && ratio < 0.005 { return "<1%" }
@@ -51,7 +53,7 @@ struct ConversationStatusBar: View {
 
     private var costText: String? {
         guard let tokens = metrics?.tokens, let cost = tokens.cost, let currency = tokens.currency else { return nil }
-        return MetricFormat.money(cost, currency) + ((tokens.unpriced ?? 0) > 0 ? "+" : "")
+        return ((tokens.unpriced ?? 0) > 0 ? "≥ " : "") + MetricFormat.money(cost, currency)
     }
 
     var body: some View {
@@ -102,14 +104,7 @@ struct ConversationStatusBar: View {
         .help(Meter.allCases.map { summary($0, width: 1000) }.joined(separator: "  ·  "))
         .accessibilityLabel("会话统计")
         .accessibilityValue(Meter.allCases.map { summary($0, width: 1000) }.joined(separator: "，"))
-        .popover(isPresented: $showAll, arrowEdge: .top) {
-            VStack(alignment: .leading, spacing: 0) {
-                ForEach(Array(visibleMeters.enumerated()), id: \.element) { index, meter in
-                    if index > 0 { Divider().padding(.vertical, 2) }
-                    panel(meter)
-                }
-            }.frame(width: 340)
-        }
+        .popover(isPresented: $showAll, arrowEdge: .top) { summaryPopover }
         .frame(maxWidth: .infinity).frame(height: 24)
         #endif
     }
@@ -181,6 +176,48 @@ struct ConversationStatusBar: View {
         #endif
     }
 
+    #if os(macOS)
+    /// One surface: the two figures people look for first, then each section under a hairline.
+    private var summaryPopover: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .top, spacing: 0) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("估算费用").font(.system(size: 11)).foregroundStyle(Theme.text3(scheme))
+                    Text(verbatim: costText ?? metrics?.tokens?.total.map { MetricFormat.compact($0) + " tok" } ?? "—")
+                        .font(.system(size: 22, weight: .semibold)).monospacedDigit()
+                }.frame(maxWidth: .infinity, alignment: .leading)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("上下文").font(.system(size: 11)).foregroundStyle(Theme.text3(scheme))
+                    HStack(spacing: 6) {
+                        contextRing.scaleEffect(1.5).frame(width: 18, height: 18)
+                        Text(verbatim: metrics?.context?.ratio.map { MetricFormat.percent($0) } ?? "—")
+                            .font(.system(size: 22, weight: .semibold)).monospacedDigit()
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }
+            ForEach(visibleMeters) { meter in
+                Divider()
+                VStack(alignment: .leading, spacing: 9) {
+                    HStack(spacing: 6) {
+                        if meter == .context { contextRing } else { Image(systemName: meter.icon).font(.system(size: 11)) }
+                        Text(meter.rawValue).font(.system(size: 12, weight: .semibold))
+                        Spacer(minLength: 8)
+                        if meter == .tokens, let n = metrics?.tokens?.total {
+                            Text(MetricFormat.compact(n) + " tok").monospacedDigit().foregroundStyle(Theme.text2(scheme)).help(n.formatted() + " tok")
+                        }
+                    }.foregroundStyle(Theme.text1(scheme))
+                    switch meter {
+                    case .activity: activityPanel
+                    case .tokens: tokensPanel
+                    case .context: contextPanel
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .font(.system(size: 12)).padding(18).frame(width: 380, alignment: .leading)
+    }
+    #endif
+
     private func row(_ name: String, _ value: String) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 12) {
             Text(name).foregroundStyle(.secondary)
@@ -229,7 +266,8 @@ struct ConversationStatusBar: View {
                 ForEach(availableRows, id: \.0) { key, title in
                     GridRow {
                         Text(title).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
-                        Text((t.counts?[key] ?? 0).formatted() + " tok").gridColumnAlignment(.trailing)
+                        Text(MetricFormat.compact(t.counts?[key] ?? 0) + " tok").gridColumnAlignment(.trailing)
+                            .help((t.counts?[key] ?? 0).formatted() + " tok")
                         if let f = t.fees?[key], let currency = t.currency {
                             Text(MetricFormat.money(f, currency) + (t.missing?.contains(key) == true ? "*" : "")).gridColumnAlignment(.trailing)
                         } else if t.missing?.contains(key) == true {
@@ -239,7 +277,7 @@ struct ConversationStatusBar: View {
                 }
             }.monospacedDigit().textSelection(.enabled)
             if let cost = t.cost, let currency = t.currency {
-                Divider()
+                if let fees = t.fees, cost > 0 { feeShare(fees, total: cost, currency: currency) }
                 row("估算费用", MetricFormat.money(cost, currency) + ((t.unpriced ?? 0) > 0 ? "（部分未计入）" : ""))
             }
             if let count = t.unpriced, count > 0 {
@@ -249,33 +287,64 @@ struct ConversationStatusBar: View {
         } else { empty("原生记录暂未提供 Token 用量。") }
     }
 
-    private var contextColors: [Color] { [.secondary, Color(red: 0.60, green: 0.49, blue: 0.87), Color(red: 0.34, green: 0.55, blue: 0.93)] }
+    private static let feeColors: [String: Color] = [
+        "input": Color(red: 0.45, green: 0.52, blue: 0.70), "cacheRead": Color(red: 0.55, green: 0.70, blue: 0.62),
+        "cacheWrite": Color(red: 0.86, green: 0.62, blue: 0.35), "cacheWriteUnknown": Color(red: 0.86, green: 0.62, blue: 0.35),
+        "cacheWrite5m": Color(red: 0.86, green: 0.62, blue: 0.35), "cacheWrite1h": Color(red: 0.78, green: 0.50, blue: 0.30),
+        "output": Color(red: 0.42, green: 0.40, blue: 0.68)]
+
+    /// Where the money goes: one bar split by fee, the largest share named under it.
+    private func feeShare(_ fees: [String: Double], total: Double, currency: String) -> some View {
+        let parts = Self.tokenRows.compactMap { key, title in fees[key].flatMap { $0 > 0 ? (key, title, $0) : nil } }
+        let top = parts.max { $0.2 < $1.2 }
+        return VStack(alignment: .leading, spacing: 5) {
+            GeometryReader { geo in
+                HStack(spacing: 1) {
+                    ForEach(parts, id: \.0) { key, title, fee in
+                        (Self.feeColors[key] ?? .gray).frame(width: max(1, geo.size.width * fee / total - 1)).help(title + " " + MetricFormat.money(fee, currency))
+                    }
+                }.clipShape(Capsule())
+            }.frame(height: 6)
+            if let top {
+                Text("主要来自\(top.1)：\(MetricFormat.money(top.2, currency))，约 \(MetricFormat.percent(top.2 / total))")
+                    .font(.system(size: 11)).foregroundStyle(Theme.text2(scheme))
+            }
+        }
+    }
+
+    private var contextColors: [Color] {
+        [Color(red: 0.55, green: 0.60, blue: 0.70), Color(red: 0.60, green: 0.49, blue: 0.87), Theme.accent(scheme), Color(red: 0.80, green: 0.62, blue: 0.40)]
+    }
 
     @ViewBuilder private var contextPanel: some View {
         if let c = metrics?.context, c.used != nil || c.window != nil {
-            let values = [c.systemTokens, c.toolsTokens, c.messageTokens]
-            let names = ["系统提示词", "工具定义", "对话消息"]
+            // The native split rarely covers everything (tool output, images, reasoning…); the rest is shown as 其他.
+            let known = [c.systemTokens, c.toolsTokens, c.messageTokens].compactMap { $0 }.reduce(0, +)
+            let rest: Int? = known > 0 ? c.used.map { $0 - known }.flatMap { $0 > 0 ? $0 : nil } : nil
+            let values = [c.systemTokens, c.toolsTokens, c.messageTokens, rest]
+            let names = ["系统提示词", "工具定义", "对话消息", "其他（工具输出、图片等）"]
             if let used = c.used {
                 let prefix = c.projected == true || c.source == "composition" ? "≈ " : ""
                 row(c.source == "composition" ? "按当前分项估算" : c.source == "previous" ? "最近有效输入" : c.projected == true ? "预计下次输入" : "最近一次输入",
                     prefix + used.formatted() + (c.window.map { " / " + $0.formatted() } ?? "") + " tok")
             } else if let window = c.window { row("上下文窗口", window.formatted() + " tok") }
             if let ratio = c.ratio {
+                // Segments add up to the occupied share of the window.
                 GeometryReader { geo in
                     let sum = values.compactMap { $0 }.reduce(0, +)
                     ZStack(alignment: .leading) {
                         Capsule().fill(Color.secondary.opacity(0.16))
                         HStack(spacing: 0) {
                             if sum > 0 {
-                                ForEach(0..<3) { i in
-                                    contextColors[i].frame(width: geo.size.width * ratio * Double(values[i] ?? 0) / Double(sum))
+                                ForEach(0..<4) { i in
+                                    contextColors[i].frame(width: geo.size.width * min(1, ratio) * Double(values[i] ?? 0) / Double(sum))
                                 }
-                            } else { contextColors[2].frame(width: geo.size.width * ratio) }
+                            } else { contextColors[2].frame(width: geo.size.width * min(1, ratio)) }
                         }
                     }.clipShape(Capsule())
-                }.frame(height: 5)
+                }.frame(height: 6)
             }
-            ForEach(0..<3) { i in
+            ForEach(0..<4) { i in
                 if let value = values[i] {
                     HStack(spacing: 7) {
                         RoundedRectangle(cornerRadius: 2).fill(contextColors[i]).frame(width: 7, height: 7)
@@ -284,7 +353,7 @@ struct ConversationStatusBar: View {
                 }
             }
             if values.contains(where: { $0 != nil }) {
-                Text(c.source == "composition" ? "本次缺少有效用量，按下列三项估算。" : "分项为原生估算值。").font(.caption).foregroundStyle(.secondary)
+                Text(c.source == "composition" ? "本次缺少有效用量，按分项估算。" : "分项为原生估算值；「其他」为总量减去已知分项。").font(.caption).foregroundStyle(.secondary)
             }
         } else { empty("原生记录暂未提供上下文窗口或占用量。") }
     }
