@@ -44,11 +44,12 @@ struct OneCodeCommands: Commands {
 }
 
 struct OneCodeSettings: View {
+    @AppStorage("settings.tab") private var tab = "general"
     var body: some View {
-        TabView {
-            GeneralSettings().tabItem { Label("通用", systemImage: "gearshape") }
-            MachinesSettings().tabItem { Label("机器", systemImage: "server.rack") }
-            PhoneSettings().tabItem { Label("手机", systemImage: "iphone") }
+        TabView(selection: $tab) {
+            GeneralSettings().tabItem { Label("通用", systemImage: "gearshape") }.tag("general")
+            MachinesSettings().tabItem { Label("机器", systemImage: "server.rack") }.tag("machines")
+            PhoneSettings().tabItem { Label("手机", systemImage: "iphone") }.tag("phone")
         }.frame(width: 520, height: 500)
     }
 }
@@ -56,27 +57,50 @@ struct OneCodeSettings: View {
 private struct MachinesSettings: View {
     @State private var hosts = UserDefaults.standard.stringArray(forKey: "hosts") ?? ["local"]
     @State private var alias = ""
+    @State private var checks = [String: String]()
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("OneCode 通过 SSH 读取开发机上的原生会话。在下面加入 ~/.ssh/config 中已能免密登录的主机别名。")
-                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            List {
+        Form {
+            Section {
                 ForEach(hosts, id: \.self) { host in
-                    HStack {
+                    HStack(spacing: 10) {
                         Image(systemName: host == "local" ? "laptopcomputer" : "server.rack").foregroundStyle(.secondary).frame(width: 20)
-                        Text(host == "local" ? "本机" : host)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(host == "local" ? "本机" : host)
+                            if let state = checks[host] {
+                                Text(state).font(.caption).foregroundStyle(state.hasPrefix("在线") ? Color.green : state == "检查中…" ? Color.secondary : Color.orange)
+                                    .lineLimit(2)
+                            }
+                        }
                         Spacer()
+                        Button("测试") { Task { await check(host) } }.buttonStyle(.borderless).disabled(checks[host] == "检查中…")
                         if host != "local" {
-                            Button("移除") { post("removeHost", host); hosts.removeAll { $0 == host } }.buttonStyle(.borderless)
+                            Button("移除", role: .destructive) { post("removeHost", host); hosts.removeAll { $0 == host }; checks[host] = nil }
+                                .buttonStyle(.borderless)
                         }
                     }.padding(.vertical, 2)
                 }
-            }.listStyle(.bordered(alternatesRowBackgrounds: true)).frame(minHeight: 180)
-            HStack {
-                TextField("SSH 主机别名，例如 devbox", text: $alias).textFieldStyle(.roundedBorder).onSubmit(add)
-                Button("添加", action: add).disabled(alias.trimmingCharacters(in: .whitespaces).isEmpty)
+            } header: { Text("已连接的机器") } footer: {
+                Text("OneCode 通过 SSH 读取开发机上的原生会话，需要能免密登录，且远端有 Node.js 22。").font(.caption).foregroundStyle(.secondary)
             }
-        }.padding(20)
+            Section("添加开发机") {
+                HStack {
+                    TextField("SSH 主机别名", text: $alias, prompt: Text("例如 devbox")).onSubmit(add)
+                    Button("添加", action: add).disabled(alias.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+                Text("别名来自 ~/.ssh/config。可先在终端运行 ssh -o BatchMode=yes 别名 'node --version' 确认。")
+                    .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+            }
+        }.formStyle(.grouped)
+            .task { for host in hosts { await check(host) } }
+    }
+    private func check(_ host: String) async {
+        checks[host] = "检查中…"
+        let started = Date()
+        do {
+            let result: Index = try await Worker.call(["--host", host, "list"])
+            let ms = Int(Date().timeIntervalSince(started) * 1000)
+            checks[host] = result.warnings.isEmpty ? "在线 · \(result.sessions.count) 个会话 · \(ms) ms" : result.warnings.joined(separator: "；")
+        } catch { checks[host] = error.localizedDescription }
     }
     private func add() {
         let name = alias.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -84,6 +108,7 @@ private struct MachinesSettings: View {
         post("addHostNamed", name)
         if !hosts.contains(name) { hosts.append(name) }
         alias = ""
+        Task { await check(name) }
     }
     private func post(_ command: String, _ argument: String) {
         NotificationCenter.default.post(name: .oneCodeTour, object: nil, userInfo: ["command": command, "argument": argument])
@@ -91,7 +116,7 @@ private struct MachinesSettings: View {
 }
 
 private struct PhoneSettings: View {
-    var body: some View { PairingPanel(compact: true).padding(20) }
+    var body: some View { PairingPanel(compact: true).padding(20).frame(maxHeight: .infinity, alignment: .top) }
 }
 
 /// Phone pairing: shows a QR code the iPhone app can scan, plus copy and import.
@@ -115,9 +140,12 @@ struct PairingPanel: View {
             if let token {
                 HStack(alignment: .top, spacing: 18) {
                     ZStack {
-                        if let image = Self.qr(token.portable) {
+                        // The real code is drawn only after the user asks, so screenshots and screen sharing do not leak it.
+                        if reveal, let image = Self.qr(token.portable) {
                             Image(nsImage: image).interpolation(.none).resizable().frame(width: 150, height: 150)
-                                .blur(radius: reveal ? 0 : 7)
+                        } else {
+                            Image(systemName: "qrcode").resizable().scaledToFit().frame(width: 120, height: 120)
+                                .foregroundStyle(Color.black.opacity(0.08))
                         }
                         if !reveal {
                             Button { reveal = true } label: {
