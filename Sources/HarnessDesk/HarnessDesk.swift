@@ -187,6 +187,7 @@ final class ConversationCache: @unchecked Sendable {
 @main struct HarnessDeskApp: App {
     init() {
         NSApplication.shared.setActivationPolicy(.regular)
+        if !SnapshotTour.requested { AppAppearance.apply() }
         SnapshotTour.startIfRequested()
         if !SnapshotTour.requested {
             DispatchQueue.global(qos: .utility).async { PhoneHost.sync() }

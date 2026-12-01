@@ -2,6 +2,16 @@ import SwiftUI
 import AppKit
 import CoreImage.CIFilterBuiltins
 
+/// Light, dark, or the system's choice; stored as "system" / "light" / "dark".
+enum AppAppearance {
+    static let key = "appearance"
+    static func apply(_ value: String? = nil) {
+        let choice = value ?? UserDefaults.standard.string(forKey: key) ?? "system"
+        NSApp.appearance = choice == "light" ? NSAppearance(named: .aqua) : choice == "dark" ? NSAppearance(named: .darkAqua) : nil
+    }
+    static func set(_ value: String) { UserDefaults.standard.set(value, forKey: key); apply(value) }
+}
+
 /// Menu bar commands. They post to the same command bus the views already
 /// listen on, so menus, shortcuts and scripted tours share one code path.
 struct OneCodeCommands: Commands {
@@ -27,6 +37,12 @@ struct OneCodeCommands: Commands {
             Button("按时间浏览") { post("mode", SidebarMode.recent.rawValue) }.keyboardShortcut("1")
             Button("按项目浏览") { post("mode", SidebarMode.projects.rawValue) }.keyboardShortcut("2")
             Button("分组浏览") { post("mode", SidebarMode.tree.rawValue) }.keyboardShortcut("3")
+            Divider()
+            Menu("外观") {
+                Button("跟随系统") { AppAppearance.set("system") }
+                Button("浅色") { AppAppearance.set("light") }.keyboardShortcut("l", modifiers: [.command, .control])
+                Button("深色") { AppAppearance.set("dark") }.keyboardShortcut("d", modifiers: [.command, .control])
+            }
         }
         CommandMenu("会话") {
             Button("列表中的上一条") { post("step", "-1") }.keyboardShortcut(.upArrow, modifiers: [.command, .option])
@@ -252,6 +268,7 @@ enum ReadingSize {
 
 private struct GeneralSettings: View {
     @AppStorage("reading.size") private var readingSize = 13.0
+    @AppStorage(AppAppearance.key) private var appearance = "system"
     @AppStorage("notify.replies") private var notify = true
     @AppStorage("dock.badge") private var badge = true
     @AppStorage("sidebar.showEmpty") private var showEmpty = false
@@ -260,6 +277,13 @@ private struct GeneralSettings: View {
     @State private var cleared = false
     var body: some View {
         Form {
+            Section("外观") {
+                Picker("主题", selection: $appearance) {
+                    Text("跟随系统").tag("system"); Text("浅色").tag("light"); Text("深色").tag("dark")
+                }.pickerStyle(.segmented).frame(width: 260)
+                    .onChange(of: appearance) { _, value in AppAppearance.apply(value) }
+                Text("也可以在菜单栏「显示 → 外观」中切换：⌃⌘L 浅色，⌃⌘D 深色。").font(.caption).foregroundStyle(.secondary)
+            }
             Section("对话") {
                 LabeledContent("文字大小") {
                     HStack(spacing: 10) {

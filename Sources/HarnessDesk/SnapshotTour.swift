@@ -33,6 +33,7 @@ enum SnapshotTour {
                         var frame = window.frame; frame.size = CGSize(width: wh[0], height: wh[1])
                         window.setFrame(frame, display: true)
                     }
+                case "theme": AppAppearance.set(argument)     // the same path as the setting and menu
                 case "appearance":
                     NSApp.appearance = NSAppearance(named: argument == "dark" ? .darkAqua : .aqua)
                 default:
