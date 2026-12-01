@@ -121,6 +121,7 @@ struct Conversation: View {
             case "toggleDetails": withAnimation(.easeOut(duration: 0.18)) { inspector.toggle() }
             case "draft": draft = note.userInfo?["argument"] as? String ?? ""
             case "stop": Task { await interrupt() }
+            case "exportTo": try? exportText.write(toFile: note.userInfo?["argument"] as? String ?? "/tmp/onecode-export.md", atomically: true, encoding: .utf8)
             case "quoteLast":
                 if canWrite, let last = events.last(where: { $0.kind == "assistant" && !$0.isActivity }) {
                     draft = last.text.split(separator: "\n", omittingEmptySubsequences: false).prefix(3).map { "> " + $0 }.joined(separator: "\n") + "\n\n"
@@ -153,6 +154,7 @@ struct Conversation: View {
                 .buttonStyle(ChromeIconStyle(active: inspector)).help("会话详情 (⌥⌘I)").accessibilityLabel("会话详情")
             Menu {
                 Button("复制本页对话（Markdown）") { Clipboard.copy(transcriptMarkdown) }.disabled(events.isEmpty)
+                Button("导出为 Markdown 文件…") { exportMarkdown() }.disabled(events.isEmpty)
                 Button("复制最后一条回复") {
                     if let last = events.last(where: { $0.kind == "assistant" && !$0.isActivity }) { Clipboard.copy(last.text) }
                 }.disabled(!events.contains { $0.kind == "assistant" && !$0.isActivity })
@@ -169,6 +171,15 @@ struct Conversation: View {
                     Button("复制项目路径") { Clipboard.copy(session.project) }
                     if session.host == "local" {
                         Button("在访达中显示") { NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: session.project) }
+                        Button("在终端中打开") { ProjectOpener.terminal(session.project) }
+                        if let editor = ProjectOpener.editor {
+                            Button("在 \(editor.name) 中打开") { ProjectOpener.open(session.project, with: editor.url) }
+                        }
+                    } else {
+                        Button("复制 SSH 命令") {
+                            Clipboard.copy("ssh -t \(session.host) 'cd \(session.project.replacingOccurrences(of: "'", with: "'\\''")) && exec $SHELL -l'")
+                        }
+                        Button("在终端中 SSH 到项目") { ProjectOpener.ssh(session.host, session.project) }
                     }
                 }
             } label: { Image(systemName: "ellipsis") }
@@ -186,6 +197,25 @@ struct Conversation: View {
         if !ownerError.isEmpty { return "连接异常" }
         guard let owner else { return "检查连接…" }
         return owner.running ? "正在回复" : owner.connected ? "已连接" : "未连接"
+    }
+
+    // MARK: export
+
+    private var exportText: String {
+        "# \(session.shortTitle)\n\n> \(session.agent) · \(session.machine)" + (session.project.isEmpty ? "" : " · `\(session.project)`") + "\n\n" + transcriptMarkdown
+    }
+
+    private func exportMarkdown() {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = String(session.shortTitle.replacingOccurrences(of: "/", with: "-").prefix(60)) + ".md"
+        panel.allowedContentTypes = [.init(filenameExtension: "md") ?? .plainText]
+        panel.canCreateDirectories = true
+        let body = exportText
+        panel.begin { response in
+            guard response == .OK, let url = panel.url else { return }
+            do { try body.write(to: url, atomically: true, encoding: .utf8); NSWorkspace.shared.activateFileViewerSelecting([url]) }
+            catch { feedback = Feedback(text: error.localizedDescription, error: true) }
+        }
     }
 
     // MARK: find
@@ -695,5 +725,35 @@ enum Drafts {
     static let changed = Notification.Name("OneCodeDraftsChanged")
     static var keys: Set<String> {
         Set(((UserDefaults.standard.dictionary(forKey: key) as? [String: String]) ?? [:]).keys)
+    }
+}
+
+/// Opens a project on this Mac in the tools people already use.
+enum ProjectOpener {
+    struct Editor { let name: String; let url: URL }
+    /// The first installed of Cursor, VS Code, Zed, Xcode.
+    static var editor: Editor? {
+        for (name, id) in [("Cursor", "com.todesktop.230313mzl4w4u92"), ("VS Code", "com.microsoft.VSCode"), ("Zed", "dev.zed.Zed"), ("Xcode", "com.apple.dt.Xcode")] {
+            if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) { return Editor(name: name, url: url) }
+        }
+        return nil
+    }
+    static func open(_ path: String, with app: URL) {
+        NSWorkspace.shared.open([URL(fileURLWithPath: path)], withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration())
+    }
+    static func terminal(_ path: String) {
+        guard let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Terminal") else { return }
+        open(path, with: app)
+    }
+    /// A .command file runs in Terminal without needing automation permission.
+    static func ssh(_ host: String, _ path: String) {
+        let quoted = path.replacingOccurrences(of: "'", with: "'\\''")
+        let script = "#!/bin/sh\nrm -f \"$0\"\nexec ssh -t \(host) 'cd \(quoted) && exec $SHELL -l'\n"
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("onecode-\(UUID().uuidString.prefix(6)).command")
+        do {
+            try script.write(to: url, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
+            NSWorkspace.shared.open(url)
+        } catch {}
     }
 }
