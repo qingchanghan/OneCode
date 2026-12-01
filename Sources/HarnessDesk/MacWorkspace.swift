@@ -250,10 +250,22 @@ struct MacSidebar: View {
     @State private var renameIssue = ""
 
     @AppStorage("sidebar.showEmpty") private var showEmpty = false
+    @AppStorage("sidebar.showHidden") private var showHidden = false
+    /// Conversations hidden from OneCode's lists only; the native records are untouched.
+    @AppStorage("sidebar.hidden") private var hiddenRaw = ""
+    private var hidden: Set<String> { Set(hiddenRaw.split(separator: "\n").map(String.init)) }
+    private func setHidden(_ session: Session, _ on: Bool) {
+        var all = hidden
+        if on { all.insert(session.key) } else { all.remove(session.key) }
+        hiddenRaw = all.sorted().joined(separator: "\n")
+        if on && store.selected?.key == session.key { store.selected = nil }
+    }
     private var filtered: [Session] {
         let hour = Date().timeIntervalSince1970 * 1000 - 3_600_000
+        let hidden = hidden, searching = !store.search.trimmingCharacters(in: .whitespaces).isEmpty
         return store.sessions.filter {
-            (showEmpty || !$0.isEmpty || $0.updated > hour || $0.key == store.selected?.key)
+            (showHidden || searching || !hidden.contains($0.key) || $0.key == store.selected?.key)
+            && (showEmpty || !$0.isEmpty || $0.updated > hour || $0.key == store.selected?.key)
             && (hostFilter.isEmpty || $0.host == hostFilter) && (agentFilter.isEmpty || $0.agent == agentFilter)
                 && $0.matches(store.search.trimmingCharacters(in: .whitespaces), host: $0.machine)
         }
@@ -382,6 +394,7 @@ struct MacSidebar: View {
                 }.pickerStyle(.inline).labelsHidden()
             }
             Toggle("显示没有消息的会话", isOn: $showEmpty)
+            Toggle("显示已隐藏的会话" + (hidden.isEmpty ? "" : "（\(hidden.count)）"), isOn: $showHidden).disabled(hidden.isEmpty && !showHidden)
             Section("Agent") {
                 Picker("Agent", selection: $agentFilter) {
                     Text("全部 Agent").tag("")
@@ -490,7 +503,7 @@ struct MacSidebar: View {
             HStack(spacing: 8) {
                 AgentMark(agent: session.agent, size: 15)
                 Text(verbatim: session.shortTitle).font(.system(size: 13)).lineLimit(1)
-                    .foregroundStyle(session.archived == true ? .secondary : .primary)
+                    .foregroundStyle(session.archived == true || hidden.contains(session.key) ? .secondary : .primary)
                 Spacer(minLength: 4)
                 if session.host != "local" && hostFilter.isEmpty { HostTag(host: session.host) }
                 if drafted.contains(session.key) && !selected {
@@ -525,6 +538,7 @@ struct MacSidebar: View {
                     Button("重命名…") { renaming = session; newTitle = session.shortTitle }
                 }
                 Button(pins.contains(session.key) ? "取消置顶" : "置顶") { togglePin(session) }
+                Button(hidden.contains(session.key) ? "取消隐藏" : "从列表隐藏") { setHidden(session, !hidden.contains(session.key)) }
                 Divider()
                 Button("复制会话标题") { Clipboard.copy(session.shortTitle) }
                 Button("复制会话 ID") { Clipboard.copy(session.id) }
