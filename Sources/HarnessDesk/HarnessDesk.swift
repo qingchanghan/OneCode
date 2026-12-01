@@ -115,8 +115,28 @@ enum Worker {
                 try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
                 try? data.write(to: url, options: .atomic)
             }
+            warm(result.sessions)
         } catch { warnings = [error.localizedDescription] }
         if currentHosts != hosts { Task { await Task.yield(); await refresh() } }
+    }
+
+    private var warmed = Set<String>()
+    /// After the list loads, read the most recent conversations of each machine in the background.
+    /// That leaves a checkpoint on the host (so even a huge transcript opens in about half a second,
+    /// on the Mac and on phones) and the page in memory (so the first click shows it at once).
+    private func warm(_ list: [Session]) {
+        guard !SnapshotTour.requested else { return }
+        let byHost = Dictionary(grouping: list.filter { !$0.isEmpty && !warmed.contains($0.key) }, by: \.host)
+        for (host, rows) in byHost {
+            let recent = Array(rows.sorted { $0.updated > $1.updated }.prefix(10))
+            recent.forEach { warmed.insert($0.key) }
+            Task.detached(priority: .background) {
+                for session in recent {
+                    guard let page: History = try? await Worker.call(["--host", host, "history", session.agent, session.id]) else { continue }
+                    if !ConversationCache.shared.has(session.key) { ConversationCache.shared.store(session.key, history: page) }
+                }
+            }
+        }
     }
 }
 
@@ -128,6 +148,7 @@ final class ConversationCache: @unchecked Sendable {
     static let shared = ConversationCache()
     private let lock = NSLock()
     private var entries = [String: Entry]()
+    func has(_ key: String) -> Bool { lock.lock(); defer { lock.unlock() }; return entries[key] != nil }
     private var recency = [String]()
     private var pending = Set<String>()
     private let limit = 48
