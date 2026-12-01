@@ -88,15 +88,77 @@ function* decompressedFrames(file) {
     }
   } finally { fs.closeSync(fd) }
 }
-async function* records(file, compressed = false) {
-  const input = compressed ? Readable.from(decompressedFrames(file)) : fs.createReadStream(file)
+async function* records(file, compressed = false, light = null) {
+  if (!compressed) { yield* plainRecords(file, light); return }
+  const input = Readable.from(decompressedFrames(file))
   const lines = createInterface({ input, crlfDelay: Infinity })
   try {
     for await (const line of lines) {
       if (!line.trim()) continue
+      if (light && line.length > 2000) {
+        const quick = light(line.slice(0, 240))
+        if (quick === null) continue
+        if (quick) { yield quick; continue }
+      }
       try { yield JSON.parse(line) } catch (e) { if (!(e instanceof SyntaxError)) throw e }
     }
   } finally { lines.close(); input.destroy() }
+}
+// JSONL straight from bytes: readline spends most of its time building strings for
+// multi-megabyte lines, so split on newline bytes and let `light` look at a line's
+// head before the whole line is decoded.
+const SECRET = Buffer.from(',"encrypted_content":')
+async function* plainRecords(file, light) {
+  const handle = await fs.promises.open(file, 'r')
+  const size = 8 << 20
+  let carry = Buffer.alloc(0)
+  try {
+    for (;;) {
+      const chunk = Buffer.allocUnsafe(size)
+      const {bytesRead} = await handle.read(chunk, 0, size, null)
+      const data = carry.length ? Buffer.concat([carry, chunk.subarray(0, bytesRead)]) : chunk.subarray(0, bytesRead)
+      let start = 0
+      for (;;) {
+        const end = data.indexOf(10, start)
+        if (end < 0) break
+        const record = line(data, start, end)
+        start = end + 1
+        if (record !== undefined) yield record
+      }
+      carry = Buffer.from(data.subarray(start))
+      if (bytesRead === 0) {
+        if (carry.length) { const record = line(carry, 0, carry.length); if (record !== undefined) yield record }
+        return
+      }
+    }
+  } finally { await handle.close() }
+  function line(data, start, end) {
+    if (end - start < 2) return undefined
+    if (light && end - start > 2000) {
+      const quick = light(data.toString('utf8', start, start + 240))
+      if (quick === null) return undefined
+      if (quick) return quick
+      // Codex reasoning: everything after the summary is an encrypted blob nobody here can read.
+      if (quick === false) {
+        const cut = data.indexOf(SECRET, start)
+        if (cut > 0 && cut < end) {
+          try { return JSON.parse(data.toString('utf8', start, cut) + '}}') } catch {}
+        }
+      }
+    }
+    try { return JSON.parse(data.toString('utf8', start, end)) } catch (e) { if (!(e instanceof SyntaxError)) throw e }
+    return undefined
+  }
+}
+// Codex rollouts: item_completed duplicates response items and is unused here; compacted
+// records carry the whole replaced history, of which only the time matters.
+function codexLight(head) {
+  if (/^\{"timestamp":"[^"]*","type":"event_msg","payload":\{"type":"item_completed"/.test(head)) return null
+  if (/^\{"timestamp":"[^"]*","type":"world_state"/.test(head)) return null
+  const compacted = head.match(/^\{"timestamp":"([^"]*)","type":"compacted"/)
+  if (compacted) return {timestamp: compacted[1], type: 'compacted'}
+  if (/^\{"timestamp":"[^"]*","type":"response_item","payload":\{"type":"reasoning"/.test(head)) return false
+  return undefined
 }
 const visibleText = blocks => typeof blocks === 'string' ? blocks :
   (Array.isArray(blocks) ? blocks : []).filter(b => ['text','input_text','output_text'].includes(b?.type))
@@ -814,7 +876,7 @@ async function main() {
       cx.end=t
     }
   }
-  for await (const r of records(file,file.endsWith('.zstd'))) {
+  for await (const r of records(file,file.endsWith('.zstd'),request.agent==='Codex'?codexLight:null)) {
     if (validCount(r.seq)) maxSeq=Math.max(maxSeq,r.seq)
     if (request.agent==='Codex') {
       const all=r.type==='event_msg' && r.payload?.type==='token_count' && r.payload.info?.total_token_usage
