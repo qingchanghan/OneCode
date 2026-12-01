@@ -199,6 +199,24 @@ final class ReplyTextView: NSTextView {
         super.drawBackground(in: rect)
         guard let storage = textStorage, let layout = layoutManager, let container = textContainer else { return }
         let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        // Quotes: a callout with a soft fill and an accent bar.
+        storage.enumerateAttribute(.quoteBlock, in: NSRange(location: 0, length: storage.length)) { value, range, _ in
+            guard value is QuoteMark else { return }
+            let glyphs = layout.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+            var box = NSRect.null
+            layout.enumerateLineFragments(forGlyphRange: glyphs) { _, used, _, _, _ in box = box.union(used) }
+            guard !box.isNull else { return }
+            let style = storage.attribute(.paragraphStyle, at: range.location, effectiveRange: nil) as? NSParagraphStyle
+            let left = max(0, (style?.headIndent ?? 14) - 14)
+            let card = NSRect(x: left, y: box.minY - 7, width: container.size.width - left, height: box.height + 14)
+                .offsetBy(dx: textContainerOrigin.x, dy: textContainerOrigin.y)
+            let path = NSBezierPath(roundedRect: card, xRadius: 8, yRadius: 8)
+            Theme.inkNS.withAlphaComponent(dark ? 0.10 : 0.05).setFill(); path.fill()
+            NSGraphicsContext.saveGraphicsState(); path.addClip()
+            Theme.inkNS.withAlphaComponent(0.75).setFill()
+            NSRect(x: card.minX, y: card.minY, width: 3, height: card.height).fill()
+            NSGraphicsContext.restoreGraphicsState()
+        }
         // Tables: one rounded card around all the cells.
         var tables = [ObjectIdentifier: (frame: NSRect, header: NSRect)]()
         var location = 0
@@ -320,6 +338,8 @@ final class ReplyTextView: NSTextView {
     }
 }
 
+final class QuoteMark: NSObject {}
+
 /// Identifies the cells of one table, so its rounded frame can be drawn around all of them.
 final class TableMark: NSObject {}
 
@@ -332,6 +352,7 @@ final class CodeBlockMark: NSObject {
 extension NSAttributedString.Key {
     static let codeBlock = NSAttributedString.Key("OneCodeCodeBlock")
     static let tableFrame = NSAttributedString.Key("OneCodeTableFrame")
+    static let quoteBlock = NSAttributedString.Key("OneCodeQuote")
     static let tableHeader = NSAttributedString.Key("OneCodeTableHeader")
     /// A file link shown in monospace; copied back as a plain link, not code.
     static let mdFileChip = NSAttributedString.Key("OneCodeFileChip")
@@ -505,7 +526,18 @@ enum MarkdownAttributed {
                     tag(text, lead)
                     out.append(text)
                 case .quote(let inner):
-                    append(inner, indent: indent, quote: quoteBlock(), lead: lead + "> ", inList: inList, into: out)
+                    // Drawn by ReplyTextView as a callout: soft fill and an accent bar on the left.
+                    let start = out.length
+                    append(inner, indent: indent + 14, quote: nil, lead: lead + "> ", inList: inList, into: out)
+                    if out.length > start {
+                        let mark = QuoteMark()
+                        out.addAttribute(.quoteBlock, value: mark, range: NSRange(location: start, length: out.length - start))
+                        out.enumerateAttribute(.paragraphStyle, in: NSRange(location: start, length: out.length - start)) { value, range, _ in
+                            guard let style = (value as? NSParagraphStyle)?.mutableCopy() as? NSMutableParagraphStyle else { return }
+                            style.tailIndent = -12
+                            out.addAttribute(.paragraphStyle, value: style, range: range)
+                        }
+                    }
                 case .rule:
                     let b = NSTextBlock()
                     b.setWidth(1, type: .absoluteValueType, for: .border, edge: .maxY)

@@ -647,13 +647,19 @@ struct CodePanel: View {
     @Environment(\.readingSize) private var size
     @Environment(\.colorScheme) private var scheme
 
+    /// A soft GitHub-style palette: low saturation so long code does not vibrate against the page.
+    static let lightCode: [CodeTokens.Kind: Color] = [
+        .keyword: Color(red: 0.81, green: 0.24, blue: 0.44), .string: Color(red: 0.04, green: 0.39, blue: 0.35),
+        .comment: Color(red: 0.42, green: 0.45, blue: 0.50), .number: Color(red: 0.03, green: 0.31, blue: 0.63),
+        .type: Color(red: 0.43, green: 0.24, blue: 0.53)]
+    static let darkCode: [CodeTokens.Kind: Color] = [
+        .keyword: Color(red: 0.95, green: 0.55, blue: 0.66), .string: Color(red: 0.62, green: 0.81, blue: 0.72),
+        .comment: Color(red: 0.53, green: 0.57, blue: 0.62), .number: Color(red: 0.62, green: 0.74, blue: 0.95),
+        .type: Color(red: 0.78, green: 0.66, blue: 0.90)]
+
     static func highlighted(_ code: String, language: String, dark: Bool) -> AttributedString {
         var value = AttributedString(code)
-        let palette: [CodeTokens.Kind: Color] = dark
-            ? [.keyword: Color(red: 0.99, green: 0.47, blue: 0.66), .string: Color(red: 0.99, green: 0.56, blue: 0.40),
-               .comment: Color(white: 0.55), .number: Color(red: 0.82, green: 0.75, blue: 0.50), .type: Color(red: 0.49, green: 0.80, blue: 0.97)]
-            : [.keyword: Color(red: 0.61, green: 0.14, blue: 0.58), .string: Color(red: 0.77, green: 0.10, blue: 0.09),
-               .comment: Color(white: 0.47), .number: Color(red: 0.11, green: 0.0, blue: 0.81), .type: Color(red: 0.04, green: 0.37, blue: 0.53)]
+        let palette: [CodeTokens.Kind: Color] = dark ? Self.darkCode : Self.lightCode
         for token in CodeTokens.tokens(code, language: language) {
             guard let lower = AttributedString.Index(token.range.lowerBound, within: value),
                   let upper = AttributedString.Index(token.range.upperBound, within: value) else { continue }

@@ -337,7 +337,7 @@ struct Conversation: View {
                             }.help("已送达原生服务，等待写入记录")
                         }
                     }
-                    if owner?.running == true && before == nil { RunningIndicator(agent: session.agent) }
+                    if owner?.running == true && before == nil { RunningIndicator(agent: session.agent).transition(.opacity) }
                 }.padding(.top, 28).padding(.bottom, 20).frame(maxWidth: MacChrome.readingWidth)
                     .padding(.horizontal, 28)
                     .frame(maxWidth: .infinity)
@@ -654,7 +654,10 @@ struct Conversation: View {
             if events != h.items {
                 // Decide before the new rows change the layout, which would make us look scrolled up.
                 let stick = following && cursor == nil
-                events = h.items; revision += 1
+                // New messages at the end fade in; a page swap (switching, paging) is instant.
+                let appending = cursor == nil && !events.isEmpty && h.items.count >= events.count && h.start == pageStart
+                if appending, let animation = Theme.quick { withAnimation(animation) { events = h.items } } else { events = h.items }
+                revision += 1
                 if stick { scrollRequest += 1 }
             }
             if !pending.isEmpty {

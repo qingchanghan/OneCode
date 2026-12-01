@@ -53,6 +53,7 @@ struct TranscriptView: View {
                 }
                 .id("block-\(block.id)")
                 .environment(\.messageRange, range)
+                .transition(.opacity)
             }
         }
     }

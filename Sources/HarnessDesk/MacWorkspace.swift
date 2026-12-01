@@ -382,7 +382,7 @@ struct MacSidebar: View {
             }
             Divider().opacity(0.6)
             footer
-        }.background(DeskInk.shelf(scheme))
+        }.sidebarBackdrop(scheme)
             .onReceive(NotificationCenter.default.publisher(for: Drafts.changed)) { _ in drafted = Drafts.keys }
             .onReceive(NotificationCenter.default.publisher(for: .oneCodeTour)) { note in
                 guard note.userInfo?["command"] as? String == "renameKey",
@@ -469,7 +469,9 @@ struct MacSidebar: View {
         ForEach(Bucket.allCases, id: \.self) { bucket in
             if let items = buckets[bucket] {
                 heading(bucket.title)
-                ForEach(items, id: \.key) { row($0) }
+                // Reordering when a conversation moves to the top glides instead of jumping.
+                ForEach(items, id: \.key) { session in row(session).transition(.opacity) }
+                    .animation(Theme.spring, value: items.map(\.key))
             }
         }
         if rows.count > recentLimit {
