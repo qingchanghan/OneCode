@@ -21,6 +21,8 @@ enum PairingKeychain {
         return link
     }
 
+    static func remove() { SecItemDelete(query as CFDictionary) }
+
     static func save(_ link: String) throws {
         let attributes: [String: Any] = [kSecValueData as String: Data(link.utf8),
                                          kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly]

@@ -68,6 +68,14 @@ final class WorkspaceModel: ObservableObject {
     }
 
     var onlineCount: Int { machines.filter(\.online).count }
+
+    /// Forgets this device's pairing and everything cached from it.
+    func unpair() {
+        PairingKeychain.remove()
+        if let url = Self.snapshot { try? FileManager.default.removeItem(at: url) }
+        drafts.removeAll()
+        relay = nil; catalog = nil; machines = []; issue = nil
+    }
     var machineName: String { allMachines ? "全部机器" : machines.first { $0.id == relay?.target }?.name ?? "开发机" }
 
     func refresh() async {
@@ -159,14 +167,15 @@ struct Workspace: View {
         }
         .sheet(isPresented: $repairing) {
             NavigationStack {
-                PairingView(model: model, completed: { path = []; repairing = false })
-                    .toolbar { Button("关闭") { repairing = false } }
+                PhoneSettings(model: model, completed: { path = []; repairing = false })
+                    .toolbar { Button("完成") { repairing = false }.fontWeight(.semibold) }
             }
         }
         .onAppear {
             // The cached list is already present on launch, so onChange would not fire for it.
             openRequestedSession()
             if requestedScreen == "create" && !creating && path.isEmpty && model.catalog != nil { creating = true }
+            if requestedScreen == "prefs" { repairing = true }
         }
         .onChange(of: model.catalog?.sessions.count) { _, _ in
             openRequestedSession()
@@ -463,5 +472,50 @@ struct PhoneChip: View {
 struct PhoneRowStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label.background(Color.primary.opacity(configuration.isPressed ? 0.06 : 0))
+    }
+}
+
+/// Gear sheet: which machines are reachable, list preferences, re-pair or forget this device.
+struct PhoneSettings: View {
+    @ObservedObject var model: WorkspaceModel
+    let completed: () -> Void
+    @AppStorage("phone.hidden") private var hiddenRaw = ""
+    @State private var confirmUnpair = false
+    var body: some View {
+        Form {
+            Section {
+                if model.machines.isEmpty {
+                    Label("正在读取机器…", systemImage: "hourglass").foregroundStyle(.secondary)
+                }
+                ForEach(model.machines) { machine in
+                    let count = model.catalog?.sessions.filter { $0.target == machine.id }.count ?? 0
+                    HStack {
+                        Circle().fill(machine.online ? Color.green : Color.orange).frame(width: 8, height: 8)
+                        Text(machine.name)
+                        Spacer()
+                        Text(machine.online ? "\(count) 个会话" : "离线").foregroundStyle(.secondary).font(.subheadline)
+                    }
+                }
+            } header: { Text("机器") } footer: {
+                if let host = model.relay?.pairing.endpoint.host { Text("通过中转 \(host) 连接。每台开发机各自建立加密连接。") }
+            }
+            Section("会话列表") {
+                Button("显示已隐藏的会话（\(hiddenRaw.split(separator: "\n").count) 条）") { hiddenRaw = "" }
+                    .disabled(hiddenRaw.isEmpty)
+            }
+            Section {
+                NavigationLink("重新配对") { PairingView(model: model, completed: completed) }
+                Button("断开此设备", role: .destructive) { confirmUnpair = true }
+            } footer: { Text("断开会删除这台设备上的连接令牌、会话列表缓存和草稿；开发机上的会话不受影响。") }
+            Section {
+                LabeledContent("版本", value: (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "") +
+                               " (" + (Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "") + ")")
+            }
+        }
+        .navigationTitle("设置").navigationBarTitleDisplayMode(.inline)
+        .task { if model.machines.isEmpty { await model.refresh() } }
+        .confirmationDialog("断开此设备？", isPresented: $confirmUnpair, titleVisibility: .visible) {
+            Button("断开", role: .destructive) { model.unpair(); completed() }
+        } message: { Text("之后需要重新扫描配对二维码。") }
     }
 }
