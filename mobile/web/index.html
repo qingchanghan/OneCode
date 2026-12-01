@@ -25,7 +25,8 @@
     <nav id="libraryTabs" aria-label="浏览方式"><button data-view="recent"><span class="clock" aria-hidden="true"></span>最近</button><button data-view="groups"><span class="stack" aria-hidden="true"></span>分组</button></nav>
   </aside>
   <section id="chat"><div class="empty" id="empty"><img src="/onecode-192.png" alt=""><h2>选择一条会话</h2></div>
-    <header id="chathead" hidden><button class="icon back" id="back" aria-label="返回会话列表">‹</button><div><h2 id="title"></h2><span id="breadcrumb"></span></div><button class="icon" id="copyChat" aria-label="复制本页对话">⧉</button><button class="icon" id="details" aria-label="会话详情">···</button></header>
+    <header id="chathead" hidden><button class="icon back" id="back" aria-label="返回会话列表">‹</button><div><h2 id="title"></h2><span id="breadcrumb"></span></div><button class="icon" id="findOpen" aria-label="在会话中查找">⌕</button><button class="icon" id="copyChat" aria-label="复制本页对话">⧉</button><button class="icon" id="details" aria-label="会话详情">···</button></header>
+    <div id="findbar" hidden><input id="findText" type="search" placeholder="在此会话中查找" aria-label="在此会话中查找" autocomplete="off"><span id="findCount"></span><button type="button" id="findPrev" aria-label="上一个">↑</button><button type="button" id="findNext" aria-label="下一个">↓</button><button type="button" id="findClose">完成</button></div>
     <div id="timeline" tabindex="0"><button id="older" hidden>更早的消息</button><button id="latest" hidden>回到最新消息</button><div id="events"></div></div>
     <div id="foot" hidden><span id="owner" role="status"></span><form id="composer">
       <textarea aria-label="消息" placeholder="写消息…" rows="2" maxlength="20000"></textarea>
@@ -37,7 +38,7 @@
 <dialog id="pair"><img src="/onecode-192.png" alt=""><h2>连接 OneCode</h2><p>粘贴 Mac 上复制的连接令牌或配对链接。</p><form id="pairform"><input id="pairurl" type="password" aria-label="连接令牌或配对链接" placeholder="连接令牌或配对链接" autocomplete="off" required><button>连接开发机</button></form></dialog>
 <dialog id="create"><h2>新建会话</h2><form id="createForm"><label>机器<select id="createHost"></select></label><label>Agent<select id="createAgent"><option>Codex</option><option>DeepSeek Harness</option><option>Claude Code</option><option>Antigravity</option></select></label><label>项目路径<input id="projectPath" list="paths" required placeholder="/path/to/project"></label><datalist id="paths"></datalist><label id="firstLabel">首条消息<input id="firstMessage"></label><button>创建会话</button><button type="button" data-close>取消</button></form></dialog>
 <dialog id="options"><h2>下一轮设置</h2><label>模型<select id="model"></select></label><label>思考强度<select id="effort"></select></label><label>速度<select id="tier"></select></label><button data-close>完成</button></dialog>
-<dialog id="detailsPanel"><h2>会话详情</h2><pre id="detailsText"></pre><button type="button" id="viewChanges" hidden>查看本页变更</button><button data-close>完成</button></dialog>
+<dialog id="detailsPanel"><h2>会话详情</h2><pre id="detailsText"></pre><button type="button" id="renameChat" hidden>重命名</button><button type="button" id="viewChanges" hidden>查看本页变更</button><button data-close>完成</button></dialog>
 <dialog id="changes"><h2>本页变更</h2><div id="patches"></div><button data-close>完成</button></dialog>
 <dialog id="metricPanel"><h2 id="metricTitle"></h2><dl id="metricRows"></dl><button data-close>完成</button></dialog>
 <script src="/app.js" type="module"></script>

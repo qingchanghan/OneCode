@@ -449,6 +449,7 @@ async function refresh(s = active) {
     const follow = !latestSignature || timeline.scrollHeight-timeline.scrollTop-timeline.clientHeight<90
     if (sig!==latestSignature) {
       byId('events').replaceChildren(...timelineItems(data.items, data.start))
+      if(!byId('findbar').hidden && byId('findText').value) byId('findText').dispatchEvent(new Event('input'))
       const recorded=new Set(data.items.filter(e=>e.kind==='user').slice(-6).map(e=>displayText(e).trim()))
       pendingTexts=pendingTexts.filter(p=>!recorded.has(p.text.trim()) && Date.now()-p.at<120000)
       if(requested===undefined) for(const p of pendingTexts) if(p.key===draftKey(s)) byId('events').append(pendingBubble(p.text))
@@ -481,6 +482,7 @@ function select(s) {
     if (active === s) { nativeInfo = info; controls(); drawMeters() }
   }).catch(() => {})
 }
+byId('back').addEventListener('click',()=>byId('findClose').click())
 byId('back').onclick=()=>{document.body.classList.remove('open');if(active) drafts.set(draftKey(active),textarea.value);active=null;void loadList()}
 byId('reload').onclick=loadList
 byId('older').onclick=()=>{cursor=pageStart;latestSignature='';controls();void refresh()}
@@ -552,6 +554,7 @@ byId('details').onclick=async()=>{
     if(usage[k]!=null) lines.push(label+'  '+Number(usage[k]).toLocaleString(undefined,{maximumFractionDigits:8}))
   }
   if(usage.prompt>0 && usage.cached!=null) lines.push('缓存命中  '+(100*usage.cached/usage.prompt).toFixed(1)+'%')
+  byId('renameChat').hidden=!owner?.connected
   byId('detailsText').textContent=lines.join('\n');byId('detailsPanel').showModal()
   try {
     const info=await rpc({op:'info',agent:s.agent,id:s.id,target:s.target})
@@ -681,4 +684,39 @@ byId('stop').onclick=async()=>{
     await rpc({op:'interrupt',agent:s.agent,id:s.id,target:s.target,expectedTurnId:owner?.turn})
     notice('已请求停止当前轮')
   } catch(e) {notice(e.message)} finally {b.disabled=false;void refresh()}
+}
+
+// Find in conversation: highlights the matching message and steps through matches, newest first.
+{
+  const bar=byId('findbar'), input=byId('findText'), count=byId('findCount')
+  let hits=[], at=0
+  const clear=()=>document.querySelectorAll('.message.findHit').forEach(e=>e.classList.remove('findHit'))
+  const show=()=>{
+    clear()
+    count.textContent=input.value.trim()?(hits.length?`${at+1}/${hits.length}`:'无结果'):''
+    const el=hits[at]; if(!el) return
+    el.classList.add('findHit'); el.scrollIntoView({block:'center',behavior:'smooth'})
+  }
+  const search=()=>{
+    const q=input.value.trim().toLowerCase()
+    hits=q?[...document.querySelectorAll('#events .message')].filter(e=>e.textContent.toLowerCase().includes(q)):[]
+    at=Math.max(0,hits.length-1); show()
+  }
+  input.oninput=search
+  input.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();if(hits.length){at=(at-1+hits.length)%hits.length;show()}} if(e.key==='Escape') byId('findClose').click()}
+  byId('findPrev').onclick=()=>{if(hits.length){at=(at-1+hits.length)%hits.length;show()}}
+  byId('findNext').onclick=()=>{if(hits.length){at=(at+1)%hits.length;show()}}
+  byId('findOpen').onclick=()=>{bar.hidden=false;input.focus();if(input.value) search()}
+  byId('findClose').onclick=()=>{bar.hidden=true;input.value='';hits=[];clear();count.textContent=''}
+}
+// Rename writes the new title back to the native session.
+byId('renameChat').onclick=async()=>{
+  if(!active) return
+  const s=active, title=prompt('新标题会写回原生会话',s.title||'')
+  if(title==null || !title.trim() || title.trim()===s.title) return
+  try {
+    await rpc({op:'rename',agent:s.agent,id:s.id,target:s.target,text:title.trim()})
+    s.title=title.trim(); if(active===s) byId('title').textContent=s.title
+    byId('detailsPanel').close(); notice('已重命名'); void loadList()
+  } catch(e) {notice(e.message)}
 }
