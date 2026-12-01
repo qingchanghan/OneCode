@@ -254,7 +254,7 @@ struct Workspace: View {
             TextField("搜索会话、项目或 Agent", text: $search)
                 .textInputAutocapitalization(.never).autocorrectionDisabled().focused($searchFocused)
             if !search.isEmpty {
-                Button { search = "" } label: { Image(systemName: "xmark.circle.fill") }
+                Button { search = "" } label: { Image(systemName: "xmark.circle.fill") }.accessibilityLabel("清除搜索")
                     .foregroundStyle(.tertiary).accessibilityLabel("清除搜索")
             }
         }.font(.subheadline).padding(.horizontal, 12).frame(height: 38)

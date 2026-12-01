@@ -73,7 +73,7 @@ struct ChangesPane: View {
             HStack(spacing: 8) {
                 Label("变更", systemImage: "square.split.2x1").font(.headline)
                 Spacer()
-                Button { maximized.toggle() } label: { Image(systemName: maximized ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right") }
+                Button { maximized.toggle() } label: { Image(systemName: maximized ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right") }.accessibilityLabel(maximized ? "还原变更面板" : "放大变更面板")
                     .help(maximized ? "恢复分栏" : "展开变更页面")
                 Button(action: close) { Image(systemName: "xmark") }.help("关闭变更")
             }.buttonStyle(ChromeIconStyle()).padding(.leading,reserveControls ? MacChrome.windowControlsInset : 12).padding(.trailing,12).frame(height: MacChrome.barHeight)
@@ -96,8 +96,8 @@ struct ChangesPane: View {
                     Picker("差异上下文",selection:$context) {
                         Text("3 行上下文").tag(3); Text("20 行上下文").tag(20); Text("展开文件上下文").tag(10000)
                     }
-                } label: { Image(systemName:"text.alignleft") }.menuStyle(.borderlessButton).fixedSize().help("差异上下文")
-                Button { sequence += 1 } label: { Image(systemName: "arrow.clockwise") }
+                } label: { Image(systemName:"text.alignleft") }.accessibilityLabel("差异上下文").menuStyle(.borderlessButton).fixedSize().help("差异上下文")
+                Button { sequence += 1 } label: { Image(systemName: "arrow.clockwise") }.accessibilityLabel("刷新变更")
                     .buttonStyle(ChromeIconStyle()).help("刷新变更")
             }.font(.system(size: 11)).padding(.horizontal, 10).frame(height: 38)
             Divider()

@@ -121,8 +121,8 @@ struct ThreadView: View {
                             Text(hits.isEmpty ? "无结果" : "\(min(hitIndex, hits.count - 1) + 1)/\(hits.count)")
                                 .font(.caption).foregroundStyle(.secondary).monospacedDigit()
                         }
-                        Button { if !hits.isEmpty { hitIndex = (hitIndex - 1 + hits.count) % hits.count } } label: { Image(systemName: "chevron.up") }.disabled(hits.isEmpty)
-                        Button { if !hits.isEmpty { hitIndex = (hitIndex + 1) % hits.count } } label: { Image(systemName: "chevron.down") }.disabled(hits.isEmpty)
+                        Button { if !hits.isEmpty { hitIndex = (hitIndex - 1 + hits.count) % hits.count } } label: { Image(systemName: "chevron.up") }.disabled(hits.isEmpty).accessibilityLabel("上一个匹配")
+                        Button { if !hits.isEmpty { hitIndex = (hitIndex + 1) % hits.count } } label: { Image(systemName: "chevron.down") }.disabled(hits.isEmpty).accessibilityLabel("下一个匹配")
                         Button("完成") { finding = false; findText = "" }.fontWeight(.semibold)
                     }.font(.subheadline).padding(.horizontal, 14).padding(.vertical, 9).background(.bar)
                 }
@@ -350,7 +350,7 @@ struct ThreadView: View {
                         .foregroundStyle(delivery.error ? Color.orange : Color.green)
                     Text(delivery.text).font(.caption).foregroundStyle(.secondary).lineLimit(2)
                     Spacer(minLength: 4)
-                    Button { self.delivery = nil } label: { Image(systemName: "xmark") }
+                    Button { self.delivery = nil } label: { Image(systemName: "xmark") }.accessibilityLabel("关闭提示")
                         .font(.caption).foregroundStyle(.tertiary)
                 }.padding(.horizontal, 16).padding(.bottom, 6)
             }

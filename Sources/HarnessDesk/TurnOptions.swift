@@ -171,7 +171,7 @@ struct TurnSettings: View {
                         Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                         TextField("搜索模型", text: $query).textFieldStyle(.plain)
                         if !query.isEmpty {
-                            Button { query = "" } label: { Image(systemName: "xmark.circle.fill") }.buttonStyle(.plain).foregroundStyle(.secondary)
+                            Button { query = "" } label: { Image(systemName: "xmark.circle.fill") }.accessibilityLabel("清除搜索").buttonStyle(.plain).foregroundStyle(.secondary)
                         }
                     }.font(.system(size: 12)).padding(.horizontal, 8).frame(height: 26)
                         .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 6))

@@ -278,7 +278,7 @@ struct MacSidebar: View {
                     TextField("搜索会话", text: $store.search).textFieldStyle(.plain).font(.system(size: 13))
                         .focused(searching)
                     if !store.search.isEmpty {
-                        Button { store.search = "" } label: { Image(systemName: "xmark.circle.fill") }
+                        Button { store.search = "" } label: { Image(systemName: "xmark.circle.fill") }.accessibilityLabel("清除搜索")
                             .buttonStyle(.plain).foregroundStyle(.tertiary)
                     } else {
                         Text("⇧⌘F").font(.system(size: 11)).foregroundStyle(.tertiary)
@@ -581,7 +581,7 @@ struct MacSidebar: View {
                     Spacer()
                     Circle().fill(online ? Color.green : Color.orange).frame(width: 7, height: 7)
                     if host != "local" {
-                        Button { store.remove(host) } label: { Image(systemName: "minus.circle") }
+                        Button { store.remove(host) } label: { Image(systemName: "minus.circle") }.accessibilityLabel("移除 \(host)")
                             .buttonStyle(.plain).foregroundStyle(.tertiary).help("移除这台机器")
                     }
                 }.padding(.horizontal, 10).frame(minHeight: 40).padding(.vertical, 2)

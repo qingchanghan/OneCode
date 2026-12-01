@@ -184,7 +184,7 @@ struct Conversation: View {
                         Button("在终端中 SSH 到项目") { ProjectOpener.ssh(session.host, session.project) }
                     }
                 }
-            } label: { Image(systemName: "ellipsis") }
+            } label: { Image(systemName: "ellipsis") }.accessibilityLabel("更多操作")
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                 .frame(width: 28, height: 28).help("更多").accessibilityLabel("更多")
         }
@@ -237,11 +237,11 @@ struct Conversation: View {
                 Text(hits.isEmpty ? "无结果" : "\(min(hitIndex, hits.count - 1) + 1)/\(hits.count)")
                     .font(.system(size: 11)).foregroundStyle(.secondary).monospacedDigit()
             }
-            Button { if !hits.isEmpty { hitIndex = (hitIndex - 1 + hits.count) % hits.count } } label: { Image(systemName: "chevron.up") }
+            Button { if !hits.isEmpty { hitIndex = (hitIndex - 1 + hits.count) % hits.count } } label: { Image(systemName: "chevron.up") }.accessibilityLabel("上一个匹配")
                 .buttonStyle(ChromeIconStyle()).disabled(hits.isEmpty).help("上一个 (⏎)")
-            Button { if !hits.isEmpty { hitIndex = (hitIndex + 1) % hits.count } } label: { Image(systemName: "chevron.down") }
+            Button { if !hits.isEmpty { hitIndex = (hitIndex + 1) % hits.count } } label: { Image(systemName: "chevron.down") }.accessibilityLabel("下一个匹配")
                 .buttonStyle(ChromeIconStyle()).disabled(hits.isEmpty).help("下一个")
-            Button { finding = false; findText = "" } label: { Image(systemName: "xmark") }
+            Button { finding = false; findText = "" } label: { Image(systemName: "xmark") }.accessibilityLabel("关闭查找")
                 .buttonStyle(ChromeIconStyle()).help("关闭 (Esc)").keyboardShortcut(.cancelAction)
         }.font(.system(size: 13)).padding(.horizontal, 14).frame(height: 38)
             .background(DeskInk.shelf(scheme))
@@ -423,7 +423,7 @@ struct Conversation: View {
                             .foregroundStyle(feedback.error ? Color.orange : Color.green)
                         Text(feedback.text).foregroundStyle(.secondary).lineLimit(2).textSelection(.enabled)
                         Spacer(minLength: 4)
-                        Button { self.feedback = nil } label: { Image(systemName: "xmark") }.buttonStyle(.plain).foregroundStyle(.tertiary)
+                        Button { self.feedback = nil } label: { Image(systemName: "xmark") }.accessibilityLabel("关闭提示").buttonStyle(.plain).foregroundStyle(.tertiary)
                     } else if operation == "steer" {
                         ProgressView().controlSize(.mini)
                         Text("\(session.agent) 正在回复 · 现在发送会引导当前轮").foregroundStyle(.secondary)
@@ -446,7 +446,7 @@ struct Conversation: View {
                 .frame(height: editorHeight)
             HStack(spacing: 6) {
                 if owner?.connected == true {
-                    Button { chooseImages() } label: { Image(systemName: "plus") }
+                    Button { chooseImages() } label: { Image(systemName: "plus") }.accessibilityLabel("添加图片")
                         .buttonStyle(ChromeIconStyle()).help("添加图片（也可直接粘贴或拖入）").disabled(sending)
                     modelButton
                 }

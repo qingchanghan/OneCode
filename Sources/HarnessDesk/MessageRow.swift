@@ -69,7 +69,7 @@ private struct InlineImage: View {
                             Image(systemName: "square.and.arrow.up")
                         }
                     }
-                    Button { zoomed = false } label: { Image(systemName: "xmark") }
+                    Button { zoomed = false } label: { Image(systemName: "xmark") }.accessibilityLabel("关闭")
                 }.font(.title3).foregroundStyle(.white).padding(20)
             }
         }

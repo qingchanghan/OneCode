@@ -235,7 +235,7 @@ struct RemoteFolderPicker: View {
         VStack(alignment: .leading, spacing: 12) {
             Label(host, systemImage: "server.rack").font(.headline)
             HStack {
-                Button { target = page?.parent ?? "" } label: { Image(systemName: "arrow.up") }
+                Button { target = page?.parent ?? "" } label: { Image(systemName: "arrow.up") }.accessibilityLabel("上一级目录")
                     .disabled(loading || page == nil || page?.parent == page?.path).accessibilityLabel("上级目录")
                 Text(verbatim: page?.path ?? target).font(.callout.monospaced()).lineLimit(1).truncationMode(.head)
                 Spacer()
