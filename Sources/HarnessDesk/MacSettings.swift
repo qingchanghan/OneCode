@@ -116,7 +116,32 @@ private struct MachinesSettings: View {
 }
 
 private struct PhoneSettings: View {
-    var body: some View { PairingPanel(compact: true).padding(20).frame(maxHeight: .infinity, alignment: .top) }
+    @State private var host = PhoneHost.State.notInstalled
+    @State private var note = ""
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            PairingPanel(compact: true)
+            if host != .notInstalled {
+                Divider()
+                HStack(alignment: .top, spacing: 10) {
+                    Circle().fill(running ? Color.green : Color.orange).frame(width: 8, height: 8).padding(.top, 5)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(running ? "本机的手机服务正在运行" : "本机的手机服务未运行").font(.callout.weight(.medium))
+                        Text(note.isEmpty ? "手机可通过中转访问这台 Mac 上的会话。OneCode 更新时会自动同步并重启它。" : note)
+                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer()
+                    Button("重启") { PhoneHost.restart(); note = "已重启"; Task { try? await Task.sleep(nanoseconds: 1_500_000_000); refresh() } }
+                }
+            }
+        }.padding(20).frame(maxHeight: .infinity, alignment: .top)
+            .task { refresh() }
+    }
+    private var running: Bool { if case .running = host { return true }; return false }
+    private func refresh() {
+        host = PhoneHost.state()
+        if case .stopped(let last) = host, !last.isEmpty { note = "最近日志：" + last }
+    }
 }
 
 /// Phone pairing: shows a QR code the iPhone app can scan, plus copy and import.

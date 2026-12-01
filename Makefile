@@ -11,6 +11,8 @@ app: .build/OneCode.icns
 	mkdir -p .build/OneCode.app/Contents/MacOS .build/OneCode.app/Contents/Resources/Engine
 	cp .build/release/OneCode .build/OneCode.app/Contents/MacOS/
 	cp Sources/HarnessDesk/Resources/*.py Sources/HarnessDesk/Resources/*.mjs .build/OneCode.app/Contents/Resources/Engine/
+	mkdir -p .build/OneCode.app/Contents/Resources/MobileHost
+	cp mobile/host.py .build/OneCode.app/Contents/Resources/MobileHost/
 	rsync -a --delete Sources/HarnessDesk/Resources/AgentIcons/ .build/OneCode.app/Contents/Resources/AgentIcons/
 	cp .build/OneCode.icns .build/OneCode.app/Contents/Resources/
 	cp Info.plist .build/OneCode.app/Contents/
