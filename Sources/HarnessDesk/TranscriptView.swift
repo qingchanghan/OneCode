@@ -11,8 +11,9 @@ struct TranscriptView: View {
     @State private var rangeAnchor: Int?
     @Environment(\.colorScheme) private var scheme
 
+    private var expandAll = false
     init(events: [Event], start: Int, agent: String, expandAll: Bool = false, highlight: Int? = nil) {
-        self.events = events; self.start = start; self.agent = agent; self.highlight = highlight
+        self.events = events; self.start = start; self.agent = agent; self.highlight = highlight; self.expandAll = expandAll
         if expandAll {
             let all = Set(start..<(start + events.count))
             _expanded = State(initialValue: all); _details = State(initialValue: all)
@@ -164,11 +165,11 @@ struct TranscriptView: View {
     private func processCard(_ block: ActivityBlock) -> some View {
         let steps = ActivityStep.group(block)
         let positions = block.id..<(block.id + block.events.count)
-        let open = !expanded.isDisjoint(with: positions)
+        let open = expandAll || !expanded.isDisjoint(with: positions)
         let failed = steps.contains { $0.status == "失败" }
         return VStack(alignment: .leading, spacing: 4) {
             Button {
-                withAnimation(.easeOut(duration: 0.15)) {
+                withAnimation(Theme.spring) {
                     if open { expanded.subtract(positions) } else { expanded.formUnion(positions) }
                 }
             } label: {
@@ -176,7 +177,8 @@ struct TranscriptView: View {
                     Image(systemName: "chevron.right").font(.system(size: 9, weight: .bold))
                         .rotationEffect(.degrees(open ? 90 : 0)).frame(width: 12)
                     Text(ActivityStep.summary(steps)).lineLimit(1)
-                    if failed { Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.orange).font(.system(size: 11)) }
+                    if failed { Image(systemName: "exclamationmark.circle.fill").foregroundStyle(Theme.error(scheme)).font(.system(size: 11)) }
+                    else if steps.contains(where: { $0.status == "进行中" }) { ProgressView().controlSize(.mini) }
                     if let duration = block.durationText {
                         Text("·").foregroundStyle(.tertiary)
                         Text(duration).monospacedDigit()
@@ -190,10 +192,11 @@ struct TranscriptView: View {
                     ForEach(steps) { step in
                         let visible = details.contains(step.id)
                         Button {
-                            if !details.insert(step.id).inserted { details.remove(step.id) }
+                            withAnimation(Theme.spring) { if !details.insert(step.id).inserted { details.remove(step.id) } }
                         } label: {
                             HStack(spacing: 7) {
-                                Image(systemName: step.symbol).font(.system(size: 11)).frame(width: 16).foregroundStyle(.secondary)
+                                StepNode(status: step.status)
+                                Image(systemName: step.symbol).font(.system(size: 11)).frame(width: 14).foregroundStyle(Theme.text3(scheme))
                                 if let name = step.name {
                                     Text(verbatim: name).font(.system(size: 11.5, design: .monospaced)).foregroundStyle(.tertiary)
                                         .lineLimit(1).layoutPriority(1)
@@ -203,19 +206,16 @@ struct TranscriptView: View {
                                         .lineLimit(1).truncationMode(.tail)
                                 }
                                 Spacer(minLength: 0)
-                                if step.status == "失败" {
-                                    Image(systemName: "exclamationmark.circle").foregroundStyle(.orange).help("调用失败")
-                                } else if step.status == "进行中" {
-                                    ProgressView().controlSize(.mini)
-                                }
                             }.padding(.vertical, 4).padding(.horizontal, 6).contentShape(Rectangle())
                         }.buttonStyle(ProcessRowStyle()).accessibilityValue(visible ? "已展开" : "已收起")
-                        if visible { stepDetail(step).padding(.leading, 29).padding(.bottom, 6) }
+                        if visible { stepDetail(step).padding(.leading, 50).padding(.bottom, 6).transition(.opacity) }
                     }
-                }.padding(.leading, 11)
-                    .overlay(alignment: .leading) {
-                        Rectangle().fill(Color.primary.opacity(0.1)).frame(width: 1).padding(.leading, 12).padding(.vertical, 4)
+                }.padding(.leading, 6)
+                    // The timeline: one line threading every step's status node.
+                    .background(alignment: .leading) {
+                        Capsule().fill(Theme.border(scheme)).frame(width: 2).padding(.leading, 18).padding(.vertical, 12)
                     }
+                    .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -284,3 +284,28 @@ enum ReplyStamp {
     }
 }
 
+
+/// A step's status on the timeline: done, running or failed.
+private struct StepNode: View {
+    let status: String?
+    @Environment(\.colorScheme) private var scheme
+    var body: some View {
+        ZStack {
+            Circle().fill(Theme.canvas(scheme)).frame(width: 14, height: 14)
+            switch status {
+            case "失败":
+                Circle().fill(Theme.error(scheme)).frame(width: 14, height: 14)
+                Image(systemName: "xmark").font(.system(size: 7, weight: .heavy)).foregroundStyle(.white)
+            case "进行中":
+                ProgressView().controlSize(.mini).scaleEffect(0.7)
+            default:
+                Circle().strokeBorder(Theme.borderStrong(scheme), lineWidth: 1).frame(width: 14, height: 14)
+                Image(systemName: "checkmark").font(.system(size: 7, weight: .bold)).foregroundStyle(Theme.ok(scheme))
+            }
+        }
+        .frame(width: 14, height: 14)
+        .help(status == "失败" ? "调用失败" : status == "进行中" ? "进行中" : "已完成")
+        .transition(.scale.combined(with: .opacity))
+        .animation(Theme.spring, value: status)
+    }
+}
