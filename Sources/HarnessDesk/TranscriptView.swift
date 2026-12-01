@@ -37,7 +37,11 @@ struct TranscriptView: View {
                 }.frame(maxWidth: .infinity, alignment: .leading)
                     .background {
                         if highlight == block.id {
-                            RoundedRectangle(cornerRadius: 10).fill(Color.yellow.opacity(0.16)).padding(-8)
+                            // A light tint and a marker bar: findable at a glance without flooding long replies.
+                            RoundedRectangle(cornerRadius: 10).fill(Color.yellow.opacity(scheme == .dark ? 0.06 : 0.12)).padding(-8)
+                                .overlay(alignment: .leading) {
+                                    Capsule().fill(Color.yellow.opacity(0.85)).frame(width: 3).padding(.leading, -14).padding(.vertical, -4)
+                                }
                         }
                     }
                     .id("block-\(block.id)")

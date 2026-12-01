@@ -191,3 +191,5 @@ textarea {resize:none;field-sizing:content}
 .message.findHit {background:#f5d54a2e;border-radius:10px;box-shadow:0 0 0 8px #f5d54a2e}
 .goalRound {align-self:center;margin:6px auto;padding:4px 10px;border-radius:999px;background:var(--surface);color:var(--muted);font-size:12px;width:max-content}
 .showHidden {display:block;margin:14px auto;border:0;background:none;color:var(--muted);font:inherit;font-size:13px}
+.message.findHit {background:#f5d54a1f;box-shadow:0 0 0 8px #f5d54a1f, -11px 0 0 0 #f5c400d9}
+@media(prefers-color-scheme:dark) {.message.findHit {background:#f5d54a10;box-shadow:0 0 0 8px #f5d54a10, -11px 0 0 0 #f5c400d9}}
