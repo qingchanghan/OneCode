@@ -480,6 +480,8 @@ function publicItems(agent,r) {
   const push = (kind,text,activityType,meta={}) => {
     if (typeof text !== 'string' || !text.trim()) return
     if (agent === 'Codex' && kind === 'user') activityType = codexContextKind(text) || activityType
+    // Some providers embed a signature in call IDs (tens of KB); only pairing matters, so shorten them.
+    if (typeof meta.callID === 'string' && meta.callID.length > 64) meta = {...meta, callID: 'h' + createHash('sha1').update(meta.callID).digest('hex').slice(0, 20)}
     items.push({kind,text,...meta,...(activityType ? {activityType} : {}),...(at ? {at} : {})})
   }
   function blocks(role,content,activityType) {
