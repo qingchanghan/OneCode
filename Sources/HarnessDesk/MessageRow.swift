@@ -166,6 +166,9 @@ struct CopyButton: View {
 
 struct MessageRow: View {
     let event: Event
+    #if os(iOS)
+    @State private var selecting = false
+    #endif
     @Environment(\.compose) private var compose
     /// Attachments sent by the user sit on the user's side of the column.
     var fromUser = false
@@ -215,6 +218,14 @@ struct MessageRow: View {
             if event.truncated { Text("内容已截断").font(.caption).foregroundStyle(.secondary) }
         }
         .frame(maxWidth: .infinity, alignment: trailing ? .trailing : .leading)
+        #if os(iOS)
+        .sheet(isPresented: $selecting) { SelectTextSheet(text: copyText) }
+        .onAppear {
+            // Development aid: open the sheet for the message containing ONECODE_SELECT.
+            if let probe = ProcessInfo.processInfo.environment["ONECODE_SELECT"], !probe.isEmpty, event.kind == "assistant",
+               copyText.contains(probe) { selecting = true }
+        }
+        #endif
         .contentShape(Rectangle())
         #if os(macOS)
         .onHover { hovering = $0 }
@@ -242,6 +253,9 @@ struct MessageRow: View {
     @ViewBuilder private var copyItems: some View {
         Button("复制 Markdown 原文", systemImage: "doc.on.doc") { Clipboard.copy(copyText) }
         Button("复制纯文本", systemImage: "text.alignleft") { Clipboard.copy(Markdown.plainText(copyText)) }
+        #if os(iOS)
+        Button("选择文本", systemImage: "selection.pin.in.out") { selecting = true }
+        #endif
         if let compose {
             Divider()
             if event.kind == "user" {
@@ -636,3 +650,46 @@ struct CodePanel: View {
             .overlay(RoundedRectangle(cornerRadius: 10).stroke(DeskInk.edge))
     }
 }
+
+#if os(iOS)
+/// "选择文本": the message in a native text view where any part can be selected and copied.
+/// Toggles between the rendered text and the Markdown source.
+private struct SelectTextSheet: View {
+    let text: String
+    @State private var source = false
+    @Environment(\.dismiss) private var dismiss
+    var body: some View {
+        NavigationStack {
+            SelectableUIText(text: source ? text : Markdown.plainText(text), monospaced: source)
+                .padding(.horizontal, 12)
+                .navigationTitle("选择文本").navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Picker("显示", selection: $source) { Text("文本").tag(false); Text("Markdown").tag(true) }
+                            .pickerStyle(.segmented).frame(width: 170)
+                    }
+                    ToolbarItem(placement: .topBarTrailing) { Button("完成") { dismiss() }.fontWeight(.semibold) }
+                }
+        }.presentationDragIndicator(.visible)
+    }
+}
+
+private struct SelectableUIText: UIViewRepresentable {
+    let text: String
+    let monospaced: Bool
+    func makeUIView(context: Context) -> UITextView {
+        let view = UITextView()
+        view.isEditable = false
+        view.isSelectable = true
+        view.backgroundColor = .clear
+        view.dataDetectorTypes = [.link]
+        view.textContainerInset = UIEdgeInsets(top: 12, left: 0, bottom: 24, right: 0)
+        return view
+    }
+    func updateUIView(_ view: UITextView, context: Context) {
+        let font: UIFont = monospaced ? .monospacedSystemFont(ofSize: 14, weight: .regular) : .preferredFont(forTextStyle: .body)
+        let style = NSMutableParagraphStyle(); style.lineSpacing = 4
+        view.attributedText = NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: UIColor.label, .paragraphStyle: style])
+    }
+}
+#endif
