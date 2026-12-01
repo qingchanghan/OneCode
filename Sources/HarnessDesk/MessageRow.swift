@@ -166,6 +166,9 @@ struct CopyButton: View {
 
 struct MessageRow: View {
     let event: Event
+    /// Index of this message in the conversation, for multi-message copy.
+    var position: Int? = nil
+    @Environment(\.messageRange) private var messageRange
     #if os(iOS)
     @State private var selecting = false
     #endif
@@ -246,15 +249,37 @@ struct MessageRow: View {
                 compose(source.split(separator: "\n", omittingEmptySubsequences: false).map { "> " + $0 }.joined(separator: "\n") + "\n\n")
             }))
         }
+        items += rangeMenu
         return items
     }
     #endif
+
+    /// Copying several messages at once: mark one end, then copy up to another message.
+    private var rangeMenu: [(String, () -> Void)] {
+        guard let range = messageRange, let position else { return [] }
+        var items: [(String, () -> Void)] = []
+        if let anchor = range.anchor, anchor != position {
+            let count = range.count(anchor, position)
+            items.append(("复制从标记处到这里（\(count) 条消息）", { range.copy(anchor, position); range.setAnchor(nil) }))
+            items.append(("取消选择起点", { range.setAnchor(nil) }))
+        } else if range.anchor == position {
+            items.append(("取消选择起点", { range.setAnchor(nil) }))
+        } else {
+            items.append(("从这条开始多选…", { range.setAnchor(position) }))
+        }
+        return items
+    }
 
     @ViewBuilder private var copyItems: some View {
         Button("复制 Markdown 原文", systemImage: "doc.on.doc") { Clipboard.copy(copyText) }
         Button("复制纯文本", systemImage: "text.alignleft") { Clipboard.copy(Markdown.plainText(copyText)) }
         #if os(iOS)
         Button("选择文本", systemImage: "selection.pin.in.out") { selecting = true }
+        #else
+        if !rangeMenu.isEmpty {
+            Divider()
+            ForEach(Array(rangeMenu.enumerated()), id: \.offset) { _, item in Button(item.0) { item.1() } }
+        }
         #endif
         if let compose {
             Divider()
@@ -693,3 +718,18 @@ private struct SelectableUIText: UIViewRepresentable {
     }
 }
 #endif
+
+/// Multi-message copy: the transcript holds the start marker and knows how to join messages.
+struct MessageRange {
+    let anchor: Int?
+    let setAnchor: (Int?) -> Void
+    let count: (Int, Int) -> Int
+    let copy: (Int, Int) -> Void
+}
+private struct MessageRangeKey: EnvironmentKey { static let defaultValue: MessageRange? = nil }
+extension EnvironmentValues {
+    var messageRange: MessageRange? {
+        get { self[MessageRangeKey.self] }
+        set { self[MessageRangeKey.self] = newValue }
+    }
+}

@@ -108,6 +108,14 @@ enum LibraryChecks {
         precondition(CodeTokens.tokens("anything", language: "text").isEmpty)
         let goal = Event(kind: "user", text: "<goal_round>\nObjective: \"x\"\nRound: 20/256\n\nContinue.\n</goal_round>", truncated: false)
         precondition(goal.goalRound == "第 20/256 轮" && Event(kind: "user", text: "hi", truncated: false).goalRound == nil, "goal round")
+        let talk = [Event(kind: "user", text: "问题", truncated: false),
+                    Event(kind: "tool", text: "ls", truncated: false),
+                    Event(kind: "assistant", text: "进度说明", truncated: false, activityType: "commentary"),
+                    Event(kind: "assistant", text: "| a | b |\n|---|---|\n| 1 | 2 |", truncated: false),
+                    Event(kind: "user", text: "追问", truncated: false)]
+        precondition(MessageSpan.messages(talk, start: 10, 14, 10).count == 3, "span keeps user and final replies only")
+        precondition(MessageSpan.rangeMarkdown(talk, start: 10, agent: "Codex", 10, 13)
+                     == "**你：**\n\n问题\n\n---\n\n**Codex：**\n\n| a | b |\n|---|---|\n| 1 | 2 |", "span markdown")
         let token = ConnectionToken.encode(Data(repeating: 0x05, count: 32))
         let key = ConnectionToken.encode(Data(repeating: 0x2a, count: 32))
         let url = "https://example.com:8443/#t=\(token)&k=\(key)"

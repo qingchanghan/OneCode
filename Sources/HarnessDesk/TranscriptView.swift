@@ -8,6 +8,7 @@ struct TranscriptView: View {
     var highlight: Int? = nil
     @State private var expanded = Set<Int>()
     @State private var details = Set<Int>()
+    @State private var rangeAnchor: Int?
     @Environment(\.colorScheme) private var scheme
 
     init(events: [Event], start: Int, agent: String, expandAll: Bool = false, highlight: Int? = nil) {
@@ -23,6 +24,7 @@ struct TranscriptView: View {
         let headed = Self.headedBlocks(blocks)
         let userSide = Self.userAttachments(blocks)
         let replies = Self.replyEnds(blocks)
+        let range = self.range
         ForEach(blocks) { block in
             if block.isProcess {
                 processCard(block)
@@ -43,6 +45,7 @@ struct TranscriptView: View {
                     }
                 }
                 .id("block-\(block.id)")
+                .environment(\.messageRange, range)
             }
         }
     }
@@ -66,8 +69,20 @@ struct TranscriptView: View {
                     Text(agent).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(.secondary)
                 }
             }
-            MessageRow(event: event, fromUser: event.kind == "attachment" && userSide.contains(block.id))
+            MessageRow(event: event, position: block.id, fromUser: event.kind == "attachment" && userSide.contains(block.id))
         }.frame(maxWidth: .infinity, alignment: .leading)
+        .overlay(alignment: .leading) {
+            if rangeAnchor == block.id {
+                Capsule().fill(Color.accentColor).frame(width: 3).padding(.leading, -14).padding(.vertical, -2)
+                    .help("多选起点：在另一条消息上右键「复制从标记处到这里」")
+            }
+        }
+    }
+
+    var range: MessageRange {
+        MessageRange(anchor: rangeAnchor, setAnchor: { rangeAnchor = $0 },
+                     count: { MessageSpan.messages(events, start: start, $0, $1).count },
+                     copy: { Clipboard.copy(MessageSpan.rangeMarkdown(events, start: start, agent: agent, $0, $1)) })
     }
 
     /// The last message block of each reply, with the reply's full Markdown and the time it finished.

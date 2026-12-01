@@ -28,8 +28,8 @@ struct WorkspaceView: View {
     @State private var creating = false
     @State private var adding = false
     @State private var pairing = false
-    @State private var sidebar = true
-    @State private var showChanges = false
+    @AppStorage("layout.sidebar") private var sidebar = true
+    @AppStorage("layout.changes") private var showChanges = false
     @State private var expandedChanges = false
     @State private var trail = [String]()
     @State private var switching = false

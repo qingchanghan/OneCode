@@ -512,3 +512,21 @@ enum CodeTokens {
         return tokens.sorted { $0.range.lowerBound < $1.range.lowerBound }
     }
 }
+
+enum MessageSpan {
+    /// Messages (user and replies, not tool steps or progress notes) between two positions.
+    static func messages(_ events: [Event], start: Int, _ a: Int, _ b: Int) -> [Event] {
+        let low = min(a, b), high = max(a, b)
+        return events.enumerated().compactMap { offset, event in
+            let index = start + offset
+            guard index >= low, index <= high, ["user", "assistant"].contains(event.kind), !event.isActivity else { return nil }
+            return event
+        }
+    }
+    /// Those messages as one Markdown document, speaker headings and rules between them.
+    static func rangeMarkdown(_ events: [Event], start: Int, agent: String, _ a: Int, _ b: Int) -> String {
+        messages(events, start: start, a, b).map { event in
+            (event.kind == "user" ? "**你：**" : "**" + agent + "：**") + "\n\n" + (event.kind == "user" ? event.displayText : event.text)
+        }.joined(separator: "\n\n---\n\n")
+    }
+}
