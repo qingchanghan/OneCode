@@ -123,7 +123,8 @@ enum LibraryChecks {
         precondition(PastedText.isCodeLike("ve 的日志\n[worker-3] WARN: ./requirements.txt not found\n[worker-3] [notice] A new release of pip\n[worker-3] INFO launching"), "log paste")
         precondition(PastedText.isCodeLike("['--model', 'x', '--tp', '8', '--page-size', '64', '--disaggregation-mode', 'decode', '--host', '0.0.0.0']"), "argv paste")
         precondition(!PastedText.isCodeLike("帮我看看这个问题\n为什么启动这么慢"), "prose")
-        precondition(ModelName.pretty("claude-opus-5-5") == "Claude Opus 5.5" && ModelName.pretty("gpt-6.2-astra") == "GPT-6.2 Astra", "model names")
+        precondition(ModelName.pretty("claude-opus-5-5") == "Claude Opus 5.5" && ModelName.pretty("gpt-6.2-astra") == "GPT-6.2 Astra"
+                     && ModelName.pretty("gemini-4-neon") == "Gemini 4 Neon", "model names")
         precondition(TitleSpacing.apply("Mac软件界面优化建议") == "Mac 软件界面优化建议" && TitleSpacing.apply("审查 MR 1180") == "审查 MR 1180", "title spacing")
         let token = ConnectionToken.encode(Data(repeating: 0x05, count: 32))
         let key = ConnectionToken.encode(Data(repeating: 0x2a, count: 32))

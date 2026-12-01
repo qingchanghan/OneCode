@@ -361,17 +361,71 @@ function addReplyFooters(nodes, runs) {
   close()
   return nodes
 }
+// DeepSeek Harness reports finished background jobs as user-role messages; they are not the user speaking.
+function backgroundNotice(event) {
+  if (event.kind!=='user' || !(event.text||'').startsWith('background job ')) return null
+  const m=event.text.match(/^background job (\S+) \((?:\w+): ([\s\S]*)\) finished \[status: ([^,\]]+)(?:, exit code: (-?\d+))?\]/)
+  return m ? {job:m[1],command:m[2],status:m[3],code:m[4]} : {job:event.text.split(' ')[2]||'',command:'',status:'',code:undefined}
+}
+function noticeRow(notice,event) {
+  const ok=notice.status==='completed' && (notice.code ?? '0')==='0'
+  const short=notice.job.length>16 ? notice.job.slice(0,13)+'…' : notice.job
+  const state=notice.status==='completed' ? '已完成' : notice.status==='failed' ? '失败' : notice.status
+  const card=disclosure('notice'+event.at,['后台任务状态更新',short,state,notice.code!=null?'退出码 '+notice.code:null].filter(Boolean).join(' · '),'notice'+(ok?'':' failed'))
+  if (notice.command) card.append(node('pre','$ '+notice.command))
+  return card
+}
+function bylineNode(model) {
+  const author=node('div',null,'byline'); author.append(agentMark(active.agent),document.createTextNode(active.agent))
+  if (model) { const chip=node('span',prettyModel(model),'modelChip'); chip.title=model; author.append(chip) }
+  return author
+}
+// "claude-opus-5-5" → "Claude Opus 5.5", "gpt-6.2-astra" → "GPT-6.2 Astra".
+function prettyModel(raw) {
+  const name=String(raw).split('/').pop()
+  if (/^gpt-/i.test(name)) { const [,v,...rest]=name.split('-'); return 'GPT-'+v+rest.map(w=>' '+w[0].toUpperCase()+w.slice(1)).join('') }
+  if (/^claude-/i.test(name)) {
+    const parts=name.split('-').slice(1), words=parts.filter(x=>isNaN(+x)).map(w=>w[0].toUpperCase()+w.slice(1)), nums=parts.filter(x=>!isNaN(+x)&&x.length<=2)
+    return ['Claude',...words].join(' ')+(nums.length?' '+nums.join('.'):'')
+  }
+  // Other families: "gemini-4-neon" → "Gemini 4 Neon".
+  if (name!==name.toLowerCase() || name.includes(' ')) return name
+  return name.split('-').map(w=>w ? w[0].toUpperCase()+w.slice(1) : w).join(' ')
+}
+function codeLike(text) {
+  if (text.split("'--").length>4 || text.split(' --').length>5) return true
+  const rows=text.split('\n').map(r=>r.trim()).filter(Boolean)
+  if (rows.length<2 && text.length<=160) return false
+  const t=text.trim()
+  if ((t.startsWith('{')&&t.endsWith('}'))||(t.startsWith('[')&&t.endsWith(']'))) return true
+  const logLike=rows.filter(r=>/^(\[|\$ |--|\+ )/.test(r)||/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}/.test(r)||/\b(INFO|WARN|WARNING|ERROR|DEBUG|Traceback)\b/.test(r)).length
+  return logLike>=rows.length*0.4
+}
 function timelineItems(events,start) {
   let awaitingByline = true
   const runs=activityRuns(events,start)
-  return addReplyFooters(runs.map(run=>{
+  // The agent's name heads its turn, above its tool steps; its model is the first one a reply names.
+  const modelAfter=index=>{
+    for (let i=index;i<runs.length;i++) {
+      const items=runs[i].items
+      if (!runs[i].process && items[0].kind==='user' && !backgroundNotice(items[0])) return null
+      const found=items.find(e=>e.kind==='assistant' && e.model)
+      if (found) return found.model
+    }
+    return null
+  }
+  return addReplyFooters(runs.map((run,index)=>{
     if (!run.process) {
       const event=run.items[0]
+      const notice=backgroundNotice(event)
+      if (notice) { awaitingByline=true; return noticeRow(notice,event) }
       if (event.kind==='user') awaitingByline=true
       const showsByline = event.kind==='assistant' && awaitingByline
       if (showsByline) awaitingByline=false
-      return renderEvent({...event, showsByline})
+      return renderEvent({...event, showsByline, bylineModel: showsByline ? modelAfter(index) : null})
     }
+    const leading=awaitingByline ? bylineNode(modelAfter(index)) : null
+    awaitingByline=false
     const steps=activitySteps(run)
     const ms=run.items[0].turnDurationMs
     const failed=steps.some(({results,event})=>['failed','error','declined'].includes(results[results.length-1]?.toolStatus || event.toolStatus))
@@ -381,7 +435,9 @@ function timelineItems(events,start) {
     for (const {id,event,results} of steps) {
       const label=({diff:'文件修改',goal:'目标',clock:'时间上下文',tool:'工具调用',summary:'思考摘要',result:'工具结果'})[event.activityType || event.kind] || '步骤'
       const named=event.kind==='tool' && event.toolName
-      const title=(event.summary || event.subject || event.command || (named ? '' : event.text) || label).split('\n').find(l=>l.trim()) || label
+      let title=(event.summary || event.subject || event.command || (named ? '' : event.text) || label).split('\n').find(l=>l.trim()) || label
+      // Reasoning summaries start with a Markdown heading; show it as text.
+      if (event.kind==='summary') title=title.replace(/^#+\s*/,'').replace(/\*\*|__|`/g,'')
       const detail=disclosure('step'+id,(named ? event.toolName : label)+' · '+title.slice(0,90))
       const own=named && event.text===event.toolName ? null : event.text
       const body=[event.subject && !event.command ? event.subject : null,event.command && event.command !== event.text ? '$ '+event.command : null,own,...results.map(r=>r.text)].filter(Boolean).join('\n')
@@ -390,7 +446,10 @@ function timelineItems(events,start) {
       if (status) detail.append(node('small',({completed:'成功',success:'成功',succeeded:'成功',failed:'失败',inProgress:'进行中'})[status] || status))
       card.append(detail)
     }
-    return card
+    if (!leading) return card
+    // A <details> hides everything but its summary when closed, so the byline sits outside it.
+    const head=node('div',null,'turnHead'); head.append(leading,card)
+    return head
   }), runs)
 }
 function drawMeters() {
@@ -434,11 +493,12 @@ function renderEvent(event) {
     return chip
   }
   const el = node('div',null,'message '+(event.kind==='user'?'user':'assistant'))
-  if (event.kind === 'assistant' && event.showsByline !== false) {
-    const author = node('div',null,'byline'); author.append(agentMark(active.agent),document.createTextNode(active.agent)); el.append(author)
-  }
+  if (event.kind === 'assistant' && event.showsByline !== false) el.append(bylineNode(event.bylineModel ?? event.model))
   const body = node('div',null,'body')
-  markdown(body,event.kind==='user' ? displayText(event) : event.text)
+  const shown=event.kind==='user' ? displayText(event) : event.text
+  // Pasted logs, argv dumps and JSON read as code.
+  if (event.kind==='user' && codeLike(shown)) { body.classList.add('pasted'); body.append(node('pre',shown)) }
+  else markdown(body,shown)
   el.append(body)
   const thread=active
   for(const ref of event.images || []) {

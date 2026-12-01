@@ -575,7 +575,9 @@ enum ModelName {
             let numbers = parts.filter { Int($0) != nil && $0.count <= 2 }
             return (["Claude"] + words).joined(separator: " ") + (numbers.isEmpty ? "" : " " + numbers.joined(separator: "."))
         }
-        return name
+        // Other families: "gemini-4-neon" → "Gemini 4 Neon"; names with spaces or capitals are already readable.
+        guard name == name.lowercased(), !name.contains(" ") else { return name }
+        return name.split(separator: "-").map { $0.prefix(1).uppercased() + $0.dropFirst() }.joined(separator: " ")
     }
 }
 
