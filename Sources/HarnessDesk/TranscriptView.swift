@@ -51,7 +51,8 @@ struct TranscriptView: View {
         guard !q.isEmpty else { return [] }
         return ActivityBlock.timeline(events, start: start).compactMap { block in
             guard !block.isProcess, let e = block.events.first else { return nil }
-            return (e.kind == "user" ? e.displayText : e.text).localizedCaseInsensitiveContains(q) ? block.id : nil
+            let shown = e.goalRound.map { "自动继续目标 " + $0 } ?? (e.kind == "user" ? e.displayText : e.text)
+            return shown.localizedCaseInsensitiveContains(q) ? block.id : nil
         }
     }
 
