@@ -46,7 +46,11 @@ struct SelectableMarkdown: NSViewRepresentable {
         guard let container = view.textContainer, let layout = view.layoutManager else { return nil }
         if container.size.width != width { container.size = NSSize(width: width, height: .greatestFiniteMagnitude) }
         layout.ensureLayout(for: container)
-        let height = ceil(layout.usedRect(for: container).height)
+        var height = ceil(layout.usedRect(for: container).height)
+        // A reply ending in code needs room for the panel's bottom padding.
+        if let storage = view.textStorage, storage.length > 0, storage.attribute(.codeBlock, at: storage.length - 1, effectiveRange: nil) != nil {
+            height += 12
+        }
         return CGSize(width: width, height: max(height, ceil(size * 1.3)))
     }
 
@@ -188,6 +192,28 @@ final class ReplyTextView: NSTextView {
         return out.joined(separator: "\n")
     }
 
+    // MARK: code panels
+
+    override func drawBackground(in rect: NSRect) {
+        super.drawBackground(in: rect)
+        guard let storage = textStorage, let layout = layoutManager, let container = textContainer else { return }
+        let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        storage.enumerateAttribute(.codeBlock, in: NSRange(location: 0, length: storage.length)) { value, range, _ in
+            guard value is CodeBlockMark else { return }
+            let glyphs = layout.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+            // Used rects exclude paragraph spacing, which TextKit drops after the last paragraph of the text.
+            var box = NSRect.null
+            layout.enumerateLineFragments(forGlyphRange: glyphs) { _, used, _, _, _ in box = box.union(used) }
+            guard !box.isNull else { return }
+            let style = storage.attribute(.paragraphStyle, at: range.location, effectiveRange: nil) as? NSParagraphStyle
+            let left = max(0, (style?.headIndent ?? 14) - 14)
+            let panel = NSRect(x: left, y: box.minY - 9, width: container.size.width - left, height: box.height + 18)
+            let path = NSBezierPath(roundedRect: panel.offsetBy(dx: textContainerOrigin.x, dy: textContainerOrigin.y), xRadius: 8, yRadius: 8)
+            NSColor.labelColor.withAlphaComponent(dark ? 0.07 : 0.04).setFill(); path.fill()
+            NSColor.separatorColor.setStroke(); path.lineWidth = 0.5; path.stroke()
+        }
+    }
+
     // MARK: code copy buttons
 
     private var copyButtons = [NSButton]()
@@ -216,7 +242,9 @@ final class ReplyTextView: NSTextView {
             let rect = layout.boundingRect(forGlyphRange: glyphs, in: container)
             let button = copyButtons[index]
             button.identifier = NSUserInterfaceItemIdentifier(code)
-            button.frame.origin = NSPoint(x: bounds.width - 28, y: rect.minY - 4)
+            var used = NSRect.null
+            layout.enumerateLineFragments(forGlyphRange: glyphs) { _, u, _, _, _ in used = used.union(u) }
+            button.frame.origin = NSPoint(x: bounds.width - 30, y: (used.isNull ? rect.minY : used.minY) - 5)
         }
     }
 
@@ -366,15 +394,6 @@ enum MarkdownAttributed {
                     tag(line, lead)
                     out.append(line)
                 case .code(let language, let code):
-                    let block = NSTextBlock()
-                    block.backgroundColor = NSColor.labelColor.withAlphaComponent(dark ? 0.07 : 0.045)
-                    block.setWidth(12, type: .absoluteValueType, for: .padding)
-                    block.setWidth(8, type: .absoluteValueType, for: .padding, edge: .minY)
-                    block.setWidth(8, type: .absoluteValueType, for: .padding, edge: .maxY)
-                    block.setWidth(0.5, type: .absoluteValueType, for: .border)
-                    block.setBorderColor(NSColor.separatorColor)
-                    block.setWidth(indent, type: .absoluteValueType, for: .margin, edge: .minX)
-                    block.setWidth(10, type: .absoluteValueType, for: .margin, edge: .maxY)
                     let text = NSMutableAttributedString(string: code + "\n", attributes: [.font: mono, .foregroundColor: NSColor.labelColor,
                                                                                          .codeBlock: CodeBlockMark(code, language: language)])
                     let highlighted = CodePanel.highlighted(code, language: language, dark: dark)
@@ -389,9 +408,18 @@ enum MarkdownAttributed {
                             text.addAttribute(.font, value: italic, range: range)
                         }
                     }
-                    let p = style(indent: 0, after: 0, blocks: [block] + wrap)
-                    p.lineSpacing = 2
-                    text.addAttribute(.paragraphStyle, value: p, range: NSRange(location: 0, length: text.length))
+                    // The panel itself is drawn by ReplyTextView (TextKit ignores plain text blocks here);
+                    // indents leave room for its padding.
+                    let lines = (code as NSString).components(separatedBy: "\n").count
+                    var offset = 0
+                    for (n, line) in (code + "\n").split(separator: "\n", omittingEmptySubsequences: false).dropLast().enumerated() {
+                        let p = style(indent: indent + 14, before: n == 0 ? 10 : 0, after: n == lines - 1 ? 20 : 0, blocks: wrap)
+                        p.tailIndent = -14
+                        p.lineSpacing = 2
+                        let length = (String(line) as NSString).length + 1
+                        text.addAttribute(.paragraphStyle, value: p, range: NSRange(location: offset, length: min(length, text.length - offset)))
+                        offset += length
+                    }
                     tag(text, lead)
                     out.append(text)
                 case .quote(let inner):
