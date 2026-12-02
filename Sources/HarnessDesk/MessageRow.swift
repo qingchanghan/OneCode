@@ -509,6 +509,7 @@ extension EnvironmentValues {
 }
 
 private struct LocalFilesKey: EnvironmentKey { static let defaultValue = false }
+private struct ProjectRootKey: EnvironmentKey { static let defaultValue = "" }
 extension EnvironmentValues {
     /// True when the conversation lives on this device, so absolute file paths in
     /// replies (screenshots, generated images) can be shown directly.
@@ -516,31 +517,91 @@ extension EnvironmentValues {
         get { self[LocalFilesKey.self] }
         set { self[LocalFilesKey.self] = newValue }
     }
+    /// Working directory of the conversation so relative image links resolve on local sessions.
+    var projectRoot: String {
+        get { self[ProjectRootKey.self] }
+        set { self[ProjectRootKey.self] = newValue }
+    }
 }
 
-/// `![alt](path)` in a reply. Local files render inline; anything else stays a
-/// labelled reference instead of silently disappearing.
+/// `![alt](path)` in a reply. Local files (absolute or workspace-relative) and HTTPS images
+/// render inline with 1 px border, caption and click-to-enlarge preview.
 private struct MarkdownImage: View {
     let alt: String
     let source: String
     @Environment(\.localFiles) private var localFiles
+    @Environment(\.projectRoot) private var projectRoot
+    @Environment(\.colorScheme) private var scheme
+    @State private var zoomed = false
+
     private var fileURL: URL? {
-        if source.hasPrefix("file://") { return URL(string: source) }
-        guard source.hasPrefix("/") else { return nil }
-        return URL(fileURLWithPath: source.removingPercentEncoding ?? source)
+        let trimmed = source.trimmingCharacters(in: CharacterSet(charactersIn: "<> "))
+        if trimmed.hasPrefix("file://") { return URL(string: trimmed) }
+        if trimmed.hasPrefix("/") { return URL(fileURLWithPath: trimmed.removingPercentEncoding ?? trimmed) }
+        if !trimmed.contains("://"), !projectRoot.isEmpty {
+            let base = URL(fileURLWithPath: projectRoot)
+            return base.appendingPathComponent(trimmed.removingPercentEncoding ?? trimmed)
+        }
+        return nil
     }
+    private var remoteURL: URL? {
+        let trimmed = source.trimmingCharacters(in: CharacterSet(charactersIn: "<> "))
+        guard trimmed.lowercased().hasPrefix("https://") || trimmed.lowercased().hasPrefix("http://") else { return nil }
+        return URL(string: trimmed)
+    }
+
     var body: some View {
         #if os(macOS)
         if localFiles, let url = fileURL, let image = NSImage(contentsOf: url) {
-            let size = InlineImageSize.fit(width: Int(image.size.width), height: Int(image.size.height), maxWidth: 520, maxHeight: 360)
-            Button { NSWorkspace.shared.open(url) } label: {
-                Image(nsImage: image).resizable().scaledToFill().frame(width: size.width, height: size.height)
-                    .clipShape(RoundedRectangle(cornerRadius: 10))
-                    .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(Color.primary.opacity(0.1)) }
-            }.buttonStyle(.plain).help(alt.isEmpty ? url.lastPathComponent : alt)
+            let size = InlineImageSize.fit(width: Int(image.size.width), height: Int(image.size.height), maxWidth: 560, maxHeight: 380)
+            VStack(alignment: .leading, spacing: 4) {
+                Button { zoomed = true } label: {
+                    Image(nsImage: image).resizable().scaledToFit().frame(width: size.width, height: size.height)
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay { RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.border(scheme), lineWidth: 1) }
+                }.buttonStyle(.plain).help(alt.isEmpty ? url.lastPathComponent : alt)
+                if !alt.isEmpty {
+                    Text(verbatim: alt).font(.system(size: 11)).foregroundStyle(Theme.text3(scheme)).lineLimit(1)
+                }
+            }
+            .padding(.vertical, 4)
+            .sheet(isPresented: $zoomed) {
+                VStack(spacing: 0) {
+                    HStack(spacing: 10) {
+                        Text(verbatim: alt.isEmpty ? url.lastPathComponent : alt).font(.system(size: 13, weight: .medium)).lineLimit(1)
+                        Spacer()
+                        Button("在预览中打开") { NSWorkspace.shared.open(url) }.controlSize(.small)
+                        Button("关闭") { zoomed = false }.keyboardShortcut(.cancelAction).controlSize(.small)
+                    }.padding(.horizontal, 16).padding(.vertical, 10)
+                    Divider()
+                    ScrollView([.horizontal, .vertical]) {
+                        Image(nsImage: image).resizable().scaledToFit().frame(maxWidth: 1020, maxHeight: 720)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                            .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.border(scheme), lineWidth: 1) }
+                            .padding(20)
+                    }
+                }.frame(minWidth: 680, idealWidth: 960, minHeight: 480, idealHeight: 700)
+            }
+        } else if let remoteURL {
+            AsyncImage(url: remoteURL) { phase in
+                if let img = phase.image {
+                    VStack(alignment: .leading, spacing: 4) {
+                        img.resizable().scaledToFit().frame(maxWidth: 560, maxHeight: 380)
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .overlay { RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.border(scheme), lineWidth: 1) }
+                        if !alt.isEmpty { Text(verbatim: alt).font(.system(size: 11)).foregroundStyle(Theme.text3(scheme)).lineLimit(1) }
+                    }.padding(.vertical, 4)
+                } else { reference }
+            }
         } else { reference }
         #else
-        reference
+        if let remoteURL {
+            AsyncImage(url: remoteURL) { phase in
+                if let img = phase.image {
+                    img.resizable().scaledToFit().frame(maxHeight: 300).clipShape(RoundedRectangle(cornerRadius: 10))
+                } else { reference }
+            }
+        } else { reference }
         #endif
     }
     private var reference: some View {
@@ -590,15 +651,24 @@ struct MarkdownView: View {
     }
 
     enum Segment { case text([Markdown.Block]), block(Markdown.Block) }
-    /// Images, HTML (live preview) and wide tables (expand + sticky column 0 + horizontal scroll) stay SwiftUI views.
+    /// True if this block (or any nested block inside a list/quote) needs native SwiftUI rendering
+    /// (inline images, HTML live previews, or wide tables).
+    private static func needsSwiftUI(_ block: Markdown.Block) -> Bool {
+        switch block {
+        case .image: return true
+        case .code(let language, _): return language.lowercased() == "html"
+        case .table(let header, _, let rows): return MessageTable.needsWideLayout(header: header, rows: rows)
+        case .quote(let inner): return inner.contains(where: needsSwiftUI)
+        case .list(_, _, let items): return items.contains { $0.blocks.contains(where: needsSwiftUI) }
+        default: return false
+        }
+    }
+
+    /// Images, HTML (live preview) and wide tables (including inside lists/quotes) stay SwiftUI views.
     static func segments(_ blocks: [Markdown.Block]) -> [Segment] {
         var out = [Segment](), run = [Markdown.Block]()
         for block in blocks {
-            var special = false
-            if case .image = block { special = true }
-            if case .code(let language, _) = block, language.lowercased() == "html" { special = true }
-            if case .table(let header, _, let rows) = block, MessageTable.needsWideLayout(header: header, rows: rows) { special = true }
-            if special {
+            if needsSwiftUI(block) {
                 if !run.isEmpty { out.append(.text(run)); run = [] }
                 out.append(.block(block))
             } else { run.append(block) }

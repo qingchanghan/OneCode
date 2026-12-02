@@ -111,6 +111,7 @@ struct Conversation: View {
             }
         }
         .environment(\.localFiles, session.host == "local")
+        .environment(\.projectRoot, session.project)
         .environment(\.readingSize, CGFloat(readingSize))
         .environment(\.compose, canWrite ? { text in
             draft = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? text : draft + "\n" + text

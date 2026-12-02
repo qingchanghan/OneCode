@@ -1025,15 +1025,21 @@ enum Markdown {
         fence(line) != nil || heading(line) != nil || dropIndent(line, 3).hasPrefix(">") || listMarker(line) != nil || isRule(line)
     }
 
-    /// A line made only of `![alt](source)` tokens, e.g. two screenshots side by side.
+    private static let rxImageToken = try! NSRegularExpression(pattern: #"!\[([^\]]*)\]\((?:<([^>\n]+)>|([^)\s]+)(?:\s+"[^"]*")?)\)"#)
+
+    /// A line made only of `![alt](source)` tokens (supports `<path with spaces>`), e.g. screenshots.
     static func imagesOnly(_ line: String) -> [Block]? {
-        guard let pattern = try? NSRegularExpression(pattern: #"!\[([^\]]*)\]\(<?([^)\s>]+)>?\)"#) else { return nil }
+        guard line.contains("![") else { return nil }
         let ns = line as NSString
-        let matches = pattern.matches(in: line, range: NSRange(location: 0, length: ns.length))
+        let matches = rxImageToken.matches(in: line, range: NSRange(location: 0, length: ns.length))
         guard !matches.isEmpty else { return nil }
-        let rest = pattern.stringByReplacingMatches(in: line, range: NSRange(location: 0, length: ns.length), withTemplate: "")
+        let rest = rxImageToken.stringByReplacingMatches(in: line, range: NSRange(location: 0, length: ns.length), withTemplate: "")
         guard rest.trimmingCharacters(in: .whitespaces).isEmpty else { return nil }
-        return matches.map { .image(alt: ns.substring(with: $0.range(at: 1)), source: ns.substring(with: $0.range(at: 2))) }
+        return matches.map { m in
+            let alt = ns.substring(with: m.range(at: 1))
+            let srcRange = m.range(at: 2).location != NSNotFound ? m.range(at: 2) : m.range(at: 3)
+            return .image(alt: alt, source: ns.substring(with: srcRange))
+        }
     }
 
     static func parse(_ lines: [String]) -> [Block] {
@@ -1119,6 +1125,8 @@ enum Markdown {
             var para = [trimmed]; i += 1
             while i < lines.count, !blank(lines[i]), !startsBlock(lines[i]) {
                 if lines[i].contains("|"), i + 1 < lines.count, separator(lines[i + 1]) != nil { break }
+                if lines[i].trimmingCharacters(in: .whitespaces).hasPrefix("!["),
+                   Self.imagesOnly(lines[i].trimmingCharacters(in: .whitespaces)) != nil { break }
                 para.append(lines[i].trimmingCharacters(in: .whitespaces)); i += 1
             }
             out.append(.paragraph(para.joined(separator: "\n")))

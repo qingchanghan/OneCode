@@ -331,6 +331,18 @@ final class ReplyTextView: NSTextView {
             Theme.inkNS.withAlphaComponent(dark ? 0.10 : 0.05).setFill()
             hoverRow.insetBy(dx: 1, dy: 0.5).fill()
         }
+        // Horizontal rules (`---`): TextKit ignores plain NSTextBlock borders, so draw them here cleanly.
+        storage.enumerateAttribute(.mdRule, in: NSRange(location: 0, length: storage.length)) { value, range, _ in
+            guard value != nil else { return }
+            let glyphs = layout.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+            let rect = layout.lineFragmentRect(forGlyphAt: glyphs.location, effectiveRange: nil)
+                .offsetBy(dx: textContainerOrigin.x, dy: textContainerOrigin.y)
+            let style = storage.attribute(.paragraphStyle, at: range.location, effectiveRange: nil) as? NSParagraphStyle
+            let left = style?.headIndent ?? 0
+            let y = floor(rect.minY + 4) + 0.5
+            NSColor.labelColor.withAlphaComponent(dark ? 0.14 : 0.10).setFill()
+            NSRect(x: textContainerOrigin.x + left, y: y, width: max(20, container.size.width - left), height: 1).fill()
+        }
         // Quotes: a callout with a soft fill and an accent bar.
         storage.enumerateAttribute(.quoteBlock, in: NSRange(location: 0, length: storage.length)) { value, range, _ in
             guard value is QuoteMark else { return }
@@ -542,6 +554,7 @@ extension NSAttributedString.Key {
     static let codeBlock = NSAttributedString.Key("OneCodeCodeBlock")
     static let tableFrame = NSAttributedString.Key("OneCodeTableFrame")
     static let quoteBlock = NSAttributedString.Key("OneCodeQuote")
+    static let mdRule = NSAttributedString.Key("OneCodeRule")
     static let tableHeader = NSAttributedString.Key("OneCodeTableHeader")
     static let inlineCode = NSAttributedString.Key("OneCodeInlineCode")
     static let levelBadge = NSAttributedString.Key("OneCodeLevelBadge")
@@ -878,12 +891,12 @@ enum MarkdownAttributed {
                         }
                     }
                 case .rule:
-                    let b = NSTextBlock()
-                    b.setWidth(1, type: .absoluteValueType, for: .border, edge: .maxY)
-                    b.setBorderColor(NSColor.separatorColor, for: .maxY)
-                    b.setWidth(10, type: .absoluteValueType, for: .margin, edge: .maxY)
-                    let line = NSMutableAttributedString(string: "\n", attributes: [.font: NSFont.systemFont(ofSize: 4), .mdRaw: lead + "---"])
-                    line.addAttribute(.paragraphStyle, value: style(indent: indent, after: 0, blocks: [b]), range: NSRange(location: 0, length: 1))
+                    // Drawn explicitly in ReplyTextView.drawBackground (TextKit ignores plain NSTextBlock borders).
+                    let line = NSMutableAttributedString(string: "\n", attributes: [
+                        .font: NSFont.systemFont(ofSize: 6), .mdRule: true, .mdRaw: lead + "---"
+                    ])
+                    line.addAttribute(.paragraphStyle, value: style(indent: indent, before: 8, after: 14, blocks: wrap),
+                                      range: NSRange(location: 0, length: line.length))
                     out.append(line)
                 case .image(let alt, let source):
                     let line = NSMutableAttributedString(string: "🖼 " + (alt.isEmpty ? (source as NSString).lastPathComponent : alt) + "\n",

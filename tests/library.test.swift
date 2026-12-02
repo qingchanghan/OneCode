@@ -143,6 +143,13 @@ enum LibraryChecks {
         precondition(phases.count == 1 && phases[0].heading?.title == "优化 任务准备" && phases[0].items.count == 1 && phases[0].items[0].count == 2 && phases[0].items[0].addedLines == 34 && phases[0].items[0].removedLines == 6, "phase + merge: \(phases)")
         let clockOnly = ActivityBlock.timeline([Event(kind: "activity", text: "now", truncated: false, activityType: "clock")], start: 0)
         precondition(clockOnly.isEmpty, "clock hidden")
+        // Images immediately following a list line (with angle brackets / spaces) parse as .image blocks
+        let imgBlocks = Markdown.parse(["- 结果：", "  ![截图](</tmp/a b.png>)", "---", "结尾"])
+        if case .list(_, _, let items) = imgBlocks.first, items.first?.blocks.count == 2,
+           case .image(let alt, let src) = items.first?.blocks[1] {
+            precondition(alt == "截图" && src == "/tmp/a b.png", "nested image parse")
+        } else { preconditionFailure("expected nested image block: \(imgBlocks)") }
+        precondition(imgBlocks.contains(.rule), "rule block parsed")
         // P0 #1: Agent question separates from user bubble
         let qaEvent = Event(kind: "user", text: "<send_user_message_question_reply>\n[{\"question\":\"请确认共享机？\",\"answer\":\"可以用\"}]\n</send_user_message_question_reply>", truncated: false)
         precondition(qaEvent.questionReplies?.count == 1 && qaEvent.questionReplies?[0].question == "请确认共享机？" && qaEvent.displayText == "可以用", "Q&A separation")
