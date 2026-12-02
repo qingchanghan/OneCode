@@ -185,7 +185,8 @@ async def connected_codex(req):
     home = Path(os.getenv("CODEX_HOME") or Path.home()/".codex")
     socket = (home/"app-server-control/app-server-control.sock").resolve()
     async with aiohttp.ClientSession(connector=aiohttp.UnixConnector(path=str(socket))) as session:
-        async with session.ws_connect("http://localhost/", max_msg_size=64*1024*1024) as ws:
+        # Large threads can answer with very big messages; the reads below avoid them, but never drop the socket over one.
+        async with session.ws_connect("http://localhost/", max_msg_size=1024*1024*1024) as ws:
             seq = 0
             async def rpc(method, params):
                 nonlocal seq
@@ -233,21 +234,26 @@ async def connected_codex(req):
                 if req["op"] == "interrupt": return {"accepted":True,"idle":True}
                 if req["op"] != "send": raise NativeError("这轮已经结束，引导未发送")
                 await rpc("thread/resume", {"threadId":sid})
+            async def active_turn():
+                """The in-progress turn from the newest few turns. Reading the whole thread with its
+                turns returned 120+ MB for long conversations, on every status check while running."""
+                try:
+                    page = await rpc("thread/turns/list", {"threadId":sid, "limit":3})
+                    turns = page.get("data", [])
+                except NativeError:
+                    turns = (await rpc("thread/read", {"threadId":sid, "includeTurns":True}))["thread"].get("turns", [])
+                    turns = list(reversed(turns))
+                return next((turn["id"] for turn in turns if turn.get("status") == "inProgress"), None)
             thread=(await rpc("thread/read",{"threadId":sid,"includeTurns":False}))["thread"]
             running=thread.get("status",{}).get("type")=="active"
             expected = req.get("expectedTurnId")
             if running and (req["op"] == "status" or (req["op"] == "steer" and not expected)):
-                thread = (await rpc("thread/read", {"threadId":sid, "includeTurns":True}))["thread"]
-                expected = next((turn["id"] for turn in reversed(thread.get("turns", []))
-                                 if turn.get("status") == "inProgress"), None)
+                expected = await active_turn()
             if req["op"] == "status":
                 return {"connected":True, "running":running, "turn":expected}
             if req["op"] == "interrupt":
                 if not running: return {"accepted":True,"idle":True}
-                if not expected:
-                    thread = (await rpc("thread/read", {"threadId":sid, "includeTurns":True}))["thread"]
-                    expected = next((turn["id"] for turn in reversed(thread.get("turns", []))
-                                     if turn.get("status") == "inProgress"), None)
+                if not expected: expected = await active_turn()
                 if not expected: raise NativeError("没有找到正在运行的轮次")
                 await rpc("turn/interrupt", {"threadId":sid, "turnId":expected})
                 return {"accepted":True}
