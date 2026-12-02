@@ -11,7 +11,9 @@ struct Session: Codable, Hashable, LibrarySession {
     var folder: String { project.isEmpty ? "无项目" : URL(fileURLWithPath: project).lastPathComponent }
     /// Created but never used; the reader titles these "新会话（尚无消息）".
     var isEmpty: Bool { title.hasPrefix("新会话（尚无消息）") }
-    var canControl: Bool { (agent == "Codex" && host != "local") || agent == "DeepSeek Harness" }
+    /// Claude Code and Antigravity continue through their CLIs (one turn at a time, no steering).
+    var canControl: Bool { (agent == "Codex" && host != "local") || ["DeepSeek Harness", "Claude Code", "Antigravity"].contains(agent) }
+    var canSteer: Bool { agent == "Codex" || agent == "DeepSeek Harness" }
 }
 struct Index: Decodable { let sessions: [Session]; let warnings, online: [String] }
 enum ClientError: LocalizedError {

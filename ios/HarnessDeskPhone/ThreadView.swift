@@ -408,7 +408,9 @@ struct ThreadView: View {
                                 .accessibilityLabel("排到下一轮").disabled(!canSubmit)
                         }
                         let steer = owner?.running == true
-                        let enabled = canSubmit && !(steer && session.agent == "Codex" && owner?.turn == nil)
+                        // Claude Code / Antigravity run one turn at a time through their CLIs: no steering.
+                        let cli = ["Claude Code", "Antigravity"].contains(session.agent)
+                        let enabled = canSubmit && !(steer && session.agent == "Codex" && owner?.turn == nil) && !(steer && cli)
                         Button { submit(steer ? "steer" : "send") } label: {
                             Group {
                                 if submitting { ProgressView().controlSize(.small).tint(DeskInk.paper(scheme)) }

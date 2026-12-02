@@ -22,6 +22,11 @@ OneCode 是一个跨机器的编码 Agent 会话客户端。在 Mac 上通过 SS
 
 各 Agent 的原生接口、已验证的组合和待验收场景见[功能验收记录](docs/requirements-status.md)。
 
+
+### Claude Code 与 Antigravity 续聊
+
+已有的 Claude Code、Antigravity 会话可以直接在 Mac、iPhone、网页和 Android 上继续发消息。OneCode 在会话所在的机器上调用官方 CLI（`claude -p --resume`、`agy --conversation`）后台跑完这一轮，回复写进原生记录后自动出现在界面上。一次一轮：回复进行中不能引导，可以先停止；暂不支持图片和切换模型。CLI 未安装或未登录时，发送会直接给出原因。本机 Codex Desktop 的会话仍只读，避免和桌面端同时写入。
+
 ## 快速开始
 
 ### 在 Mac 上打开第一条会话

@@ -231,8 +231,9 @@ function controls() {
   const selector = byId('action'), old = selector.value
   const choices = []
   if (active && owner?.connected && cursor === undefined) {
-    if (owner.running && (active.agent !== 'Codex' || owner.turn)) choices.push(['steer','引导当前轮'])
-    if (!owner.running || active.agent === 'DeepSeek Harness') choices.push(['send',owner.running?'排到下一轮':'发送消息'])
+    const cli=['Claude Code','Antigravity'].includes(active.agent)   // one turn at a time through the CLI
+    if (owner.running && !cli && (active.agent !== 'Codex' || owner.turn)) choices.push(['steer','引导当前轮'])
+    if (!owner.running || active.agent === 'DeepSeek Harness' || cli) choices.push(['send',owner.running && !cli?'排到下一轮':'发送消息'])
   }
   selector.replaceChildren(...choices.map(([value,text]) => new Option(text,value)))
   const mode = owner?.running ? 'running' : 'idle'
@@ -240,7 +241,8 @@ function controls() {
   selector.dataset.mode = mode
   selector.hidden = choices.length < 2
   const photo=active && attachments.get(draftKey(active))
-  byId('send').disabled = !choices.length || submitting || (!textarea.value.trim() && !photo)
+  const cliBusy=active && ['Claude Code','Antigravity'].includes(active.agent) && owner?.running
+  byId('send').disabled = !choices.length || submitting || cliBusy || (!textarea.value.trim() && !photo)
   textarea.hidden=byId('send').hidden=byId('turnOptions').hidden=byId('photoPick').hidden=!choices.length
   byId('turnOptions').disabled=submitting || owner?.running
   byId('photoPick').firstElementChild.textContent=photo?'已选图片':'＋ 图片'

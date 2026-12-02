@@ -467,6 +467,8 @@ struct Conversation: View {
     }
     private var canSend: Bool {
         guard let owner, !sending else { return false }
+        // CLI-backed agents take one turn at a time: wait for the running one (or stop it).
+        if owner.running && !session.canSteer { return false }
         let hasText = !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         if operation == "steer" && session.agent == "Codex" && owner.turn == nil { return false }
         return hasText || (owner.connected && !images.isEmpty)
@@ -508,7 +510,8 @@ struct Conversation: View {
                         Button { self.feedback = nil } label: { Image(systemName: "xmark") }.accessibilityLabel("关闭提示").buttonStyle(.plain).foregroundStyle(.tertiary)
                     } else if operation == "steer" {
                         ProgressView().controlSize(.mini)
-                        Text("\(session.agent) 正在回复 · 现在发送会引导当前轮").foregroundStyle(.secondary)
+                        Text(session.canSteer ? "\(session.agent) 正在回复 · 现在发送会引导当前轮" : "\(session.agent) 正在回复 · 一次一轮，可以先停止")
+                            .foregroundStyle(.secondary)
                     } else {
                         Image(systemName: "tray.and.arrow.down").foregroundStyle(.secondary)
                         Text("原生服务未连接 · 消息会加入 Codex 原生队列").foregroundStyle(.secondary)
@@ -527,7 +530,8 @@ struct Conversation: View {
                            onPasteImage: { image in addPasted(image) })
                 .frame(height: editorHeight)
             HStack(spacing: 6) {
-                if owner?.connected == true {
+                // CLI-backed agents continue with text only and keep their own model settings.
+                if owner?.connected == true && session.canSteer {
                     Button { chooseImages() } label: { Image(systemName: "plus") }.accessibilityLabel("添加图片")
                         .buttonStyle(ChromeIconStyle()).help("添加图片（也可直接粘贴或拖入）").disabled(sending)
                     modelButton
@@ -577,6 +581,7 @@ struct Conversation: View {
     }
 
     private var placeholder: String {
+        if owner?.running == true && !session.canSteer { return "\(session.agent) 正在回复，结束后可以继续发送" }
         switch operation {
         case "steer": return "补充或纠正当前轮…"
         case "queue": return "写下要排队的消息…"

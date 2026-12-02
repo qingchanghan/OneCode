@@ -144,7 +144,8 @@ class Host:
                 return await asyncio.to_thread(query,"local",dict(op="quota",agent=agent))
             request["localDesktop"]=sys.platform=="darwin"
             return await asyncio.wait_for(dispatch(request),30)
-        if agent not in ("Codex","DeepSeek Harness") or (agent=="Codex" and sys.platform=="darwin"):
+        cli = agent in ("Claude Code","Antigravity") and op in ("status","send","interrupt")
+        if not cli and (agent not in ("Codex","DeepSeek Harness") or (agent=="Codex" and sys.platform=="darwin")):
             if op=="status": return {"connected":False,"running":False,"detail":"仅查看历史"}
             raise ValueError("这条会话仅支持阅读")
         if op == "status":

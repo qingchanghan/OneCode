@@ -4,6 +4,9 @@ import base64
 import binascii
 import errno
 import json
+import re
+import subprocess
+import signal
 import os
 from pathlib import Path
 import stat
@@ -399,6 +402,103 @@ async def new_cli_session(req):
                 raise NativeError("Antigravity 登录已失效，请在所选机器上登录 agy 后再创建")
     raise NativeError("Antigravity 未确认首轮完成，请检查原生登录状态并核对最近会话")
 
+# Continuing existing Claude Code / Antigravity conversations: their CLIs resume a conversation by
+# ID. A turn can take minutes, so the CLI runs detached; its pid file tells status whether it is busy,
+# and the native transcript (which the CLI appends to) is what the clients read.
+def cli_runs_dir():
+    for base in (os.environ.get("XDG_CACHE_HOME"), str(Path.home()/".cache"), "/tmp/onecode-%d" % os.getuid()):
+        if not base: continue
+        folder = Path(base)/("cli-runs" if base.startswith("/tmp/onecode-") else "onecode/cli-runs")
+        try:
+            folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if os.access(folder, os.W_OK): return folder
+        except OSError:
+            continue
+    raise NativeError("这台机器上没有可写的缓存目录")
+
+def cli_pid_file(agent, sid):
+    return cli_runs_dir()/(("claude-" if agent == "Claude Code" else "agy-") + re.sub(r"[^A-Za-z0-9_.:-]", "_", sid) + ".pid")
+
+def cli_running(agent, sid):
+    try:
+        pid = int(cli_pid_file(agent, sid).read_text().strip())
+        os.kill(pid, 0)
+        return pid
+    except (OSError, ValueError):
+        return None
+
+def cli_exe(agent):
+    name = "claude" if agent == "Claude Code" else "agy"
+    exe = shutil.which(name) or str(Path.home()/".local"/"bin"/name)
+    return exe if os.access(exe, os.X_OK) else None
+
+def claude_cwd(sid):
+    folder = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home()/".claude")/"projects"
+    for file in folder.glob("*/"+sid+".jsonl"):
+        with open(file, encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                try: cwd = json.loads(line).get("cwd")
+                except ValueError: continue
+                if isinstance(cwd, str) and os.path.isdir(cwd): return cwd
+    return str(Path.home())
+
+async def cli_session(req):
+    agent, sid, op = req["agent"], req["id"], req["op"]
+    exe = cli_exe(agent)
+    if op == "status":
+        if not exe: return {"connected":False,"running":False,"detail":"这台机器未安装 " + ("claude" if agent == "Claude Code" else "agy") + " CLI，仅查看历史"}
+        return {"connected":True,"running":cli_running(agent, sid) is not None}
+    if not exe: raise NativeError("这台机器未安装可用的 " + ("claude" if agent == "Claude Code" else "agy") + " CLI")
+    if op == "interrupt":
+        pid = cli_running(agent, sid)
+        if pid is None: return {"accepted":True,"idle":True}
+        try: os.killpg(pid, signal.SIGINT)
+        except OSError: pass
+        return {"accepted":True}
+    if op == "steer": raise NativeError(agent + " 不支持引导进行中的一轮，请等这一轮结束后再发送")
+    if op != "send": raise NativeError(agent + " 暂不支持此操作")
+    if req.get("images"): raise NativeError(agent + " 续聊暂不支持图片")
+    text = req.get("text", "")
+    if cli_running(agent, sid) is not None: raise NativeError("上一轮还在进行，请等它结束或先停止")
+    if agent == "Claude Code":
+        args, data, cwd = [exe, "-p", "--resume", sid, "--output-format", "json"], text.encode(), claude_cwd(sid)
+    else:
+        raw = sid.split(":", 1)[1] if sid.startswith(("antigravity-cli:", "antigravity:")) else sid
+        args = [exe, "--conversation", raw, "--input-format", "stream-json", "--output-format", "stream-json"]
+        data, cwd = (json.dumps({"event":"user","message":{"content":text}})+"\n").encode(), str(Path.home())
+    log_path = cli_runs_dir()/(cli_pid_file(agent, sid).stem + ".log")
+    log = open(log_path, "wb")
+    proc = subprocess.Popen(args, cwd=cwd, stdin=subprocess.PIPE, stdout=log, stderr=log, start_new_session=True)
+    proc.stdin.write(data); proc.stdin.close()
+    cli_pid_file(agent, sid).write_text(str(proc.pid))
+    # Login and configuration problems end the CLI within a second or two; report them instead of
+    # pretending the message went through.
+    for _ in range(12):
+        await asyncio.sleep(0.5)
+        if proc.poll() is not None: break
+    if proc.poll() is not None and (proc.returncode or cli_failed(agent, log_path)):
+        raise NativeError(cli_failed(agent, log_path) or (agent + " 没有完成这一轮（退出码 %d），请在这台机器上检查 CLI" % proc.returncode))
+    return {"accepted":True}
+
+def cli_failed(agent, log_path):
+    """The CLI's own error from its output, phrased for the user; empty when it succeeded."""
+    try: text = log_path.read_text(errors="replace")[-20000:]
+    except OSError: return ""
+    for line in reversed(text.splitlines()):
+        try: event = json.loads(line)
+        except ValueError: continue
+        result = event.get("result") if agent == "Antigravity" and event.get("event") == "result" else event if agent == "Claude Code" else None
+        if not isinstance(result, dict): continue
+        error = str(result.get("error") or (result.get("result") if result.get("is_error") else "") or "")
+        if result.get("status") == "ERROR" or result.get("is_error"):
+            if "auth" in error.lower() or "log in" in error.lower() or "login" in error.lower():
+                return agent + " 在这台机器上未登录或登录已失效，请先在终端里登录后再发送"
+            return agent + " 未完成这一轮：" + (error[:200] or "未知错误")
+        return ""
+    if "authentication" in text.lower() or "not logged in" in text.lower():
+        return agent + " 在这台机器上未登录或登录已失效，请先在终端里登录后再发送"
+    return ""
+
 async def dispatch(req):
     if req.get("op") == "create":
         req["project"] = project_directory(req.get("project"))
@@ -422,6 +522,7 @@ async def dispatch(req):
         return await stdio_codex(req)
     if req["agent"]=="Codex":return await codex(req)
     if req["agent"]=="DeepSeek Harness":return await deepseek(req)
+    if req["agent"] in ("Claude Code","Antigravity") and req["op"] in ("status","send","steer","interrupt"): return await cli_session(req)
     return {"connected":False,"running":False,"detail":"当前只支持历史阅读"}
 
 if __name__=="__main__":
@@ -431,6 +532,8 @@ if __name__=="__main__":
         print(json.dumps(asyncio.run(asyncio.wait_for(dispatch(request), 180 if request.get("op")=="create" else 25))))
     except NativeError as exc:sys.exit(str(exc))
     except asyncio.TimeoutError:sys.exit("未在时限内收到原生确认，请先查看最近会话再决定是否重试")
+    except (UnicodeError,PermissionError,FileNotFoundError) as exc:
+        sys.exit("原生服务出错（%s：%s）"%(type(exc).__name__,str(exc)[:160]))
     except (OSError,aiohttp.ClientError,ValueError,KeyError) as exc:
         # aiohttp exceptions can contain a URL issued for pairing.
         sys.exit("原生服务连接失败（%s）；请核对主机与运行版本。"%type(exc).__name__)
