@@ -335,12 +335,13 @@ final class ReplyTextView: NSTextView {
         storage.enumerateAttribute(.mdRule, in: NSRange(location: 0, length: storage.length)) { value, range, _ in
             guard value != nil else { return }
             let glyphs = layout.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+            guard glyphs.location != NSNotFound, glyphs.length > 0 else { return }
             let rect = layout.lineFragmentRect(forGlyphAt: glyphs.location, effectiveRange: nil)
                 .offsetBy(dx: textContainerOrigin.x, dy: textContainerOrigin.y)
             let style = storage.attribute(.paragraphStyle, at: range.location, effectiveRange: nil) as? NSParagraphStyle
             let left = style?.headIndent ?? 0
             let y = floor(rect.minY + 4) + 0.5
-            NSColor.labelColor.withAlphaComponent(dark ? 0.14 : 0.10).setFill()
+            NSColor.labelColor.withAlphaComponent(dark ? 0.16 : 0.12).setFill()
             NSRect(x: textContainerOrigin.x + left, y: y, width: max(20, container.size.width - left), height: 1).fill()
         }
         // Quotes: a callout with a soft fill and an accent bar.
@@ -891,9 +892,9 @@ enum MarkdownAttributed {
                         }
                     }
                 case .rule:
-                    // Drawn explicitly in ReplyTextView.drawBackground (TextKit ignores plain NSTextBlock borders).
-                    let line = NSMutableAttributedString(string: "\n", attributes: [
-                        .font: NSFont.systemFont(ofSize: 6), .mdRule: true, .mdRaw: lead + "---"
+                    // Use a zero-width space so TextKit always allocates a glyph and trailing-\n trimming keeps it.
+                    let line = NSMutableAttributedString(string: "\u{200B}\n", attributes: [
+                        .font: NSFont.systemFont(ofSize: 8), .mdRule: true, .mdRaw: lead + "---"
                     ])
                     line.addAttribute(.paragraphStyle, value: style(indent: indent, before: 8, after: 14, blocks: wrap),
                                       range: NSRange(location: 0, length: line.length))
