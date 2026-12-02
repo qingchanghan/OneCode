@@ -16,11 +16,22 @@ extension EnvironmentValues {
         set { self[ImageLoaderKey.self] = newValue }
     }
 }
+/// Decoded attachment thumbnails, so a row scrolling back into view does not fetch again.
+private final class ImageMemo: @unchecked Sendable {
+    static let shared = ImageMemo()
+    private final class Entry { let image: CGImage; let data: Data; init(_ i: CGImage, _ d: Data) { image = i; data = d } }
+    private let cache: NSCache<NSString, Entry> = { let c = NSCache<NSString, Entry>(); c.countLimit = 60; return c }()
+    func get(_ key: String) -> (CGImage, Data)? { cache.object(forKey: key as NSString).map { ($0.image, $0.data) } }
+    func set(_ key: String, _ image: CGImage, _ data: Data) { cache.setObject(Entry(image, data), forKey: key as NSString) }
+}
+
 private struct InlineImage: View {
     let reference: ImageReference
     @Environment(\.sessionImage) private var load
     @State private var image: CGImage?
     @State private var original: Data?
+    /// Only content-addressed attachments are shared (an index alone is not unique across conversations).
+    private var memoKey: String? { reference.nativeId }
     @State private var issue: String?
     @State private var retry = 0
     @State private var zoomed = false
@@ -44,6 +55,7 @@ private struct InlineImage: View {
             }
         }.task(id: retry) {
             guard let load, image == nil else { return }
+            if let key = memoKey, let (cached, data) = ImageMemo.shared.get(key) { image = cached; original = data; return }
             do {
                 let value = try await load(reference)
                 guard let data = Data(base64Encoded: value.data), data.count <= 6 * 1024 * 1024,
@@ -53,6 +65,7 @@ private struct InlineImage: View {
                         kCGImageSourceCreateThumbnailWithTransform: true,
                         kCGImageSourceThumbnailMaxPixelSize: 1024] as CFDictionary)
                 else { throw CocoaError(.fileReadCorruptFile) }
+                if let key = memoKey { ImageMemo.shared.set(key, cg, data) }
                 if !Task.isCancelled { image = cg; original = data }
             } catch { if !Task.isCancelled { issue = error.localizedDescription } }
         }

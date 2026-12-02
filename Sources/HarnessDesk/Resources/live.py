@@ -12,6 +12,7 @@ from pathlib import Path
 import stat
 import shutil
 import sys
+import time
 import uuid
 from urllib.parse import urlsplit, parse_qs
 import aiohttp
@@ -271,6 +272,15 @@ async def connected_codex(req):
             result=await rpc("turn/start",args)
             return {"accepted":True,"turn":result["turn"]["id"]}
 
+def dsh_recently_written(sid, seconds=120):
+    """Whether this Session's record changed in the last two minutes (DSH writes as a turn streams)."""
+    home=Path(os.getenv("DSH_HOME") or Path.home()/".dsh")/"sessions"
+    for file in home.glob("*/"+sid+"/session*"):
+        try:
+            if time.time()-file.stat().st_mtime < seconds: return True
+        except OSError: continue
+    return False
+
 def dsh_servers():
     directory=Path(os.getenv("DSH_HOME") or Path.home()/".dsh")/"web-instances"
     for file in directory.glob("*.json"):
@@ -312,13 +322,30 @@ async def deepseek(req):
                     value=await rpc("session/rename",{"request":{"sessionId":sid,"title":req["title"]}})
                 except NativeError: continue
                 return {"accepted":True,"title":(value or {}).get("title",req["title"])}
-            page=await rpc("session/list",{"_request":{}})
-            row=next((s for s in page.get("items",[]) if s.get("sessionId")==sid),None)
-            if not row:continue
-            running=bool(row.get("running"))
+            # Attachments need no session row at all.
+            if req["op"]=="attachment":
+                result=await rpc("session/attachment",{"request":{"sessionId":sid,"attachmentId":req["attachmentId"]}})
+                return {"data":result["data"],"mediaType":result["attachment"]["mediaType"]}
+            # One Session's own projections answer in milliseconds; session/list can take 30 s when the
+            # service waits on an attached host, which timed out every status check and image load.
+            snapshot=await rpc("session/projections",{"request":{"sessionId":sid}})
+            if not snapshot:continue
+            values=snapshot.get("values") or {}
+            running=None
+            try:
+                page=await asyncio.wait_for(rpc("session/list",{"_request":{}}),1.5)
+                row=next((s for s in page.get("items",[]) if s.get("sessionId")==sid),None)
+                if row is not None: running=bool(row.get("running"))
+            except asyncio.TimeoutError:
+                pass
+            if running is None:
+                # The newest turn has no response yet and the record moved recently: still running.
+                outline=values.get("turnOutline") or []
+                last=outline[-1] if outline else {}
+                running=bool(outline) and not last.get("response") and dsh_recently_written(sid)
             if req["op"]=="info":
                 catalog=await rpc("session/modelCatalog",{})
-                projections=(row.get("projections") or {}).get("values") or {}
+                projections=values
                 selection=projections.get("modelSelection") or {}
                 pressure=projections.get("contextPressure") or {}
                 selected=selection.get("next") or selection.get("lastUsed") or catalog.get("default") or {}
@@ -329,9 +356,6 @@ async def deepseek(req):
                         "effort":selected.get("reasoningEffort"),
                         "context":{k:pressure[k] for k in ("contextWindow","pressureTokens","projectedTokens")
                                    if type(pressure.get(k)) is int and pressure[k]>=0}}
-            if req["op"]=="attachment":
-                result=await rpc("session/attachment",{"request":{"sessionId":sid,"attachmentId":req["attachmentId"]}})
-                return {"data":result["data"],"mediaType":result["attachment"]["mediaType"]}
             if req["op"]=="status":return {"connected":True,"running":running}
             if req["op"]=="interrupt":
                 if not running: return {"accepted":True,"idle":True}
