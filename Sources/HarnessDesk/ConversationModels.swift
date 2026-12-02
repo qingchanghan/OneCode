@@ -34,17 +34,20 @@ struct Event: Decodable, Hashable {
     var callID, toolName, command, toolStatus: String?
     var subject: String? = nil
     var summary: String? = nil
+    /// Unified diff and line counts for file-editing tools (`edit`, `write`, `apply_patch`).
+    var diff: String? = nil
+    var added: Int? = nil
+    var removed: Int? = nil
     /// Epoch milliseconds when the native record wrote this event, if known.
     var at: Double? = nil
     /// Model that wrote this reply, from the native record.
     var model: String? = nil
     /// DeepSeek Harness reports finished background jobs as a user-role message; it is not the user speaking.
     struct BackgroundNotice: Equatable { let job: String; let command: String; let status: String; let exitCode: String? }
+    private static let rxBackgroundNotice = try! NSRegularExpression(pattern: #"^background job (\S+) \((?:\w+): ([\s\S]*)\) finished \[status: ([^,\]]+)(?:, exit code: (-?\d+))?\]"#)
     var backgroundNotice: BackgroundNotice? {
         guard kind == "user", text.hasPrefix("background job ") else { return nil }
-        let pattern = #"^background job (\S+) \((?:\w+): ([\s\S]*)\) finished \[status: ([^,\]]+)(?:, exit code: (-?\d+))?\]"#
-        guard let regex = try? NSRegularExpression(pattern: pattern),
-              let m = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) else {
+        guard let m = Self.rxBackgroundNotice.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) else {
             let job = text.dropFirst("background job ".count).split(separator: " ").first.map(String.init) ?? ""
             return BackgroundNotice(job: job, command: "", status: "", exitCode: nil)
         }
@@ -94,6 +97,8 @@ struct Event: Decodable, Hashable {
             || v.hasPrefix("<system-reminder>")
             || v.hasPrefix("Current runtime context.")
             || v.hasPrefix("This is an automatically generated checkpoint")
+            || v.hasPrefix("The approval policy changed")
+            || v.hasPrefix("Time sampled while preparing")
             || v == "</compacted-summary>"
             || v.hasPrefix("## Primary Request and Intent")
     }

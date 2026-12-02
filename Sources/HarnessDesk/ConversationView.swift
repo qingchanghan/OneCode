@@ -36,6 +36,8 @@ struct Conversation: View {
     @State private var goal: NativeGoal?
     @State private var quota: NativeQuota?
     @State private var settingsOpen = false
+    @State private var effortOpen = false
+    @State private var viewportWidth: CGFloat = 760
     @State private var infoIssue = ""
     @State private var options = TurnOptions()
     @State private var images = [DraftImage]()
@@ -169,7 +171,22 @@ struct Conversation: View {
                     draft = last.text.split(separator: "\n", omittingEmptySubsequences: false).prefix(3).map { "> " + $0 }.joined(separator: "\n") + "\n\n"
                 }
             case "send": if canSend { Task { await send(operation, turn: operation == "steer" ? owner?.turn : nil) } }
-            case "close": settingsOpen = false; inspector = false; finding = false; findText = ""
+            case "wideTableTest":
+                // Tour acceptance test: inject a 10-column numeric benchmark table in memory only.
+                let md = """
+                ### 10 列数值压测对比表
+
+                下面对比不同批次下的 `MTP draft decode` 指标，接口见 `https://example.com/bench/sbo-10col`：
+
+                | 配置 / Batch | MTP draft decode | Prefill TTFT (ms) | Decode ITL (ms) | Forward (ms) | Output TPS | KV Hit (%) | SBO Overlap | Copy (ms) | SBO 收益 |
+                |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+                | BS64，随机 token | 1.13 | 124.5 | 8.42 | 21.08 | 7,600 | ≈96.12% | 94.2% | 0.42 | 快 1.24% |
+                | BS128，MTP 892 | 2.39 | 189.2 | 10.64 | 31.45 | 14,220 | ≈97.32% | 98.5% | 0.78 | 快 0.95% |
+                | BS256，随机 token，固定输入 65,536 | 3.80 | 312.8 | 11.72 | 40.75 | 23,886 | ≈98.42% | 99.6% | 1.10 | 慢 0.72% |
+                | BS512，MTP 892 满批 | 3.82 | 540.1 | 15.20 | 58.28 | 33,685 | ≈97.13% | 99.1% | 2.04 | 快 1.48% |
+                """
+                events.append(Event(kind: "assistant", text: md, truncated: false)); revision += 1; scrollRequest += 1
+            case "close": settingsOpen = false; effortOpen = false; inspector = false; finding = false; findText = ""
             default: break
             }
         }
@@ -366,9 +383,10 @@ struct Conversation: View {
                     if owner?.running == true && before == nil {
                         LiveStatusRow(agent: session.agent, events: events, start: pageStart).transition(.opacity)
                     }
-                }.padding(.top, 28).padding(.bottom, 20).frame(maxWidth: MacChrome.readingWidth)
+                }.padding(.top, 28).padding(.bottom, 56).frame(maxWidth: MacChrome.readingWidth)
                     .padding(.horizontal, 28)
                     .frame(maxWidth: .infinity)
+                    .environment(\.transcriptMainWidth, viewportWidth)
                     .overlayScrollbars()
                 // Outside the lazy stack so its position is always reported.
                 Color.clear.frame(height: 1).id("bottom")
@@ -387,7 +405,13 @@ struct Conversation: View {
                 LinearGradient(colors: [Theme.canvas(scheme), Theme.canvas(scheme).opacity(0)], startPoint: .top, endPoint: .bottom)
                     .frame(height: 16).allowsHitTesting(false)
             }
-            .background { GeometryReader { box in Color.clear.onAppear { viewport = box.size.height }.onChange(of: box.size.height) { _, h in viewport = h } } }
+            .background {
+                GeometryReader { box in
+                    Color.clear
+                        .onAppear { viewport = box.size.height; viewportWidth = box.size.width }
+                        .onChange(of: box.size) { _, s in viewport = s.height; viewportWidth = s.width }
+                }
+            }
             .onPreferenceChange(BottomEdge.self) { edge in
                 // The end marker is lazily created: when it is gone we are far from the bottom.
                 // Two thresholds, so a small reflow can never flip the state back and forth: each flip
@@ -402,12 +426,10 @@ struct Conversation: View {
                 if loading && events.isEmpty { ProgressView().controlSize(.small) }
                 else if events.isEmpty { emptyState }
             }
-            .overlay(alignment: .bottom) {
+            // Anchored in the bottom-right gutter above the composer + 56 pt scroll bottom buffer so it never covers text (Item 7).
+            .overlay(alignment: .bottomTrailing) {
                 if !following && before == nil && !events.isEmpty {
                     let fresh = seenCount.map { events.count > $0 } ?? false
-                    // A fade under the capsule so text runs out of sight instead of under the button.
-                    LinearGradient(colors: [Theme.canvas(scheme).opacity(0), Theme.canvas(scheme)], startPoint: .top, endPoint: .bottom)
-                        .frame(height: 56).allowsHitTesting(false).transition(.opacity)
                     Button { withAnimation(Theme.spring) { scroll.scrollTo("bottom", anchor: .bottom) } } label: {
                         HStack(spacing: 5) {
                             Image(systemName: "arrow.down").font(.system(size: 11, weight: .semibold))
@@ -418,7 +440,7 @@ struct Conversation: View {
                         .background(.regularMaterial, in: Capsule(style: .circular))
                         .overlay { Capsule(style: .circular).strokeBorder(fresh ? Theme.accent(scheme).opacity(0.35) : Theme.border(scheme), lineWidth: 0.8) }
                         .shadow(color: Theme.Shadow.float(scheme).color, radius: 12, y: 4)
-                    }.buttonStyle(.plain).padding(.bottom, 12).help("回到底部").accessibilityLabel(fresh ? "有新消息，回到底部" : "回到底部")
+                    }.buttonStyle(.plain).padding(.trailing, 24).padding(.bottom, 10).help("回到底部").accessibilityLabel(fresh ? "有新消息，回到底部" : "回到底部")
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
@@ -655,38 +677,52 @@ struct Conversation: View {
             }
     }
 
-    /// Separate reasoning-effort selector next to the model pill (Item 19).
+    /// Separate reasoning-effort pill styled identically to `modelButton` (no blue Menu link tint, Item 11).
     @ViewBuilder private var effortButton: some View {
         if let info = nativeInfo, let choice = options.selected(in: info), !choice.efforts.isEmpty {
             let current = options.effectiveEffort(info, choice)
-            Menu {
-                ForEach(choice.efforts, id: \.self) { level in
-                    Button {
-                        options.model = choice.model; options.provider = choice.provider; options.effort = level
-                    } label: {
-                        HStack {
-                            Text(TurnOptions.name(level) + (level == choice.defaultEffort ? "（默认）" : ""))
-                            if level == current { Image(systemName: "checkmark") }
-                        }
-                    }
-                }
-                if options.effort != nil {
-                    Divider()
-                    Button("恢复原生强度") { options.effort = nil }
-                }
-            } label: {
-                HStack(spacing: 4) {
+            Button { effortOpen.toggle() } label: {
+                HStack(spacing: 5) {
                     Image(systemName: "gauge.with.dots.needle.67percent").font(.system(size: 10.5)).foregroundStyle(Theme.text3(scheme))
-                    Text(current.map(TurnOptions.name) ?? "默认").lineLimit(1).foregroundStyle(Theme.text2(scheme))
+                    Text(current.map(TurnOptions.name) ?? "默认").lineLimit(1).foregroundStyle(Theme.text1(scheme))
                     if options.effort != nil { Circle().fill(Theme.accent(scheme)).frame(width: 5, height: 5) }
                     Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold)).foregroundStyle(Theme.text3(scheme))
                 }.font(.system(size: 12)).padding(.horizontal, 9).frame(height: 28)
-                    .background(Theme.subtle(scheme), in: Capsule(style: .circular))
+                    .background(Theme.subtle(scheme).opacity(effortOpen ? 1.5 : 1), in: Capsule(style: .circular))
                     .contentShape(Capsule(style: .circular))
             }
-            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+            .buttonStyle(.plain)
             .help(owner?.running == true ? "当前轮结束后可调整" : "下一轮的推理强度")
             .disabled(owner?.running == true || sending)
+            .popover(isPresented: $effortOpen, arrowEdge: .top) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("推理强度").font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
+                        .padding(.horizontal, 10).padding(.top, 8).padding(.bottom, 4)
+                    ForEach(choice.efforts, id: \.self) { level in
+                        let active = level == current
+                        Button {
+                            options.model = choice.model; options.provider = choice.provider; options.effort = level
+                            effortOpen = false
+                        } label: {
+                            HStack(spacing: 8) {
+                                Text(TurnOptions.name(level) + (level == choice.defaultEffort ? "（默认）" : ""))
+                                    .foregroundStyle(active ? Theme.accent(scheme) : Theme.text1(scheme))
+                                Spacer(minLength: 16)
+                                if active { Image(systemName: "checkmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.accent(scheme)) }
+                            }.font(.system(size: 12.5)).padding(.horizontal, 10).frame(height: 28).contentShape(Rectangle())
+                        }.buttonStyle(SidebarRowStyle())
+                    }
+                    if options.effort != nil {
+                        Divider().padding(.vertical, 4)
+                        Button {
+                            options.effort = nil; effortOpen = false
+                        } label: {
+                            Text("恢复原生强度").font(.system(size: 12)).foregroundStyle(Theme.text2(scheme))
+                                .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 10).frame(height: 26).contentShape(Rectangle())
+                        }.buttonStyle(SidebarRowStyle())
+                    }
+                }.padding(.bottom, 6).padding(.horizontal, 4).frame(width: 172)
+            }
         }
     }
 

@@ -484,21 +484,23 @@ function timelineItems(events,start) {
     const card=disclosure('run'+run.id,[runSummary(steps),failed?'有失败':null,seconds].filter(Boolean).join(' · '),'process')
     if (failed) card.classList.add('failed')
     for (const {id,event,results} of steps) {
-      const label=({diff:'文件修改',goal:'目标',clock:'时间上下文',tool:'工具调用',summary:'思考摘要',result:'工具结果'})[event.activityType || event.kind] || '步骤'
+      if (event.activityType === 'clock') continue
+      const label=({diff:'编辑',goal:'目标',tool:'命令',summary:'思考',result:'工具结果'})[event.activityType || event.kind] || '步骤'
       const named=event.kind==='tool' && event.toolName
+      const lowerTool=String(event.toolName || '').toLowerCase()
+      const isTodo=lowerTool.includes('todo') || lowerTool.includes('plan')
       const parsed=event.command ? unwrapCommand(event.command, event.subject) : null
       let title=(event.summary && !/@exec|tools\./.test(event.summary) ? event.summary : null) || parsed?.title || event.subject || (named ? '' : event.text) || label
       title=String(title).split('\n').find(l=>l.trim()) || label
-      // Reasoning summaries start with a Markdown heading; show it as text.
       if (event.kind==='summary') title=title.replace(/^#+\s*/,'').replace(/\*\*|__|`/g,'')
       const msStep=(event.at && results[results.length-1]?.at >= event.at) ? results[results.length-1].at - event.at : null
-      const durTag=msStep>=50 ? (msStep<10000 ? (msStep/1000).toFixed(1)+'s' : msStep<60000 ? Math.floor(msStep/1000)+'s' : Math.floor(msStep/60000)+':'+String(Math.floor(msStep%60000/1000)).padStart(2,'0')) : ''
-      const isExec=named && /^(exec|bash|shell|commandexecution|exec_command|run_command)$/i.test(event.toolName) && parsed?.kind!=='wait'
-      const detail=disclosure('step'+id,[(isExec ? '' : (parsed?.kind==='wait' ? '等待' : (named ? event.toolName : label))), title.slice(0,90), durTag].filter(Boolean).join(' · '))
+      const durTag=msStep>=5000 ? duration(msStep) : ''
+      const tagLabel=isTodo ? '待办' : parsed?.kind==='wait' ? '等待' : event.diff || event.activityType==='diff' || /edit|write|patch/.test(lowerTool) ? '编辑' : /read|view/.test(lowerTool) ? '读取' : /grep|glob|search|find/.test(lowerTool) ? '搜索' : label
+      const delta=event.diff && (event.added || event.removed) ? `${event.added ? '+'+event.added : ''} ${event.removed ? '−'+event.removed : ''}`.trim() : ''
+      const detail=disclosure('step'+id,[tagLabel, title.slice(0,90), delta, durTag].filter(Boolean).join(' · '))
       const status=results[results.length-1]?.toolStatus || event.toolStatus
-      if (event.activityType === 'diff') {
-        const own=named && event.text===event.toolName ? null : event.text
-        detail.append(patch([own,...results.map(r=>r.text)].filter(Boolean).join('\n')))
+      if (event.activityType === 'diff' || event.diff) {
+        detail.append(patch(event.diff || [event.text,...results.map(r=>r.text)].filter(Boolean).join('\n')))
       } else if (event.kind === 'summary') {
         // Reasoning summaries read as Markdown prose beside a thin rule, not monospace logs.
         const prose=node('div',null,'reasoningProse')

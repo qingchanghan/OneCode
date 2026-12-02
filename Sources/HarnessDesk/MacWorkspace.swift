@@ -385,6 +385,11 @@ struct MacSidebar: View {
                 guard let key else { return }
                 withAnimation(.easeOut(duration: 0.15)) { reader.scrollTo(key) }
             }
+            // Soft fade into the footer so the bottom row never clips abruptly (Item 14).
+            .overlay(alignment: .bottom) {
+                LinearGradient(colors: [Theme.sidebar(scheme).opacity(0), Theme.sidebar(scheme)], startPoint: .top, endPoint: .bottom)
+                    .frame(height: 22).allowsHitTesting(false)
+            }
             }
             Divider().opacity(0.6)
             footer
@@ -465,21 +470,33 @@ struct MacSidebar: View {
 
     @ViewBuilder private var recentList: some View {
         let rows = filtered
-        let duplicates = Self.duplicateTitles(in: rows)
         let localOnly = markLocalOnly
         let pinned = store.search.isEmpty ? pins.compactMap { key in rows.first { $0.key == key } } : []
         if !pinned.isEmpty {
             heading("置顶", symbol: "pin")
-            ForEach(pinned, id: \.key) { row($0, keyPrefix: "pin", localOnly: localOnly, duplicates: duplicates) }
+            ForEach(pinned, id: \.key) { row($0, keyPrefix: "pin", localOnly: localOnly) }
         }
         let visible = Array(rows.prefix(recentLimit))
         let buckets = Dictionary(grouping: visible) { Bucket.of($0.updated) }
         ForEach(Bucket.allCases, id: \.self) { bucket in
             if let items = buckets[bucket] {
                 heading(bucket.title)
-                // Reordering when a conversation moves to the top glides instead of jumping.
-                ForEach(items, id: \.key) { session in row(session, localOnly: localOnly, duplicates: duplicates).transition(.opacity) }
-                    .animation(Theme.spring, value: items.map(\.key))
+                // In "近 7 天", suppress repeated weekday stamps on consecutive rows from the same day (Item 14).
+                let stamps: [String] = {
+                    var lastDay = ""
+                    return items.map { session in
+                        let raw = RelativeStamp.short(session.updated, grouped: true)
+                        if bucket == .week {
+                            if raw == lastDay { return "" }
+                            lastDay = raw
+                        }
+                        return raw
+                    }
+                }()
+                ForEach(Array(items.enumerated()), id: \.element.key) { idx, session in
+                    row(session, localOnly: localOnly, stampOverride: stamps[idx]).transition(.opacity)
+                }
+                .animation(Theme.spring, value: items.map(\.key))
             }
         }
         if rows.count > recentLimit {
@@ -507,7 +524,6 @@ struct MacSidebar: View {
 
     @ViewBuilder private var projectList: some View {
         let rows = filtered
-        let duplicates = Self.duplicateTitles(in: rows)
         let localOnly = markLocalOnly
         let groups = Dictionary(grouping: rows) { $0.host + "\u{1f}" + $0.project }
             .map { ProjectGroup(id: $0.key, host: $0.value[0].host, project: $0.value[0].project, sessions: $0.value) }
@@ -537,7 +553,7 @@ struct MacSidebar: View {
             if open {
                 let all = expandedProjects.contains(group.id)
                 ForEach(group.sessions.prefix(all ? group.sessions.count : 5), id: \.key) {
-                    row($0, indent: 16, showsProject: false, localOnly: localOnly, duplicates: duplicates)
+                    row($0, indent: 16, showsProject: false, localOnly: localOnly)
                 }
                 if group.sessions.count > 5 {
                     Button(all ? "收起" : "显示全部 \(group.sessions.count) 个") {
@@ -566,37 +582,19 @@ struct MacSidebar: View {
         return remote > store.sessions.count - remote
     }
 
-    /// Titles that appear more than once in the visible list get a quiet disambiguating tag (Item 25).
-    /// Computed ONCE per list render instead of per row (avoids O(N²) scans on every click).
-    private static func duplicateTitles(in list: [Session]) -> Set<String> {
-        var counts = [String: Int](minimumCapacity: list.count)
-        for s in list { counts[s.shortTitle, default: 0] += 1 }
-        return Set(counts.filter { $0.value > 1 }.keys)
-    }
+    private static let hoverStamp: DateFormatter = { let f = DateFormatter(); f.locale = Locale(identifier: "zh_CN"); f.dateFormat = "yyyy年M月d日 HH:mm"; return f }()
 
     private func row(_ session: Session, keyPrefix: String = "", indent: CGFloat = 0, showsProject: Bool = true,
-                     localOnly: Bool = false, duplicates: Set<String> = []) -> some View {
+                     localOnly: Bool = false, stampOverride: String? = nil) -> some View {
         let selected = session.key == store.selected?.key && !creating
-        let duplicate = duplicates.contains(session.shortTitle)
-        let disambiguator: String? = duplicate ? (
-            !session.folder.isEmpty && !session.shortTitle.contains(session.folder)
-                ? session.folder
-                : String(session.id.suffix(4))
-        ) : nil
+        let stamp = stampOverride ?? RelativeStamp.short(session.updated, grouped: mode == .recent && showsProject)
+        let timeNote = session.updated > 0 ? "更新于 " + Self.hoverStamp.string(from: Date(timeIntervalSince1970: session.updated / 1000)) : ""
         return Button { open(session) } label: {
             HStack(spacing: Theme.Space.s) {
                 AgentTile(agent: session.agent, running: runs.running.contains(session.key))
-                HStack(spacing: 5) {
-                    Text(verbatim: session.shortTitle).font(.system(size: 13, weight: selected ? .medium : .regular)).lineLimit(1)
-                        .foregroundStyle(selected ? Theme.accent(scheme)
-                                         : session.archived == true || hidden.contains(session.key) ? Theme.text3(scheme) : Theme.text1(scheme))
-                    if let disambiguator {
-                        Text(verbatim: disambiguator).font(.system(size: 10.5)).foregroundStyle(Theme.text3(scheme)).lineLimit(1)
-                            .padding(.horizontal, 4).frame(height: 16)
-                            .background(Theme.subtle(scheme), in: RoundedRectangle(cornerRadius: 4))
-                            .fixedSize()
-                    }
-                }
+                Text(verbatim: session.shortTitle).font(.system(size: 13, weight: selected ? .medium : .regular)).lineLimit(1)
+                    .foregroundStyle(selected ? Theme.accent(scheme)
+                                     : session.archived == true || hidden.contains(session.key) ? Theme.text3(scheme) : Theme.text1(scheme))
                 Spacer(minLength: Theme.Space.xs)
                 if drafted.contains(session.key) && !selected {
                     Image(systemName: "pencil.line").font(.system(size: 10)).foregroundStyle(Theme.accent(scheme)).help("有未发送的草稿")
@@ -620,8 +618,8 @@ struct MacSidebar: View {
                         AccentSpinner(size: 11, lineWidth: 1.6)
                         Text("回复中").font(.system(size: 11, weight: .medium)).foregroundStyle(Theme.accent(scheme))
                     }.fixedSize().help("正在回复")
-                } else {
-                    Text(RelativeStamp.short(session.updated, grouped: mode == .recent && showsProject))
+                } else if !stamp.isEmpty {
+                    Text(stamp)
                         .font(.system(size: 11)).foregroundStyle(Theme.text3(scheme)).monospacedDigit().fixedSize()
                 }
             }.padding(.leading, Theme.Space.s + indent).padding(.trailing, Theme.Space.s).frame(height: 30)
@@ -629,7 +627,7 @@ struct MacSidebar: View {
                 .contentShape(Rectangle())
         }.buttonStyle(SidebarRowStyle())
             .id(keyPrefix + session.key)
-            .help([session.title, session.agent + " · " + session.machine, session.project].filter { !$0.isEmpty }.joined(separator: "\n"))
+            .help([session.title, session.agent + " · " + session.machine, session.project, timeNote].filter { !$0.isEmpty }.joined(separator: "\n"))
             .onHover { inside in
                 if inside {
                     hoverPrefetch.key = session.key

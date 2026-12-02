@@ -175,28 +175,34 @@ function safeTime(value) {
   return Date.parse(iso) || (Number.isFinite(value) ? value : 0)
 }
 const GENERIC_TITLE = /^(greeting|nice to meet you|hello|hi|hey|test|你好|您好|回复问候|问候|打招呼|新会话|新会话（尚无消息）|new chat|untitled)[!！.。…]*$/i
-const isGenericTitle = t => !t || GENERIC_TITLE.test(String(t).trim()) || /·\s*新会话/.test(String(t))
-// Sessions the native client never named (or named only from a greeting) get their first substantive user prompt.
+const SYSTEM_TITLE = /^(?:the approval policy changed|current runtime context|this is an automatically generated checkpoint|the available skill catalog changed|time sampled while preparing|background job \S+ |# agents\.md instructions|## primary request|<\/?(?:system-reminder|environment_context|user_instructions|permissions|collaboration_mode|turn_aborted|goal_round|send_user_message_question_reply|external_codex_apps_|compacted-summary))/i
+const isSystemText = t => SYSTEM_TITLE.test(String(t || '').trim())
+const isGenericTitle = t => !t || GENERIC_TITLE.test(String(t).trim()) || isSystemText(t) || /·\s*新会话/.test(String(t))
+// Sessions the native client never named (or named only from a greeting/system message) get their first substantive user prompt.
 async function firstUserLine(agent, file, compressed = false) {
   if (!file || !fs.existsSync(file)) return ''
   let seen = 0, fallback = ''
   try {
     for await (const r of records(file, compressed)) {
-      if (++seen > 600) break
+      if (++seen > 800) break
       let text = ''
       if (agent === 'Codex') {
         const p = r.payload || {}
         if (r.type === 'response_item' && p.type === 'message' && p.role === 'user') {
           text = visibleText(p.content)
-          if (codexContextKind(text) || /^<(environment_context|user_instructions|turn_aborted|external_codex_apps_|send_user_message_question_reply)/.test(text.trim())) text = ''
+          if (codexContextKind(text) || isSystemText(text)) text = ''
         }
-      } else if (r.type === 'user/message' && r.data?.source?.kind !== 'time-context') {
+      } else if (agent === 'Claude Code') {
+        if (r.type === 'user' && !r.isMeta) text = visibleText(r.message?.content)
+      } else if (r.type === 'user/message') {
+        const kind = r.data?.source?.kind
+        if (kind && kind !== 'user') continue
         text = visibleText(r.data?.content)
-        if (/^<(goal_round|send_user_message_question_reply)/.test(text.trim())) text = ''
       }
+      if (!text || isSystemText(text)) continue
       text = text.replace(/^# Files mentioned by the user:[\s\S]*?## My request:\n/, '').trim()
-      const line = text.split('\n').find(l => l.trim())?.trim().slice(0, 180) || ''
-      if (!line) continue
+      const line = text.split('\n').find(l => l.trim() && !isSystemText(l))?.trim().slice(0, 180) || ''
+      if (!line || isSystemText(line)) continue
       if (!fallback) fallback = line
       if (!GENERIC_TITLE.test(line) && line.replace(/\s+/g, '').length >= 5) return line
     }
@@ -228,13 +234,19 @@ async function scanClaude() {
   for (const dir of entries(base).filter(e => e.isDirectory())) {
     for (const f of entries(path.join(base,dir.name)).filter(e => e.isFile() && e.name.endsWith('.jsonl'))) {
       const file = path.join(base,dir.name,f.name)
-      let project = '', title = '', custom = ''
+      let project = '', title = '', custom = '', scanned = 0
       for await (const r of records(file)) {
+        if (++scanned > 600) break
         if (r.cwd) project = r.cwd
         if (r.type === 'custom-title') custom = r.customTitle || custom
-        if (!title && r.type === 'user' && !r.isMeta) title = visibleText(r.message?.content).trim()
-        // Project and first user message are enough to list a long session.
-        if (project && (title || custom)) break
+        if (r.type === 'user' && !r.isMeta) {
+          const line = visibleText(r.message?.content).trim().split('\n').find(l => l.trim() && !isSystemText(l))?.trim() || ''
+          if (line && !isSystemText(line)) {
+            if (!title) title = line
+            if (!isGenericTitle(line) && line.replace(/\s+/g, '').length >= 5) { title = line; if (project || custom) break }
+          }
+        }
+        if (project && custom) break
       }
       add('Claude Code',f.name.slice(0,-6),custom || title,project,fs.statSync(file).mtimeMs,file)
     }
@@ -509,7 +521,7 @@ function firstToken(stream) {
 
 // Latest-page reads of large append-only transcripts resume from a checkpoint saved at the
 // end of the previous read, instead of parsing the whole file again.
-const HISTORY_CACHE_VERSION = 2
+const HISTORY_CACHE_VERSION = 3
 let historyCacheDir
 /// First writable of $XDG_CACHE_HOME, ~/.cache and a private folder in the temp directory
 /// (some shared machines give users a home they cannot write to).
@@ -584,11 +596,24 @@ function imagePage(event, index, request) {
 // `arguments`, Codex custom tools keep raw code or patches in `input`, older
 // Codex shells pass argv arrays. `command` is runnable text; `subject` is the
 // file, pattern, URL or query a non-shell tool worked on.
+function buildEditDiff(oldStr, newStr) {
+  const a = String(oldStr ?? '').split('\n'), b = String(newStr ?? '').split('\n')
+  let pre = 0, suf = 0
+  while (pre < a.length && pre < b.length && a[pre] === b[pre]) pre++
+  while (suf < a.length - pre && suf < b.length - pre && a[a.length - 1 - suf] === b[b.length - 1 - suf]) suf++
+  const rem = a.slice(pre, a.length - suf), add = b.slice(pre, b.length - suf)
+  const before = a.slice(Math.max(0, pre - 2), pre).map(l => ' ' + l)
+  const after = a.slice(a.length - suf, a.length - suf + 2).map(l => ' ' + l)
+  const lines = [...before, ...rem.map(l => '-' + l), ...add.map(l => '+' + l), ...after]
+  return { added: add.length, removed: rem.length, diff: lines.slice(0, 200).join('\n').slice(0, 8000) }
+}
+
 function toolMeta(name,args,id) {
   const raw=args
   if (typeof args==='string') { try { args=JSON.parse(args) } catch { args=undefined } }
   if (args==null || typeof args!=='object' || Array.isArray(args)) args={}
   const text=v=>typeof v==='string' && v.trim() ? v : undefined
+  const lower = String(name || '').toLowerCase()
   let command=args.cmd ?? args.command ?? args.script
   if (Array.isArray(command)) {
     const argv=command.filter(v=>typeof v==='string')
@@ -597,9 +622,30 @@ function toolMeta(name,args,id) {
   command=text(command)
   if (!command && typeof raw==='string' && text(raw) && !Object.keys(args).length && !/^\s*[{[]/.test(raw)) command=raw
   const list=v=>Array.isArray(v) ? text(v.filter(x=>typeof x==='string').join(' · ')) : undefined
-  const subject=[args.file_path,args.filePath,args.path,args.pattern,args.query,list(args.queries),args.url,args.uri,
+  let subject=[args.file_path,args.filePath,args.path,args.pattern,args.query,list(args.queries),args.url,args.uri,
     args.cd,args.skill,args.objective,args.prompt].map(text).find(Boolean) ?? (name==='skill' ? text(args.name) : undefined)
-  const summary=text(args.description) ?? text(args.title)
+  let summary=text(args.description) ?? text(args.title)
+  let diff, added, removed
+  // Todo / plan updates: show "更新待办 · x/y 完成" + formatted checklist instead of generic edit.
+  const todoItems = Array.isArray(args.todos) ? args.todos : Array.isArray(args.plan) ? args.plan : null
+  if (todoItems && (lower.includes('todo') || lower.includes('plan'))) {
+    const done = todoItems.filter(x => x?.status === 'completed').length
+    summary = `更新待办 · ${done}/${todoItems.length} 完成`
+    subject = todoItems.map(x => (x?.status==='completed'?'✓ ':x?.status==='in_progress'?'◌ ':'○ ') + (x?.content || x?.step || '')).join('\n')
+  } else if (typeof args.old_string === 'string' || typeof args.new_string === 'string') {
+    const d = buildEditDiff(args.old_string ?? '', args.new_string ?? '')
+    diff = d.diff; added = d.added; removed = d.removed
+  } else if (typeof args.content === 'string' && (args.file_path || args.filePath || args.path) && (lower === 'write' || lower.includes('write_file'))) {
+    const lines = args.content.split('\n')
+    added = lines.length; removed = 0
+    diff = lines.slice(0, 120).map(l => '+' + l).join('\n').slice(0, 8000)
+  } else if (lower.includes('patch') && (typeof args.patch === 'string' || typeof raw === 'string')) {
+    const p = typeof args.patch === 'string' ? args.patch : raw
+    const pl = p.split('\n')
+    added = pl.filter(l => l.startsWith('+') && !l.startsWith('+++')).length
+    removed = pl.filter(l => l.startsWith('-') && !l.startsWith('---')).length
+    diff = p.slice(0, 8000)
+  }
   // Codex `exec` scripts wrap shell commands in tools.exec_command({cmd:"…"}).
   // Surface the shell lines as the step title; the full script stays in `command`.
   let shell
@@ -613,7 +659,8 @@ function toolMeta(name,args,id) {
     if (found.length) shell=found.join(' ; ')
   }
   return {callID:typeof id==='string'?id:undefined,toolName:typeof name==='string'?name:undefined,
-    command:command?.slice(0,12000),subject:(command?shell:subject)?.slice(0,600),summary:summary?.slice(0,300)}
+    command:command?.slice(0,12000),subject:(command?shell:subject)?.slice(0,1200),summary:summary?.slice(0,300),
+    ...(diff != null ? {diff, added, removed} : {})}
 }
 function publicItems(agent,r) {
   const items = []

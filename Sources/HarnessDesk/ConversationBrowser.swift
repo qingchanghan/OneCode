@@ -126,12 +126,27 @@ struct ActivityBlock: Identifiable {
         return Self.formatDuration(ms)
     }
 
+    /// Unified Chinese duration format everywhere: "0.1 秒" / "18 秒" / "5 分" / "2 分 26 秒" (Item 8).
     static func formatDuration(_ ms: Int) -> String {
-        if ms < 1000 { return String(format: "%.1fs", max(0.1, Double(ms) / 1000)) }
+        if ms < 1000 { return String(format: "%.1f 秒", max(0.1, Double(ms) / 1000)) }
+        if ms < 10_000 {
+            let tenths = (ms + 50) / 100
+            return tenths % 10 == 0 ? "\(tenths / 10) 秒" : String(format: "%.1f 秒", Double(tenths) / 10)
+        }
         let seconds = ms / 1000
         if seconds < 60 { return "\(seconds) 秒" }
         let mins = seconds / 60, rem = seconds % 60
         return rem == 0 ? "\(mins) 分" : "\(mins) 分 \(rem) 秒"
+    }
+
+    /// Internal runtime housekeeping tools hidden from the user timeline (Item 3).
+    static func isHiddenInternal(_ event: Event) -> Bool {
+        if event.activityType == "clock" { return true }
+        let t = event.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if event.kind == "tool" && (t == #"{"page_id":null}"# || t.hasPrefix("Companion Page snapshot")) { return true }
+        let name = (event.toolName ?? "").lowercased()
+        if name.contains("companion_page") || name == "get_companion_page" { return true }
+        return false
     }
 
     static func timeline(_ items: [Event], start: Int) -> [Self] {
@@ -142,6 +157,7 @@ struct ActivityBlock: Identifiable {
             if !pending.isEmpty { blocks.append(Self(id: first, events: pending, isProcess: true)); pending.removeAll(keepingCapacity: true) }
         }
         for (index, event) in items.enumerated() {
+            if isHiddenInternal(event) { continue }
             let position = start + index
             if event.isActivity {
                 // Keep context-wrapper groups separate from tool execution runs so they can attach to the user bubble.
@@ -561,48 +577,75 @@ struct ActivityStep: Identifiable {
         return ["exec", "bash", "shell", "commandexecution", "exec_command", "run_command"].contains(n) && !isWaitStep
     }
 
-    /// Concise Chinese type badge shown ONLY when the step is not a default shell command (Item 4).
-    var typeTag: String? {
-        if isDefaultExec { return nil }
+    var isTodoStep: Bool {
+        let n = (event.toolName ?? "").lowercased()
+        return n.contains("todo") || n.contains("plan")
+    }
+
+    var isEditStep: Bool {
+        guard !isTodoStep else { return false }
+        if event.activityType == "diff" || event.diff != nil || parsedCommand?.isFileWrite == true { return true }
+        let n = (event.toolName ?? "").lowercased()
+        return n.contains("edit") || n.contains("write") || n.contains("patch")
+    }
+
+    var diffText: String? {
+        if let d = event.diff, !d.isEmpty { return d }
+        if event.activityType == "diff", !event.text.isEmpty { return event.text }
+        return nil
+    }
+
+    var addedLines: Int? {
+        if let a = event.added { return a }
+        guard let d = diffText else { return nil }
+        return d.split(separator: "\n").filter { $0.hasPrefix("+") && !$0.hasPrefix("+++") }.count
+    }
+
+    var removedLines: Int? {
+        if let r = event.removed { return r }
+        guard let d = diffText else { return nil }
+        return d.split(separator: "\n").filter { $0.hasPrefix("-") && !$0.hasPrefix("---") }.count
+    }
+
+    /// Every timeline row carries a concise Chinese type pill for vertical alignment (Items 3 & 4).
+    var typeTag: String {
+        if isTodoStep { return "待办" }
         if isWaitStep { return "等待" }
-        if event.activityType == "diff" { return "修改" }
-        if event.activityType == "clock" { return "时间" }
+        if event.activityType == "diff" { return "编辑" }
         if event.activityType == "goal" { return "目标" }
         if event.kind == "summary" { return "思考" }
         let n = (event.toolName ?? "").lowercased()
         if n.contains("question") || n.contains("user_input") { return "提问" }
         if n.contains("read") || n == "view" { return "读取" }
-        if n.contains("edit") || n.contains("write") || n.contains("patch") { return "编辑" }
+        if isEditStep { return "编辑" }
         if n.contains("grep") || n.contains("glob") || n == "search" || n.contains("find") || n == "ls" || n.contains("list") { return "搜索" }
         if n.contains("web") || n.contains("fetch") || n.contains("browser") { return "网页" }
         if n.contains("agent") || n == "task" { return "子代理" }
-        if n.contains("todo") || n.contains("plan") { return "计划" }
         if n.contains("skill") { return "技能" }
         if n.contains("job") { return "任务" }
-        return event.toolName
+        if isDefaultExec || event.kind == "tool" { return "命令" }
+        return "步骤"
     }
 
     var symbol: String {
+        if isTodoStep { return "checklist" }
         if isWaitStep { return "clock" }
         if event.activityType == "diff" { return "doc.badge.plus" }
-        if event.activityType == "clock" { return "clock" }
         if event.activityType == "goal" { return "target" }
         let name = (event.toolName ?? "").lowercased()
         if name.contains("question") || name.contains("user_input") { return "questionmark.bubble" }
         if name.contains("read") || name == "view" { return "doc.text" }
+        if isEditStep { return "pencil" }
         if name.contains("grep") || name.contains("glob") || name == "search" || name.contains("find") { return "magnifyingglass" }
         if name.contains("web") || name.contains("fetch") || name.contains("browser") { return "globe" }
-        if name.contains("edit") || name.contains("write") || name.contains("patch") { return "pencil" }
         if name.contains("list") || name.contains("directory") || name == "ls" { return "folder" }
         if name.contains("agent") || name == "task" { return "person.2" }
         if name.contains("skill") { return "sparkles" }
-        if name.contains("todo") || name.contains("plan") { return "checklist" }
-        if parsedCommand?.isFileWrite == true { return "pencil" }
         if event.kind == "tool" { return "terminal" }
         return event.kind == "summary" ? "text.alignleft" : "text.bubble"
     }
 
-    /// One-line concrete summary of a run of steps (no vague "其他 N 步").
+    /// One-line concrete summary of a run of steps (no vague "其他 N 步", todo separated from edit).
     static func summary(_ steps: [ActivityStep]) -> String {
         let context: Set<String> = ["instructions", "environment", "clock", "goal"]
         if !steps.isEmpty, steps.allSatisfy({ $0.event.isContextWrapper || context.contains($0.event.activityType ?? "") }) {
@@ -610,8 +653,9 @@ struct ActivityStep: Identifiable {
             for step in steps where !seen.contains(step.event.activityLabel) { seen.append(step.event.activityLabel) }
             return seen.joined(separator: " · ")
         }
-        var commands = 0, reads = 0, edits = 0, searches = 0, web = 0, thoughts = 0, waits = 0, questions = 0, agents = 0, plans = 0
+        var commands = 0, reads = 0, edits = 0, searches = 0, web = 0, thoughts = 0, waits = 0, questions = 0, agents = 0, todos = 0
         for step in steps {
+            if step.isTodoStep { todos += 1; continue }
             if step.isWaitStep { waits += 1; continue }
             switch step.symbol {
             case "terminal": commands += 1
@@ -622,7 +666,7 @@ struct ActivityStep: Identifiable {
             case "text.alignleft": thoughts += 1
             case "questionmark.bubble": questions += 1
             case "person.2": agents += 1
-            case "checklist", "sparkles": plans += 1
+            case "checklist", "sparkles": todos += 1
             default: commands += 1
             }
         }
@@ -635,8 +679,8 @@ struct ActivityStep: Identifiable {
         if agents > 0 { parts.append("子代理 \(agents) 次") }
         if questions > 0 { parts.append("向用户提问") }
         if waits > 0 && parts.count < 3 { parts.append("等待 \(waits) 次") }
+        if todos > 0 && parts.count < 3 { parts.append("更新待办") }
         if thoughts > 0 && parts.isEmpty { parts.append(thoughts == 1 ? "思考" : "思考 \(thoughts) 次") }
-        if plans > 0 && parts.isEmpty { parts.append("更新计划") }
         let failedCount = steps.filter(\.failed).count
         if failedCount > 0 { parts.append("\(failedCount) 条失败") }
         if parts.isEmpty, let only = steps.first { return String(only.title.prefix(60)) }
@@ -654,20 +698,23 @@ struct ActivityStep: Identifiable {
             .map { $0.trimmingCharacters(in: .whitespaces) }.first { !$0.isEmpty }
     }
 
-    /// True when `title` is a literal shell command or path (renders in monospace).
+    /// True when `title` is a literal shell command or file path (renders in monospace).
     var isMonospaceTitle: Bool {
+        if isTodoStep || event.kind == "summary" || isWaitStep { return false }
         if let summary = event.summary?.trimmingCharacters(in: .whitespacesAndNewlines),
            !summary.isEmpty, !summary.contains("@exec"), !summary.contains("tools.") { return false }
         if let parsed = parsedCommand { return parsed.isMonospaceTitle }
-        if event.kind == "summary" || isWaitStep { return false }
         if event.subject != nil && event.kind == "tool" { return true }
         return false
     }
 
     var title: String {
-        if event.activityType == "clock" { return event.activityLabel }
         let lowerTool = (event.toolName ?? "").lowercased()
         if lowerTool.contains("request_user_input") || lowerTool == "ask_user_question" { return "向用户提问" }
+        if isTodoStep {
+            if let s = event.summary, !s.isEmpty { return s }
+            return "更新待办"
+        }
         // Prefer model-authored description when clean.
         if let summary = event.summary?.trimmingCharacters(in: .whitespacesAndNewlines),
            !summary.isEmpty, !summary.contains("@exec"), !summary.contains("tools."),
@@ -677,15 +724,63 @@ struct ActivityStep: Identifiable {
         // Unwrapped command (heredoc title, wait label, or first meaningful shell line).
         if let parsed = parsedCommand, !parsed.title.isEmpty { return parsed.title }
         if isWaitStep {
-            if let ms = durationMs, ms >= 1000 { return "等待 \(ActivityBlock.formatDuration(ms))" }
-            return "等待任务完成"
+            if let ms = durationMs, ms >= 1000 { return ActivityBlock.formatDuration(ms) }
+            return "终端输出"
         }
         if let subj = event.subject, !subj.contains("@exec"), !subj.contains("tools."), let line = Self.firstLine(subj) {
+            // Show concise filename for file read/edit paths (full path stays in detail/tooltip).
+            if (isEditStep || typeTag == "读取"), line.hasPrefix("/") {
+                return line.split(separator: "/").last.map(String.init) ?? line
+            }
             return line
         }
         if let tool = event.toolName, event.text == tool { return tool }
         let line = Self.firstLine(event.text) ?? event.activityLabel
-        return event.kind == "summary" ? Self.unmarked(line) : line
+        return event.kind == "summary" ? Self.chineseReasoningTitle(line) : line
+    }
+
+    /// Translates common English reasoning phase headings ("Checking watcher process") into Chinese (Item 4).
+    static func chineseReasoningTitle(_ raw: String) -> String {
+        let clean = unmarked(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+        // Already contains Chinese: keep directly.
+        if clean.unicodeScalars.contains(where: { (0x4E00...0x9FFF).contains($0.value) }) { return clean }
+        let prefixes: [(String, String)] = [
+            ("Analyzing ", "分析 "), ("Checking ", "检查 "), ("Comparing ", "对比 "), ("Confirming ", "确认 "),
+            ("Creating ", "创建 "), ("Debugging ", "调试 "), ("Deploying ", "部署 "), ("Designing ", "设计 "),
+            ("Discovering ", "梳理 "), ("Editing ", "编辑 "), ("Evaluating ", "评估 "), ("Executing ", "执行 "),
+            ("Exploring ", "探索 "), ("Finding ", "查找 "), ("Fixing ", "修复 "), ("Implementing ", "实现 "),
+            ("Inspecting ", "查看 "), ("Installing ", "安装 "), ("Investigating ", "排查 "), ("Listing ", "列出 "),
+            ("Loading ", "加载 "), ("Measuring ", "测量 "), ("Modifying ", "修改 "), ("Monitoring ", "监控 "),
+            ("Optimizing ", "优化 "), ("Planning ", "规划 "), ("Preparing ", "准备 "), ("Profiling ", "性能分析 "),
+            ("Reading ", "读取 "), ("Refactoring ", "重构 "), ("Removing ", "移除 "), ("Reviewing ", "审查 "),
+            ("Running ", "运行 "), ("Searching ", "搜索 "), ("Setting up ", "配置 "), ("Summarizing ", "总结 "),
+            ("Testing ", "测试 "), ("Updating ", "更新 "), ("Validating ", "校验 "), ("Verifying ", "验证 "),
+            ("Waiting ", "等待 "), ("Writing ", "编写 "), ("Appending ", "追加 "), ("Cleaning ", "清理 "),
+            ("Collecting ", "收集 "), ("Diagnosing ", "诊断 "), ("Drafting ", "起草 "), ("Formatting ", "格式化 "),
+            ("Generating ", "生成 "), ("Handling ", "处理 "), ("Integrating ", "集成 "), ("Merging ", "合并 "),
+            ("Parsing ", "解析 "), ("Polishing ", "打磨 "), ("Rebuilding ", "重新构建 "), ("Refining ", "细化 "),
+            ("Resolving ", "解决 "), ("Restoring ", "恢复 "), ("Switching ", "切换 "), ("Tracking ", "跟踪 "),
+        ]
+        for (en, zh) in prefixes where clean.lowercased().hasPrefix(en.lowercased()) {
+            let rest = String(clean.dropFirst(en.count))
+            return zh + translateCommonTerms(rest)
+        }
+        return clean
+    }
+
+    private static func translateCommonTerms(_ text: String) -> String {
+        let terms: [(String, String)] = [
+            ("Task Preparation", "任务准备"), ("Clean Execution", "执行结果"), ("watcher process", "监控进程"),
+            ("main update", "主更新"), ("environment metadata", "环境元数据"), ("results supplement", "结果补充"),
+            ("Log Snippets", "日志片段"), ("Critical Deployments", "关键部署"), ("benchmark suite", "基准测试集"),
+            ("table layout", "表格布局"), ("test results", "测试结果"), ("code changes", "代码修改"),
+            ("build errors", "编译错误"), ("error logs", "错误日志"), ("git status", "Git 状态"),
+        ]
+        var out = text
+        for (en, zh) in terms {
+            out = out.replacingOccurrences(of: en, with: zh, options: .caseInsensitive)
+        }
+        return out
     }
 
     /// A paragraph without a leading "#" heading marker (bold stays, it renders).
@@ -703,17 +798,14 @@ struct ActivityStep: Identifiable {
     private static let rxExitCode = try! NSRegularExpression(pattern: #"(?:\[exit code:\s*(-?\d+)\]|(?:Exit code|exit code|exited with code):\s*(-?\d+)|"exit_code"\s*:\s*(-?\d+))"#)
     private static let rxWallTime = try! NSRegularExpression(pattern: #"Wall time:?\s*(\d+(?:\.\d+)?)\s*seconds?"#)
 
-    /// Compact duration shown at the right edge of a timeline row (`0.8s`, `18s`, `2:13`).
+    /// Consistent duration rule (Items 4 & 8): show per-row duration ONLY when > 5 seconds, always in Chinese.
     var shortDuration: String? {
-        guard let ms = durationMs, ms >= 50 else { return nil }
+        guard let ms = durationMs, ms >= 5000 else { return nil }
         return Self.compactDuration(ms)
     }
 
     static func compactDuration(_ ms: Int) -> String {
-        if ms < 10_000 { return String(format: "%.1fs", max(0.1, Double(ms) / 1000)) }
-        let sec = ms / 1000
-        if sec < 60 { return "\(sec)s" }
-        return "\(sec / 60):\(String(format: "%02d", sec % 60))"
+        ActivityBlock.formatDuration(ms)
     }
 
     /// Live status for a running turn: what step is currently active, total step count, and start time.
@@ -738,6 +830,86 @@ struct ActivityStep: Identifiable {
             return LiveState(label: verb, stepCount: allSteps.count, startedAt: startedAt)
         }
         return LiveState(label: "正在思考", stepCount: 0, startedAt: startedAt)
+    }
+}
+
+/// Consecutive identical-target tool steps merged into one timeline row (e.g. "编辑 index.html ×2 · +34 −6", Item 4).
+struct MergedStep: Identifiable {
+    let steps: [ActivityStep]
+    var id: Int { steps[0].id }
+    var primary: ActivityStep { steps[0] }
+    var count: Int { steps.count }
+    var typeTag: String { primary.typeTag }
+    var title: String { primary.title }
+    var isMonospaceTitle: Bool { primary.isMonospaceTitle }
+    var isEdit: Bool { primary.isEditStep }
+    var isTodo: Bool { primary.isTodoStep }
+    var failed: Bool { steps.contains(where: \.failed) }
+    var exitCode: Int? { steps.last(where: { ($0.exitCode ?? 0) != 0 })?.exitCode ?? primary.exitCode }
+    var status: String? {
+        if failed { return "失败" }
+        if steps.contains(where: { $0.status == "进行中" }) { return "进行中" }
+        return steps.last?.status
+    }
+    var addedLines: Int? {
+        let vals = steps.compactMap(\.addedLines)
+        return vals.isEmpty ? nil : vals.reduce(0, +)
+    }
+    var removedLines: Int? {
+        let vals = steps.compactMap(\.removedLines)
+        return vals.isEmpty ? nil : vals.reduce(0, +)
+    }
+    var durationMs: Int? {
+        let vals = steps.compactMap(\.durationMs)
+        return vals.isEmpty ? nil : vals.reduce(0, +)
+    }
+    var shortDuration: String? {
+        guard let ms = durationMs, ms >= 5000 else { return nil }
+        return ActivityBlock.formatDuration(ms)
+    }
+
+    static func merge(_ raw: [ActivityStep]) -> [MergedStep] {
+        var out = [MergedStep]()
+        for step in raw {
+            let mergeable = ["编辑", "读取", "等待", "待办", "搜索"].contains(step.typeTag)
+            if mergeable, let last = out.last, last.typeTag == step.typeTag,
+               (step.typeTag == "等待" || step.typeTag == "待办" || last.title == step.title) {
+                out[out.count - 1] = MergedStep(steps: last.steps + [step])
+            } else {
+                out.append(MergedStep(steps: [step]))
+            }
+        }
+        return out
+    }
+}
+
+/// Timeline grouped by reasoning ("思考") phases, with child operations indented underneath (Item 4).
+struct ActivityPhase: Identifiable {
+    let id: Int
+    let heading: ActivityStep?
+    let items: [MergedStep]
+
+    static func group(_ steps: [ActivityStep]) -> [ActivityPhase] {
+        var phases = [ActivityPhase]()
+        var currentHeading: ActivityStep? = nil
+        var bucket = [ActivityStep]()
+        func flush() {
+            if currentHeading != nil || !bucket.isEmpty {
+                let id = currentHeading?.id ?? bucket[0].id
+                phases.append(ActivityPhase(id: id, heading: currentHeading, items: MergedStep.merge(bucket)))
+                bucket.removeAll()
+            }
+        }
+        for step in steps {
+            if step.event.kind == "summary" {
+                flush()
+                currentHeading = step
+            } else {
+                bucket.append(step)
+            }
+        }
+        flush()
+        return phases
     }
 }
 

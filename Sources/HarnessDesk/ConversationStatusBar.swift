@@ -124,17 +124,18 @@ struct ConversationStatusBar: View {
         Meter.allCases.filter { $0 != .context || metrics?.context?.ratio != nil || loading }
     }
 
+    /// Full grey donut track + distinct green/amber/red fill arc with flat ends — unmistakable as a
+    /// capacity gauge and never looks like the indigo loading spinner (Item 6).
     private var contextRing: some View {
         ZStack {
-            Circle().stroke(Color.secondary.opacity(0.22), lineWidth: 2)
+            Circle().stroke(Color.primary.opacity(scheme == .dark ? 0.22 : 0.16), lineWidth: 2.5)
             if let ratio = metrics?.context?.ratio {
-                // Accent while there is room; warning colours as the window fills up.
-                Circle().trim(from: 0, to: ratio)
-                    .stroke(ratio > 0.9 ? Theme.error(scheme) : ratio > 0.75 ? Theme.warn(scheme) : Theme.accent(scheme),
-                            style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                let fill = ratio > 0.85 ? Theme.error(scheme) : ratio > 0.65 ? Theme.warn(scheme) : Theme.ok(scheme)
+                Circle().trim(from: 0, to: max(0.04, ratio))
+                    .stroke(fill, style: StrokeStyle(lineWidth: 2.5, lineCap: .butt))
                     .rotationEffect(.degrees(-90))
             }
-        }.frame(width: 11, height: 11)
+        }.frame(width: 13, height: 13)
     }
 
     private func summary(_ meter: Meter, width: CGFloat) -> String {

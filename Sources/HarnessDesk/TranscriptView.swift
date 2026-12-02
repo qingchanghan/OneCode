@@ -266,14 +266,96 @@ struct TranscriptView: View, Equatable {
         return result
     }
 
-    @ViewBuilder private func stepDetail(_ step: ActivityStep) -> some View {
-        if step.event.activityType == "diff" { CodePanel(fenced: "diff\n" + step.event.text) }
-        else if step.event.kind == "summary" { ReasoningText(text: step.event.text) }
-        else { StepDetail(step: step, initiallyOpen: expandLevel >= 3) }
+    @ViewBuilder private func mergedDetail(_ group: MergedStep) -> some View {
+        let diffs = group.steps.compactMap(\.diffText)
+        if group.isEdit && !diffs.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(Array(diffs.enumerated()), id: \.offset) { _, diff in
+                    CodePanel(fenced: "diff\n" + diff)
+                }
+            }
+        } else if group.isTodo {
+            let latest = group.steps.last?.event.subject ?? ""
+            TodoStepDetail(text: latest)
+        } else {
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(group.steps) { step in
+                    if step.event.activityType == "diff" { CodePanel(fenced: "diff\n" + step.event.text) }
+                    else if step.event.kind == "summary" { ReasoningText(text: step.event.text) }
+                    else { StepDetail(step: step, initiallyOpen: expandLevel >= 3) }
+                }
+            }
+        }
+    }
+
+    private func mergedRow(_ item: MergedStep, indented: Bool) -> some View {
+        let visible = expandLevel >= 2 || details.contains(item.id)
+        let shownTitle = (item.typeTag == "等待" && item.title.hasPrefix("等待"))
+            ? item.title.dropFirst(2).trimmingCharacters(in: .whitespaces) : item.title
+        return VStack(alignment: .leading, spacing: 2) {
+            Button {
+                withAnimation(Theme.spring) { if !details.insert(item.id).inserted { details.remove(item.id) } }
+            } label: {
+                HStack(spacing: 7) {
+                    StepNode(status: item.status)
+                    // Fixed-width type pill on EVERY row so titles align in a crisp vertical column (Item 4).
+                    Text(verbatim: item.typeTag)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(item.isTodo ? Theme.accent(scheme) : Theme.text2(scheme))
+                        .frame(width: 38, height: 17)
+                        .background(item.isTodo ? Theme.accentSoft(scheme) : Theme.subtle(scheme),
+                                    in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                        .fixedSize()
+                    Text(verbatim: shownTitle.isEmpty ? item.title : shownTitle)
+                        .font(item.isMonospaceTitle ? .system(size: 12, design: .monospaced) : .system(size: 12.5))
+                        .foregroundStyle(item.failed ? Theme.error(scheme) : Theme.text1(scheme).opacity(0.86))
+                        .lineLimit(1).truncationMode(.tail)
+                    if item.count > 1 {
+                        Text("×\(item.count)")
+                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                            .foregroundStyle(Theme.text3(scheme))
+                            .padding(.horizontal, 4).frame(height: 16)
+                            .background(Theme.subtle(scheme), in: RoundedRectangle(cornerRadius: 4))
+                            .fixedSize()
+                    }
+                    Spacer(minLength: 8)
+                    // Edit steps show +N −M line deltas instead of "exit 0 · 1 行" (Item 3).
+                    if item.isEdit, (item.addedLines != nil || item.removedLines != nil) {
+                        HStack(spacing: 4) {
+                            if let a = item.addedLines, a > 0 {
+                                Text("+\(a)").foregroundStyle(Theme.ok(scheme))
+                            }
+                            if let r = item.removedLines, r > 0 {
+                                Text("−\(r)").foregroundStyle(Theme.error(scheme))
+                            }
+                        }.font(.system(size: 11, weight: .medium, design: .monospaced)).monospacedDigit().fixedSize()
+                    }
+                    if item.failed {
+                        Text(item.exitCode.map { "exit \($0)" } ?? "失败")
+                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                            .foregroundStyle(Theme.error(scheme))
+                            .padding(.horizontal, 5).frame(height: 17)
+                            .background(Theme.error(scheme).opacity(scheme == .dark ? 0.16 : 0.10),
+                                        in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                    }
+                    // Unified duration rule: show ONLY when > 5 seconds, always in Chinese (Items 4 & 8).
+                    if let dur = item.shortDuration {
+                        Text(verbatim: dur).font(.system(size: 11))
+                            .foregroundStyle(Theme.text3(scheme)).monospacedDigit().fixedSize()
+                    }
+                }.padding(.vertical, 4).padding(.horizontal, 6).contentShape(Rectangle())
+            }.buttonStyle(ProcessRowStyle()).accessibilityValue(visible ? "已展开" : "已收起")
+            if visible {
+                mergedDetail(item)
+                    .padding(.leading, indented ? 26 : 30).padding(.bottom, 6)
+                    .transition(.opacity)
+            }
+        }
     }
 
     private func processCard(_ block: ActivityBlock) -> some View {
-        let steps = ActivityStep.group(block)
+        let steps = block.steps
+        let phases = ActivityPhase.group(steps)
         let positions = block.id..<(block.id + block.events.count)
         let open = expandAll || !expanded.isDisjoint(with: positions)
         let failed = steps.contains(where: \.failed)
@@ -288,7 +370,6 @@ struct TranscriptView: View, Equatable {
                     Image(systemName: "chevron.right").font(.system(size: 9, weight: .bold))
                         .foregroundStyle(Theme.text3(scheme))
                         .rotationEffect(.degrees(open ? 90 : 0)).frame(width: 11)
-                    // Leading summary status icon: ✓ / ✕ / spinning arc (Item 10).
                     if running {
                         AccentSpinner(size: 11, lineWidth: 1.6)
                     } else if failed {
@@ -306,54 +387,59 @@ struct TranscriptView: View, Equatable {
                     .padding(.vertical, 5).padding(.horizontal, 6).contentShape(Rectangle())
             }.buttonStyle(ProcessRowStyle()).accessibilityValue(open ? "已展开" : "已收起")
             if open {
-                VStack(alignment: .leading, spacing: 1) {
-                    ForEach(steps) { step in
-                        let visible = expandLevel >= 2 || details.contains(step.id)
-                        Button {
-                            withAnimation(Theme.spring) { if !details.insert(step.id).inserted { details.remove(step.id) } }
-                        } label: {
-                            HStack(spacing: 7) {
-                                // One clean status icon per step (Item 4).
-                                StepNode(status: step.status)
-                                // Non-default tool tag only when not a shell command (Item 4).
-                                let shownTitle = (step.typeTag == "等待" && step.title.hasPrefix("等待"))
-                                    ? step.title.dropFirst(2).trimmingCharacters(in: .whitespaces) : step.title
-                                if let tag = step.typeTag {
-                                    Text(verbatim: tag).font(.system(size: 10.5, weight: .medium))
-                                        .foregroundStyle(Theme.text2(scheme))
-                                        .padding(.horizontal, 5).frame(height: 17)
-                                        .background(Theme.subtle(scheme), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-                                        .layoutPriority(1)
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(phases) { phase in
+                        if let heading = phase.heading {
+                            // Reasoning ("思考") phase heading: clicking reveals full Markdown reasoning prose;
+                            // child operations indent cleanly beneath it (Item 4).
+                            let proseOpen = expandLevel >= 2 || details.contains(heading.id)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Button {
+                                    withAnimation(Theme.spring) {
+                                        if !details.insert(heading.id).inserted { details.remove(heading.id) }
+                                    }
+                                } label: {
+                                    HStack(spacing: 7) {
+                                        Image(systemName: "sparkles").font(.system(size: 10.5)).foregroundStyle(Theme.accent(scheme))
+                                            .frame(width: 14)
+                                        Text("思考").font(.system(size: 10.5, weight: .medium))
+                                            .foregroundStyle(Theme.accent(scheme))
+                                            .frame(width: 38, height: 17)
+                                            .background(Theme.accentSoft(scheme), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                                            .fixedSize()
+                                        Text(verbatim: heading.title)
+                                            .font(.system(size: 12.5, weight: .medium))
+                                            .foregroundStyle(Theme.text1(scheme).opacity(0.9))
+                                            .lineLimit(1).truncationMode(.tail)
+                                        Spacer(minLength: 4)
+                                        Image(systemName: "chevron.right").font(.system(size: 8.5, weight: .semibold))
+                                            .foregroundStyle(Theme.text3(scheme)).rotationEffect(.degrees(proseOpen ? 90 : 0))
+                                    }.padding(.vertical, 5).padding(.horizontal, 6).contentShape(Rectangle())
+                                }.buttonStyle(ProcessRowStyle())
+                                if proseOpen {
+                                    ReasoningText(text: heading.event.text)
+                                        .padding(.leading, 26).padding(.bottom, 4).transition(.opacity)
                                 }
-                                // Monospace for shell commands, sans-serif for prose descriptions / heredoc labels (Items 5, 6).
-                                Text(verbatim: shownTitle.isEmpty ? step.title : shownTitle)
-                                    .font(step.isMonospaceTitle ? .system(size: 12, design: .monospaced) : .system(size: 12.5))
-                                    .foregroundStyle(step.failed ? Theme.error(scheme) : Theme.text1(scheme).opacity(0.84))
-                                    .lineLimit(1).truncationMode(.tail)
-                                Spacer(minLength: 8)
-                                // Non-zero exit code in red + right-aligned compact duration (Item 8).
-                                if step.failed {
-                                    Text(step.exitCode.map { "exit \($0)" } ?? "失败")
-                                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                                        .foregroundStyle(Theme.error(scheme))
-                                        .padding(.horizontal, 5).frame(height: 17)
-                                        .background(Theme.error(scheme).opacity(scheme == .dark ? 0.16 : 0.10),
-                                                    in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                                if !phase.items.isEmpty {
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        ForEach(phase.items) { item in mergedRow(item, indented: true) }
+                                    }
+                                    .padding(.leading, 18)
+                                    .overlay(alignment: .leading) {
+                                        Capsule(style: .circular).fill(Theme.border(scheme)).frame(width: 1.5)
+                                            .padding(.leading, 12).padding(.vertical, 6)
+                                    }
                                 }
-                                if let dur = step.shortDuration {
-                                    Text(verbatim: dur).font(.system(size: 11, design: .monospaced))
-                                        .foregroundStyle(Theme.text3(scheme)).monospacedDigit().fixedSize()
-                                }
-                            }.padding(.vertical, 4).padding(.horizontal, 6).contentShape(Rectangle())
-                        }.buttonStyle(ProcessRowStyle()).accessibilityValue(visible ? "已展开" : "已收起")
-                        if visible { stepDetail(step).padding(.leading, 30).padding(.bottom, 6).transition(.opacity) }
+                            }
+                        } else {
+                            VStack(alignment: .leading, spacing: 1) {
+                                ForEach(phase.items) { item in mergedRow(item, indented: false) }
+                            }
+                        }
                     }
-                }.padding(.leading, 6)
-                    // The timeline: one line threading every step's status node.
-                    .background(alignment: .leading) {
-                        Capsule(style: .circular).fill(Theme.border(scheme)).frame(width: 2).padding(.leading, 18).padding(.vertical, 12)
-                    }
-                    .transition(.opacity.combined(with: .move(edge: .top)))
+                }
+                .padding(.leading, 6)
+                .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -395,23 +481,68 @@ private struct ReplyEnd<Content: View>: View {
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
     var body: some View {
+        #if os(macOS)
+        // Overlay footer takes zero idle layout height so intra-turn gaps stay 10 pt (Item 13).
+        content
+            .overlay(alignment: .bottomLeading) {
+                HStack(spacing: 10) {
+                    CopyButton(label: "复制整段回复（Markdown）", size: 12) { text }
+                    if let meta = metaText {
+                        Text(meta).font(.system(size: 11)).foregroundStyle(.tertiary).monospacedDigit()
+                            .help(at.map { ReplyStamp.full.string(from: Date(timeIntervalSince1970: $0 / 1000)) } ?? "")
+                    }
+                }
+                .offset(y: 22)
+                .opacity(hovering ? 1 : 0)
+                .allowsHitTesting(hovering)
+                .animation(.easeOut(duration: 0.12), value: hovering)
+            }
+            .contentShape(Rectangle())
+            .onHover { hovering = $0 }
+        #else
         VStack(alignment: .leading, spacing: 4) {
             content
             HStack(spacing: 10) {
                 CopyButton(label: "复制整段回复（Markdown）", size: 12) { text }
                 if let meta = metaText {
                     Text(meta).font(.system(size: 11)).foregroundStyle(.tertiary).monospacedDigit()
-                        .help(at.map { ReplyStamp.full.string(from: Date(timeIntervalSince1970: $0 / 1000)) } ?? "")
+                }
+            }.frame(height: 18)
+        }
+        #endif
+    }
+}
+
+/// Clean checklist view when expanding a `todo_write` / `update_plan` step (Item 3).
+private struct TodoStepDetail: View {
+    let text: String
+    @Environment(\.colorScheme) private var scheme
+    var body: some View {
+        let lines = text.split(separator: "\n").map(String.init).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+        VStack(alignment: .leading, spacing: 5) {
+            if lines.isEmpty {
+                Text("已更新待办清单").font(.system(size: 12)).foregroundStyle(Theme.text3(scheme))
+            } else {
+                ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                    let done = line.hasPrefix("✓ ")
+                    let active = line.hasPrefix("◌ ")
+                    let clean = (done || active || line.hasPrefix("○ ")) ? String(line.dropFirst(2)) : line
+                    HStack(alignment: .firstTextBaseline, spacing: 7) {
+                        Image(systemName: done ? "checkmark.circle.fill" : active ? "circle.inset.filled" : "circle")
+                            .font(.system(size: 11))
+                            .foregroundStyle(done ? Theme.ok(scheme) : active ? Theme.accent(scheme) : Theme.text3(scheme))
+                        Text(verbatim: clean).font(.system(size: 12.5))
+                            .foregroundStyle(done ? Theme.text3(scheme) : Theme.text1(scheme))
+                            .strikethrough(done)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
             }
-            .frame(height: 18)
-            .opacity(hovering ? 1 : 0)
-            .animation(.easeOut(duration: 0.12), value: hovering)
         }
-        #if os(macOS)
-        .contentShape(Rectangle())
-        .onHover { hovering = $0 }
-        #endif
+        .padding(.horizontal, 12).padding(.vertical, 9)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(DeskInk.processSurface(scheme), in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+        .overlay { RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous).strokeBorder(Theme.border(scheme)) }
     }
 }
 

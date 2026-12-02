@@ -258,7 +258,14 @@ strong,b {font-weight:600}
 .tablewrap {overflow-x:auto;border:1px solid var(--line);border-radius:10px;margin:8px 0}
 .tablewrap table {width:100%;border-collapse:collapse;table-layout:auto;font-size:13px}
 .tablewrap th,.tablewrap td {padding:7px 11px;border:0;border-bottom:1px solid color-mix(in srgb,var(--line) 55%,transparent);vertical-align:top}
-.tablewrap thead th {background:var(--process);color:var(--muted);font-size:12px;font-weight:500;border-bottom:1px solid var(--line)}
+.tablewrap thead th {background:var(--process);color:var(--muted);font-size:12px;font-weight:500;border-bottom:1px solid var(--line);word-break:keep-all;overflow-wrap:normal}
+.tablewrap td.num,.tablewrap th.num {white-space:nowrap;font-variant-numeric:tabular-nums}
+.tablewrap.wide th:first-child,.tablewrap.wide td:first-child {position:sticky;left:0;z-index:2;background:var(--paper);border-right:1px solid var(--line);max-width:none;min-width:120px}
+.tablewrap.wide thead th:first-child {background:var(--process)}
+.tablewrap.wide tbody tr:nth-child(even) td:first-child {background:color-mix(in srgb,var(--surface) 40%,var(--paper))}
+.msg h3,.msg h4,.msg h5 {font-size:16px;font-weight:600;margin-top:18px;margin-bottom:6px}
+.msg code a {color:var(--accent);text-decoration:none}
+.msg code a:hover {text-decoration:underline}
 .tablewrap tbody tr:nth-child(even) {background:color-mix(in srgb,var(--surface) 40%,transparent)}
 .tablewrap tbody tr:last-child td {border-bottom:0}
 .tablewrap th.compact,.tablewrap td.compact {width:1%;white-space:nowrap}

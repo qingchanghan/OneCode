@@ -707,6 +707,13 @@ enum MarkdownAttributed {
                     if intent.contains(.code) {
                         f = .monospacedSystemFont(ofSize: font.pointSize - 0.5, weight: .regular)
                         attrs[.inlineCode] = true   // drawn as a rounded chip by ReplyTextView
+                        // URLs inside inline code (`https://...`) stay clickable (Item 9).
+                        let trimmedCode = piece.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if (trimmedCode.hasPrefix("https://") || trimmedCode.hasPrefix("http://")),
+                           !trimmedCode.contains(" "), let url = URL(string: trimmedCode), url.host != nil {
+                            attrs[.link] = url
+                            attrs[.foregroundColor] = Theme.inkNS
+                        }
                     } else if intent.contains(.stronglyEmphasized) {
                         // PingFang Bold (700) looks heavy black in Chinese prose; use Semibold (600) or Medium (500).
                         f = .systemFont(ofSize: font.pointSize, weight: strongWeight)
@@ -785,11 +792,13 @@ enum MarkdownAttributed {
             for (index, block) in blocks.enumerated() {
                 switch block {
                 case .heading(let level, let title):
-                    let scale: CGFloat = [1: 1.45, 2: 1.25, 3: 1.1][level] ?? 1.0
-                    let font = NSFont.systemFont(ofSize: size * scale, weight: .semibold)
+                    // H3/H4 at least 16 pt with generous top breathing room (Item 10).
+                    let floorSize: CGFloat = level == 1 ? 20 : level == 2 ? 18 : 16
+                    let scale: CGFloat = [1: 1.48, 2: 1.32, 3: 1.24][level] ?? 1.23
+                    let font = NSFont.systemFont(ofSize: max(size * scale, floorSize), weight: .semibold)
                     let line = inline(title, font: font, color: color)
                     line.append(NSAttributedString(string: "\n"))
-                    line.addAttribute(.paragraphStyle, value: style(indent: indent, before: index == 0 ? 0 : (level <= 2 ? 8 : 4), after: 6, blocks: wrap),
+                    line.addAttribute(.paragraphStyle, value: style(indent: indent, before: index == 0 ? 0 : (level <= 2 ? 18 : 14), after: 6, blocks: wrap),
                                       range: NSRange(location: 0, length: line.length))
                     tag(line, lead + String(repeating: "#", count: max(1, level)) + " ", plainBold: true)
                     out.append(line)

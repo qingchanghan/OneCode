@@ -10,10 +10,18 @@ import UIKit
 private struct ImageLoaderKey: EnvironmentKey {
     static let defaultValue: ((ImageReference) async throws -> ImageBytes)? = nil
 }
+private struct MainWidthKey: EnvironmentKey {
+    static let defaultValue: CGFloat = 760
+}
 extension EnvironmentValues {
     var sessionImage: ((ImageReference) async throws -> ImageBytes)? {
         get { self[ImageLoaderKey.self] }
         set { self[ImageLoaderKey.self] = newValue }
+    }
+    /// Full width of the conversation pane so wide tables can expand beyond the reading column before scrolling.
+    var transcriptMainWidth: CGFloat {
+        get { self[MainWidthKey.self] }
+        set { self[MainWidthKey.self] = newValue }
     }
 }
 /// Decoded attachment thumbnails, so a row scrolling back into view does not fetch again.
@@ -35,16 +43,32 @@ private struct InlineImage: View {
     @State private var issue: String?
     @State private var retry = 0
     @State private var zoomed = false
+    @Environment(\.colorScheme) private var scheme
+
+    private var caption: String? {
+        let name = reference.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let generic = name.isEmpty || ["image.png", "image.jpg", "image.webp", "图片", "attachment"].contains(name.lowercased())
+        if !generic { return name }
+        if let image { return "\(image.width) × \(image.height)" }
+        return nil
+    }
+
     var body: some View {
         Group {
             if let image {
                 let size = InlineImageSize.fit(width: image.width, height: image.height)
-                Button { open() } label: {
-                    Image(decorative: image, scale: 1).resizable().scaledToFill()
-                        .frame(width: size.width, height: size.height)
-                        .clipShape(RoundedRectangle(cornerRadius: 10))
-                        .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(Color.primary.opacity(0.1)) }
-                }.buttonStyle(.plain).accessibilityLabel(reference.name).help("点按查看原图")
+                VStack(alignment: .leading, spacing: 4) {
+                    Button { zoomed = true } label: {
+                        Image(decorative: image, scale: 1).resizable().scaledToFill()
+                            .frame(width: size.width, height: size.height)
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .overlay { RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.border(scheme), lineWidth: 1) }
+                    }.buttonStyle(.plain).accessibilityLabel(reference.name).help("点按放大查看")
+                    if let caption {
+                        Text(verbatim: caption).font(.system(size: 11)).foregroundStyle(Theme.text3(scheme))
+                            .lineLimit(1).truncationMode(.middle).frame(maxWidth: size.width, alignment: .leading)
+                    }
+                }
             } else if let issue {
                 Button { self.issue = nil; retry += 1 } label: {
                     Label("图片加载失败，点按重试", systemImage: "photo.badge.exclamationmark")
@@ -69,7 +93,34 @@ private struct InlineImage: View {
                 if !Task.isCancelled { image = cg; original = data }
             } catch { if !Task.isCancelled { issue = error.localizedDescription } }
         }
-        #if os(iOS)
+        #if os(macOS)
+        .sheet(isPresented: $zoomed) {
+            VStack(spacing: 0) {
+                HStack(spacing: 10) {
+                    Text(verbatim: reference.name.isEmpty ? "图片预览" : reference.name)
+                        .font(.system(size: 13, weight: .medium)).lineLimit(1).truncationMode(.middle)
+                    if let image {
+                        Text("\(image.width) × \(image.height)").font(.system(size: 11.5)).foregroundStyle(.secondary).monospacedDigit()
+                    }
+                    Spacer()
+                    Button("在预览中打开") { openInPreview() }.controlSize(.small)
+                    Button("关闭") { zoomed = false }.keyboardShortcut(.cancelAction).controlSize(.small)
+                }.padding(.horizontal, 16).padding(.vertical, 10)
+                Divider()
+                ScrollView([.horizontal, .vertical]) {
+                    if let original, let ns = NSImage(data: original) {
+                        Image(nsImage: ns).resizable().scaledToFit()
+                            .frame(maxWidth: 960, maxHeight: 680)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                            .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.border(scheme), lineWidth: 1) }
+                            .padding(20)
+                    } else if let image {
+                        Image(decorative: image, scale: 1).resizable().scaledToFit().frame(maxWidth: 960, maxHeight: 680).padding(20)
+                    }
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            }.frame(minWidth: 640, idealWidth: 920, maxWidth: 1040, minHeight: 460, idealHeight: 680, maxHeight: 780)
+        }
+        #else
         .fullScreenCover(isPresented: $zoomed) {
             ZStack(alignment: .topTrailing) {
                 Color.black.ignoresSafeArea()
@@ -89,17 +140,14 @@ private struct InlineImage: View {
         #endif
     }
 
-    private func open() {
-        #if os(macOS)
-        // Preview gives zoom, copy and save for free.
+    #if os(macOS)
+    private func openInPreview() {
         guard let original else { return }
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("OneCode-" + UUID().uuidString.prefix(8) + "-" + (reference.name.isEmpty ? "image" : reference.name))
         let file = url.pathExtension.isEmpty ? url.appendingPathExtension("png") : url
         do { try original.write(to: file); NSWorkspace.shared.open(file) } catch { issue = error.localizedDescription }
-        #else
-        zoomed = true
-        #endif
     }
+    #endif
 }
 
 private final class PreviewPolicy: NSObject, WKNavigationDelegate {
@@ -540,13 +588,14 @@ struct MarkdownView: View {
     }
 
     enum Segment { case text([Markdown.Block]), block(Markdown.Block) }
-    /// Images and HTML (which has a live preview) stay SwiftUI views; everything else is selectable text.
+    /// Images, HTML (live preview) and wide tables (expand + sticky column 0 + horizontal scroll) stay SwiftUI views.
     static func segments(_ blocks: [Markdown.Block]) -> [Segment] {
         var out = [Segment](), run = [Markdown.Block]()
         for block in blocks {
             var special = false
             if case .image = block { special = true }
             if case .code(let language, _) = block, language.lowercased() == "html" { special = true }
+            if case .table(let header, _, let rows) = block, MessageTable.needsWideLayout(header: header, rows: rows) { special = true }
             if special {
                 if !run.isEmpty { out.append(.text(run)); run = [] }
                 out.append(.block(block))
@@ -578,7 +627,7 @@ private struct MarkdownBlock: View {
         switch block {
         case .heading(let level, let title):
             Text(Markdown.inline(title)).font(Self.font(level, base: size)).fixedSize(horizontal: false, vertical: true)
-                .padding(.top, first ? 0 : (level <= 2 ? 8 : 4))
+                .padding(.top, first ? 0 : (level <= 2 ? 16 : 12))
         case .paragraph(let text):
             Text(Markdown.inline(text)).lineSpacing(4).fixedSize(horizontal: false, vertical: true)
         case .code(let language, let code):
@@ -617,25 +666,76 @@ private struct MarkdownBlock: View {
     }
     static func font(_ level: Int, base: CGFloat? = nil) -> Font {
         if let base {
-            let scale: CGFloat = [1: 1.45, 2: 1.25, 3: 1.1][level] ?? 1.0
-            return .system(size: base * scale, weight: level <= 1 ? .bold : .semibold)
+            let floorSize: CGFloat = level == 1 ? 20 : level == 2 ? 18 : 16
+            let scale: CGFloat = [1: 1.48, 2: 1.32, 3: 1.24][level] ?? 1.23
+            return .system(size: max(base * scale, floorSize), weight: .semibold)
         }
         switch level {
-        case 1: return .title2.weight(.bold)
+        case 1: return .title2.weight(.semibold)
         case 2: return .title3.weight(.semibold)
-        case 3: return .headline
-        default: return .subheadline.weight(.semibold)
+        default: return .system(size: 16, weight: .semibold)
         }
     }
 }
 
+/// Native wide/responsive table (Item 1):
+/// - numeric cells never wrap (`fixedSize` nowrap + tabular digits),
+/// - header cells wrap ONLY at word boundaries with minWidth >= max(longest word, widest numeric cell),
+/// - expands beyond the reading column toward the main pane width first; if still wider, scrolls sideways
+///   with Column 0 pinned on the left via GPU `.visualEffect` (zero layout loops).
 private struct MessageTable: View {
     let rows: [[String]]
     var alignments: [Int] = []
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.transcriptMainWidth) private var mainWidth
+
+    private static let rxNumeric = try! NSRegularExpression(pattern: #"^[-+−~≈]?[\d.,]+\s*(?:%|ms|s|x|×|GB|MB|KB|K|M|B|tok/s|TFLOPS|GiB|MiB)?(?:\s*(?:→|->)\s*[-+−~≈]?[\d.,]+\s*(?:%|ms|s|x|×|GB|MB|KB|K|M|B|tok/s|TFLOPS|GiB|MiB)?)?(?:\s*\([+-−]?[\d.]+%?\))?$"#)
+    private static let rxFast = try! NSRegularExpression(pattern: #"^快\s*[\d.]+\s*%"#)
+    private static let rxSlow = try! NSRegularExpression(pattern: #"^慢\s*[\d.]+\s*%"#)
+
+    private static func plainText(_ s: String) -> String {
+        s.replacingOccurrences(of: "**", with: "").replacingOccurrences(of: "`", with: "").trimmingCharacters(in: .whitespaces)
+    }
+
+    private static func textWidth(_ s: String, charPx: CGFloat = 7.6) -> CGFloat {
+        s.unicodeScalars.reduce(0) { $0 + ($1.value > 0x2E80 ? charPx * 1.72 : charPx) }
+    }
+
+    /// Minimum width of each column so neither a header English word nor a numeric value is ever broken.
+    static func columnMinWidths(header: [String], rows: [[String]]) -> (widths: [CGFloat], numeric: [Bool]) {
+        let cols = max(1, header.count)
+        let numeric: [Bool] = (0..<cols).map { c in
+            let vals = rows.compactMap { c < $0.count ? plainText($0[c]) : nil }.filter { !$0.isEmpty && $0 != "-" && $0 != "—" }
+            return !vals.isEmpty && vals.allSatisfy { rxNumeric.firstMatch(in: $0, range: NSRange($0.startIndex..., in: $0)) != nil }
+        }
+        let widths: [CGFloat] = (0..<cols).map { c in
+            let h = c < header.count ? plainText(header[c]) : ""
+            // Longest unbreakable token in header (split by spaces, slashes, commas).
+            let longestWord = h.split(whereSeparator: { $0 == " " || $0 == "/" || $0 == "，" || $0 == "," })
+                .map { textWidth(String($0), charPx: 7.4) }.max() ?? 0
+            // Keep short headers on 1-2 clean lines without squishing.
+            let headerNeed = max(longestWord, min(textWidth(h, charPx: 7.4) * 0.58, 160))
+            let bodyMax = rows.map { c < $0.count ? textWidth(plainText($0[c]), charPx: 7.6) : 0 }.max() ?? 0
+            if c == 0 {
+                return min(max(max(headerNeed, bodyMax) + 26, 110), 210)
+            }
+            if numeric[c] {
+                // Numeric columns never wrap: full widest number + padding.
+                return max(max(headerNeed, bodyMax) + 26, 68)
+            }
+            return min(max(max(headerNeed, min(bodyMax, 220)) + 26, 76), 240)
+        }
+        return (widths, numeric)
+    }
+
+    static func needsWideLayout(header: [String], rows: [[String]]) -> Bool {
+        if header.count >= 5 { return true }
+        let (widths, _) = columnMinWidths(header: header, rows: rows)
+        return widths.reduce(0, +) > 690
+    }
 
     private func levelColor(_ text: String) -> Color? {
-        switch text.replacingOccurrences(of: "**", with: "").trimmingCharacters(in: .whitespaces) {
+        switch Self.plainText(text) {
         case "低", "较低", "小", "否", "✅", "通过", "正常", "推荐": return Theme.ok(scheme)
         case "中", "中等", "一般", "待定": return Theme.warn(scheme)
         case "高", "较高", "大", "❌", "失败", "阻塞", "Blocking": return Theme.error(scheme)
@@ -643,37 +743,136 @@ private struct MessageTable: View {
         }
     }
 
+    private func deltaColor(_ text: String) -> Color? {
+        let clean = Self.plainText(text)
+        guard clean.hasPrefix("快") || clean.hasPrefix("慢") else { return nil }
+        let r = NSRange(clean.startIndex..., in: clean)
+        if Self.rxFast.firstMatch(in: clean, range: r) != nil { return Theme.ok(scheme) }
+        if Self.rxSlow.firstMatch(in: clean, range: r) != nil { return Theme.error(scheme) }
+        return nil
+    }
+
+    private var markdownSource: String {
+        guard let head = rows.first else { return "" }
+        let sep = head.indices.map { i in let a = i < alignments.count ? alignments[i] : 0; return a == 1 ? ":---:" : a == 2 ? "---:" : "---" }
+        let lines = ([head, sep] + rows.dropFirst()).map { "| " + $0.joined(separator: " | ") + " |" }
+        return lines.joined(separator: "\n")
+    }
+
+    private var tsvSource: String {
+        rows.map { $0.map(Self.plainText).joined(separator: "\t") }.joined(separator: "\n")
+    }
+
+    private func stickySurface(row: Int) -> Color {
+        if row == 0 {
+            return scheme == .dark ? Color(red: 0.10, green: 0.115, blue: 0.15) : Color(red: 0.965, green: 0.969, blue: 0.98)
+        }
+        if row.isMultiple(of: 2) {
+            return scheme == .dark ? Color(red: 0.075, green: 0.085, blue: 0.115) : Color(red: 0.985, green: 0.987, blue: 0.992)
+        }
+        return Theme.canvas(scheme)
+    }
+
+    @ViewBuilder
+    private func cellView(row: Int, column: Int, shown: String, isNum: Bool, align: Alignment, textAlign: TextAlignment,
+                          minW: CGFloat, scrolls: Bool) -> some View {
+        let sticky = column == 0 && scrolls
+        Group {
+            if row == 0 {
+                Text(verbatim: Self.plainText(shown))
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Theme.text2(scheme))
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if let level = levelColor(shown) {
+                Text(Self.plainText(shown))
+                    .font(.system(size: 11.5, weight: .medium)).foregroundStyle(level)
+                    .padding(.horizontal, 7).padding(.vertical, 2)
+                    .background(level.opacity(scheme == .dark ? 0.16 : 0.11), in: RoundedRectangle(cornerRadius: 5))
+                    .fixedSize()
+            } else if let delta = deltaColor(shown) {
+                Text(verbatim: Self.plainText(shown))
+                    .font(.system(size: 12.5, weight: .medium)).monospacedDigit()
+                    .foregroundStyle(delta).fixedSize()
+            } else if isNum {
+                // Numeric cells never wrap (white-space: nowrap, tabular digits).
+                Text(verbatim: Self.plainText(shown))
+                    .font(.system(size: 12.5)).monospacedDigit()
+                    .foregroundStyle(Theme.text1(scheme))
+                    .lineLimit(1).fixedSize(horizontal: true, vertical: false)
+            } else {
+                Text(Markdown.inline(shown))
+                    .font(.system(size: 12.5, weight: column == 0 ? .medium : .regular))
+                    .foregroundStyle(Theme.text1(scheme))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .multilineTextAlignment(textAlign)
+        .frame(minWidth: minW, maxWidth: isNum ? .infinity : (column == 0 ? 220 : 280), maxHeight: .infinity, alignment: align)
+        .padding(.horizontal, 12).padding(.vertical, 8)
+        .background(sticky ? stickySurface(row: row) : .clear)
+        .overlay(alignment: .trailing) { if sticky { Theme.border(scheme).frame(width: 1) } }
+        .visualEffect { content, proxy in
+            let shift: CGFloat = sticky ? max(0, -proxy.frame(in: .named("wideTable")).minX) : 0
+            return content.offset(x: shift)
+        }
+        .zIndex(sticky ? 2 : 0)
+        .gridColumnAlignment(align.horizontal)
+    }
+
     var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+        let header = rows.first ?? []
+        let bodyRows = Array(rows.dropFirst())
+        let metrics = Self.columnMinWidths(header: header, rows: bodyRows)
+        let natural = metrics.widths.reduce(0, +)
+        let hoistApprox: [Bool] = header.indices.map { c in
+            metrics.numeric[c] && bodyRows.contains { c < $0.count && $0[c].contains("≈") }
+        }
+        #if os(macOS)
+        // Expand beyond the 760 pt reading column toward the main pane width first; scroll only if still wider.
+        let paneLimit = max(704, mainWidth - 56)
+        let baseCol = min(760, paneLimit)
+        let breakout = min(paneLimit, max(baseCol, natural))
+        let extra = max(0, breakout - baseCol)
+        let scrolls = natural > breakout + 1
+        #else
+        let extra: CGFloat = 0
+        let scrolls = natural > 340
+        #endif
+
+        ScrollView(.horizontal, showsIndicators: scrolls) {
             Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
                 ForEach(rows.indices, id: \.self) { row in
                     GridRow {
-                        ForEach(rows[row].indices, id: \.self) { column in
-                            let align = column < alignments.count ? alignments[column] : 0
-                            let raw = rows[row][column]
-                            Group {
-                                if row > 0, let level = levelColor(raw) {
-                                    Text(raw.replacingOccurrences(of: "**", with: "").trimmingCharacters(in: .whitespaces))
-                                        .font(.caption.weight(.medium)).foregroundStyle(level)
-                                        .padding(.horizontal, 7).padding(.vertical, 2)
-                                        .background(level.opacity(scheme == .dark ? 0.16 : 0.11), in: RoundedRectangle(cornerRadius: 5))
-                                } else {
-                                    Text(Markdown.inline(raw))
-                                        .font(.callout.weight(row == 0 ? .medium : .regular))
-                                        .foregroundStyle(row == 0 ? Theme.text2(scheme) : Theme.text1(scheme))
-                                }
-                            }
-                                .monospacedDigit().multilineTextAlignment(align == 1 ? .center : align == 2 ? .trailing : .leading)
-                                .frame(maxWidth: column == 0 ? 180 : 340, alignment: align == 1 ? .center : align == 2 ? .trailing : .leading)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .padding(.horizontal, 11).padding(.vertical, 7)
-                                .gridColumnAlignment(align == 1 ? .center : align == 2 ? .trailing : .leading)
+                        ForEach(header.indices, id: \.self) { column in
+                            let isNum = column < metrics.numeric.count && metrics.numeric[column]
+                            let explicit = column < alignments.count ? alignments[column] : 0
+                            let align: Alignment = explicit == 1 ? .center : (explicit == 2 || isNum) ? .trailing : .leading
+                            let textAlign: TextAlignment = explicit == 1 ? .center : (explicit == 2 || isNum) ? .trailing : .leading
+                            let rawCell = column < rows[row].count ? rows[row][column].trimmingCharacters(in: .whitespaces) : ""
+                            let shown: String = row == 0 && hoistApprox[column] && !rawCell.contains("≈")
+                                ? rawCell + "（≈）"
+                                : (row > 0 && hoistApprox[column] ? rawCell.replacingOccurrences(of: "≈", with: "") : rawCell)
+                            cellView(row: row, column: column, shown: shown, isNum: isNum, align: align,
+                                     textAlign: textAlign, minW: metrics.widths[column], scrolls: scrolls)
                         }
-                    }.background(row == 0 ? Theme.subtle(scheme) : row.isMultiple(of: 2) ? Color.primary.opacity(scheme == .dark ? 0.024 : 0.015) : .clear)
-                    if row < rows.count - 1 { Theme.border(scheme).opacity(row == 0 ? 1 : 0.5).frame(height: row == 0 ? 1 : 0.5).gridCellUnsizedAxes(.horizontal) }
+                    }
+                    .background(row == 0 ? Theme.subtle(scheme) : row.isMultiple(of: 2) ? Color.primary.opacity(scheme == .dark ? 0.024 : 0.014) : .clear)
+                    if row < rows.count - 1 {
+                        Theme.border(scheme).opacity(row == 0 ? 1 : 0.45).frame(height: row == 0 ? 1 : 0.5)
+                            .gridCellUnsizedAxes(.horizontal)
+                    }
                 }
-            }.overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Theme.border(scheme)))
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+            .frame(minWidth: scrolls ? natural : nil)
+        }
+        .coordinateSpace(name: "wideTable")
+        .background(Theme.canvas(scheme))
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.border(scheme), lineWidth: 0.8))
+        .padding(.horizontal, -extra / 2)
+        .contextMenu {
+            Button("复制表格（Markdown）", systemImage: "doc.on.doc") { Clipboard.copy(markdownSource) }
+            Button("复制表格（TSV / 电子表格）", systemImage: "tablecells") { Clipboard.copy(tsvSource) }
         }
     }
 }

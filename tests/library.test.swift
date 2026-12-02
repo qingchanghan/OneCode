@@ -47,7 +47,7 @@ enum LibraryChecks {
         let timed = Event(kind: "tool", text: "read", truncated: false, turnId: "a", turnDurationMs: 72000)
         let next = Event(kind: "tool", text: "write", truncated: false, turnId: "b", turnDurationMs: 700)
         let withTimes = ActivityBlock.timeline([timed, events[3], timed, next], start: 100)
-        precondition(withTimes.map(\.durationText) == [nil, nil, "1 分 12 秒", "0.7s"])
+        precondition(withTimes.map(\.durationText) == [nil, nil, "1 分 12 秒", "0.7 秒"])
         var call = Event(kind:"tool",text:"exec",truncated:false)
         call.callID="a";call.command="pwd"
         var other=call;other.callID="b";other.command="date"
@@ -62,7 +62,7 @@ enum LibraryChecks {
         var described=bare;described.command="git status";described.summary="Check repo"
         precondition(ActivityStep.group(ActivityBlock(id:0,events:[described],isProcess:true))[0].title=="Check repo")
         var read=Event(kind:"tool",text:"read",truncated:false);read.toolName="read";read.subject="/a/b.swift"
-        precondition(ActivityStep.group(ActivityBlock(id:0,events:[read],isProcess:true))[0].title=="/a/b.swift")
+        precondition(ActivityStep.group(ActivityBlock(id:0,events:[read],isProcess:true))[0].title=="b.swift")
 
         let md = Markdown.parse("""
         # Title
@@ -131,7 +131,18 @@ enum LibraryChecks {
         let failStep = ActivityStep(id: 1, event: Event(kind: "tool", text: "false", truncated: false, command: "false", at: 2000),
                                     results: [Event(kind: "tool", text: "boom\n[exit code: 2]", truncated: false, activityType: "result", at: 20000)])
         precondition(okStep.exitCode == 0 && failStep.exitCode == 2 && failStep.failed, "exit code parsing")
-        precondition(okStep.shortDuration == "0.8s" && failStep.shortDuration == "18s" && ActivityStep.compactDuration(133_000) == "2:13", "step durations")
+        precondition(okStep.shortDuration == nil && failStep.shortDuration == "18 秒" && ActivityStep.compactDuration(133_000) == "2 分 13 秒" && ActivityBlock.formatDuration(300_000) == "5 分", "step durations")
+        // P0 #3 & P1 #4: todo_write not edit, clock hidden, reasoning phase grouping & duplicate merging
+        let todoEv = Event(kind: "tool", text: "todo_write", truncated: false, toolName: "todo_write", summary: "更新待办 · 3/5 完成")
+        let todoStep = ActivityStep(id: 2, event: todoEv)
+        precondition(todoStep.isTodoStep && !todoStep.isEditStep && todoStep.typeTag == "待办" && todoStep.title == "更新待办 · 3/5 完成", "todo classification")
+        let e1 = Event(kind: "tool", text: "edit", truncated: false, toolName: "edit", subject: "/a/index.html", diff: "+a\n-b", added: 20, removed: 4)
+        let e2 = Event(kind: "tool", text: "edit", truncated: false, toolName: "edit", subject: "/a/index.html", diff: "+c", added: 14, removed: 2)
+        let r1 = Event(kind: "summary", text: "**Optimizing Task Preparation**\nDetails", truncated: false)
+        let phases = ActivityPhase.group([ActivityStep(id: 10, event: r1), ActivityStep(id: 11, event: e1), ActivityStep(id: 12, event: e2)])
+        precondition(phases.count == 1 && phases[0].heading?.title == "优化 任务准备" && phases[0].items.count == 1 && phases[0].items[0].count == 2 && phases[0].items[0].addedLines == 34 && phases[0].items[0].removedLines == 6, "phase + merge: \(phases)")
+        let clockOnly = ActivityBlock.timeline([Event(kind: "activity", text: "now", truncated: false, activityType: "clock")], start: 0)
+        precondition(clockOnly.isEmpty, "clock hidden")
         // P0 #1: Agent question separates from user bubble
         let qaEvent = Event(kind: "user", text: "<send_user_message_question_reply>\n[{\"question\":\"请确认共享机？\",\"answer\":\"可以用\"}]\n</send_user_message_question_reply>", truncated: false)
         precondition(qaEvent.questionReplies?.count == 1 && qaEvent.questionReplies?[0].question == "请确认共享机？" && qaEvent.displayText == "可以用", "Q&A separation")

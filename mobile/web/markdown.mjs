@@ -171,7 +171,15 @@ export function inline(source, make, doc = globalThis.document) {
   for (const m of value.matchAll(pattern)) {
     if (m.index > last) out.push(span(value.slice(last, m.index)))
     last = m.index + m[0].length
-    if (m[2] !== undefined) out.push(node('code', m[2].trim()))
+    if (m[2] !== undefined) {
+      const text = m[2].trim()
+      if (/^https?:\/\/\S+$/i.test(text) && doc) {
+        const code = node('code'), a = node('a', text)
+        a.href = text; a.target = '_blank'; a.rel = 'noopener noreferrer'
+        if (code.append) code.append(a); else code.textContent = text
+        out.push(code)
+      } else out.push(node('code', text))
+    }
     else if (m[3] !== undefined || m[4] !== undefined || m[5] !== undefined || m[6] !== undefined) {
       // Emphasis may contain code or links ("**`0.75`**"): render its inside as inline Markdown too.
       const tag = m[3] !== undefined || m[4] !== undefined ? 'strong' : 'em'
@@ -250,10 +258,16 @@ export function render(parent, text, options = {}) {
       } else if (block.type === 'quote') {
         const q = el('blockquote'); blocks(q, block.blocks); target.append(q)
       } else if (block.type === 'table') {
-        const wrap = el('div', null, 'tablewrap'), table = el('table'), thead = el('thead'), head = el('tr'), body = el('tbody')
+        const wide = block.header.length >= 5
+        const wrap = el('div', null, wide ? 'tablewrap wide' : 'tablewrap'), table = el('table'), thead = el('thead'), head = el('tr'), body = el('tbody')
         const allRows = [block.header, ...block.rows]
+        const numRx = /^[-+−~≈]?[\d.,]+\s*(?:%|ms|s|x|×|GB|MB|KB|K|M|B|tok\/s)?(?:\s*(?:→|->)\s*[-+−~≈]?[\d.,]+\s*(?:%|ms|s|x|×|GB|MB|KB|K|M|B|tok\/s)?)?(?:\s*\([+-−]?[\d.]+%?\))?$/
+        const isNumCol = block.header.map((_, i) => {
+          const vals = block.rows.map(r => String(r[i] || '').replace(/\*\*|`/g, '').trim()).filter(v => v && v !== '-' && v !== '—')
+          return vals.length > 0 && vals.every(v => numRx.test(v))
+        })
         const widthOf = s => [...String(s || '').replace(/\*\*|`/g, '').trim()].reduce((a, ch) => a + (ch.charCodeAt(0) > 0x2E80 ? 2 : 1), 0)
-        const compact = block.header.map((_, i) => Math.max(...allRows.map(r => widthOf(r[i]))) <= 12)
+        const compact = block.header.map((_, i) => !wide && Math.max(...allRows.map(r => widthOf(r[i]))) <= 12)
         const gradeOf = s => {
           const t = String(s || '').replace(/\*\*/g, '').trim()
           if (['低','较低','小','否','✅','通过','正常','推荐'].includes(t)) return 'ok'
@@ -268,13 +282,15 @@ export function render(parent, text, options = {}) {
           return null
         }
         block.header.forEach((cell, i) => {
-          const th = el('th', null, compact[i] ? 'compact' : undefined); th.style.textAlign = block.alignments[i]; th.append(...spans(cell)); head.append(th)
+          const th = el('th', null, [compact[i] ? 'compact' : '', isNumCol[i] ? 'num' : ''].filter(Boolean).join(' ') || undefined)
+          th.style.textAlign = isNumCol[i] ? 'right' : block.alignments[i]; th.append(...spans(cell)); head.append(th)
         })
         thead.append(head)
         for (const row of block.rows) {
           const tr = el('tr')
           row.forEach((cell, i) => {
-            const td = el('td', null, compact[i] ? 'compact' : undefined); td.style.textAlign = block.alignments[i]
+            const td = el('td', null, [compact[i] ? 'compact' : '', isNumCol[i] ? 'num' : ''].filter(Boolean).join(' ') || undefined)
+            td.style.textAlign = isNumCol[i] ? 'right' : block.alignments[i]
             const grade = gradeOf(cell), delta = !grade ? deltaOf(cell) : null
             if (grade) td.append(el('span', String(cell).replace(/\*\*/g, '').trim(), 'grade grade-' + grade))
             else if (delta) td.append(el('span', String(cell).replace(/\*\*/g, '').trim(), 'delta-' + delta))
