@@ -62,6 +62,7 @@ class Host:
         self.slots = None
         self.slots_loop = None
         self.writing = set()
+        self.running, self.running_time, self.running_task = set(), 0.0, None
         self.index = None
         self.index_time = 0
 
@@ -72,6 +73,29 @@ class Host:
                 self.db.execute("INSERT INTO commands VALUES (?,?)",(rid,int(time.time())))
         except sqlite3.IntegrityError:
             raise ValueError("已处理过该指令，请核对会话")
+
+    async def refresh_running(self, sessions):
+        try:
+            marked = await self.mark_running(sessions)
+            self.running = {s["agent"]+"/"+s["id"] for s in marked if s.get("running")}
+            self.running_time = time.monotonic()
+        finally:
+            self.running_task = None
+
+    async def mark_running(self, sessions):
+        """Which of the recently active conversations are replying right now, so phones can show it
+        in the list. Only Codex/DeepSeek Harness sessions touched in the last 15 minutes are asked."""
+        now = time.time() * 1000
+        recent = [s for s in sessions if s["agent"] in ("Codex","DeepSeek Harness") and now - s.get("updated",0) < 15*60_000
+                  and not (s["agent"]=="Codex" and sys.platform=="darwin")][:8]
+        async def probe(s):
+            try:
+                state = await asyncio.wait_for(dispatch({"op":"status","agent":s["agent"],"id":s["id"]}), 4)
+                return s["agent"]+"/"+s["id"] if state.get("running") else None
+            except Exception:
+                return None
+        running = {key for key in await asyncio.gather(*(probe(s) for s in recent)) if key}
+        return [dict(s, running=True) if s["agent"]+"/"+s["id"] in running else s for s in sessions]
 
     async def run(self, rid, data):
         if abs(time.time()-int(data["ts"])) > 90:
@@ -84,7 +108,10 @@ class Host:
                 result = await asyncio.to_thread(query, "local", {"op":"list"})
                 self.index = [s for s in result["sessions"] if s["agent"] in AGENTS]
                 self.index_time = time.monotonic()
-            return {"host":self.config["name"], "sessions":self.index}
+            # Running states come from a background check, so the list itself never waits for them.
+            if time.monotonic() - self.running_time > 6 and not self.running_task:
+                self.running_task = asyncio.create_task(self.refresh_running(self.index))
+            return {"host":self.config["name"], "sessions":[dict(s, running=True) if s["agent"]+"/"+s["id"] in self.running else s for s in self.index]}
         if op=="folders":
             return await asyncio.to_thread(query,"local",{"op":"folders","path":data.get("project") or "~"})
         if op=="create":

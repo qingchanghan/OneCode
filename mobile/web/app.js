@@ -185,8 +185,10 @@ function renderList() {
         if (drafts.has(draftKey(s))) small.prepend(node('b','草稿 ','draftTag'))
         copy.append(small)
       }
-      row.append(agentMark(s.agent), copy)
-      if (date) row.append(node('time', label === '今天' ? date.toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'}) : date.toLocaleDateString('zh-CN',{month:'numeric',day:'numeric'})))
+      const tile=node('span',null,'agentTile'+(s.running?' running':'')); tile.append(agentMark(s.agent))
+      row.append(tile, copy)
+      if (s.running) row.append(node('time','回复中','live'))
+      else if (date) row.append(node('time', rowStamp(date)))
       row.setAttribute('aria-label', [s.title || s.id,s.agent,s.machine].join('，'))
       row.onclick=()=>select(s); parent.append(row)
     }
@@ -247,6 +249,12 @@ function controls() {
   const name = nativeInfo?.models?.find(m => m.model === (saved?.model || nativeInfo?.model))?.label || saved?.model || nativeInfo?.model
   byId('turnOptions').textContent = [name || '模型设置', optionLabel(saved?.effort || nativeInfo?.effort)].filter(Boolean).join(' · ') + ' ⌄'
   byId('stop').hidden = !(active && owner?.connected && owner?.running && cursor === undefined)
+  // While a reply runs, stop is the main button until something is typed; then sending takes over.
+  const typed=!!textarea.value.trim() || !!photo
+  byId('stop').classList.toggle('primary', !byId('stop').hidden && !typed)
+  byId('send').classList.toggle('quiet', !byId('stop').hidden && !typed)
+  const live=document.querySelector('#breadcrumb .liveState')
+  if (live) { live.textContent=owner?.running ? '正在回复' : owner?.connected ? '已连接' : ''; live.classList.toggle('on', !!owner?.running) }
   byId('send').textContent = selector.value === 'steer' ? '↱' : '↑'
   byId('send').setAttribute('aria-label',selector.selectedOptions[0]?.text || '发送消息')
   byId('composer').hidden = !choices.length
@@ -392,6 +400,29 @@ function prettyModel(raw) {
   if (name!==name.toLowerCase() || name.includes(' ')) return name
   return name.split('-').map(w=>w ? w[0].toUpperCase()+w.slice(1) : w).join(' ')
 }
+// 550.1M, 12.4K: readable at a glance.
+function compactCount(n) {
+  if (!Number.isFinite(n)) return String(n)
+  for (const [scale,suffix] of [[1e9,'B'],[1e6,'M'],[1e3,'K']]) if (Math.abs(n)>=scale) return (n/scale).toFixed(n/scale<10?1:0).replace(/\.0$/,'')+suffix
+  return n.toLocaleString()
+}
+// 45 秒, 3 分 12 秒, 28 小时 59 分.
+function duration(ms) {
+  if (ms<60000) return Math.round(ms/1000)+' 秒'
+  if (ms<3600000) return Math.floor(ms/60000)+' 分 '+Math.round(ms%60000/1000)+' 秒'
+  if (ms<86400000) return Math.floor(ms/3600000)+' 小时 '+Math.floor(ms%3600000/60000)+' 分'
+  return Math.floor(ms/86400000)+' 天 '+Math.floor(ms%86400000/3600000)+' 小时'
+}
+// "3 分钟前"; under 今天 / 昨天 headings only the time, older rows the date.
+function rowStamp(date) {
+  const seconds=(Date.now()-date.getTime())/1000
+  if (seconds<60) return '刚刚'
+  if (seconds<3600) return Math.floor(seconds/60)+' 分钟前'
+  const y=new Date(); y.setDate(y.getDate()-1)
+  if (seconds<86400*2 && (date.toDateString()===new Date().toDateString() || date.toDateString()===y.toDateString()))
+    return date.toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit',hour12:false})
+  return date.toLocaleDateString('zh-CN',{month:'numeric',day:'numeric'})
+}
 function codeLike(text) {
   if (text.split("'--").length>4 || text.split(' --').length>5) return true
   const rows=text.split('\n').map(r=>r.trim()).filter(Boolean)
@@ -429,7 +460,7 @@ function timelineItems(events,start) {
     const steps=activitySteps(run)
     const ms=run.items[0].turnDurationMs
     const failed=steps.some(({results,event})=>['failed','error','declined'].includes(results[results.length-1]?.toolStatus || event.toolStatus))
-    const seconds=ms!=null ? (ms<60000 ? Math.round(ms/1000)+' 秒' : Math.floor(ms/60000)+' 分 '+Math.round(ms%60000/1000)+' 秒') : null
+    const seconds=ms!=null ? duration(ms) : null
     const card=disclosure('run'+run.id,[runSummary(steps),failed?'有失败':null,seconds].filter(Boolean).join(' · '),'process')
     if (failed) card.classList.add('failed')
     for (const {id,event,results} of steps) {
@@ -592,7 +623,10 @@ function select(s) {
   for(const id of ['chathead','foot']) byId(id).hidden=false
   byId('empty').hidden=true
   byId('title').textContent=s.title||s.id
-  byId('breadcrumb').textContent=s.machine+'  /  '+s.agent
+  // Agent, machine and folder as matching chips, the connection state last.
+  const crumbs=byId('breadcrumb'); crumbs.replaceChildren()
+  for (const text of [s.agent,s.machine,(s.project||'').split('/').filter(Boolean).pop()].filter(Boolean)) crumbs.append(node('span',text,'crumb'))
+  crumbs.append(node('span','','liveState'))
   document.body.classList.add('open')
   renderList();controls();void refresh()
   rpc({op:'info',agent:s.agent,id:s.id,target:s.target}).then(info => {
@@ -668,7 +702,7 @@ byId('details').onclick=async()=>{
   byId('viewChanges').hidden=!h.items?.some(e=>e.activityType==='diff')
   const lines=[s.machine,s.agent,s.project]
   for(const [k,label] of Object.entries({prompt:'输入 token',output:'输出 token',window:'上下文窗口',cached:'缓存读取',ttftMs:'TTFT (ms)',tokensPerSecond:'解码 (tok/s)',cost:'估算费用 '+(usage.currency || ''),unpriced:'未计价调用'})) {
-    if(usage[k]!=null) lines.push(label+'  '+Number(usage[k]).toLocaleString(undefined,{maximumFractionDigits:8}))
+    if(usage[k]!=null) lines.push(label+'  '+(k==='cost'||k==='price'?Number(usage[k]).toLocaleString(undefined,{maximumFractionDigits:4}):compactCount(Number(usage[k]))))
   }
   if(usage.prompt>0 && usage.cached!=null) lines.push('缓存命中  '+(100*usage.cached/usage.prompt).toFixed(1)+'%')
   byId('renameChat').hidden=!owner?.connected
@@ -676,8 +710,8 @@ byId('details').onclick=async()=>{
   try {
     const info=await rpc({op:'info',agent:s.agent,id:s.id,target:s.target})
     if(active!==s) return
-    if(info.context?.contextWindow) lines.push('上下文窗口  '+info.context.contextWindow)
-    if(info.context?.pressureTokens!=null) lines.push('最近上下文用量  '+info.context.pressureTokens)
+    if(info.context?.contextWindow) lines.push('上下文窗口  '+compactCount(info.context.contextWindow))
+    if(info.context?.pressureTokens!=null) lines.push('最近上下文用量  '+compactCount(info.context.pressureTokens)+(info.context.contextWindow?'（'+Math.round(100*info.context.pressureTokens/info.context.contextWindow)+'%）':''))
     const goal=info.goal || h.goal
     if(goal) lines.push('目标  '+goal.objective+' · '+goal.status)
     if(info.plan || h.quota?.plan) lines.push('订阅  '+(info.plan || h.quota.plan))

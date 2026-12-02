@@ -38,6 +38,8 @@ struct PhoneSession: Codable, Hashable, LibrarySession {
     let id, agent, title, project: String
     let updated: Double
     let archived, subagent: Bool?
+    /// Replying right now (the host checks recently active conversations when listing).
+    var running: Bool? = nil
     var target: String? = nil
     var machine: String? = nil
     var identity: String { [target ?? "default",agent,id].joined(separator:"/") }

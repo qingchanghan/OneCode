@@ -409,14 +409,17 @@ enum PhoneDate {
         if cal.isDateInYesterday(date) { return "昨天" }
         return -date.timeIntervalSinceNow < 7 * 86400 ? "本周" : "更早"
     }
+    private static let clock: DateFormatter = { let f = DateFormatter(); f.dateFormat = "HH:mm"; return f }()
+    private static let weekday: DateFormatter = { let f = DateFormatter(); f.locale = Locale(identifier: "zh_CN"); f.dateFormat = "EEE"; return f }()
+    /// Rows sit under 今天 / 昨天 / 本周 headings, so the day is not repeated.
     static func stamp(_ ms: Double) -> String {
         guard ms > 0 else { return "" }
         let date = Date(timeIntervalSince1970: ms / 1000), cal = Calendar.current
         let seconds = -date.timeIntervalSinceNow
         if seconds < 60 { return "刚刚" }
         if seconds < 3600 { return "\(Int(seconds / 60)) 分钟前" }
-        if cal.isDateInToday(date) { return date.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits)) }
-        if cal.isDateInYesterday(date) { return "昨天" }
+        if cal.isDateInToday(date) || cal.isDateInYesterday(date) { return clock.string(from: date) }
+        if seconds < 7 * 86400 { return weekday.string(from: date) }
         if cal.isDate(date, equalTo: Date(), toGranularity: .year) { return date.formatted(.dateTime.month(.defaultDigits).day()) }
         return date.formatted(.dateTime.year(.twoDigits).month(.defaultDigits).day())
     }
@@ -424,11 +427,21 @@ enum PhoneDate {
 
 struct PhoneSessionRow: View {
     let session: PhoneSession
+    @Environment(\.colorScheme) private var scheme
     var showsMachine = true
     var drafted = false
     var body: some View {
         HStack(spacing: 11) {
-            AgentMark(agent: session.agent, size: 26)
+            AgentMark(agent: session.agent, size: 22)
+                .frame(width: 32, height: 32)
+                .background(scheme == .dark ? Color.white.opacity(0.07) : Color.white, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.border(scheme), lineWidth: 0.6))
+                .overlay(alignment: .bottomTrailing) {
+                    if session.running == true {
+                        ProgressView().controlSize(.mini).scaleEffect(0.7).frame(width: 14, height: 14)
+                            .background(Circle().fill(DeskInk.raised(scheme))).offset(x: 4, y: 4)
+                    }
+                }
             VStack(alignment: .leading, spacing: 3) {
                 Text(verbatim: session.shortTitle).font(.callout.weight(.medium)).lineLimit(2)
                     .foregroundStyle(.primary).multilineTextAlignment(.leading)
@@ -442,7 +455,8 @@ struct PhoneSessionRow: View {
                     }
                     Spacer(minLength: 4)
                     if drafted { Text("草稿").foregroundStyle(DeskInk.jade).fontWeight(.medium) }
-                    Text(PhoneDate.stamp(session.updated)).monospacedDigit()
+                    if session.running == true { Text("回复中").foregroundStyle(Theme.running(scheme)).fontWeight(.medium) }
+                    else { Text(PhoneDate.stamp(session.updated)).monospacedDigit() }
                 }.font(.caption).foregroundStyle(.secondary)
             }
             Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold)).foregroundStyle(.tertiary)
