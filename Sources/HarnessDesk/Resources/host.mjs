@@ -897,26 +897,39 @@ function gitChanges(request) {
     const context=Number(request.context ?? 3)
     if (![3,20,10000].includes(context)) throw new Error('无效的上下文行数')
     const unified='--unified='+context
+    const runPatch=(scopeFlags)=>{
+      let result=git(root,[...flags,...scopeFlags,unified,'--',filePath],{patch:true})
+      // Renamed files need both old and new paths for `--find-renames` to pair them instead of showing empty/new-file diff.
+      if (!result.text || result.text.includes('\nnew file mode ')) {
+        const ns=git(root,[...flags,...scopeFlags,'--name-status','-z','--'],{optional:true}).split('\0')
+        for (let i=0;i<ns.length;i++) {
+          if (/^R\d*/.test(ns[i])) {
+            const oldName=ns[++i], newName=ns[++i]
+            if (newName===filePath && oldName) {
+              result=git(root,[...flags,...scopeFlags,unified,'--',oldName,filePath],{patch:true})
+              break
+            }
+          } else if (/^[AMDTCU]/.test(ns[i])) { i++ }
+        }
+      }
+      const lines=result.text.split('\n')
+      return {patch:lines.slice(0,2000).join('\n').slice(0,180000),truncated:result.truncated || lines.length>2000 || result.text.length>180000}
+    }
     if (request.scope==='working') {
       const tracked=git(root,['ls-files','--error-unmatch','--',filePath],{optional:true}).trim()
-      const result=!tracked
-        ? git(root,['diff','--no-index','--no-ext-diff','--no-textconv',unified,'--','/dev/null',filePath],{noIndex:true,patch:true})
-        : git(root,[...flags,head || git(root,['hash-object','-t','tree','--stdin'],{input:''}).trim(),unified,'--',filePath],{patch:true})
-      const lines=result.text.split('\n')
-      return {patch:lines.slice(0,2000).join('\n').slice(0,180000),truncated:result.truncated || lines.length>2000 || result.text.length>180000}
+      if (!tracked) {
+        const result=git(root,['diff','--no-index','--no-ext-diff','--no-textconv',unified,'--','/dev/null',filePath],{noIndex:true,patch:true})
+        const lines=result.text.split('\n')
+        return {patch:lines.slice(0,2000).join('\n').slice(0,180000),truncated:result.truncated || lines.length>2000 || result.text.length>180000}
+      }
+      return runPatch([head || git(root,['hash-object','-t','tree','--stdin'],{input:''}).trim()])
     }
-    if (request.scope==='staged') {
-      const result=git(root,[...flags,'--cached',unified,'--',filePath],{patch:true})
-      const lines=result.text.split('\n')
-      return {patch:lines.slice(0,2000).join('\n').slice(0,180000),truncated:result.truncated || lines.length>2000 || result.text.length>180000}
-    }
+    if (request.scope==='staged') return runPatch(['--cached'])
     if (request.scope==='branch') {
       const {base}=pickBase()
       if (!head || !base) throw new Error('该仓库缺少可比较的分支')
       const mb=git(root,['merge-base',head,base]).trim()
-      const result=git(root,[...flags,mb,head,unified,'--',filePath],{patch:true})
-      const lines=result.text.split('\n')
-      return {patch:lines.slice(0,2000).join('\n').slice(0,180000),truncated:result.truncated || lines.length>2000 || result.text.length>180000}
+      return runPatch([mb,head])
     }
     throw new Error('未知比较范围')
   }
