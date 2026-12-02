@@ -183,8 +183,10 @@ export function inline(source, make, doc = globalThis.document) {
     }
     else if (m[8] !== undefined) {
       const safe = /^https?:\/\//i.test(m[8])
-      const el = node(safe ? 'a' : 'span', m[7] || m[8])
+      const label = (m[7] || m[8]).replace(/ {2,}/g, ' ')
+      const el = node(safe ? 'a' : 'span', label)
       if (safe) { el.href = m[8]; el.target = '_blank'; el.rel = 'noopener noreferrer' }
+      else { el.className = 'fileChip'; el.title = m[8] }
       out.push(el)
     } else if (m[9] !== undefined) {
       const el = node('a', m[9]); el.href = m[9]; el.target = '_blank'; el.rel = 'noopener noreferrer'
@@ -249,13 +251,29 @@ export function render(parent, text, options = {}) {
         const q = el('blockquote'); blocks(q, block.blocks); target.append(q)
       } else if (block.type === 'table') {
         const wrap = el('div', null, 'tablewrap'), table = el('table'), thead = el('thead'), head = el('tr'), body = el('tbody')
+        const allRows = [block.header, ...block.rows]
+        const widthOf = s => [...String(s || '').replace(/\*\*|`/g, '').trim()].reduce((a, ch) => a + (ch.charCodeAt(0) > 0x2E80 ? 2 : 1), 0)
+        const compact = block.header.map((_, i) => Math.max(...allRows.map(r => widthOf(r[i]))) <= 12)
+        const gradeOf = s => {
+          const t = String(s || '').replace(/\*\*/g, '').trim()
+          if (['低','较低','小','否','✅','通过','正常','推荐'].includes(t)) return 'ok'
+          if (['中','中等','一般','待定'].includes(t)) return 'warn'
+          if (['高','较高','大','❌','失败','阻塞','Blocking'].includes(t)) return 'err'
+          return null
+        }
         block.header.forEach((cell, i) => {
-          const th = el('th'); th.style.textAlign = block.alignments[i]; th.append(...spans(cell)); head.append(th)
+          const th = el('th', null, compact[i] ? 'compact' : undefined); th.style.textAlign = block.alignments[i]; th.append(...spans(cell)); head.append(th)
         })
         thead.append(head)
         for (const row of block.rows) {
           const tr = el('tr')
-          row.forEach((cell, i) => { const td = el('td'); td.style.textAlign = block.alignments[i]; td.append(...spans(cell)); tr.append(td) })
+          row.forEach((cell, i) => {
+            const td = el('td', null, compact[i] ? 'compact' : undefined); td.style.textAlign = block.alignments[i]
+            const grade = gradeOf(cell)
+            if (grade) td.append(el('span', String(cell).replace(/\*\*/g, '').trim(), 'grade grade-' + grade))
+            else td.append(...spans(cell))
+            tr.append(td)
+          })
           body.append(tr)
         }
         table.append(thead, body); wrap.append(table); target.append(wrap)

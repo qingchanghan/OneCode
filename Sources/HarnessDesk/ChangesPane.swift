@@ -165,7 +165,7 @@ struct ChangesPane: View {
     }
     /// One-letter Git status, coloured like most editors.
     private func statusBadge(_ f: ChangeFile) -> some View {
-        let (letter, color): (String, Color) = f.untracked == true ? ("U", .green) : f.previous != nil ? ("R", .blue)
+        let (letter, color): (String, Color) = f.untracked == true ? ("U", .green) : f.previous != nil ? ("R", Theme.ink)
             : (f.added ?? 0) > 0 && f.removed == 0 && f.binary != true ? ("A", .green) : (f.added == 0 && (f.removed ?? 0) > 0) ? ("D", .red) : ("M", .orange)
         return Text(letter).font(.system(size: 10, weight: .bold, design: .monospaced)).foregroundStyle(color)
             .frame(width: 16, height: 16).background(color.opacity(0.12), in: RoundedRectangle(cornerRadius: 4))
@@ -220,7 +220,7 @@ private struct FilePatch: View {
                                         Text(verbatim: context.isEmpty ? line.text : context).fixedSize()
                                     }.font(.system(size: 10.5, design: .monospaced)).foregroundStyle(.secondary)
                                         .frame(minWidth: geometry.size.width, alignment: .leading)
-                                        .frame(height: 22).background(Color.blue.opacity(0.06))
+                                        .frame(height: 22).background(Theme.ink.opacity(0.07))
                                 } else {
                                     let color: Color = line.marker == "+" ? .green : line.marker == "-" ? .red : .secondary
                                     HStack(alignment: .firstTextBaseline, spacing: 5) {

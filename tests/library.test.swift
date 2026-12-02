@@ -126,6 +126,11 @@ enum LibraryChecks {
         precondition(ModelName.pretty("claude-opus-5-5") == "Claude Opus 5.5" && ModelName.pretty("gpt-6.2-astra") == "GPT-6.2 Astra"
                      && ModelName.pretty("gemini-4-neon") == "Gemini 4 Neon", "model names")
         precondition(TitleSpacing.apply("Mac软件界面优化建议") == "Mac 软件界面优化建议" && TitleSpacing.apply("审查 MR 1180") == "审查 MR 1180", "title spacing")
+        let okStep = ActivityStep(id: 0, event: Event(kind: "tool", text: "ls", truncated: false, command: "ls"),
+                                  results: [Event(kind: "tool", text: "a.txt\n[exit code: 0]", truncated: false, activityType: "result")])
+        let failStep = ActivityStep(id: 1, event: Event(kind: "tool", text: "false", truncated: false, command: "false"),
+                                    results: [Event(kind: "tool", text: "boom\n[exit code: 2]", truncated: false, activityType: "result")])
+        precondition(okStep.exitCode == 0 && failStep.exitCode == 2, "exit code parsing")
         let token = ConnectionToken.encode(Data(repeating: 0x05, count: 32))
         let key = ConnectionToken.encode(Data(repeating: 0x2a, count: 32))
         let url = "https://example.com:8443/#t=\(token)&k=\(key)"

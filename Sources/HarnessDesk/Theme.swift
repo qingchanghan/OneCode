@@ -8,32 +8,30 @@ enum Theme {
     // MARK: accent — deep ink indigo
 
     /// Accent used for selection, focus and primary actions. Kept to a few percent of the screen.
+    /// Every surface (buttons, links, selected rows, spinners, focus ring) uses this one colour.
     static func accent(_ scheme: ColorScheme) -> Color {
-        scheme == .dark ? Color(red: 0.58, green: 0.64, blue: 0.86) : Color(red: 0.20, green: 0.24, blue: 0.42)
+        scheme == .dark ? Color(red: 0.56, green: 0.63, blue: 0.90) : Color(red: 0.20, green: 0.24, blue: 0.42)
     }
     /// Accent tint for selected rows and highlights.
     static func accentSoft(_ scheme: ColorScheme) -> Color {
-        scheme == .dark ? Color(red: 0.58, green: 0.64, blue: 0.86).opacity(0.16) : Color(red: 0.20, green: 0.24, blue: 0.42).opacity(0.09)
+        scheme == .dark ? Color(red: 0.56, green: 0.63, blue: 0.90).opacity(0.16) : Color(red: 0.20, green: 0.24, blue: 0.42).opacity(0.09)
     }
 
     #if os(macOS)
-    /// The accent for AppKit text (links, file chips), following light and dark mode.
+    /// The accent for AppKit views (links, file chips, spinners), exact same colour as `accent`.
     static let inkNS = NSColor(name: nil) { appearance in
         appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            ? NSColor(red: 0.62, green: 0.68, blue: 0.90, alpha: 1) : NSColor(red: 0.24, green: 0.30, blue: 0.55, alpha: 1)
+            ? NSColor(red: 0.56, green: 0.63, blue: 0.90, alpha: 1) : NSColor(red: 0.20, green: 0.24, blue: 0.42, alpha: 1)
     }
     #endif
     /// The accent as one colour that follows light and dark mode (for tint and Theme.ink uses).
     static let ink: Color = {
         #if os(macOS)
-        return Color(nsColor: NSColor(name: nil) { appearance in
-            appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-                ? NSColor(red: 0.58, green: 0.64, blue: 0.86, alpha: 1) : NSColor(red: 0.20, green: 0.24, blue: 0.42, alpha: 1)
-        })
+        return Color(nsColor: inkNS)
         #else
         return Color(uiColor: UIColor { traits in
             traits.userInterfaceStyle == .dark
-                ? UIColor(red: 0.58, green: 0.64, blue: 0.86, alpha: 1) : UIColor(red: 0.20, green: 0.24, blue: 0.42, alpha: 1)
+                ? UIColor(red: 0.56, green: 0.63, blue: 0.90, alpha: 1) : UIColor(red: 0.20, green: 0.24, blue: 0.42, alpha: 1)
         })
         #endif
     }()
@@ -137,3 +135,78 @@ extension View {
     }
 
 }
+
+/// An accent-coloured spinning arc for running states. On macOS it is driven by Core Animation
+/// on the compositor thread — zero SwiftUI frame invalidations and near-zero CPU (unlike SwiftUI
+/// `repeatForever`), while matching our ink accent instead of AppKit's grey `ProgressView`.
+struct AccentSpinner: View {
+    var size: CGFloat = 12
+    var lineWidth: CGFloat = 1.7
+    @Environment(\.colorScheme) private var scheme
+    var body: some View {
+        #if os(macOS)
+        MacAccentSpinner(size: size, lineWidth: lineWidth)
+            .frame(width: size, height: size)
+        #else
+        ProgressView().controlSize(.mini).tint(Theme.accent(scheme)).frame(width: size, height: size)
+        #endif
+    }
+}
+
+#if os(macOS)
+private struct MacAccentSpinner: NSViewRepresentable {
+    let size: CGFloat
+    let lineWidth: CGFloat
+
+    func makeNSView(context: Context) -> SpinnerView { SpinnerView(size: size, lineWidth: lineWidth) }
+    func updateNSView(_ view: SpinnerView, context: Context) { view.applyColors() }
+
+    final class SpinnerView: NSView {
+        private let track = CAShapeLayer()
+        private let arc = CAShapeLayer()
+        private let diameter: CGFloat
+        private let strokeWidth: CGFloat
+
+        init(size: CGFloat, lineWidth: CGFloat) {
+            self.diameter = size; self.strokeWidth = lineWidth
+            super.init(frame: NSRect(x: 0, y: 0, width: size, height: size))
+            wantsLayer = true
+            let inset = lineWidth / 2 + 0.5
+            let circle = CGPath(ellipseIn: CGRect(x: inset, y: inset, width: size - inset * 2, height: size - inset * 2), transform: nil)
+            for shape in [track, arc] {
+                shape.frame = CGRect(x: 0, y: 0, width: size, height: size)
+                shape.path = circle
+                shape.fillColor = nil
+                shape.lineWidth = lineWidth
+                shape.lineCap = .round
+                layer?.addSublayer(shape)
+            }
+            arc.strokeStart = 0
+            arc.strokeEnd = Theme.reduceMotion ? 0.65 : 0.34
+            applyColors()
+            if !Theme.reduceMotion {
+                let spin = CABasicAnimation(keyPath: "transform.rotation.z")
+                spin.fromValue = 0
+                spin.toValue = -CGFloat.pi * 2
+                spin.duration = 0.85
+                spin.repeatCount = .infinity
+                spin.isRemovedOnCompletion = false
+                arc.add(spin, forKey: "spin")
+            }
+        }
+        required init?(coder: NSCoder) { fatalError() }
+
+        override func viewDidChangeEffectiveAppearance() {
+            super.viewDidChangeEffectiveAppearance()
+            applyColors()
+        }
+
+        func applyColors() {
+            effectiveAppearance.performAsCurrentDrawingAppearance {
+                self.track.strokeColor = Theme.inkNS.withAlphaComponent(0.18).cgColor
+                self.arc.strokeColor = Theme.inkNS.cgColor
+            }
+        }
+    }
+}
+#endif

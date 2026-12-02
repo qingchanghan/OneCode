@@ -545,8 +545,17 @@ struct MacSidebar: View {
             .padding(.leading, Theme.Space.m).padding(.top, Theme.Space.l).padding(.bottom, Theme.Space.xs)
     }
 
+    /// When a single remote machine holds most conversations, mark only local Mac rows (less noise,
+    /// unmistakable laptop icon); with multiple remote hosts, mark remote hosts with purple/non-status dots.
+    private var markLocalOnly: Bool {
+        guard store.hosts.count == 2 && store.hosts.contains("local") else { return false }
+        let remote = store.sessions.filter { $0.host != "local" }.count
+        return remote > store.sessions.count - remote
+    }
+
     private func row(_ session: Session, keyPrefix: String = "", indent: CGFloat = 0, showsProject: Bool = true) -> some View {
         let selected = session.key == store.selected?.key && !creating
+        let localOnly = markLocalOnly
         return Button { open(session) } label: {
             HStack(spacing: Theme.Space.s) {
                 AgentTile(agent: session.agent, running: runs.running.contains(session.key))
@@ -557,13 +566,23 @@ struct MacSidebar: View {
                 if drafted.contains(session.key) && !selected {
                     Image(systemName: "pencil.line").font(.system(size: 10)).foregroundStyle(Theme.accent(scheme)).help("有未发送的草稿")
                 }
-                // Machine marker in a fixed column, so it lines up from row to row.
-                Group { if session.host != "local" && hostFilter.isEmpty && showsProject { HostDot(host: session.host) } }
-                    .frame(width: 8)
+                // Machine marker in a fixed column so rows align cleanly.
+                if hostFilter.isEmpty && showsProject && store.hosts.count > 1 {
+                    Group {
+                        if localOnly {
+                            if session.host == "local" {
+                                Image(systemName: "laptopcomputer").font(.system(size: 9.5))
+                                    .foregroundStyle(HostDot.localTint(scheme)).help("本机").accessibilityLabel("本机")
+                            }
+                        } else if session.host != "local" {
+                            HostDot(host: session.host)
+                        }
+                    }.frame(width: 12)
+                }
                 if runs.running.contains(session.key) {
-                    // Spinner and label in the time column: the busiest state is the easiest to spot.
+                    // Accent spinner and label in the time column: the busiest state is the easiest to spot.
                     HStack(spacing: 4) {
-                        ProgressView().controlSize(.small).scaleEffect(0.62).frame(width: 11, height: 11)
+                        AccentSpinner(size: 11, lineWidth: 1.6)
                         Text("回复中").font(.system(size: 11, weight: .medium)).foregroundStyle(Theme.accent(scheme))
                     }.fixedSize().help("正在回复")
                 } else {
@@ -604,11 +623,16 @@ struct MacSidebar: View {
     // MARK: footer
 
     private var footer: some View {
-        HStack(spacing: 4) {
+        // One quiet status capsule; phone pairing and refresh live inside its menu with clear labels.
+        HStack {
             Button { hostsOpen.toggle() } label: {
                 HStack(spacing: 6) {
-                    Circle().fill(store.online.isEmpty ? Theme.error(scheme) : store.online.count < store.hosts.count ? Theme.warn(scheme) : Theme.ok(scheme))
-                        .frame(width: 6, height: 6)
+                    if store.loading {
+                        AccentSpinner(size: 10, lineWidth: 1.5)
+                    } else {
+                        Circle().fill(store.online.isEmpty ? Theme.error(scheme) : store.online.count < store.hosts.count ? Theme.warn(scheme) : Theme.ok(scheme))
+                            .frame(width: 6, height: 6)
+                    }
                     Text(store.loading ? "正在同步…" : "\(store.online.count)/\(store.hosts.count) 在线")
                         .font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.text2(scheme)).monospacedDigit()
                     Image(systemName: "chevron.up").font(.system(size: 8, weight: .semibold)).foregroundStyle(Theme.text3(scheme))
@@ -619,12 +643,7 @@ struct MacSidebar: View {
             }.buttonStyle(.plain)
                 .popover(isPresented: $hostsOpen, arrowEdge: .top) { hostsPanel }
             Spacer()
-            Button(action: pair) { Image(systemName: "iphone") }.buttonStyle(ChromeIconStyle()).help("手机连接")
-            Button { Task { await store.refresh() } } label: {
-                if store.loading { ProgressView().controlSize(.small).frame(width: 16, height: 16) }
-                else { Image(systemName: "arrow.clockwise") }
-            }.buttonStyle(ChromeIconStyle()).help("刷新会话列表").disabled(store.loading)
-        }.padding(.horizontal, 6).frame(height: 40)
+        }.padding(.horizontal, 10).frame(height: 40)
     }
 
     /// "devbox 无法连接" rather than a raw SSH transcript.
@@ -659,6 +678,10 @@ struct MacSidebar: View {
                 }.padding(.horizontal, 10).frame(minHeight: 40).padding(.vertical, 2)
             }
             Divider().padding(.vertical, 4)
+            Button { hostsOpen = false; Task { await store.refresh() } } label: {
+                Label("刷新会话列表", systemImage: "arrow.clockwise").frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 10).frame(height: 28).contentShape(Rectangle())
+            }.buttonStyle(SidebarRowStyle()).disabled(store.loading)
             Button { hostsOpen = false; addHost() } label: {
                 Label("连接 SSH 开发机…", systemImage: "plus").frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 10).frame(height: 28).contentShape(Rectangle())
@@ -671,33 +694,32 @@ struct MacSidebar: View {
     }
 }
 
-/// Agent icon on a small rounded tile, with a running badge in its corner.
+/// Agent icon on a uniform 20 pt rounded tile.
 struct AgentTile: View {
     let agent: String
     var running = false
     @Environment(\.colorScheme) private var scheme
-    @State private var pulse = false
     var body: some View {
-        AgentMark(agent: agent, size: 13)
+        AgentMark(agent: agent, size: 13.5)
             .frame(width: 20, height: 20)
-            .background(scheme == .dark ? Color.white.opacity(0.07) : Color.white, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(Theme.border(scheme), lineWidth: 0.6))
-
+            .background(scheme == .dark ? Color.white.opacity(0.08) : Color.white, in: RoundedRectangle(cornerRadius: 5.5, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 5.5, style: .continuous).strokeBorder(Theme.border(scheme), lineWidth: 0.6))
     }
 }
 
-/// A machine as a small coloured dot after the title; its name on hover.
+/// Machine markers: purple / plum / warm-taupe hues that never clash with green (online), red (error) or the accent.
 struct HostDot: View {
     let host: String
     var body: some View {
-        RoundedRectangle(cornerRadius: 1.5).fill(Self.color(host)).frame(width: 6, height: 6).help(host).accessibilityLabel(host)
+        Circle().fill(Self.color(host)).frame(width: 6, height: 6).help(host).accessibilityLabel(host)
     }
-    /// A stable, muted colour per machine name.
+    static func localTint(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color(red: 0.68, green: 0.61, blue: 0.96) : Color(red: 0.49, green: 0.40, blue: 0.85)
+    }
+    /// Distinct non-status colour per remote machine name.
     static func color(_ host: String) -> Color {
-        // Calm hues only: nothing that reads as an error or an unread badge.
-        // Blues, violet and slate only: green reads as "online", red and pink as errors.
-        let palette: [Color] = [Color(red: 0.42, green: 0.55, blue: 0.76), Color(red: 0.55, green: 0.48, blue: 0.74),
-                                Color(red: 0.50, green: 0.55, blue: 0.64), Color(red: 0.36, green: 0.47, blue: 0.66)]
+        let palette: [Color] = [Color(red: 0.55, green: 0.43, blue: 0.86), Color(red: 0.68, green: 0.45, blue: 0.72),
+                                Color(red: 0.64, green: 0.54, blue: 0.42), Color(red: 0.48, green: 0.48, blue: 0.68)]
         let sum = host.unicodeScalars.reduce(0) { ($0 &* 31 &+ Int($1.value)) & 0xffff }
         return palette[sum % palette.count]
     }

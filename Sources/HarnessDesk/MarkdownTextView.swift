@@ -23,8 +23,8 @@ struct SelectableMarkdown: NSViewRepresentable {
         view.textContainer?.widthTracksTextView = true
         view.isVerticallyResizable = false
         view.isHorizontallyResizable = false
-        view.linkTextAttributes = [.foregroundColor: Theme.inkNS, .cursor: NSCursor.pointingHand,
-                                   .underlineStyle: NSUnderlineStyle.single.rawValue, .underlineColor: Theme.inkNS.withAlphaComponent(0.3)]
+        // Only the pointer cursor is forced here; web links add their own underline while file chips stay clean pills.
+        view.linkTextAttributes = [.cursor: NSCursor.pointingHand]
         view.delegate = context.coordinator
         view.setAccessibilityRole(.staticText)
         return view
@@ -188,7 +188,10 @@ final class ReplyTextView: NSTextView {
             let plainBold = text.attribute(.mdPlainBold, at: range.location, effectiveRange: nil) != nil
             text.enumerateAttributes(in: range) { attrs, run, _ in
                 if attrs[.mdSkip] != nil { return }
-                var piece = ns.substring(with: run).replacingOccurrences(of: "\n", with: "")
+                var piece = ns.substring(with: run)
+                    .replacingOccurrences(of: "\n", with: "")
+                    .replacingOccurrences(of: "\u{2060}", with: "")
+                    .replacingOccurrences(of: "\u{00A0}", with: " ")
                 guard !piece.isEmpty else { return }
                 let font = attrs[.font] as? NSFont
                 let traits = font?.fontDescriptor.symbolicTraits ?? []
@@ -196,12 +199,13 @@ final class ReplyTextView: NSTextView {
                     piece = "`" + piece + "`"
                 } else {
                     if traits.contains(.italic) { piece = "*" + piece + "*" }
-                    if traits.contains(.bold) && !plainBold { piece = "**" + piece + "**" }
+                    if (attrs[.mdStrong] != nil || traits.contains(.bold)) && !plainBold { piece = "**" + piece + "**" }
                     if attrs[.strikethroughStyle] != nil { piece = "~~" + piece + "~~" }
                 }
                 if let link = attrs[.link] {
                     let url = (link as? URL)?.absoluteString ?? (link as? String) ?? ""
-                    if !url.isEmpty && url != ns.substring(with: run) { piece = "[" + piece + "](" + url + ")" }
+                    let cleanRun = ns.substring(with: run).replacingOccurrences(of: "\u{2060}", with: "").replacingOccurrences(of: "\u{00A0}", with: " ")
+                    if !url.isEmpty && url != cleanRun { piece = "[" + piece + "](" + url + ")" }
                 }
                 result += piece
             }
@@ -270,6 +274,37 @@ final class ReplyTextView: NSTextView {
                 NSBezierPath(roundedRect: chip, xRadius: 4, yRadius: 4).fill()
             }
         }
+        // Local file links: one soft rounded chip wrapping the document icon and file name together.
+        storage.enumerateAttribute(.mdFileChip, in: NSRange(location: 0, length: storage.length)) { value, range, _ in
+            guard value != nil else { return }
+            let glyphs = layout.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+            let font = storage.attribute(.font, at: NSMaxRange(range) - 1, effectiveRange: nil) as? NSFont ?? .monospacedSystemFont(ofSize: 12, weight: .regular)
+            var pieces = [NSRect]()
+            layout.enumerateLineFragments(forGlyphRange: glyphs) { _, _, _, lineGlyphs, _ in
+                let part = NSIntersectionRange(lineGlyphs, glyphs)
+                if part.length > 0 { pieces.append(layout.boundingRect(forGlyphRange: part, in: container)) }
+            }
+            for rect in pieces {
+                let height = ceil(font.ascender - font.descender) + 4
+                let chip = NSRect(x: rect.minX - 4, y: rect.maxY - height - (rect.height - height) * 0.32, width: rect.width + 8, height: height)
+                    .offsetBy(dx: self.textContainerOrigin.x, dy: self.textContainerOrigin.y)
+                Theme.inkNS.withAlphaComponent(dark ? 0.14 : 0.07).setFill()
+                NSBezierPath(roundedRect: chip, xRadius: 5, yRadius: 5).fill()
+            }
+        }
+        // Grade pills (低 / 中 / 较高) inside tables: soft tinted pill behind the coloured word.
+        storage.enumerateAttribute(.levelBadge, in: NSRange(location: 0, length: storage.length)) { value, range, _ in
+            guard let bg = value as? NSColor else { return }
+            let glyphs = layout.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+            let font = storage.attribute(.font, at: range.location, effectiveRange: nil) as? NSFont ?? .systemFont(ofSize: 12, weight: .medium)
+            let rect = layout.boundingRect(forGlyphRange: glyphs, in: container)
+            guard !rect.isEmpty else { return }
+            let height = ceil(font.ascender - font.descender) + 4
+            let pill = NSRect(x: rect.minX - 6, y: rect.maxY - height - (rect.height - height) * 0.35, width: rect.width + 12, height: height)
+                .offsetBy(dx: self.textContainerOrigin.x, dy: self.textContainerOrigin.y)
+            bg.setFill()
+            NSBezierPath(roundedRect: pill, xRadius: 5, yRadius: 5).fill()
+        }
         if let hoverRow {
             Theme.inkNS.withAlphaComponent(dark ? 0.10 : 0.05).setFill()
             hoverRow.insetBy(dx: 1, dy: 0.5).fill()
@@ -292,8 +327,8 @@ final class ReplyTextView: NSTextView {
             NSRect(x: card.minX, y: card.minY, width: 3, height: card.height).fill()
             NSGraphicsContext.restoreGraphicsState()
         }
-        // Tables: one rounded card around all the cells.
-        var tables = [ObjectIdentifier: (frame: NSRect, header: NSRect)]()
+        // Tables: one rounded card around all the cells, soft header tint and subtle zebra rows.
+        var tables = [ObjectIdentifier: (frame: NSRect, header: NSRect, zebra: [Int: NSRect])]()
         var location = 0
         while location < storage.length {
             var range = NSRange()
@@ -309,9 +344,13 @@ final class ReplyTextView: NSTextView {
                       let cell = cellStyle.textBlocks.compactMap({ $0 as? NSTextTableBlock }).last else { continue }
                 let glyphs = layout.glyphRange(forCharacterRange: paragraph, actualCharacterRange: nil)
                 let bounds = layout.boundsRect(for: cell, glyphRange: glyphs)
-                var entry = tables[ObjectIdentifier(mark)] ?? (.null, .null)
+                var entry = tables[ObjectIdentifier(mark)] ?? (.null, .null, [:])
                 entry.frame = entry.frame.union(bounds)
-                if storage.attribute(.tableHeader, at: paragraph.location, effectiveRange: nil) != nil { entry.header = entry.header.union(bounds) }
+                if storage.attribute(.tableHeader, at: paragraph.location, effectiveRange: nil) != nil {
+                    entry.header = entry.header.union(bounds)
+                } else if cell.startingRow > 0 && cell.startingRow.isMultiple(of: 2) {
+                    entry.zebra[cell.startingRow] = (entry.zebra[cell.startingRow] ?? .null).union(bounds)
+                }
                 tables[ObjectIdentifier(mark)] = entry
             }
             _ = style
@@ -319,13 +358,17 @@ final class ReplyTextView: NSTextView {
         for entry in tables.values where !entry.frame.isNull {
             let card = entry.frame.offsetBy(dx: textContainerOrigin.x, dy: textContainerOrigin.y).insetBy(dx: 0.5, dy: 0.5)
             let path = NSBezierPath(roundedRect: card, xRadius: 10, yRadius: 10)
+            NSGraphicsContext.saveGraphicsState(); path.addClip()
             if !entry.header.isNull {
-                NSGraphicsContext.saveGraphicsState(); path.addClip()
-                NSColor.labelColor.withAlphaComponent(dark ? 0.06 : 0.035).setFill()
+                NSColor.labelColor.withAlphaComponent(dark ? 0.055 : 0.032).setFill()
                 entry.header.offsetBy(dx: textContainerOrigin.x, dy: textContainerOrigin.y).fill()
-                NSGraphicsContext.restoreGraphicsState()
             }
-            NSColor.separatorColor.setStroke(); path.lineWidth = 0.8; path.stroke()
+            NSColor.labelColor.withAlphaComponent(dark ? 0.024 : 0.014).setFill()
+            for rowRect in entry.zebra.values where !rowRect.isNull {
+                rowRect.offsetBy(dx: textContainerOrigin.x, dy: textContainerOrigin.y).fill()
+            }
+            NSGraphicsContext.restoreGraphicsState()
+            NSColor.labelColor.withAlphaComponent(dark ? 0.13 : 0.09).setStroke(); path.lineWidth = 0.8; path.stroke()
             if SnapshotTour.requested { print("tour table", Int(card.minX), Int(card.minY), Int(card.width), Int(card.height), "header h", Int(entry.header.height)) }
         }
         storage.enumerateAttribute(.codeBlock, in: NSRange(location: 0, length: storage.length)) { value, range, _ in
@@ -430,7 +473,10 @@ extension NSAttributedString.Key {
     static let quoteBlock = NSAttributedString.Key("OneCodeQuote")
     static let tableHeader = NSAttributedString.Key("OneCodeTableHeader")
     static let inlineCode = NSAttributedString.Key("OneCodeInlineCode")
-    /// A file link shown in monospace; copied back as a plain link, not code.
+    static let levelBadge = NSAttributedString.Key("OneCodeLevelBadge")
+    /// Strong emphasis (rendered as Semibold/Medium rather than heavy Bold); restored as ** on copy.
+    static let mdStrong = NSAttributedString.Key("OneCodeMarkdownStrong")
+    /// A file link shown as a pill; copied back as a plain link, not code.
     static let mdFileChip = NSAttributedString.Key("OneCodeFileChip")
     /// Markdown written before this paragraph's text when copied ("## ", "- ", "> 1. ").
     static let mdPrefix = NSAttributedString.Key("OneCodeMarkdownPrefix")
@@ -473,6 +519,70 @@ enum MarkdownAttributed {
         return out
     }
 
+    /// Display width of a cell: CJK counts double, Markdown syntax does not count.
+    static func displayWidth(_ text: String) -> Int {
+        var plain = text.replacingOccurrences(of: "**", with: "").replacingOccurrences(of: "`", with: "")
+        if let regex = try? NSRegularExpression(pattern: #"\[([^\]]+)\]\([^)]+\)"#) {
+            plain = regex.stringByReplacingMatches(in: plain, range: NSRange(plain.startIndex..., in: plain), withTemplate: "$1")
+        }
+        return plain.unicodeScalars.reduce(0) { $0 + ($1.value > 0x2E80 ? 2 : 1) }
+    }
+
+    /// Percentage width per column from its content:
+    /// - short columns (all cells ≤ 6 Chinese chars / 12 display units, e.g. 成本: 低/中/较高) shrink tightly to fit;
+    /// - column 0 never takes more than 28 % when other columns exist;
+    /// - wider columns share the remaining width proportionally to their content.
+    static func columnShares(_ rows: [[String]], columns: Int) -> [Double] {
+        guard columns > 0 else { return [] }
+        if columns == 1 { return [100] }
+        let widths = (0..<columns).map { c in
+            rows.map { c < $0.count ? displayWidth($0[c].trimmingCharacters(in: .whitespaces)) : 0 }.max() ?? 0
+        }
+        let compact = widths.map { $0 <= 12 }
+        var shares = [Double](repeating: 0, count: columns)
+        let hasWide = compact.contains(false)
+        if hasWide {
+            var used = 0.0
+            for c in 0..<columns where compact[c] {
+                // Just enough room for the text plus cell padding, never a third of the table.
+                let pct = min(max(Double(widths[c]) * 1.1 + 4.0, 8.0), 17.0)
+                shares[c] = pct; used += pct
+            }
+            let remaining = max(20.0, 100.0 - used)
+            let wideTotal = (0..<columns).filter { !compact[$0] }.reduce(0.0) { $0 + Double(min(max(widths[$1], 12), 110)) }
+            for c in 0..<columns where !compact[c] {
+                shares[c] = remaining * Double(min(max(widths[c], 12), 110)) / max(wideTotal, 1)
+            }
+        } else {
+            let total = widths.reduce(0.0) { $0 + Double(max($1, 4)) }
+            shares = widths.map { Double(max($0, 4)) / max(total, 1) * 100.0 }
+        }
+        if shares[0] > 28 {
+            let spare = shares[0] - 28
+            shares[0] = 28
+            let rest = shares.dropFirst().reduce(0, +)
+            for i in 1..<columns { shares[i] += spare * shares[i] / max(rest, 1) }
+        }
+        let sum = shares.reduce(0, +)
+        return sum > 0 ? shares.map { $0 / sum * 100.0 } : Array(repeating: 100.0 / Double(columns), count: columns)
+    }
+
+    static func levelBadge(_ text: String, dark: Bool) -> (fg: NSColor, bg: NSColor)? {
+        let clean = text.replacingOccurrences(of: "**", with: "").trimmingCharacters(in: .whitespaces)
+        switch clean {
+        case "低", "较低", "小", "否", "✅", "通过", "正常", "推荐":
+            let fg = dark ? NSColor(red: 0.42, green: 0.82, blue: 0.54, alpha: 1) : NSColor(red: 0.08, green: 0.52, blue: 0.25, alpha: 1)
+            return (fg, fg.withAlphaComponent(dark ? 0.16 : 0.11))
+        case "中", "中等", "一般", "待定":
+            let fg = dark ? NSColor(red: 0.95, green: 0.72, blue: 0.35, alpha: 1) : NSColor(red: 0.74, green: 0.42, blue: 0.02, alpha: 1)
+            return (fg, fg.withAlphaComponent(dark ? 0.16 : 0.11))
+        case "高", "较高", "大", "❌", "失败", "阻塞", "Blocking":
+            let fg = dark ? NSColor(red: 0.95, green: 0.46, blue: 0.46, alpha: 1) : NSColor(red: 0.78, green: 0.15, blue: 0.15, alpha: 1)
+            return (fg, fg.withAlphaComponent(dark ? 0.16 : 0.10))
+        default: return nil
+        }
+    }
+
     private struct Builder {
         let size: CGFloat
         let dark: Bool
@@ -492,41 +602,61 @@ enum MarkdownAttributed {
             return p
         }
 
-        func inline(_ text: String, font: NSFont, color: NSColor = .labelColor) -> NSMutableAttributedString {
+        func inline(_ text: String, font: NSFont, color: NSColor = .labelColor, strongWeight: NSFont.Weight = .semibold) -> NSMutableAttributedString {
             let source = Markdown.inline(text)
             let out = NSMutableAttributedString()
             for run in source.runs {
-                let piece = String(source[run.range].characters)
+                var piece = String(source[run.range].characters)
                 var f = font
                 var attrs: [NSAttributedString.Key: Any] = [.foregroundColor: color]
                 if let intent = run.inlinePresentationIntent {
                     if intent.contains(.code) {
                         f = .monospacedSystemFont(ofSize: font.pointSize - 0.5, weight: .regular)
                         attrs[.inlineCode] = true   // drawn as a rounded chip by ReplyTextView
+                    } else if intent.contains(.stronglyEmphasized) {
+                        // PingFang Bold (700) looks heavy black in Chinese prose; use Semibold (600) or Medium (500).
+                        f = .systemFont(ofSize: font.pointSize, weight: strongWeight)
+                        attrs[.mdStrong] = true
                     }
-                    var traits: NSFontDescriptor.SymbolicTraits = []
-                    if intent.contains(.stronglyEmphasized) { traits.insert(.bold) }
-                    if intent.contains(.emphasized) { traits.insert(.italic) }
+                    if intent.contains(.emphasized) {
+                        f = NSFontManager.shared.convert(f, toHaveTrait: .italicFontMask)
+                    }
                     if intent.contains(.strikethrough) { attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
-                    if !traits.isEmpty {
-                        let d = f.fontDescriptor.withSymbolicTraits(f.fontDescriptor.symbolicTraits.union(traits))
-                        f = NSFont(descriptor: d, size: f.pointSize) ?? f
-                    }
                 }
-                if let link = run.link { attrs[.link] = link }
-                // Local file references read as files: a document glyph and monospaced name.
-                if let link = run.link, !["http", "https", "mailto"].contains(link.scheme?.lowercased() ?? "") {
-                    f = .monospacedSystemFont(ofSize: font.pointSize - 1, weight: .regular)
-                    attrs[.foregroundColor] = Theme.inkNS
-                    attrs[.mdFileChip] = true
-                    if let symbol = NSImage(systemSymbolName: "doc.text", accessibilityDescription: nil)?
-                        .withSymbolConfiguration(.init(pointSize: font.pointSize - 2, weight: .regular)) {
-                        let attachment = NSTextAttachment(); attachment.image = symbol
-                        let icon = NSMutableAttributedString(attachment: attachment)
-                        icon.append(NSAttributedString(string: "\u{2009}"))
-                        icon.addAttributes([.mdSkip: true, .foregroundColor: NSColor.secondaryLabelColor,
-                                            .baselineOffset: -1], range: NSRange(location: 0, length: icon.length))
-                        out.append(icon)
+                if let link = run.link {
+                    attrs[.link] = link
+                    if ["http", "https", "mailto"].contains(link.scheme?.lowercased() ?? "") {
+                        attrs[.foregroundColor] = Theme.inkNS
+                        attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
+                        attrs[.underlineColor] = Theme.inkNS.withAlphaComponent(0.30)
+                    } else {
+                        // Local file references: one unbreakable soft chip (icon + name), no underline.
+                        f = .monospacedSystemFont(ofSize: font.pointSize - 1, weight: .regular)
+                        attrs[.foregroundColor] = Theme.inkNS
+                        attrs[.mdFileChip] = true
+                        // Collapse stray double spaces (e.g. "SBO  调度代码").
+                        let cleaned = piece.replacingOccurrences(of: #" {2,}"#, with: " ", options: .regularExpression)
+                        if cleaned.count <= 30 {
+                            // Word joiner keeps short CJK/Latin file chips on one line as a single unit.
+                            piece = cleaned.map { $0 == " " ? "\u{00A0}" : String($0) }.joined(separator: "\u{2060}")
+                        } else {
+                            piece = cleaned
+                        }
+                        let iconTint = dark ? NSColor(red: 0.56, green: 0.63, blue: 0.90, alpha: 0.85)
+                                            : NSColor(red: 0.20, green: 0.24, blue: 0.42, alpha: 0.78)
+                        if let symbol = NSImage(systemSymbolName: "doc.text", accessibilityDescription: nil)?
+                            .withSymbolConfiguration(.init(pointSize: font.pointSize - 2, weight: .regular)
+                                .applying(.init(paletteColors: [iconTint]))) {
+                            let attachment = NSTextAttachment()
+                            attachment.image = symbol
+                            attachment.bounds = NSRect(x: 0, y: floor((f.capHeight - symbol.size.height) / 2),
+                                                       width: symbol.size.width, height: symbol.size.height)
+                            let icon = NSMutableAttributedString(attachment: attachment)
+                            icon.append(NSAttributedString(string: "\u{2060}\u{00A0}\u{2060}"))
+                            icon.addAttributes([.mdSkip: true, .mdFileChip: true, .link: link, .font: f],
+                                               range: NSRange(location: 0, length: icon.length))
+                            out.append(icon)
+                        }
                     }
                 }
                 attrs[.font] = f
@@ -558,7 +688,7 @@ enum MarkdownAttributed {
                 switch block {
                 case .heading(let level, let title):
                     let scale: CGFloat = [1: 1.45, 2: 1.25, 3: 1.1][level] ?? 1.0
-                    let font = NSFont.systemFont(ofSize: size * scale, weight: level <= 1 ? .bold : .semibold)
+                    let font = NSFont.systemFont(ofSize: size * scale, weight: .semibold)
                     let line = inline(title, font: font, color: color)
                     line.append(NSAttributedString(string: "\n"))
                     line.addAttribute(.paragraphStyle, value: style(indent: indent, before: index == 0 ? 0 : (level <= 2 ? 8 : 4), after: 6, blocks: wrap),
@@ -675,6 +805,8 @@ enum MarkdownAttributed {
                     let table = NSTextTable()
                     table.numberOfColumns = max(1, header.count)
                     table.collapsesBorders = true
+                    table.layoutAlgorithm = .fixedLayoutAlgorithm
+                    table.setValue(100, type: .percentageValueType, for: .width)
                     table.setWidth(indent, type: .absoluteValueType, for: .margin, edge: .minX)
                     table.setWidth(10, type: .absoluteValueType, for: .margin, edge: .maxY)
                     // Columns whose body cells are all numbers are right-aligned with tabular digits.
@@ -684,13 +816,16 @@ enum MarkdownAttributed {
                     }
                     let mark = TableMark()
                     let all = [header] + rows
+                    let widths = MarkdownAttributed.columnShares(all, columns: table.numberOfColumns)
                     for (r, cells) in all.enumerated() {
                         for column in 0..<table.numberOfColumns {
                             let cell = NSTextTableBlock(table: table, startingRow: r, rowSpan: 1, startingColumn: column, columnSpan: 1)
-                            // Row lines only; the rounded frame is drawn around the whole table.
+                            // Columns sized by their content, not split evenly.
+                            cell.setValue(widths[column], type: .percentageValueType, for: .width)
+                            // Light row lines only; the rounded frame is drawn around the whole table.
                             if r < all.count - 1 {
-                                cell.setWidth(0.5, type: .absoluteValueType, for: .border, edge: .maxY)
-                                cell.setBorderColor(NSColor.separatorColor.withAlphaComponent(r == 0 ? 0.9 : 0.55), for: .maxY)
+                                cell.setWidth(r == 0 ? 1.0 : 0.5, type: .absoluteValueType, for: .border, edge: .maxY)
+                                cell.setBorderColor(NSColor.labelColor.withAlphaComponent(r == 0 ? (dark ? 0.14 : 0.10) : (dark ? 0.055 : 0.045)), for: .maxY)
                             }
                             cell.setWidth(12, type: .absoluteValueType, for: .padding)
                             cell.setWidth(7, type: .absoluteValueType, for: .padding, edge: .minY)
@@ -699,7 +834,15 @@ enum MarkdownAttributed {
                             let number = r > 0 && numeric[column]
                             let font = r == 0 ? NSFont.systemFont(ofSize: size - 1, weight: .medium)
                                 : number ? NSFont.monospacedDigitSystemFont(ofSize: size - 0.5, weight: .regular) : NSFont.systemFont(ofSize: size - 0.5)
-                            let text = inline(column < cells.count ? cells[column] : "", font: font, color: r == 0 ? .secondaryLabelColor : color)
+                            let raw = column < cells.count ? cells[column].trimmingCharacters(in: .whitespaces) : ""
+                            // Column 0 bold softens to Medium so the left column does not look heavy black.
+                            let text = inline(raw, font: font, color: r == 0 ? .secondaryLabelColor : color, strongWeight: column == 0 ? .medium : .semibold)
+                            // Grades (低 / 中 / 较高) read at a glance as green, amber and red pills.
+                            if r > 0, let badge = MarkdownAttributed.levelBadge(raw, dark: dark), text.length > 0 {
+                                text.addAttributes([.foregroundColor: badge.fg, .levelBadge: badge.bg,
+                                                    .font: NSFont.systemFont(ofSize: size - 1, weight: .medium)],
+                                                   range: NSRange(location: 0, length: text.length))
+                            }
                             text.addAttribute(.tableFrame, value: mark, range: NSRange(location: 0, length: text.length))
                             if r == 0 { text.addAttribute(.tableHeader, value: true, range: NSRange(location: 0, length: text.length)) }
                             text.append(NSAttributedString(string: "\n"))

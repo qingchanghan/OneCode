@@ -13,6 +13,7 @@ enum DeskInk {
 struct AgentMark: View {
     let agent: String
     var size: CGFloat = 27
+    @Environment(\.colorScheme) private var scheme
     #if os(macOS)
     private static let marks: [String: NSImage] = {
         let folder = Bundle.main.url(forResource: "AgentIcons", withExtension: nil)
@@ -27,13 +28,15 @@ struct AgentMark: View {
     var body: some View {
         Group {
             if let mark = Self.marks[agent] {
+                // Codex's knot is monochrome: render as a template so it stays crisp in both light and dark mode.
                 Image(nsImage: mark)
-                    .renderingMode(.original)
+                    .renderingMode(agent == "Codex" ? .template : .original)
                     .resizable().interpolation(.high).scaledToFit()
+                    .foregroundStyle(Theme.text1(scheme))
             } else {
-                Image(systemName: "terminal").font(.system(size: size * 0.72))
+                Image(systemName: "terminal").font(.system(size: size * 0.72)).foregroundStyle(.secondary)
             }
-        }.frame(width: size, height: size).foregroundStyle(.secondary).accessibilityHidden(true)
+        }.frame(width: size, height: size).accessibilityHidden(true)
     }
     #else
     private static let assets = ["Codex": "MarkCodex", "DeepSeek Harness": "MarkDeepSeek",
@@ -41,7 +44,8 @@ struct AgentMark: View {
     var body: some View {
         Group {
             if let asset = Self.assets[agent] {
-                Image(asset).renderingMode(.original).resizable().scaledToFit()
+                Image(asset).renderingMode(agent == "Codex" ? .template : .original)
+                    .resizable().scaledToFit().foregroundStyle(Theme.text1(scheme))
             } else { Image(systemName: "terminal").foregroundStyle(.secondary) }
         }.frame(width: size, height: size).accessibilityHidden(true)
     }
@@ -77,15 +81,21 @@ struct LibraryRow<Item: LibrarySession>: View {
     var indent: CGFloat = 0
     #if os(macOS)
     @State private var hovering = false
+    @Environment(\.colorScheme) private var scheme
     var body: some View {
-        HStack(spacing: 8) {
-            AgentMark(agent: session.agent, size: 15)
-            Text(verbatim: session.shortTitle).font(.system(size: 13)).lineLimit(1)
+        HStack(spacing: Theme.Space.s) {
+            AgentMark(agent: session.agent, size: 13)
+                .frame(width: 20, height: 20)
+                .background(scheme == .dark ? Color.white.opacity(0.08) : Color.white, in: RoundedRectangle(cornerRadius: 5.5, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 5.5, style: .continuous).strokeBorder(Theme.border(scheme), lineWidth: 0.6))
+            Text(verbatim: session.shortTitle).font(.system(size: 13, weight: selected ? .medium : .regular)).lineLimit(1)
+                .foregroundStyle(selected ? Theme.accent(scheme) : Theme.text1(scheme))
             if session.subagent == true { Image(systemName: "arrow.triangle.branch").font(.system(size: 10)).foregroundStyle(.tertiary) }
             Spacer(minLength: 4)
-            timestamp.font(.system(size: 11)).foregroundStyle(.tertiary).monospacedDigit().fixedSize()
-        }.padding(.leading, 8 + indent).padding(.trailing, 8).frame(height: 30)
-            .background(Color.primary.opacity(selected ? 0.085 : hovering ? 0.05 : 0), in: RoundedRectangle(cornerRadius: 7))
+            timestamp.font(.system(size: 11)).foregroundStyle(Theme.text3(scheme)).monospacedDigit().fixedSize()
+        }.padding(.leading, Theme.Space.s + indent).padding(.trailing, Theme.Space.s).frame(height: 30)
+            .background(selected ? Theme.accentSoft(scheme) : Color.primary.opacity(hovering ? 0.045 : 0),
+                        in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
             .onHover { hovering = $0 }
             .help([session.title, context].filter { !$0.isEmpty }.joined(separator: "\n"))
             .accessibilityAddTraits(selected ? .isSelected : [])

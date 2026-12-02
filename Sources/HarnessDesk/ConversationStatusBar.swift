@@ -45,6 +45,7 @@ private enum MetricFormat {
 struct ConversationStatusBar: View {
     let metrics: SessionMetrics?
     let loading: Bool
+    var agent: String = ""
     @Environment(\.colorScheme) private var scheme
     @State private var opened: Meter?
     @State private var hovering: Meter?
@@ -54,6 +55,13 @@ struct ConversationStatusBar: View {
     private var costText: String? {
         guard let tokens = metrics?.tokens, let cost = tokens.cost, let currency = tokens.currency else { return nil }
         return ((tokens.unpriced ?? 0) > 0 ? "≥ " : "") + MetricFormat.money(cost, currency)
+    }
+    /// Consistent second metric: cost when priced, otherwise explain why tokens are shown instead.
+    private var billingText: String? {
+        if let money = costText { return money }
+        guard let n = metrics?.tokens?.total else { return nil }
+        let reason = ["Codex", "Claude Code", "Antigravity"].contains(agent) ? "订阅制" : "未计价"
+        return "\(reason) · \(MetricFormat.compact(n)) tok"
     }
 
     var body: some View {
@@ -85,10 +93,8 @@ struct ConversationStatusBar: View {
                         Text(verbatim: summary(.context, width: 1000)).monospacedDigit()
                     }
                 }
-                if let money = costText {
-                    Text(verbatim: money).monospacedDigit()
-                } else if let n = metrics?.tokens?.total {
-                    Text(verbatim: MetricFormat.compact(n) + " tok").monospacedDigit()
+                if let billing = billingText {
+                    Text(verbatim: billing).monospacedDigit()
                 }
                 if metrics?.activity?.turns != nil {
                     Image(systemName: "chevron.up").font(.system(size: 8, weight: .semibold)).foregroundStyle(Theme.text3(scheme))
@@ -185,7 +191,8 @@ struct ConversationStatusBar: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .top, spacing: 0) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("估算费用").font(.system(size: 11)).foregroundStyle(Theme.text3(scheme))
+                    Text(costText != nil ? "估算费用" : ["Codex", "Claude Code", "Antigravity"].contains(agent) ? "订阅制用量" : "Token 用量")
+                        .font(.system(size: 11)).foregroundStyle(Theme.text3(scheme))
                     Text(verbatim: costText ?? metrics?.tokens?.total.map { MetricFormat.compact($0) + " tok" } ?? "—")
                         .font(.system(size: 22, weight: .semibold)).monospacedDigit()
                 }.frame(maxWidth: .infinity, alignment: .leading)

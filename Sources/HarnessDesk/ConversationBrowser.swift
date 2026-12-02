@@ -224,6 +224,10 @@ struct ActivityStep: Identifiable {
         // Reasoning summaries start with a Markdown heading ("**Comparing logs**"); show it as text.
         return event.kind == "summary" ? Self.unmarked(line) : line
     }
+    /// A paragraph without a leading "#" heading marker (bold stays, it renders).
+    static func headingless(_ text: String) -> String {
+        text.hasPrefix("#") ? String(text.drop { $0 == "#" }).trimmingCharacters(in: .whitespaces) : text
+    }
     static func unmarked(_ line: String) -> String {
         var text = line
         for mark in ["**", "__"] where text.hasPrefix(mark) && text.hasSuffix(mark) && text.count > 2 * mark.count {
@@ -244,6 +248,17 @@ struct ActivityStep: Identifiable {
         if ["failed","error","declined"].contains(state ?? "") { return "失败" }
         if ["completed","success","succeeded"].contains(state ?? "") { return "成功" }
         if state == "inProgress" { return "进行中" }
+        return nil
+    }
+    /// Parsed exit code when the tool output reports one (`[exit code: 0]`, `Exit code: 0`, etc.).
+    var exitCode: Int? {
+        let tail = String(output.suffix(400))
+        let pattern = #"(?:\[exit code:\s*(-?\d+)\]|(?:Exit code|exit code|exited with code):\s*(-?\d+))"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.matches(in: tail, range: NSRange(tail.startIndex..., in: tail)).last else { return nil }
+        for g in 1...2 where match.range(at: g).location != NSNotFound {
+            if let r = Range(match.range(at: g), in: tail), let code = Int(tail[r]) { return code }
+        }
         return nil
     }
 }

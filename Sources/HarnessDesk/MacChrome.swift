@@ -136,5 +136,8 @@ private struct HeaderRule: View {
 
 private struct HeaderFill: View {
     @Environment(\.colorScheme) private var scheme
-    var body: some View { Theme.canvas(scheme) }
+    var body: some View {
+        Rectangle().fill(.ultraThinMaterial)
+            .overlay(Theme.canvas(scheme).opacity(scheme == .dark ? 0.78 : 0.86))
+    }
 }

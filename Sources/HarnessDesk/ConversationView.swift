@@ -507,7 +507,7 @@ struct Conversation: View {
                             ? "本机 Codex Desktop 的会话在这里只读，请在 Codex 中继续"
                             : "\(session.agent) 的已有会话只能查看", symbol: "eye")
             }
-            ConversationStatusBar(metrics: metrics, loading: loading)
+            ConversationStatusBar(metrics: metrics, loading: loading, agent: session.agent)
                 .frame(maxWidth: MacChrome.readingWidth)
         }.padding(.horizontal, 28).padding(.top, 4).padding(.bottom, 8).frame(maxWidth: .infinity)
     }
@@ -533,7 +533,7 @@ struct Conversation: View {
                         Spacer(minLength: 4)
                         Button { self.feedback = nil } label: { Image(systemName: "xmark") }.accessibilityLabel("关闭提示").buttonStyle(.plain).foregroundStyle(.tertiary)
                     } else if operation == "steer" {
-                        ProgressView().controlSize(.small).scaleEffect(0.62).frame(width: 11, height: 11)
+                        AccentSpinner(size: 11, lineWidth: 1.6)
                         Text(session.canSteer ? "\(session.agent) 正在回复 · 现在发送会引导当前轮" : "\(session.agent) 正在回复 · 一次一轮，可以先停止")
                             .foregroundStyle(.secondary)
                     } else {
@@ -584,21 +584,22 @@ struct Conversation: View {
             }
         }.padding(.horizontal, 14).padding(.top, 12).padding(.bottom, 9)
             .frame(maxWidth: MacChrome.readingWidth, alignment: .leading)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .background(DeskInk.raised(scheme).opacity(0.75), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .background(DeskInk.raised(scheme), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             .overlay {
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .strokeBorder(dropping || composerFocused ? Theme.accent(scheme).opacity(dropping ? 1 : (scheme == .dark ? 0.32 : 0.45)) : Theme.border(scheme),
+                    .strokeBorder(dropping || composerFocused ? Theme.accent(scheme).opacity(dropping ? 1 : (scheme == .dark ? 0.50 : 0.42)) : Theme.border(scheme),
                                   lineWidth: dropping ? 2 : 1)
                     .allowsHitTesting(false)
             }
-            // Focus glow: a soft accent ring outside the card.
-            .background {
-                RoundedRectangle(cornerRadius: 19, style: .continuous).fill(Theme.accentSoft(scheme)).padding(-3)
-                    .opacity(composerFocused ? (scheme == .dark ? 0.5 : 1) : 0)
+            // Subtle outer accent ring only when focused — crisp single halo, never a thick grey border.
+            .overlay {
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .stroke(Theme.accent(scheme).opacity(scheme == .dark ? 0.16 : 0.10), lineWidth: 3)
+                    .padding(-2)
+                    .opacity(composerFocused ? 1 : 0)
+                    .allowsHitTesting(false)
             }
             .shadow(color: Theme.Shadow.float(scheme).color, radius: Theme.Shadow.float(scheme).radius, y: Theme.Shadow.float(scheme).y)
-            .shadow(color: .black.opacity(scheme == .dark ? 0.3 : 0.04), radius: 1, y: 1)
             .animation(Theme.quick, value: composerFocused)
             .onDrop(of: [.image, .fileURL], isTargeted: $dropping) { providers in accept(providers) }
             .onTapGesture { focusToken += 1 }
@@ -785,7 +786,7 @@ private struct RunningIndicator: View {
     var body: some View {
         HStack(spacing: 8) {
             AgentMark(agent: agent, size: 16)
-            ProgressView().controlSize(.small)
+            AccentSpinner(size: 13, lineWidth: 1.8)
             Text("正在处理…").font(.system(size: 13)).foregroundStyle(.secondary)
         }
     }
@@ -917,12 +918,12 @@ private struct HeaderChip: View {
     }
 }
 
-/// Status dot; a native spinner while the agent is replying (no SwiftUI animation loop).
+/// Status dot; an accent Core Animation spinner while the agent is replying (0% SwiftUI frame cost).
 private struct LiveDot: View {
     let color: Color
     let pulsing: Bool
     var body: some View {
-        if pulsing { ProgressView().controlSize(.small).scaleEffect(0.62).frame(width: 11, height: 11) }
+        if pulsing { AccentSpinner(size: 11, lineWidth: 1.6) }
         else { Circle().fill(color).frame(width: 6, height: 6) }
     }
 }

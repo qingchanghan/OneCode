@@ -476,11 +476,46 @@ function timelineItems(events,start) {
       // Reasoning summaries start with a Markdown heading; show it as text.
       if (event.kind==='summary') title=title.replace(/^#+\s*/,'').replace(/\*\*|__|`/g,'')
       const detail=disclosure('step'+id,(named ? event.toolName : label)+' · '+title.slice(0,90))
-      const own=named && event.text===event.toolName ? null : event.text
-      const body=[event.subject && !event.command ? event.subject : null,event.command && event.command !== event.text ? '$ '+event.command : null,own,...results.map(r=>r.text)].filter(Boolean).join('\n')
-      detail.append(event.activityType === 'diff' ? patch(body) : node('pre',body))
       const status=results[results.length-1]?.toolStatus || event.toolStatus
-      if (status) detail.append(node('small',({completed:'成功',success:'成功',succeeded:'成功',failed:'失败',inProgress:'进行中'})[status] || status))
+      if (event.activityType === 'diff') {
+        const own=named && event.text===event.toolName ? null : event.text
+        detail.append(patch([own,...results.map(r=>r.text)].filter(Boolean).join('\n')))
+      } else if (event.kind === 'summary') {
+        // Reasoning summaries read as Markdown prose beside a thin rule, not monospace logs.
+        const prose=node('div',null,'reasoningProse')
+        markdown(prose,event.text)
+        detail.append(prose)
+      } else {
+        const cmd=event.command ? '$ '+event.command : (event.subject || null)
+        const own=named && (event.text===event.toolName || event.text===event.command || event.text===event.subject) ? null : event.text
+        const out=[own,...results.map(r=>r.text)].filter(Boolean).join('\n')
+        const box=node('div',null,'stepBox')
+        if (cmd) {
+          const bar=node('div',null,'stepCmd')
+          const pre=node('pre',cmd)
+          const wrapBtn=node('button','换行','wrapToggle'); wrapBtn.type='button'
+          wrapBtn.onclick=()=>{const on=box.classList.toggle('wrap'); wrapBtn.classList.toggle('on',on)}
+          bar.append(pre,wrapBtn,copyButton(()=>event.command || cmd,'复制命令'))
+          box.append(bar)
+        }
+        if (out) {
+          const lines=out.split('\n'), m=out.slice(-400).match(/(?:\[exit code:\s*(-?\d+)\]|(?:Exit code|exit code|exited with code):\s*(-?\d+))/)
+          const code=m ? Number(m[1] ?? m[2]) : null
+          const bad=status==='failed' || (code!=null && code!==0)
+          const tag=code!=null ? '输出 · exit '+code : bad ? '输出 · 失败' : status==='inProgress' ? '输出 · 进行中' : status==='completed' ? '输出 · exit 0' : '输出'
+          const outWrap=disclosure('out'+id,tag+' · '+lines.length+' 行','toolOut'+(bad?' failed':code===0?' ok':''))
+          const limit=12, long=lines.length>limit
+          const pre=node('pre',long ? lines.slice(0,limit).join('\n') : out,long ? 'folded' : '')
+          outWrap.append(pre)
+          if (long) {
+            const more=node('button','展开剩余 '+(lines.length-limit)+' 行','moreOut'); more.type='button'
+            more.onclick=()=>{const open=pre.classList.toggle('folded'); pre.textContent=open ? lines.slice(0,limit).join('\n') : out; more.textContent=open ? '展开剩余 '+(lines.length-limit)+' 行' : '收起'}
+            outWrap.append(more)
+          }
+          box.append(outWrap)
+        }
+        detail.append(box)
+      }
       card.append(detail)
     }
     if (!leading) return card

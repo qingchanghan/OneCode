@@ -12,6 +12,10 @@ struct TranscriptView: View {
     @Environment(\.colorScheme) private var scheme
 
     private var expandAll = false
+    /// Development aid: ONECODE_TOUR_EXPAND=2 also opens every step detail; =3 opens outputs too.
+    private var expandLevel: Int {
+        Int(ProcessInfo.processInfo.environment["ONECODE_TOUR_EXPAND"] ?? "") ?? (expandAll ? 1 : 0)
+    }
     init(events: [Event], start: Int, agent: String, expandAll: Bool = false, highlight: Int? = nil) {
         self.events = events; self.start = start; self.agent = agent; self.highlight = highlight; self.expandAll = expandAll
         if expandAll {
@@ -158,40 +162,8 @@ struct TranscriptView: View {
 
     @ViewBuilder private func stepDetail(_ step: ActivityStep) -> some View {
         if step.event.activityType == "diff" { CodePanel(fenced: "diff\n" + step.event.text) }
-        else {
-            VStack(alignment: .leading, spacing: 8) {
-                if step.name == nil {
-                    Text(step.event.activityLabel).foregroundStyle(.secondary)
-                }
-                if let command = step.event.command {
-                    detailBox(command, prefix: "$ ", label: "复制命令", height: 140)
-                } else if let subject = step.event.subject {
-                    detailBox(subject, label: "复制参数", height: 80)
-                }
-                if !step.output.isEmpty {
-                    detailBox(step.output, label: step.results.isEmpty ? "复制内容" : "复制输出", height: 185, dim: step.event.command != nil)
-                }
-                if step.event.command == nil && step.event.subject == nil && step.output.isEmpty {
-                    Text("原生记录没有保存这次调用的参数或输出").foregroundStyle(.secondary)
-                }
-                if step.event.truncated || step.results.contains(where: { $0.truncated }) {
-                    Text("原生记录预览已截断").foregroundStyle(.secondary)
-                }
-            }.font(.system(size: 11.5, design: .monospaced)).padding(10).frame(maxWidth: .infinity, alignment: .leading)
-             .background(DeskInk.processSurface(scheme), in: RoundedRectangle(cornerRadius: 8))
-             .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(Color.primary.opacity(0.08)) }
-        }
-    }
-
-    private func detailBox(_ text: String, prefix: String = "", label: String, height: CGFloat, dim: Bool = false) -> some View {
-        ZStack(alignment: .topTrailing) {
-            ScrollView(.vertical) {
-                Text(verbatim: prefix + text).textSelection(.enabled)
-                    .foregroundStyle(dim ? .secondary : .primary)
-                    .frame(maxWidth: .infinity, alignment: .leading).padding(.trailing, 26)
-            }.frame(maxHeight: height).fixedSize(horizontal: false, vertical: true)
-            CopyButton(label: label) { text }
-        }
+        else if step.event.kind == "summary" { ReasoningText(text: step.event.text) }
+        else { StepDetail(step: step, initiallyOpen: expandLevel >= 3) }
     }
 
     private func processCard(_ block: ActivityBlock) -> some View {
@@ -210,7 +182,7 @@ struct TranscriptView: View {
                         .rotationEffect(.degrees(open ? 90 : 0)).frame(width: 12)
                     Text(ActivityStep.summary(steps)).lineLimit(1)
                     if failed { Image(systemName: "exclamationmark.circle.fill").foregroundStyle(Theme.error(scheme)).font(.system(size: 11)) }
-                    else if steps.contains(where: { $0.status == "进行中" }) { ProgressView().controlSize(.mini) }
+                    else if steps.contains(where: { $0.status == "进行中" }) { AccentSpinner(size: 11, lineWidth: 1.6) }
                     if let duration = block.durationText {
                         Text("·").foregroundStyle(.tertiary)
                         Text(duration).monospacedDigit()
@@ -222,7 +194,7 @@ struct TranscriptView: View {
             if open {
                 VStack(alignment: .leading, spacing: 1) {
                     ForEach(steps) { step in
-                        let visible = details.contains(step.id)
+                        let visible = expandLevel >= 2 || details.contains(step.id)
                         Button {
                             withAnimation(Theme.spring) { if !details.insert(step.id).inserted { details.remove(step.id) } }
                         } label: {
@@ -329,7 +301,7 @@ private struct StepNode: View {
                 Circle().fill(Theme.error(scheme)).frame(width: 14, height: 14)
                 Image(systemName: "xmark").font(.system(size: 7, weight: .heavy)).foregroundStyle(.white)
             case "进行中":
-                ProgressView().controlSize(.mini).scaleEffect(0.7)
+                AccentSpinner(size: 12, lineWidth: 1.7)
             default:
                 Circle().strokeBorder(Theme.borderStrong(scheme), lineWidth: 1).frame(width: 14, height: 14)
                 Image(systemName: "checkmark").font(.system(size: 7, weight: .bold)).foregroundStyle(Theme.ok(scheme))
@@ -379,5 +351,236 @@ private struct NoticeRow: View {
         let short = notice.job.count > 16 ? String(notice.job.prefix(13)) + "…" : notice.job
         let state = notice.status == "completed" ? "已完成" : notice.status == "failed" ? "失败" : notice.status
         return [short, state, notice.exitCode.map { "退出码 " + $0 }].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+}
+
+/// Reasoning summaries read as prose: full rendered Markdown in the secondary colour beside a thin rule,
+/// never raw asterisks or monospace log boxes.
+private struct ReasoningText: View {
+    let text: String
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        ReasoningBlocks(blocks: Markdown.blocks(text), depth: 0)
+            .textSelection(.enabled)
+            .padding(.leading, 12).padding(.vertical, 3)
+            .overlay(alignment: .leading) { Capsule(style: .circular).fill(Theme.border(scheme)).frame(width: 2) }
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct ReasoningBlocks: View {
+    let blocks: [Markdown.Block]
+    let depth: Int
+    @Environment(\.colorScheme) private var scheme
+
+    private static func styled(_ raw: String, size: CGFloat = 13) -> AttributedString {
+        var value = Markdown.inline(raw)
+        for run in value.runs {
+            guard let intent = run.inlinePresentationIntent else { continue }
+            if intent.contains(.code) {
+                value[run.range].font = .system(size: size - 1, design: .monospaced)
+            } else if intent.contains(.stronglyEmphasized) {
+                value[run.range].font = .system(size: size, weight: .semibold)
+            }
+        }
+        return value
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: depth == 0 ? 7 : 4) {
+            ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
+                switch block {
+                case .heading(_, let title):
+                    Text(Self.styled(title, size: 13)).font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(Theme.text1(scheme).opacity(0.88)).fixedSize(horizontal: false, vertical: true)
+                case .paragraph(let body):
+                    Text(Self.styled(body)).font(.system(size: 13)).foregroundStyle(Theme.text2(scheme))
+                        .lineSpacing(3).fixedSize(horizontal: false, vertical: true)
+                case .list(let ordered, let start, let items):
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(Array(items.enumerated()), id: \.offset) { n, item in
+                            HStack(alignment: .top, spacing: 6) {
+                                Text(ordered ? "\(start + n)." : "•").font(.system(size: 13)).foregroundStyle(Theme.text3(scheme))
+                                ReasoningBlocks(blocks: item.blocks, depth: depth + 1)
+                            }
+                        }
+                    }.padding(.leading, depth == 0 ? 4 : 8)
+                case .quote(let inner):
+                    ReasoningBlocks(blocks: inner, depth: depth + 1).padding(.leading, 10)
+                        .overlay(alignment: .leading) { Capsule(style: .circular).fill(Theme.border(scheme)).frame(width: 2) }
+                case .code(_, let code):
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        Text(verbatim: code).font(.system(size: 12, design: .monospaced)).foregroundStyle(Theme.text2(scheme))
+                            .fixedSize().padding(8)
+                    }.background(Theme.subtle(scheme), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                case .rule:
+                    Theme.border(scheme).frame(height: 1)
+                case .table(let header, _, let rows):
+                    Text(verbatim: ([header] + rows).map { $0.joined(separator: " | ") }.joined(separator: "\n"))
+                        .font(.system(size: 12, design: .monospaced)).foregroundStyle(Theme.text2(scheme))
+                case .image(let alt, let source):
+                    Text(alt.isEmpty ? source : alt).font(.system(size: 12)).foregroundStyle(Theme.text3(scheme))
+                }
+            }
+        }
+    }
+}
+
+/// A tool step: command on top (scrolls sideways by default, with a wrap toggle), and output folded
+/// away by default in its own lighter section with exit status, hover copy, whole-line fold and fade.
+private struct StepDetail: View {
+    let step: ActivityStep
+    var initiallyOpen = false
+    @State private var showOutput = false
+    @State private var fullOutput = false
+    @State private var wrap = false
+    @State private var hoverInput = false
+    @State private var hoverOutput = false
+    @Environment(\.colorScheme) private var scheme
+
+    init(step: ActivityStep, initiallyOpen: Bool = false) {
+        self.step = step; self.initiallyOpen = initiallyOpen
+        _showOutput = State(initialValue: initiallyOpen)
+    }
+
+    private var input: (text: String, label: String)? {
+        if let command = step.event.command { return ("$ " + command, "命令") }
+        if let subject = step.event.subject { return (subject, "参数") }
+        return nil
+    }
+    private var outputLines: [Substring] { step.output.split(separator: "\n", omittingEmptySubsequences: false) }
+    private var failed: Bool { step.status == "失败" || (step.exitCode.map { $0 != 0 } ?? false) }
+    private var outputStatus: String {
+        if let code = step.exitCode { return "输出 · exit \(code)" }
+        if step.status == "失败" { return "输出 · 失败" }
+        if step.status == "进行中" { return "输出 · 进行中" }
+        if step.status == "成功" { return "输出 · exit 0" }
+        return "输出"
+    }
+    private var showInputActions: Bool {
+        #if os(macOS)
+        hoverInput || wrap
+        #else
+        true
+        #endif
+    }
+    private var showOutputCopy: Bool {
+        #if os(macOS)
+        hoverOutput
+        #else
+        true
+        #endif
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if let input {
+                Group {
+                    if wrap {
+                        Text(verbatim: input.text).font(.system(size: 12, design: .monospaced)).foregroundStyle(Theme.text1(scheme))
+                            .lineSpacing(2).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 12).padding(.vertical, 9)
+                    } else {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            Text(verbatim: input.text).font(.system(size: 12, design: .monospaced)).foregroundStyle(Theme.text1(scheme))
+                                .lineSpacing(2).textSelection(.enabled).fixedSize().padding(.horizontal, 12).padding(.vertical, 9)
+                        }
+                    }
+                }
+                .overlay(alignment: .topTrailing) {
+                    HStack(spacing: 4) {
+                        Button { wrap.toggle() } label: {
+                            Image(systemName: "text.word.spacing").font(.system(size: 10.5))
+                                .foregroundStyle(wrap ? Theme.accent(scheme) : Theme.text3(scheme))
+                                .frame(width: 22, height: 22)
+                                .background(wrap ? Theme.accentSoft(scheme) : .clear, in: RoundedRectangle(cornerRadius: 5))
+                        }.buttonStyle(.plain).help(wrap ? "取消自动换行（横向滚动）" : "自动换行").accessibilityLabel("自动换行")
+                        CopyButton(label: "复制" + input.label) { input.text.hasPrefix("$ ") ? String(input.text.dropFirst(2)) : input.text }
+                    }
+                    .padding(.horizontal, 4).padding(.vertical, 2)
+                    .background(DeskInk.processSurface(scheme).opacity(0.92), in: RoundedRectangle(cornerRadius: 6))
+                    .padding(.top, 5).padding(.trailing, 6)
+                    .opacity(showInputActions ? 1 : 0).animation(.easeOut(duration: 0.12), value: showInputActions)
+                }
+                #if os(macOS)
+                .onHover { hoverInput = $0 }
+                #endif
+            }
+            if !step.output.isEmpty {
+                if input != nil { Theme.border(scheme).frame(height: 1) }
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack(spacing: 6) {
+                        Button { withAnimation(Theme.spring) { showOutput.toggle() } } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "chevron.right").font(.system(size: 8, weight: .bold))
+                                    .foregroundStyle(Theme.text3(scheme)).rotationEffect(.degrees(showOutput ? 90 : 0))
+                                Text(outputStatus)
+                                    .foregroundStyle(failed ? Theme.error(scheme) : step.exitCode == 0 ? Theme.ok(scheme) : Theme.text2(scheme))
+                                Text("· \(outputLines.count) 行").foregroundStyle(Theme.text3(scheme)).monospacedDigit()
+                                Spacer(minLength: 8)
+                            }.font(.system(size: 11.5, weight: .medium)).frame(height: 28).contentShape(Rectangle())
+                        }.buttonStyle(.plain)
+                        if showOutput {
+                            if input == nil {
+                                Button { wrap.toggle() } label: {
+                                    Image(systemName: "text.word.spacing").font(.system(size: 10.5))
+                                        .foregroundStyle(wrap ? Theme.accent(scheme) : Theme.text3(scheme))
+                                        .frame(width: 22, height: 22)
+                                        .background(wrap ? Theme.accentSoft(scheme) : .clear, in: RoundedRectangle(cornerRadius: 5))
+                                }.buttonStyle(.plain).help(wrap ? "取消自动换行" : "自动换行").opacity(showOutputCopy || wrap ? 1 : 0)
+                            }
+                            CopyButton(label: "复制输出") { step.output }
+                                .opacity(showOutputCopy ? 1 : 0).animation(.easeOut(duration: 0.12), value: showOutputCopy)
+                        }
+                    }.padding(.horizontal, 12)
+                    if showOutput { output }
+                }
+                .background(scheme == .dark ? Color.black.opacity(0.18) : Color.white.opacity(0.68))
+                #if os(macOS)
+                .onHover { hoverOutput = $0 }
+                #endif
+            } else if input == nil {
+                Text("原生记录没有保存这次调用的参数或输出").font(.system(size: 12)).foregroundStyle(Theme.text3(scheme)).padding(12)
+            }
+            if step.event.truncated || step.results.contains(where: { $0.truncated }) {
+                Text("原生记录预览已截断").font(.system(size: 11)).foregroundStyle(Theme.text3(scheme)).padding(.horizontal, 12).padding(.bottom, 8)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(DeskInk.processSurface(scheme), in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+        .overlay { RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous).strokeBorder(Theme.border(scheme)) }
+    }
+
+    /// Folded to 12 whole lines with a soft fade mask (never cuts a line in half), then the rest on request.
+    private var output: some View {
+        let limit = 12
+        let long = outputLines.count > limit
+        let shown = fullOutput || !long ? step.output : outputLines.prefix(limit).joined(separator: "\n")
+        return VStack(alignment: .leading, spacing: 0) {
+            Group {
+                if wrap {
+                    Text(verbatim: shown).font(.system(size: 11.5, design: .monospaced)).foregroundStyle(Theme.text2(scheme))
+                        .lineSpacing(2).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 12).padding(.vertical, 8)
+                } else {
+                    ScrollView(.horizontal) {
+                        Text(verbatim: shown).font(.system(size: 11.5, design: .monospaced)).foregroundStyle(Theme.text2(scheme))
+                            .lineSpacing(2).textSelection(.enabled).fixedSize().padding(.horizontal, 12).padding(.vertical, 8)
+                    }
+                }
+            }
+            .mask {
+                if long && !fullOutput {
+                    LinearGradient(stops: [.init(color: .black, location: 0.72), .init(color: .clear, location: 1)], startPoint: .top, endPoint: .bottom)
+                } else { Rectangle() }
+            }
+            if long {
+                Button(fullOutput ? "收起" : "展开剩余 \(outputLines.count - limit) 行") { withAnimation(Theme.spring) { fullOutput.toggle() } }
+                    .buttonStyle(.plain).font(.system(size: 11.5, weight: .medium)).foregroundStyle(Theme.accent(scheme))
+                    .padding(.horizontal, 12).padding(.bottom, 8)
+            }
+        }
     }
 }

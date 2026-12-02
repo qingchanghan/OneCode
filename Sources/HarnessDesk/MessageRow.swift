@@ -631,6 +631,17 @@ private struct MarkdownBlock: View {
 private struct MessageTable: View {
     let rows: [[String]]
     var alignments: [Int] = []
+    @Environment(\.colorScheme) private var scheme
+
+    private func levelColor(_ text: String) -> Color? {
+        switch text.replacingOccurrences(of: "**", with: "").trimmingCharacters(in: .whitespaces) {
+        case "低", "较低", "小", "否", "✅", "通过", "正常", "推荐": return Theme.ok(scheme)
+        case "中", "中等", "一般", "待定": return Theme.warn(scheme)
+        case "高", "较高", "大", "❌", "失败", "阻塞", "Blocking": return Theme.error(scheme)
+        default: return nil
+        }
+    }
+
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
@@ -638,18 +649,30 @@ private struct MessageTable: View {
                     GridRow {
                         ForEach(rows[row].indices, id: \.self) { column in
                             let align = column < alignments.count ? alignments[column] : 0
-                            Text(Markdown.inline(rows[row][column])).font(.callout.weight(row == 0 ? .semibold : .regular))
+                            let raw = rows[row][column]
+                            Group {
+                                if row > 0, let level = levelColor(raw) {
+                                    Text(raw.replacingOccurrences(of: "**", with: "").trimmingCharacters(in: .whitespaces))
+                                        .font(.caption.weight(.medium)).foregroundStyle(level)
+                                        .padding(.horizontal, 7).padding(.vertical, 2)
+                                        .background(level.opacity(scheme == .dark ? 0.16 : 0.11), in: RoundedRectangle(cornerRadius: 5))
+                                } else {
+                                    Text(Markdown.inline(raw))
+                                        .font(.callout.weight(row == 0 ? .medium : .regular))
+                                        .foregroundStyle(row == 0 ? Theme.text2(scheme) : Theme.text1(scheme))
+                                }
+                            }
                                 .monospacedDigit().multilineTextAlignment(align == 1 ? .center : align == 2 ? .trailing : .leading)
-                                .frame(maxWidth: 360, alignment: align == 1 ? .center : align == 2 ? .trailing : .leading)
+                                .frame(maxWidth: column == 0 ? 180 : 340, alignment: align == 1 ? .center : align == 2 ? .trailing : .leading)
                                 .fixedSize(horizontal: false, vertical: true)
                                 .padding(.horizontal, 11).padding(.vertical, 7)
                                 .gridColumnAlignment(align == 1 ? .center : align == 2 ? .trailing : .leading)
                         }
-                    }.background(row == 0 ? Color.primary.opacity(0.055) : row.isMultiple(of: 2) ? Color.primary.opacity(0.02) : .clear)
-                    if row < rows.count - 1 { Divider().gridCellUnsizedAxes(.horizontal) }
+                    }.background(row == 0 ? Theme.subtle(scheme) : row.isMultiple(of: 2) ? Color.primary.opacity(scheme == .dark ? 0.024 : 0.015) : .clear)
+                    if row < rows.count - 1 { Theme.border(scheme).opacity(row == 0 ? 1 : 0.5).frame(height: row == 0 ? 1 : 0.5).gridCellUnsizedAxes(.horizontal) }
                 }
-            }.overlay(RoundedRectangle(cornerRadius: 6).stroke(DeskInk.edge))
-                .clipShape(RoundedRectangle(cornerRadius: 6))
+            }.overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Theme.border(scheme)))
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
     }
 }
@@ -682,6 +705,7 @@ struct CodePanel: View {
         return value
     }
     @State private var preview = false
+    @State private var wrap = false
     init(language: String, code: String) { tag = language; self.code = code }
     init(fenced: String) {
         let pieces = fenced.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
@@ -696,25 +720,36 @@ struct CodePanel: View {
                 if ["html","htm"].contains(tag.lowercased()) {
                     Button(preview ? "源码" : "预览") { preview.toggle() }.buttonStyle(.borderless).font(.caption)
                 }
+                if !preview {
+                    Button { wrap.toggle() } label: {
+                        Text(wrap ? "已换行" : "自动换行").font(.system(size: 11))
+                            .foregroundStyle(wrap ? Theme.accent(scheme) : Theme.text3(scheme))
+                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .background(wrap ? Theme.accentSoft(scheme) : .clear, in: RoundedRectangle(cornerRadius: 5))
+                    }.buttonStyle(.plain)
+                }
                 CopyButton(label: "复制代码") { code }
             }.foregroundStyle(.secondary).padding(.leading, 12).padding(.trailing, 6).padding(.vertical, 4)
             Divider()
             if preview { StaticHTMLPage(html: code).id(code).frame(height: 260) } else {
-            ScrollView(.horizontal) {
-                Group {
-                    if ["diff", "patch"].contains(tag.lowercased()) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            ForEach(Array(code.components(separatedBy: "\n").enumerated()), id: \.offset) { _, line in
-                                Text(verbatim: line).foregroundStyle(line.hasPrefix("+") ? Color.green : line.hasPrefix("-") ? .red : .primary)
-                            }
+            let content = Group {
+                if ["diff", "patch"].contains(tag.lowercased()) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(Array(code.components(separatedBy: "\n").enumerated()), id: \.offset) { _, line in
+                            Text(verbatim: line).foregroundStyle(line.hasPrefix("+") ? Theme.ok(scheme) : line.hasPrefix("-") ? Theme.error(scheme) : Theme.text1(scheme))
                         }
-                    } else { Text(Self.highlighted(code, language: tag, dark: scheme == .dark)) }
-                }.font(size.map { .system(size: $0 - 1, design: .monospaced) } ?? .system(.callout, design: .monospaced))
-                    .fixedSize(horizontal: true, vertical: false).textSelection(.enabled).padding(12)
+                    }
+                } else { Text(Self.highlighted(code, language: tag, dark: scheme == .dark)) }
+            }.font(size.map { .system(size: $0 - 1, design: .monospaced) } ?? .system(.callout, design: .monospaced))
+                .textSelection(.enabled).padding(12)
+            if wrap {
+                content.fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                ScrollView(.horizontal) { content.fixedSize(horizontal: true, vertical: false) }
             }
             }
         }.background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10))
-            .overlay(RoundedRectangle(cornerRadius: 10).stroke(DeskInk.edge))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(Theme.border(scheme)))
     }
 }
 
