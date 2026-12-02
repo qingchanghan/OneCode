@@ -42,8 +42,12 @@ struct SelectableMarkdown: NSViewRepresentable {
         view.extraMenu = menu
     }
 
+    /// Measured once per width and content. Text with tables could report a slightly different
+    /// height on a second pass, which kept SwiftUI re-laying out the transcript forever (100% CPU).
     func sizeThatFits(_ proposal: ProposedViewSize, nsView view: ReplyTextView, context: Context) -> CGSize? {
-        let width = max(80, proposal.width ?? 640)
+        // Without a proposed width, keep the last real one instead of guessing.
+        let width = (max(80, (proposal.width ?? view.measuredWidth ?? 640)) * 2).rounded() / 2
+        if let cached = view.measured[width], view.measuredKey == view.renderedKey { return CGSize(width: width, height: cached) }
         guard let container = view.textContainer, let layout = view.layoutManager else { return nil }
         if container.size.width != width { container.size = NSSize(width: width, height: .greatestFiniteMagnitude) }
         layout.ensureLayout(for: container)
@@ -52,7 +56,11 @@ struct SelectableMarkdown: NSViewRepresentable {
         if let storage = view.textStorage, storage.length > 0, storage.attribute(.codeBlock, at: storage.length - 1, effectiveRange: nil) != nil {
             height += 12
         }
-        return CGSize(width: width, height: max(height, ceil(size * 1.3)))
+        height = max(height, ceil(size * 1.3))
+        if view.measuredKey != view.renderedKey { view.measured = [:]; view.measuredKey = view.renderedKey }
+        view.measured[width] = height
+        if proposal.width != nil { view.measuredWidth = width }
+        return CGSize(width: width, height: height)
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -67,6 +75,10 @@ struct SelectableMarkdown: NSViewRepresentable {
 
 final class ReplyTextView: NSTextView {
     var renderedKey: MarkdownAttributed.Key?
+    /// Heights already measured for the current content, by width.
+    var measured = [CGFloat: CGFloat]()
+    var measuredKey: MarkdownAttributed.Key?
+    var measuredWidth: CGFloat?
     var extraMenu: [(String, () -> Void)] = []
 
     // Scrolling belongs to the transcript, not to this view.

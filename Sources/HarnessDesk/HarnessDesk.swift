@@ -127,7 +127,7 @@ enum Worker {
     /// That leaves a checkpoint on the host (so even a huge transcript opens in about half a second,
     /// on the Mac and on phones) and the page in memory (so the first click shows it at once).
     private func warm(_ list: [Session]) {
-        guard !SnapshotTour.requested else { return }
+        guard !SnapshotTour.requested || ProcessInfo.processInfo.environment["ONECODE_TOUR_WARM"] != nil else { return }
         let byHost = Dictionary(grouping: list.filter { !$0.isEmpty && !warmed.contains($0.key) }, by: \.host)
         for (host, rows) in byHost {
             let recent = Array(rows.sorted { $0.updated > $1.updated }.prefix(25))
