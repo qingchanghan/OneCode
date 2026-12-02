@@ -346,9 +346,10 @@ struct Conversation: View {
     private var transcript: some View {
         ScrollViewReader { scroll in
             ScrollView {
-                VStack(spacing: 0) {
-                // Base 10 pt intra-turn spacing; turns add 22 pt (total 32 pt between turns, Item 13).
-                LazyVStack(alignment: .leading, spacing: 10) {
+                // Non-lazy VStack for the 300-event page (~25-50 collapsed blocks): LazyVStack +
+                // defaultScrollAnchor(.bottom) on macOS overestimates collapsed process rows' heights when
+                // opened from ConversationCache, landing the viewport below the real content (blank black screen).
+                VStack(alignment: .leading, spacing: 10) {
                     if pageStart > 0 || before != nil {
                         HStack(spacing: 10) {
                             if pageStart > 0 {
@@ -367,7 +368,6 @@ struct Conversation: View {
                                    isRunning: owner?.running == true && before == nil,
                                    expandAll: ProcessInfo.processInfo.environment["ONECODE_TOUR_EXPAND"] != nil,
                                    highlight: finding && !hits.isEmpty ? hits[min(hitIndex, hits.count - 1)] : nil)
-                        .equatable()
                         .font(.system(size: readingSize))
                     if before == nil {
                         // Sent messages show at once; the native record replaces them when it lands.
@@ -385,20 +385,18 @@ struct Conversation: View {
                     if owner?.running == true && before == nil {
                         LiveStatusRow(agent: session.agent, events: events, start: pageStart).transition(.opacity)
                     }
+                    Color.clear.frame(height: 1).id("bottom")
+                        .background {
+                            GeometryReader { marker in
+                                Color.clear.preference(key: BottomEdge.self, value: marker.frame(in: .named("transcript")).minY)
+                            }
+                        }
                 }.padding(.top, 28).padding(.bottom, 56).frame(maxWidth: MacChrome.readingWidth)
                     .padding(.horizontal, 28)
                     .frame(maxWidth: .infinity)
                     .environment(\.transcriptMainWidth, viewportWidth)
-                    .overlayScrollbars()
-                // Outside the lazy stack so its position is always reported.
-                Color.clear.frame(height: 1).id("bottom")
-                    .background {
-                        GeometryReader { marker in
-                            Color.clear.preference(key: BottomEdge.self, value: marker.frame(in: .named("transcript")).minY)
-                        }
-                    }
-                }
             }
+            .overlayScrollbars()
             .defaultScrollAnchor(.bottom)
             .coordinateSpace(name: "transcript")
             .clipped()

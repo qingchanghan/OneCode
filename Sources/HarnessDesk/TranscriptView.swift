@@ -1,13 +1,49 @@
 import SwiftUI
 
-struct TranscriptView: View, Equatable {
+/// Precomputed layout metadata for one transcript page so SwiftUI body re-evaluations
+/// (from typing, hover, status or metrics updates) do an O(1) cache lookup instead of rebuilding blocks.
+private final class TranscriptPlan {
+    let blocks: [ActivityBlock]
+    let headed: Set<Int>
+    let userSide: Set<Int>
+    let replies: [Int: (text: String, at: Double?, durationMs: Int?)]
+    let shownModels: [Int: (model: String, changed: Bool)]
+    let contextAttach: (byUser: [Int: [Event]], consumed: Set<Int>)
+
+    init(events: [Event], start: Int, isRunning: Bool) {
+        let blocks = ActivityBlock.timeline(events, start: start)
+        let headed = TranscriptView.headedBlocks(blocks)
+        self.blocks = blocks
+        self.headed = headed
+        self.userSide = TranscriptView.userAttachments(blocks)
+        self.replies = TranscriptView.replyEnds(blocks, suppressTrailingCommentary: isRunning)
+        self.shownModels = TranscriptView.changedModels(blocks, headed: headed)
+        self.contextAttach = TranscriptView.userContextAttachments(blocks)
+    }
+
+    private static let cache: NSCache<NSString, TranscriptPlan> = {
+        let c = NSCache<NSString, TranscriptPlan>(); c.countLimit = 24; return c
+    }()
+
+    static func get(events: [Event], start: Int, revision: Int, isRunning: Bool) -> TranscriptPlan {
+        // Key includes first/last event identity so different conversations with the same revision never collide.
+        let firstHash = events.first?.text.prefix(40).hashValue ?? 0
+        let lastHash = events.last?.text.suffix(40).hashValue ?? 0
+        let key = "\(start):\(revision):\(events.count):\(isRunning ? 1 : 0):\(firstHash):\(lastHash)" as NSString
+        if let hit = cache.object(forKey: key) { return hit }
+        let plan = TranscriptPlan(events: events, start: start, isRunning: isRunning)
+        cache.setObject(plan, forKey: key)
+        return plan
+    }
+}
+
+struct TranscriptView: View {
     let events: [Event]
     let start: Int
     let agent: String
-    /// Monotonic counter incremented when `events` changes; lets Equatable skip body re-evaluation
-    /// when unrelated Conversation state (draft typing, focus, status, metrics, following) changes.
+    /// Monotonic counter incremented when `events` changes, used to key `TranscriptPlan.cache`.
     var revision: Int = 0
-    /// Must be part of Equatable so changing Settings → 文字大小 updates UserBubble and Markdown immediately.
+    /// Kept for call-site compatibility; actual font sizing flows via @Environment(\.readingSize).
     var readingSize: CGFloat = 13
     /// True while the newest turn is still streaming (suppresses a premature footer on mid-turn commentary).
     var isRunning: Bool = false
@@ -17,14 +53,6 @@ struct TranscriptView: View, Equatable {
     @State private var details = Set<Int>()
     @State private var rangeAnchor: Int?
     @Environment(\.colorScheme) private var scheme
-
-    static func == (lhs: TranscriptView, rhs: TranscriptView) -> Bool {
-        guard lhs.start == rhs.start, lhs.agent == rhs.agent, lhs.expandAll == rhs.expandAll,
-              lhs.highlight == rhs.highlight, lhs.isRunning == rhs.isRunning,
-              lhs.readingSize == rhs.readingSize, lhs.events.count == rhs.events.count else { return false }
-        if lhs.revision > 0 && rhs.revision > 0 { return lhs.revision == rhs.revision }
-        return lhs.events == rhs.events
-    }
 
     private var expandAll = false
     /// Development aid: ONECODE_TOUR_EXPAND=2 also opens every step detail; =3 opens outputs too.
@@ -41,12 +69,13 @@ struct TranscriptView: View, Equatable {
     }
 
     var body: some View {
-        let blocks = ActivityBlock.timeline(events, start: start)
-        let headed = Self.headedBlocks(blocks)
-        let userSide = Self.userAttachments(blocks)
-        let replies = Self.replyEnds(blocks, suppressTrailingCommentary: isRunning)
-        let shownModels = Self.changedModels(blocks, headed: headed)
-        let contextAttach = Self.userContextAttachments(blocks)
+        let plan = TranscriptPlan.get(events: events, start: start, revision: revision, isRunning: isRunning)
+        let blocks = plan.blocks
+        let headed = plan.headed
+        let userSide = plan.userSide
+        let replies = plan.replies
+        let shownModels = plan.shownModels
+        let contextAttach = plan.contextAttach
         let range = self.range
         ForEach(Array(blocks.enumerated()), id: \.element.id) { index, block in
             if contextAttach.consumed.contains(block.id) {
