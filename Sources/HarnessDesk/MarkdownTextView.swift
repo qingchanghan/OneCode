@@ -23,6 +23,7 @@ struct SelectableMarkdown: NSViewRepresentable {
         view.textContainer?.widthTracksTextView = true
         view.isVerticallyResizable = false
         view.isHorizontallyResizable = false
+        view.clipsToBounds = true
         // Only the pointer cursor is forced here; web links add their own underline while file chips stay clean pills.
         view.linkTextAttributes = [.cursor: NSCursor.pointingHand]
         view.delegate = context.coordinator
@@ -42,13 +43,19 @@ struct SelectableMarkdown: NSViewRepresentable {
         view.extraMenu = menu
     }
 
-    /// Measured once per width and content. Text with tables could report a slightly different
-    /// height on a second pass, which kept SwiftUI re-laying out the transcript forever (100% CPU).
+    /// Measured once per width and content. Inside a VStack, SwiftUI also sends speculative probes
+    /// (`width == 0`, `nil`, or `.infinity`): never let those overwrite `measuredWidth` or leave
+    /// `textContainer.size.width` stuck at a tiny width (which caused narrow wrapping and text overlap).
     func sizeThatFits(_ proposal: ProposedViewSize, nsView view: ReplyTextView, context: Context) -> CGSize? {
-        // Without a proposed width, keep the last real one instead of guessing.
-        let width = (max(80, (proposal.width ?? view.measuredWidth ?? 640)) * 2).rounded() / 2
-        if let cached = view.measured[width], view.measuredKey == view.renderedKey { return CGSize(width: width, height: cached) }
+        let raw = proposal.width
+        let concrete: CGFloat? = (raw != nil && raw!.isFinite && raw! > 40) ? raw! : nil
+        let fallback: CGFloat = view.measuredWidth ?? (view.bounds.width > 40 ? view.bounds.width : 724)
+        let width = (max(80, concrete ?? fallback) * 2).rounded() / 2
+        if let cached = view.measured[width], view.measuredKey == view.renderedKey {
+            return CGSize(width: concrete ?? width, height: cached)
+        }
         guard let container = view.textContainer, let layout = view.layoutManager else { return nil }
+        let priorWidth = container.size.width
         if container.size.width != width { container.size = NSSize(width: width, height: .greatestFiniteMagnitude) }
         layout.ensureLayout(for: container)
         var height = ceil(layout.usedRect(for: container).height)
@@ -59,8 +66,12 @@ struct SelectableMarkdown: NSViewRepresentable {
         height = max(height, ceil(size * 1.3))
         if view.measuredKey != view.renderedKey { view.measured = [:]; view.measuredKey = view.renderedKey }
         view.measured[width] = height
-        if proposal.width != nil { view.measuredWidth = width }
-        return CGSize(width: width, height: height)
+        if concrete != nil {
+            view.measuredWidth = width
+        } else if priorWidth > 40 && priorWidth.isFinite && container.size.width != priorWidth {
+            container.size = NSSize(width: priorWidth, height: .greatestFiniteMagnitude)
+        }
+        return CGSize(width: concrete ?? width, height: height)
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -432,8 +443,23 @@ final class ReplyTextView: NSTextView {
     private var copyButtons = [NSButton]()
     private var lastButtonKey: MarkdownAttributed.Key?
     private var lastButtonWidth: CGFloat = -1
-    override func layout() { super.layout(); placeCopyButtons() }
-    override func setFrameSize(_ size: NSSize) { super.setFrameSize(size); placeCopyButtons() }
+    override func layout() {
+        if bounds.width > 40, let container = textContainer, abs(container.size.width - bounds.width) > 0.5 {
+            container.size = NSSize(width: bounds.width, height: .greatestFiniteMagnitude)
+            layoutManager?.ensureLayout(for: container)
+        }
+        super.layout()
+        placeCopyButtons()
+    }
+    override func setFrameSize(_ size: NSSize) {
+        super.setFrameSize(size)
+        if size.width > 40, let container = textContainer, abs(container.size.width - size.width) > 0.5 {
+            container.size = NSSize(width: size.width, height: .greatestFiniteMagnitude)
+            layoutManager?.ensureLayout(for: container)
+            needsDisplay = true
+        }
+        placeCopyButtons()
+    }
 
     /// A small copy button on the top-right of each code block, as before the switch to one text view.
     func placeCopyButtons() {

@@ -391,7 +391,8 @@ struct Conversation: View {
                                 Color.clear.preference(key: BottomEdge.self, value: marker.frame(in: .named("transcript")).minY)
                             }
                         }
-                }.padding(.top, 28).padding(.bottom, 56).frame(maxWidth: MacChrome.readingWidth)
+                }.padding(.top, 28).padding(.bottom, 56)
+                    .frame(width: min(MacChrome.readingWidth, max(320, viewportWidth - 56)), alignment: .leading)
                     .padding(.horizontal, 28)
                     .frame(maxWidth: .infinity)
                     .environment(\.transcriptMainWidth, viewportWidth)
