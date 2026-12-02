@@ -893,23 +893,29 @@ function gitChanges(request) {
   // Fast single-file patch path: skip full-repo numstat, for-each-ref and untracked file scanning.
   if (request.file!=null) {
     const filePath=String(request.file)
+    // Reject path traversal outside the repository root.
+    const resolvedFile=path.resolve(root,filePath)
+    if (!filePath || path.isAbsolute(filePath) || (resolvedFile!==root && !resolvedFile.startsWith(root+path.sep))) {
+      throw new Error('无效的文件路径')
+    }
     if (filePath.endsWith('/')) return {patch:'未跟踪的目录或嵌套仓库，请在对应的仓库查看变更。',truncated:false}
     const context=Number(request.context ?? 3)
     if (![3,20,10000].includes(context)) throw new Error('无效的上下文行数')
     const unified='--unified='+context
     const runPatch=(scopeFlags)=>{
       let result=git(root,[...flags,...scopeFlags,unified,'--',filePath],{patch:true})
-      // Renamed files need both old and new paths for `--find-renames` to pair them instead of showing empty/new-file diff.
+      // Renamed files need both old and new paths so `--find-renames` emits a rename diff instead of a full add.
       if (!result.text || result.text.includes('\nnew file mode ')) {
         const ns=git(root,[...flags,...scopeFlags,'--name-status','-z','--'],{optional:true}).split('\0')
         for (let i=0;i<ns.length;i++) {
-          if (/^R\d*/.test(ns[i])) {
+          const st=ns[i]
+          if (/^[RC]\d*/.test(st)) {
             const oldName=ns[++i], newName=ns[++i]
             if (newName===filePath && oldName) {
               result=git(root,[...flags,...scopeFlags,unified,'--',oldName,filePath],{patch:true})
               break
             }
-          } else if (/^[AMDTCU]/.test(ns[i])) { i++ }
+          } else if (st) { i++ }
         }
       }
       const lines=result.text.split('\n')
@@ -918,6 +924,7 @@ function gitChanges(request) {
     if (request.scope==='working') {
       const tracked=git(root,['ls-files','--error-unmatch','--',filePath],{optional:true}).trim()
       if (!tracked) {
+        if (!fs.existsSync(resolvedFile)) throw new Error('此文件的变更已更新，请刷新列表')
         const result=git(root,['diff','--no-index','--no-ext-diff','--no-textconv',unified,'--','/dev/null',filePath],{noIndex:true,patch:true})
         const lines=result.text.split('\n')
         return {patch:lines.slice(0,2000).join('\n').slice(0,180000),truncated:result.truncated || lines.length>2000 || result.text.length>180000}
@@ -928,6 +935,7 @@ function gitChanges(request) {
     if (request.scope==='branch') {
       const {base}=pickBase()
       if (!head || !base) throw new Error('该仓库缺少可比较的分支')
+      if (request.base && request.base!==base) throw new Error('基准分支已不存在')
       const mb=git(root,['merge-base',head,base]).trim()
       return runPatch([mb,head])
     }
