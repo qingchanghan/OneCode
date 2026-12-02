@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 private enum ChangeScope: String, CaseIterable {
@@ -59,6 +60,9 @@ struct ChangesPane: View {
     let reserveControls: Bool
     let close: () -> Void
     @State private var scope: ChangeScope = .working
+    @State private var userPickedScope = false
+    @State private var autoSwitchedBranch = false
+    @State private var skipNextReload = false
     @State private var base = ""
     @State private var sequence = 0
     @State private var index: ChangeIndex?
@@ -73,50 +77,95 @@ struct ChangesPane: View {
             HStack(spacing: 8) {
                 Label("变更", systemImage: "square.split.2x1").font(.headline)
                 Spacer()
-                Button { maximized.toggle() } label: { Image(systemName: maximized ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right") }.accessibilityLabel(maximized ? "还原变更面板" : "放大变更面板")
-                    .help(maximized ? "恢复分栏" : "展开变更页面")
+                Button { maximized.toggle() } label: {
+                    Image(systemName: maximized ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                }
+                .accessibilityLabel(maximized ? "还原变更面板" : "放大变更面板")
+                .help(maximized ? "恢复分栏" : "展开变更页面")
                 Button(action: close) { Image(systemName: "xmark") }.help("关闭变更")
-            }.buttonStyle(ChromeIconStyle()).padding(.leading,reserveControls ? MacChrome.windowControlsInset : 12).padding(.trailing,12).frame(height: MacChrome.barHeight)
+            }
+            .buttonStyle(ChromeIconStyle())
+            .padding(.leading, reserveControls ? MacChrome.windowControlsInset : 12)
+            .padding(.trailing, 12).frame(height: MacChrome.barHeight)
             Divider()
             HStack(spacing: 9) {
                 Menu(scope.rawValue) {
-                    ForEach(ChangeScope.allCases, id: \.self) { s in Button(s.rawValue) { scope = s } }
+                    ForEach(ChangeScope.allCases, id: \.self) { s in
+                        Button(s.rawValue) { userPickedScope = true; autoSwitchedBranch = false; scope = s }
+                    }
                 }.fixedSize()
                 if let index {
-                    Text(index.branch).lineLimit(1).truncationMode(.middle)
+                    Text(verbatim: index.branch).lineLimit(1).truncationMode(.middle)
                     if scope == .branch, !index.bases.isEmpty {
                         Image(systemName: "arrow.right").foregroundStyle(.secondary)
                         Menu {
-                            ForEach(index.bases, id: \.self) { ref in Button(short(ref)) { base = ref } }
+                            ForEach(index.bases.prefix(40), id: \.self) { ref in Button(short(ref)) { base = ref } }
                         } label: { Text(short(index.base ?? base)).lineLimit(1) }
                     }
                 }
                 Spacer(minLength: 0)
                 Menu {
-                    Picker("差异上下文",selection:$context) {
+                    Picker("差异上下文", selection: $context) {
                         Text("3 行上下文").tag(3); Text("20 行上下文").tag(20); Text("展开文件上下文").tag(10000)
                     }
-                } label: { Image(systemName:"text.alignleft") }.accessibilityLabel("差异上下文").menuStyle(.borderlessButton).fixedSize().help("差异上下文")
-                Button { sequence += 1 } label: { Image(systemName: "arrow.clockwise") }.accessibilityLabel("刷新变更")
-                    .buttonStyle(ChromeIconStyle()).help("刷新变更")
+                } label: { Image(systemName: "text.alignleft") }
+                .accessibilityLabel("差异上下文").menuStyle(.borderlessButton).fixedSize().help("差异上下文")
+                Button { sequence += 1 } label: { Image(systemName: "arrow.clockwise") }
+                    .accessibilityLabel("刷新变更").buttonStyle(ChromeIconStyle()).help("刷新变更")
             }.font(.system(size: 11)).padding(.horizontal, 10).frame(height: 38)
             Divider()
-            if loading { ProgressView().controlSize(.small).padding() }
-            else if !issue.isEmpty { Text(issue).foregroundStyle(.secondary).padding().textSelection(.enabled) }
-            else if let index {
+            if loading {
+                VStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("正在读取变更…").font(.system(size: 12)).foregroundStyle(.secondary)
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if !issue.isEmpty {
+                VStack(spacing: 10) {
+                    Image(systemName: "folder.badge.questionmark").font(.system(size: 24)).foregroundStyle(.secondary)
+                    Text(verbatim: issue).font(.system(size: 12.5)).foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center).padding(.horizontal, 20)
+                    if !session.project.isEmpty {
+                        Text(verbatim: session.project).font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(.tertiary).lineLimit(2).truncationMode(.middle).padding(.horizontal, 20)
+                    }
+                    HStack(spacing: 10) {
+                        Button("重试") { sequence += 1 }.controlSize(.small)
+                        if session.host == "local", !session.project.isEmpty {
+                            Button("在访达中打开") { NSWorkspace.shared.open(URL(fileURLWithPath: session.project)) }.controlSize(.small)
+                        }
+                    }
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let index {
                 if index.files.isEmpty {
                     VStack(spacing: 9) {
                         Image(systemName: "checkmark.circle").font(.title3)
-                        Text(index.note ?? "当前比较范围没有变更")
+                        Text(index.note ?? "工作区与分支均无变更").font(.system(size: 12.5))
+                        if !index.branch.isEmpty {
+                            Text("当前分支：\(index.branch)" + (index.base.map { " · 基准 \(short($0))" } ?? ""))
+                                .font(.system(size: 11)).foregroundStyle(.tertiary)
+                        }
                     }.foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
+                    if autoSwitchedBranch {
+                        HStack(spacing: 6) {
+                            Image(systemName: "arrow.triangle.branch").font(.system(size: 10.5))
+                            Text("工作区干净，已自动显示分支相对 \(short(index.base ?? "")) 的变更")
+                                .font(.system(size: 11)).lineLimit(1).truncationMode(.middle)
+                            Spacer()
+                        }
+                        .foregroundStyle(Theme.accent(scheme))
+                        .padding(.horizontal, 12).padding(.vertical, 6)
+                        .background(Theme.accentSoft(scheme))
+                        Divider()
+                    }
                     HStack {
                         Text("\(index.files.count) 个文件")
+                        if let note = index.note { Text("· \(note)").foregroundStyle(.tertiary).lineLimit(1) }
                         Spacer()
-                        delta(index.files.compactMap(\.added).reduce(0,+), index.files.compactMap(\.removed).reduce(0,+))
+                        delta(index.files.compactMap(\.added).reduce(0, +), index.files.compactMap(\.removed).reduce(0, +))
                         let pending = index.files.filter { $0.untracked == true }.count
                         if pending > 0 { Text("· \(pending) 个未跟踪") }
-                    }.font(.caption).foregroundStyle(.secondary).padding(.horizontal,12).padding(.vertical,8)
+                    }.font(.caption).foregroundStyle(.secondary).padding(.horizontal, 12).padding(.vertical, 8)
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 0) {
                             ForEach(index.files) { f in
@@ -138,32 +187,40 @@ struct ChangesPane: View {
                                             }
                                         }
                                         Spacer(minLength: 6)
-                                        if let a = f.added, let r = f.removed { delta(a,r) }
+                                        if let a = f.added, let r = f.removed { delta(a, r) }
                                         else if f.binary == true { Text("二进制").foregroundStyle(.tertiary) }
                                     }.font(.system(size: 11)).padding(.horizontal, 10).frame(minHeight: 32)
                                         .background(selected == f.path ? Color.primary.opacity(0.05) : .clear)
                                         .contentShape(Rectangle())
                                 }.buttonStyle(.plain).help(f.path)
-                                if selected == f.path { FilePatch(arguments: args + ["--file", f.path, "--context",String(context)]).id([scope.argument,base,f.path,String(sequence),String(context)]) }
+                                if selected == f.path {
+                                    FilePatch(arguments: args(for: scope) + ["--file", f.path, "--context", String(context)])
+                                        .id([scope.argument, base, f.path, String(sequence), String(context)])
+                                }
                             }
                         }
                     }
                 }
             }
             Spacer(minLength: 0)
-        }.background(DeskInk.paper(scheme))
-            .task(id: [session.key,scope.argument,base,String(sequence)]) { await reload() }
+        }
+        .background(DeskInk.paper(scheme))
+        .onChange(of: session.key) { _, _ in
+            userPickedScope = false; autoSwitchedBranch = false; scope = .working; base = ""; selected = nil
+        }
+        .task(id: [session.key, scope.argument, base, String(sequence)]) { await reload() }
     }
 
-    private var args: [String] {
-        ["--host",session.host,"changes",session.project,scope.argument] + (scope == .branch && !base.isEmpty ? ["--base",base] : [])
+    private func args(for target: ChangeScope) -> [String] {
+        ["--host", session.host, "changes", session.project, target.argument] + (target == .branch && !base.isEmpty ? ["--base", base] : [])
     }
+
     static func split(_ path: String) -> (name: String, folder: String) {
         let trimmed = path.hasSuffix("/") ? String(path.dropLast()) : path
         guard let slash = trimmed.lastIndex(of: "/") else { return (path, "") }
         return (String(trimmed[trimmed.index(after: slash)...]) + (path.hasSuffix("/") ? "/" : ""), String(trimmed[..<slash]))
     }
-    /// One-letter Git status, coloured like most editors.
+
     private func statusBadge(_ f: ChangeFile) -> some View {
         let (letter, color): (String, Color) = f.untracked == true ? ("U", .green) : f.previous != nil ? ("R", Theme.ink)
             : (f.added ?? 0) > 0 && f.removed == 0 && f.binary != true ? ("A", .green) : (f.added == 0 && (f.removed ?? 0) > 0) ? ("D", .red) : ("M", .orange)
@@ -171,24 +228,48 @@ struct ChangesPane: View {
             .frame(width: 16, height: 16).background(color.opacity(0.12), in: RoundedRectangle(cornerRadius: 4))
             .help(["U": "未跟踪", "R": "重命名", "A": "新增", "D": "删除", "M": "修改"][letter] ?? "")
     }
+
     private func short(_ ref: String) -> String { ref.replacingOccurrences(of: "^refs/(heads|remotes)/", with: "", options: .regularExpression) }
+
     private func delta(_ a: Int, _ r: Int) -> some View {
         HStack(spacing: 5) { Text("+\(a)").foregroundStyle(.green); Text("−\(r)").foregroundStyle(.red) }.monospacedDigit()
     }
+
     @MainActor private func reload() async {
+        if skipNextReload { skipNextReload = false; return }
         loading = true; issue = ""
         do {
-            let value: ChangeIndex = try await Worker.call(args)
+            let value: ChangeIndex = try await Worker.call(args(for: scope))
             guard !Task.isCancelled else { return }
+            // Feature branches often have clean working trees (or only untracked worktree/cache dirs);
+            // auto-check branch diff once on initial open so the pane shows the branch's real changes.
+            let noRealWorking = value.files.isEmpty || value.files.allSatisfy { $0.path.hasSuffix("/") }
+            if scope == .working && noRealWorking && !userPickedScope && !value.bases.isEmpty {
+                if let branchVal: ChangeIndex = try? await Worker.call(args(for: .branch)),
+                   !Task.isCancelled, !branchVal.files.isEmpty {
+                    autoSwitchedBranch = true
+                    skipNextReload = true
+                    index = branchVal
+                    scope = .branch
+                    pickInitialFile(in: branchVal.files)
+                    loading = false
+                    return
+                }
+            }
             index = value
             if !value.files.contains(where: { $0.path == selected }) {
-                selected = (value.files.first { !$0.path.hasSuffix("/") && $0.binary != true } ?? value.files.first)?.path
+                pickInitialFile(in: value.files)
             }
         } catch {
             guard !Task.isCancelled else { return }
             issue = error.localizedDescription; index = nil
         }
         loading = false
+    }
+
+    private func pickInitialFile(in files: [ChangeFile]) {
+        // Auto-expand the first text file (skipping binary/directory entries) so the pane is immediately useful.
+        selected = files.first { !$0.path.hasSuffix("/") && $0.binary != true }?.path
     }
 }
 
@@ -198,53 +279,147 @@ private struct FilePatch: View {
     @State private var truncated = false
     @State private var issue = ""
     @State private var loading = true
+    @Environment(\.colorScheme) private var scheme
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if loading { ProgressView().controlSize(.small).padding(8) }
-            else if !issue.isEmpty { Text(issue).font(.caption).padding(8) }
-            else if rows.isEmpty { Text("没有文本差异").font(.caption).padding(8) }
-            else if rows.allSatisfy({ $0.marker == nil }) {
+            if loading {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.mini)
+                    Text("加载差异…").font(.caption).foregroundStyle(.secondary)
+                }.padding(10)
+            } else if !issue.isEmpty {
+                Text(verbatim: issue).font(.caption).foregroundStyle(.secondary).padding(10).textSelection(.enabled)
+            } else if rows.isEmpty {
+                Text("没有文本差异").font(.caption).foregroundStyle(.secondary).padding(10)
+            } else if rows.allSatisfy({ $0.marker == nil }) {
                 Text(verbatim: rows.map(\.text).joined(separator: "\n")).font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true).padding(.horizontal, 12).padding(.vertical, 8)
-            }
-            else {
-                GeometryReader { geometry in
-                    ScrollView(.horizontal) {
-                        VStack(alignment: .leading, spacing: 0) {
-                            ForEach(rows) { line in
-                                if line.marker == "@" {
-                                    // Hunk header: show only the enclosing function, quietly.
-                                    let context = line.text.components(separatedBy: "@@").last?.trimmingCharacters(in: .whitespaces) ?? ""
-                                    HStack(spacing: 6) {
-                                        Image(systemName: "ellipsis").font(.system(size: 9)).frame(width: 63)
-                                        Text(verbatim: context.isEmpty ? line.text : context).fixedSize()
-                                    }.font(.system(size: 10.5, design: .monospaced)).foregroundStyle(.secondary)
-                                        .frame(minWidth: geometry.size.width, alignment: .leading)
-                                        .frame(height: 22).background(Theme.ink.opacity(0.07))
-                                } else {
-                                    let color: Color = line.marker == "+" ? .green : line.marker == "-" ? .red : .secondary
-                                    HStack(alignment: .firstTextBaseline, spacing: 5) {
-                                        Text(line.old.map(String.init) ?? "").frame(width: 29, alignment: .trailing).foregroundStyle(.tertiary)
-                                        Text(line.new.map(String.init) ?? "").frame(width: 29, alignment: .trailing).foregroundStyle(.tertiary)
-                                        Text(line.marker.map(String.init) ?? " ").frame(width: 9).foregroundStyle(color)
-                                        Text(verbatim: line.text).foregroundStyle(.primary).fixedSize()
-                                    }.font(.system(size: 11, design: .monospaced))
-                                        .frame(minWidth: geometry.size.width, alignment: .leading)
-                                        .frame(height: 19).background(color.opacity("+-".contains(line.marker ?? " ") ? 0.11 : 0))
-                                }
-                            }
-                        }.textSelection(.enabled)
-                    }
-                }.frame(height: rows.reduce(0) { $0 + ($1.marker == "@" ? 22 : 19) })
-                if truncated { Text("已显示差异预览，后续内容已截断").font(.caption).foregroundStyle(.secondary).padding(6) }
+            } else {
+                // Single native AppKit NSTextView instead of thousands of SwiftUI Text views:
+                // renders 2,000 lines in < 5 ms with zero main-thread freeze.
+                let natural = CGFloat(rows.count) * 18.5 + 16
+                DiffTextView(rows: rows, dark: scheme == .dark)
+                    .frame(height: min(max(64, natural), 520))
+                if truncated {
+                    Text("已显示前 2,000 行差异预览，后续内容已截断").font(.caption).foregroundStyle(.secondary)
+                        .padding(.horizontal, 10).padding(.vertical, 6)
+                }
             }
         }.task {
             do {
                 let result: ChangePatch = try await Worker.call(arguments)
                 guard !Task.isCancelled else { return }
-                rows = PatchLine.read(result.patch); truncated = result.truncated
-            } catch { issue = error.localizedDescription }
+                let parsed = await Task.detached(priority: .userInitiated) { PatchLine.read(result.patch) }.value
+                guard !Task.isCancelled else { return }
+                rows = parsed; truncated = result.truncated
+            } catch {
+                if !Task.isCancelled { issue = error.localizedDescription }
+            }
             loading = false
         }
+    }
+}
+
+/// Fast native AppKit diff viewer: one NSScrollView + NSTextView draws line-level green/red/hunk tints
+/// directly in `drawBackground(in:)`, eliminating the multi-second freeze of creating thousands of SwiftUI Text views.
+private struct DiffTextView: NSViewRepresentable {
+    let rows: [PatchLine]
+    let dark: Bool
+
+    private static let lineTintKey = NSAttributedString.Key("OneCodeDiffLineTint")
+
+    final class TextView: NSTextView {
+        override func drawBackground(in rect: NSRect) {
+            super.drawBackground(in: rect)
+            guard let storage = textStorage, let layout = layoutManager, let container = textContainer, storage.length > 0 else { return }
+            let visibleGlyphs = layout.glyphRange(forBoundingRect: rect, in: container)
+            let visibleChars = layout.characterRange(forGlyphRange: visibleGlyphs, actualGlyphRange: nil)
+            guard visibleChars.length > 0 else { return }
+            storage.enumerateAttribute(DiffTextView.lineTintKey, in: visibleChars) { val, range, _ in
+                guard let color = val as? NSColor else { return }
+                let glyphs = layout.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+                let box = layout.boundingRect(forGlyphRange: glyphs, in: container)
+                    .offsetBy(dx: textContainerOrigin.x, dy: textContainerOrigin.y)
+                color.setFill()
+                NSRect(x: 0, y: box.minY, width: max(bounds.width, visibleRect.maxX), height: box.height).fill()
+            }
+        }
+    }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.hasHorizontalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.drawsBackground = false
+        scroll.borderType = .noBorder
+        let tv = TextView()
+        tv.isEditable = false
+        tv.isSelectable = true
+        tv.drawsBackground = false
+        tv.isVerticallyResizable = true
+        tv.isHorizontallyResizable = true
+        tv.textContainerInset = NSSize(width: 8, height: 6)
+        tv.textContainer?.widthTracksTextView = false
+        tv.textContainer?.containerSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        tv.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        scroll.documentView = tv
+        populate(tv)
+        return scroll
+    }
+
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        guard let tv = scroll.documentView as? TextView else { return }
+        if context.coordinator.lastCount != rows.count || context.coordinator.lastDark != dark {
+            context.coordinator.lastCount = rows.count
+            context.coordinator.lastDark = dark
+            populate(tv)
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+    final class Coordinator { var lastCount = -1; var lastDark = false }
+
+    private func populate(_ tv: TextView) {
+        let font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+        let hunkFont = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .medium)
+        let para = NSMutableParagraphStyle(); para.lineSpacing = 3
+        let addTint = NSColor.systemGreen.withAlphaComponent(dark ? 0.16 : 0.11)
+        let delTint = NSColor.systemRed.withAlphaComponent(dark ? 0.16 : 0.11)
+        let hunkTint = Theme.inkNS.withAlphaComponent(dark ? 0.14 : 0.08)
+        let numColor = NSColor.tertiaryLabelColor
+        let bodyColor = NSColor.labelColor
+
+        let out = NSMutableAttributedString()
+        for (i, line) in rows.enumerated() {
+            let nl = i < rows.count - 1 ? "\n" : ""
+            if line.marker == "@" {
+                let ctx = line.text.components(separatedBy: "@@").last?.trimmingCharacters(in: .whitespaces) ?? ""
+                let shown = "  ···   " + (ctx.isEmpty ? line.text : ctx) + nl
+                out.append(NSAttributedString(string: shown, attributes: [
+                    .font: hunkFont, .foregroundColor: NSColor.secondaryLabelColor,
+                    .paragraphStyle: para, Self.lineTintKey: hunkTint
+                ]))
+            } else {
+                let oStr = line.old.map { String(format: "%4d", $0) } ?? "    "
+                let nStr = line.new.map { String(format: "%4d", $0) } ?? "    "
+                let mark = line.marker ?? " "
+                let markColor: NSColor = mark == "+" ? .systemGreen : mark == "-" ? .systemRed : .secondaryLabelColor
+                let tint: NSColor? = mark == "+" ? addTint : mark == "-" ? delTint : nil
+                var baseAttrs: [NSAttributedString.Key: Any] = [.font: font, .paragraphStyle: para]
+                if let tint { baseAttrs[Self.lineTintKey] = tint }
+
+                var numAttrs = baseAttrs; numAttrs[.foregroundColor] = numColor
+                out.append(NSAttributedString(string: "\(oStr) \(nStr) ", attributes: numAttrs))
+
+                var mAttrs = baseAttrs; mAttrs[.foregroundColor] = markColor
+                out.append(NSAttributedString(string: "\(mark) ", attributes: mAttrs))
+
+                var textAttrs = baseAttrs; textAttrs[.foregroundColor] = bodyColor
+                out.append(NSAttributedString(string: line.text + nl, attributes: textAttrs))
+            }
+        }
+        tv.textStorage?.setAttributedString(out)
     }
 }

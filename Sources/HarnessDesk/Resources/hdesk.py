@@ -149,6 +149,9 @@ def main():
     changes.add_argument("--base")
     changes.add_argument("--file")
     changes.add_argument("--context",type=int,choices=[3,20,10000],default=3)
+    read_file = sub.add_parser("read-file")
+    read_file.add_argument("path")
+    read_file.add_argument("--root", default="")
     folders = sub.add_parser("folders")
     folders.add_argument("path",nargs="?",default="")
     syncer = sub.add_parser("sync-phone-host")
@@ -179,6 +182,10 @@ def main():
     if args.op == "changes":
         if len(hosts)!=1: ap.error("请选择一台开发机")
         print(json.dumps(query(hosts[0],dict(op="changes",path=args.path,scope=args.scope,base=args.base,file=args.file,context=args.context)),ensure_ascii=False))
+        return
+    if args.op == "read-file":
+        if len(hosts)!=1: ap.error("请选择一台开发机")
+        print(json.dumps(query(hosts[0],dict(op="readFile",path=args.path,root=args.root)),ensure_ascii=False))
         return
     if args.op == "folders":
         if len(hosts)!=1: ap.error("浏览目录需要一台主机")

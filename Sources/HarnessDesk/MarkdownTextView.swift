@@ -12,6 +12,7 @@ struct SelectableMarkdown: NSViewRepresentable {
     var size: CGFloat = 13
     var menu: [(String, () -> Void)] = []
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.openLink) private var openLink
 
     func makeNSView(context: Context) -> ReplyTextView {
         let view = ReplyTextView(frame: .zero)
@@ -41,6 +42,8 @@ struct SelectableMarkdown: NSViewRepresentable {
             view.needsLayout = true
         }
         view.extraMenu = menu
+        view.openLink = openLink
+        context.coordinator.openLink = openLink
     }
 
     /// Measured once per width and content. Inside a VStack, SwiftUI also sends speculative probes
@@ -76,10 +79,24 @@ struct SelectableMarkdown: NSViewRepresentable {
 
     func makeCoordinator() -> Coordinator { Coordinator() }
     final class Coordinator: NSObject, NSTextViewDelegate {
+        var openLink: ((String) -> Void)?
         func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
-            let url = (link as? URL) ?? (link as? String).flatMap(URL.init(string:))
-            if let url, ["http", "https"].contains(url.scheme?.lowercased() ?? "") { NSWorkspace.shared.open(url) }
+            (textView as? ReplyTextView)?.handledLinkInMouseDown = true
+            let raw = (link as? URL)?.absoluteString ?? (link as? String) ?? ""
+            guard !raw.isEmpty else { return false }
+            if let openLink {
+                openLink(raw)
+                return true
+            }
+            if let url = Self.webURL(raw) { NSWorkspace.shared.open(url) }
             return true
+        }
+        static func webURL(_ raw: String) -> URL? {
+            let trimmed = raw.trimmingCharacters(in: CharacterSet(charactersIn: "<> \t\n"))
+            let candidate = trimmed.lowercased().hasPrefix("www.") ? "https://" + trimmed : trimmed
+            let url = URL(string: candidate) ?? candidate.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed).flatMap(URL.init(string:))
+            guard let url, ["http", "https", "mailto"].contains(url.scheme?.lowercased() ?? "") else { return nil }
+            return url
         }
     }
 }
@@ -91,9 +108,45 @@ final class ReplyTextView: NSTextView {
     var measuredKey: MarkdownAttributed.Key?
     var measuredWidth: CGFloat?
     var extraMenu: [(String, () -> Void)] = []
+    var openLink: ((String) -> Void)?
+    var handledLinkInMouseDown = false
 
     // Scrolling belongs to the transcript, not to this view.
     override func scrollWheel(with event: NSEvent) { nextResponder?.scrollWheel(with: event) }
+
+    /// AppKit's NSTextView skips `clickedOnLink` on a 1–3 pt trackpad micro-jiggle or when clicking
+    /// an inline image attachment (the file-chip `📄` icon). Catch clean single-clicks on links here
+    /// without interfering with drag-to-select.
+    override func mouseDown(with event: NSEvent) {
+        let downPt = convert(event.locationInWindow, from: nil)
+        let downLink = linkAt(downPt)
+        handledLinkInMouseDown = false
+        super.mouseDown(with: event)
+        guard !handledLinkInMouseDown, let downLink, selectedRange().length == 0 else { return }
+        let upLoc = window?.mouseLocationOutsideOfEventStream ?? event.locationInWindow
+        let upPt = convert(upLoc, from: nil)
+        if hypot(upPt.x - downPt.x, upPt.y - downPt.y) <= 6 {
+            if let openLink { openLink(downLink) }
+            else if let url = SelectableMarkdown.Coordinator.webURL(downLink) { NSWorkspace.shared.open(url) }
+        }
+    }
+
+    private func linkAt(_ point: NSPoint) -> String? {
+        guard let storage = textStorage, let layout = layoutManager, let container = textContainer, storage.length > 0 else { return nil }
+        let local = NSPoint(x: point.x - textContainerOrigin.x, y: point.y - textContainerOrigin.y)
+        var fraction: CGFloat = 0
+        let idx = layout.characterIndex(for: local, in: container, fractionOfDistanceBetweenInsertionPoints: &fraction)
+        for probe in [idx, max(0, idx - 1)] where probe < storage.length {
+            let glyph = layout.glyphIndexForCharacter(at: probe)
+            let rect = layout.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: container)
+            guard rect.insetBy(dx: -5, dy: -3).contains(local) else { continue }
+            if let val = storage.attribute(.link, at: probe, effectiveRange: nil) {
+                if let url = val as? URL { return url.absoluteString }
+                if let s = val as? String, !s.isEmpty { return s }
+            }
+        }
+        return nil
+    }
 
     // MARK: table row hover
 

@@ -519,6 +519,7 @@ extension EnvironmentValues {
 
 private struct LocalFilesKey: EnvironmentKey { static let defaultValue = false }
 private struct ProjectRootKey: EnvironmentKey { static let defaultValue = "" }
+private struct OpenLinkKey: EnvironmentKey { static let defaultValue: ((String) -> Void)? = nil }
 extension EnvironmentValues {
     /// True when the conversation lives on this device, so absolute file paths in
     /// replies (screenshots, generated images) can be shown directly.
@@ -530,6 +531,11 @@ extension EnvironmentValues {
     var projectRoot: String {
         get { self[ProjectRootKey.self] }
         set { self[ProjectRootKey.self] = newValue }
+    }
+    /// Unified link opener for web URLs, local files/images, and remote SSH files/images.
+    var openLink: ((String) -> Void)? {
+        get { self[OpenLinkKey.self] }
+        set { self[OpenLinkKey.self] = newValue }
     }
 }
 
@@ -633,6 +639,7 @@ struct MarkdownView: View {
     let text: String
     var menu: [(String, () -> Void)] = []
     @Environment(\.readingSize) private var readingSize
+    @Environment(\.openLink) private var openLink
     var body: some View {
         #if os(macOS)
         // One native text view per run of blocks, so selection spans the whole reply.
@@ -646,14 +653,16 @@ struct MarkdownView: View {
             }
         }
         .environment(\.openURL, OpenURLAction { url in
-            ["https", "http"].contains(url.scheme?.lowercased() ?? "") ? .systemAction : .discarded
+            if let openLink { openLink(url.absoluteString); return .handled }
+            return ["https", "http", "mailto"].contains(url.scheme?.lowercased() ?? "") ? .systemAction : .discarded
         })
         .frame(maxWidth: .infinity, alignment: .leading)
         #else
         MarkdownBlocks(blocks: Markdown.blocks(text), depth: 0)
             .textSelection(.enabled)
             .environment(\.openURL, OpenURLAction { url in
-                ["https", "http"].contains(url.scheme?.lowercased() ?? "") ? .systemAction : .discarded
+                if let openLink { openLink(url.absoluteString); return .handled }
+                return ["https", "http", "mailto"].contains(url.scheme?.lowercased() ?? "") ? .systemAction : .discarded
             })
             .frame(maxWidth: .infinity, alignment: .leading)
         #endif

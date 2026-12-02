@@ -68,7 +68,7 @@ struct WorkspaceView: View {
                             else { Welcome(store: store, newChat: { creating = true }, addHost: { adding = true }, pair: { pairing = true }) }
                             Spacer()
                         }
-                    }.frame(minWidth: 380, maxWidth: .infinity, maxHeight: .infinity)
+                    }.frame(minWidth: 380, maxWidth: .infinity, maxHeight: .infinity).clipped()
                         .ignoresSafeArea(.container, edges: .top)
                     if showChanges && !overlay && !creating, let session = store.selected {
                         changes(session).frame(minWidth: 320, idealWidth: geometry.size.width * 0.46)

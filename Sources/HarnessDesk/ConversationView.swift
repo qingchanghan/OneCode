@@ -37,6 +37,7 @@ struct Conversation: View {
     @State private var quota: NativeQuota?
     @State private var settingsOpen = false
     @State private var effortOpen = false
+    @State private var previewTarget: FilePreviewTarget? = nil
     @State private var viewportWidth: CGFloat = 760
     @State private var infoIssue = ""
     @State private var options = TurnOptions()
@@ -112,6 +113,10 @@ struct Conversation: View {
         }
         .environment(\.localFiles, session.host == "local")
         .environment(\.projectRoot, session.project)
+        .environment(\.openLink) { handleLink($0) }
+        .sheet(item: $previewTarget) { target in
+            FilePreviewSheet(host: session.host, root: session.project, target: target)
+        }
         .environment(\.readingSize, CGFloat(readingSize))
         .environment(\.compose, canWrite ? { text in
             draft = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? text : draft + "\n" + text
@@ -187,7 +192,8 @@ struct Conversation: View {
                 | BS512，MTP 892 满批 | 3.82 | 540.1 | 15.20 | 58.28 | 33,685 | ≈97.13% | 99.1% | 2.04 | 快 1.48% |
                 """
                 events.append(Event(kind: "assistant", text: md, truncated: false)); revision += 1; scrollRequest += 1
-            case "close": settingsOpen = false; effortOpen = false; inspector = false; finding = false; findText = ""
+            case "close": settingsOpen = false; effortOpen = false; inspector = false; finding = false; findText = ""; previewTarget = nil
+            case "openLink": if let arg = note.userInfo?["argument"] as? String { handleLink(arg) }
             default: break
             }
         }
@@ -393,9 +399,9 @@ struct Conversation: View {
                             }
                         }
                 }.padding(.top, 28).padding(.bottom, 56)
-                    .frame(width: min(MacChrome.readingWidth, max(320, viewportWidth - 56)), alignment: .leading)
+                    .frame(maxWidth: MacChrome.readingWidth, alignment: .leading)
                     .padding(.horizontal, 28)
-                    .frame(maxWidth: .infinity)
+                    .frame(minWidth: 0, maxWidth: .infinity)
                     .environment(\.transcriptMainWidth, viewportWidth)
             }
             .overlayScrollbars()
@@ -837,7 +843,20 @@ struct Conversation: View {
         } catch { feedback = Feedback(text: error.localizedDescription, error: true) }
     }
 
-    func send(_ op: String, turn: String? = nil) async {
+    private func handleLink(_ raw: String) {
+        let trimmed = raw.trimmingCharacters(in: CharacterSet(charactersIn: "<> \t\n"))
+        guard !trimmed.isEmpty else { return }
+        // 1. Web / mailto links (including www.* and non-ASCII URLs).
+        if let web = SelectableMarkdown.Coordinator.webURL(trimmed) {
+            NSWorkspace.shared.open(web)
+            return
+        }
+        // 2. Local or remote file / code / image path with optional #L24-L30 or :24 line anchor.
+        let parsed = FilePreviewTarget.parse(trimmed)
+        previewTarget = parsed
+    }
+
+    private func send(_ op: String, turn: String? = nil) async {
         guard !sending else { return }
         let text = draft
         sending = true; defer { sending = false }
@@ -1032,5 +1051,287 @@ private struct LiveDot: View {
     var body: some View {
         if pulsing { AccentSpinner(size: 11, lineWidth: 1.6) }
         else { Circle().fill(color).frame(width: 6, height: 6) }
+    }
+}
+
+// MARK: - Unified File & Image Preview Sheet (local Mac & remote SSH hosts)
+
+struct FilePreviewTarget: Identifiable, Equatable {
+    let id = UUID()
+    let path: String
+    let line: Int?
+
+    static func parse(_ raw: String) -> Self {
+        var s = raw.trimmingCharacters(in: CharacterSet(charactersIn: "<> \t\n"))
+        var line: Int? = nil
+        if s.lowercased().hasPrefix("file://") {
+            if let u = URL(string: s), u.isFileURL {
+                if let frag = u.fragment { line = parseLine(frag) }
+                s = u.path
+            } else {
+                s = String(s.dropFirst(7))
+            }
+        }
+        if let hash = s.lastIndex(of: "#") {
+            let frag = String(s[s.index(after: hash)...])
+            if let n = parseLine(frag) {
+                line = line ?? n
+                s = String(s[..<hash])
+            }
+        }
+        let tail = s.split(separator: "/").last.map(String.init) ?? s
+        if let rx = try? NSRegularExpression(pattern: #":(\d+)(?::\d+)?(?:-\d+)?$"#),
+           let m = rx.firstMatch(in: tail, range: NSRange(tail.startIndex..., in: tail)),
+           let r = Range(m.range(at: 1), in: tail), let n = Int(tail[r]),
+           let fullRange = Range(m.range, in: tail) {
+            line = line ?? n
+            s = String(s.dropLast(tail.distance(from: fullRange.lowerBound, to: tail.endIndex)))
+        }
+        let decoded = s.removingPercentEncoding ?? s
+        return Self(path: decoded, line: line)
+    }
+
+    private static func parseLine(_ frag: String) -> Int? {
+        let clean = frag.trimmingCharacters(in: .whitespaces)
+        let body = clean.hasPrefix("L") || clean.hasPrefix("l") ? String(clean.dropFirst()) : clean
+        let digits = body.prefix { $0.isNumber }
+        return digits.isEmpty ? nil : Int(digits)
+    }
+}
+
+private struct RemoteFilePayload: Decodable {
+    let kind: String
+    let path: String
+    let text: String?
+    let truncated: Bool?
+    let size: Int?
+    let mediaType: String?
+    let data: String?
+    let entries: [String]?
+}
+
+private struct FilePreviewSheet: View {
+    let host: String
+    let root: String
+    let target: FilePreviewTarget
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var scheme
+    @State private var payload: RemoteFilePayload?
+    @State private var error: String?
+    @State private var loading = true
+
+    private var displayName: String {
+        URL(fileURLWithPath: payload?.path ?? target.path).lastPathComponent
+    }
+    private var resolvedPath: String { payload?.path ?? target.path }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Image(systemName: payload?.kind == "image" ? "photo" : payload?.kind == "dir" ? "folder" : "doc.text")
+                    .foregroundStyle(Theme.accent(scheme))
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(verbatim: displayName).font(.system(size: 13.5, weight: .semibold)).lineLimit(1)
+                        if let line = target.line {
+                            Text("第 \(line) 行").font(.system(size: 11, weight: .medium)).monospacedDigit()
+                                .foregroundStyle(Theme.accent(scheme))
+                                .padding(.horizontal, 6).padding(.vertical, 1)
+                                .background(Theme.accentSoft(scheme), in: RoundedRectangle(cornerRadius: 4))
+                        }
+                        if host != "local" {
+                            Text(verbatim: host).font(.system(size: 10.5)).foregroundStyle(Theme.text3(scheme))
+                                .padding(.horizontal, 5).padding(.vertical, 1)
+                                .background(Theme.subtle(scheme), in: RoundedRectangle(cornerRadius: 4))
+                        }
+                    }
+                    Text(verbatim: resolvedPath).font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(Theme.text3(scheme)).lineLimit(1).truncationMode(.middle)
+                }
+                Spacer(minLength: 8)
+                Button("复制路径") { Clipboard.copy(resolvedPath) }.controlSize(.small)
+                if host == "local", let p = payload?.path {
+                    Button("在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: p)]) }.controlSize(.small)
+                    Button("外部打开") { NSWorkspace.shared.open(URL(fileURLWithPath: p)) }.controlSize(.small)
+                } else if payload?.kind == "image" || payload?.kind == "text" {
+                    Button("用本机应用打开") { openRemoteInTemp() }.controlSize(.small)
+                }
+                Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction).controlSize(.small)
+            }
+            .padding(.horizontal, 16).padding(.vertical, 10)
+            Divider()
+            Group {
+                if loading {
+                    VStack(spacing: 10) {
+                        ProgressView().controlSize(.small)
+                        Text("正在读取文件…").font(.system(size: 12)).foregroundStyle(.secondary)
+                    }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if let error {
+                    VStack(spacing: 10) {
+                        Image(systemName: "doc.questionmark").font(.system(size: 26)).foregroundStyle(.secondary)
+                        Text(verbatim: error).font(.system(size: 13)).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                            .textSelection(.enabled).padding(.horizontal, 28)
+                    }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if let payload {
+                    switch payload.kind {
+                    case "image":
+                        if let b64 = payload.data, let data = Data(base64Encoded: b64), let ns = NSImage(data: data) {
+                            ScrollView([.horizontal, .vertical]) {
+                                Image(nsImage: ns).resizable().scaledToFit().frame(maxWidth: 980, maxHeight: 680)
+                                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                                    .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.border(scheme), lineWidth: 1) }
+                                    .padding(20)
+                            }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                        } else {
+                            Text("图片解码失败").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
+                        }
+                    case "text":
+                        let ext = URL(fileURLWithPath: resolvedPath).pathExtension.lowercased()
+                        let lang = ["py": "python", "js": "javascript", "mjs": "javascript", "ts": "typescript",
+                                    "swift": "swift", "rs": "rust", "go": "go", "sh": "bash", "json": "json",
+                                    "md": "markdown", "yml": "yaml", "yaml": "yaml", "css": "css", "html": "html"][ext] ?? ext
+                        VStack(spacing: 0) {
+                            NativeCodePreview(text: payload.text ?? "", language: lang, targetLine: target.line, dark: scheme == .dark)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            if payload.truncated == true {
+                                Divider()
+                                HStack {
+                                    Text("文件较大，已显示前 512 KB 内容").font(.system(size: 11)).foregroundStyle(.secondary)
+                                    Spacer()
+                                }.padding(.horizontal, 14).padding(.vertical, 6).background(Theme.subtle(scheme))
+                            }
+                        }
+                    case "dir":
+                        List(payload.entries ?? [], id: \.self) { entry in
+                            Label(entry, systemImage: entry.hasSuffix("/") ? "folder" : "doc")
+                                .font(.system(size: 12.5, design: .monospaced))
+                        }
+                    default:
+                        VStack(spacing: 8) {
+                            Image(systemName: "doc.zipper").font(.system(size: 26)).foregroundStyle(.secondary)
+                            Text("二进制文件（\(payload.size.map { ByteCountFormatter.string(fromByteCount: Int64($0), countStyle: .file) } ?? "未知大小")）")
+                                .font(.system(size: 13)).foregroundStyle(.secondary)
+                        }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                }
+            }
+        }
+        .frame(minWidth: 720, idealWidth: 940, maxWidth: 1120, minHeight: 500, idealHeight: 680, maxHeight: 820)
+        .task(id: target.id) { await load() }
+    }
+
+    @MainActor private func load() async {
+        loading = true; error = nil
+        do {
+            let result: RemoteFilePayload = try await Worker.call(["--host", host, "read-file", target.path, "--root", root])
+            if !Task.isCancelled { payload = result }
+        } catch {
+            if !Task.isCancelled { self.error = error.localizedDescription }
+        }
+        loading = false
+    }
+
+    private func openRemoteInTemp() {
+        guard let payload else { return }
+        let name = URL(fileURLWithPath: payload.path).lastPathComponent
+        let dest = FileManager.default.temporaryDirectory.appendingPathComponent("OneCode-" + UUID().uuidString.prefix(6) + "-" + name)
+        do {
+            if payload.kind == "image", let b64 = payload.data, let data = Data(base64Encoded: b64) {
+                try data.write(to: dest)
+            } else if let text = payload.text {
+                try Data(text.utf8).write(to: dest)
+            }
+            NSWorkspace.shared.open(dest)
+        } catch { self.error = error.localizedDescription }
+    }
+}
+
+/// Fast native AppKit code viewer with line numbers and jump-to-line highlight.
+private struct NativeCodePreview: NSViewRepresentable {
+    let text: String
+    let language: String
+    let targetLine: Int?
+    let dark: Bool
+
+    final class TextView: NSTextView {
+        var highlightRange: NSRange?
+        var isDark = false
+        override func drawBackground(in rect: NSRect) {
+            super.drawBackground(in: rect)
+            guard let hr = highlightRange, let layout = layoutManager, let container = textContainer,
+                  hr.location < (textStorage?.length ?? 0) else { return }
+            let glyphs = layout.glyphRange(forCharacterRange: hr, actualCharacterRange: nil)
+            let lineRect = layout.lineFragmentRect(forGlyphAt: glyphs.location, effectiveRange: nil)
+                .offsetBy(dx: textContainerOrigin.x, dy: textContainerOrigin.y)
+            Theme.inkNS.withAlphaComponent(isDark ? 0.22 : 0.12).setFill()
+            NSRect(x: 0, y: lineRect.minY, width: bounds.width, height: lineRect.height).fill()
+        }
+    }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.hasHorizontalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.drawsBackground = false
+        let tv = TextView()
+        tv.isEditable = false
+        tv.isSelectable = true
+        tv.drawsBackground = false
+        tv.isVerticallyResizable = true
+        tv.isHorizontallyResizable = true
+        tv.textContainerInset = NSSize(width: 14, height: 12)
+        tv.textContainer?.widthTracksTextView = false
+        tv.textContainer?.containerSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        tv.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        scroll.documentView = tv
+        populate(tv)
+        return scroll
+    }
+
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        guard let tv = scroll.documentView as? TextView, tv.isDark != dark else { return }
+        populate(tv)
+    }
+
+    private func populate(_ tv: TextView) {
+        tv.isDark = dark
+        let lines = text.components(separatedBy: "\n")
+        let gutterWidth = max(3, String(lines.count).count)
+        let font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+        let numColor = NSColor.tertiaryLabelColor
+        let bodyColor = NSColor.labelColor
+        let para = NSMutableParagraphStyle(); para.lineSpacing = 3
+        let out = NSMutableAttributedString()
+        var targetRange: NSRange?
+        let useHighlight = text.utf8.count <= 120_000 && !language.isEmpty
+        for (i, line) in lines.enumerated() {
+            let num = i + 1
+            let start = out.length
+            let prefix = String(format: "%\(gutterWidth)d  ", num)
+            out.append(NSAttributedString(string: prefix, attributes: [.font: font, .foregroundColor: numColor, .paragraphStyle: para]))
+            let piece = NSMutableAttributedString(string: line + (i < lines.count - 1 ? "\n" : ""),
+                                                  attributes: [.font: font, .foregroundColor: bodyColor, .paragraphStyle: para])
+            if useHighlight && !line.isEmpty {
+                let hi = CodePanel.highlighted(line, language: language, dark: dark)
+                for run in hi.runs {
+                    guard let c = run.swiftUI.foregroundColor else { continue }
+                    let lo = hi.characters.distance(from: hi.startIndex, to: run.range.lowerBound)
+                    let len = hi.characters.distance(from: run.range.lowerBound, to: run.range.upperBound)
+                    let r = NSRange(String(line.prefix(lo)).utf16.count..<String(line.prefix(lo + len)).utf16.count)
+                    if NSMaxRange(r) <= piece.length { piece.addAttribute(.foregroundColor, value: NSColor(c), range: r) }
+                }
+            }
+            out.append(piece)
+            if num == targetLine { targetRange = NSRange(location: start, length: max(1, out.length - start)) }
+        }
+        tv.textStorage?.setAttributedString(out)
+        tv.highlightRange = targetRange
+        if let targetRange {
+            DispatchQueue.main.async {
+                tv.scrollRangeToVisible(targetRange)
+                tv.needsDisplay = true
+            }
+        }
     }
 }

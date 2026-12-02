@@ -860,7 +860,7 @@ function gitChanges(request) {
   const env={...process.env,GIT_OPTIONAL_LOCKS:'0',GIT_TERMINAL_PROMPT:'0',LC_ALL:'C'}
   function git(cwd,args,{optional=false,patch=false,noIndex=false,input}={}) {
     const r=spawnSync('git',['--literal-pathspecs','-c','core.fsmonitor=false','-c','color.ui=false','-C',cwd,...args],
-      {env,input,encoding:'utf8',maxBuffer:patch?1024*1024:8*1024*1024,timeout:12000})
+      {env,input,encoding:'utf8',maxBuffer:patch?2*1024*1024:8*1024*1024,timeout:12000})
     if (patch && r.error?.code==='ENOBUFS') return {text:r.stdout || '',truncated:true}
     if (r.status!==0 && !(noIndex && r.status===1)) {
       if (optional) return ''
@@ -872,14 +872,57 @@ function gitChanges(request) {
   if (!root) throw new Error('项目目录不可访问，或不属于 Git 工作区')
   const branch=git(root,['symbolic-ref','-q','--short','HEAD'],{optional:true}).trim()
   const head=git(root,['rev-parse','--verify','HEAD'],{optional:true}).trim()
-  const refs=git(root,['for-each-ref','--format=%(refname)','refs/heads','refs/remotes']).trim().split('\n').filter(Boolean)
-  const short=r=>r.replace(/^refs\/(?:heads|remotes)\//,'')
-  const others=refs.filter(r=>r!=='refs/heads/'+branch && !r.endsWith('/HEAD'))
   const upstream=git(root,['rev-parse','--symbolic-full-name','@{upstream}'],{optional:true}).trim()
   const remoteHead=git(root,['symbolic-ref','refs/remotes/origin/HEAD'],{optional:true}).trim()
-  const base=[request.base,remoteHead,'refs/remotes/origin/main','refs/remotes/origin/master','refs/heads/main','refs/heads/master',upstream,...others].find(r=>others.includes(r))
-  const response={branch:branch || head.slice(0,9) || '尚无提交',bases:others,base,files:[]}
+
+  const pickBase=()=>{
+    // Cap refs to 40 most recently committed branches so huge repos (900+ branches) never stall menus or SSH.
+    const recent=git(root,['for-each-ref','--sort=-committerdate','--count=40','--format=%(refname)','refs/heads','refs/remotes'],{optional:true}).trim().split('\n').filter(Boolean)
+    const priority=[request.base,remoteHead,upstream,'refs/remotes/origin/main','refs/remotes/origin/master','refs/remotes/origin/hi-main','refs/heads/main','refs/heads/master'].filter(Boolean)
+    const existingPriority=priority.filter(ref=>git(root,['rev-parse','--verify','-q',ref],{optional:true}).trim())
+    const seen=new Set(), others=[]
+    for (const r of [...existingPriority,...recent]) {
+      if (!r || r==='refs/heads/'+branch || r.endsWith('/HEAD') || seen.has(r)) continue
+      seen.add(r); others.push(r)
+    }
+    const base=[request.base,remoteHead,'refs/remotes/origin/main','refs/remotes/origin/master','refs/remotes/origin/hi-main','refs/heads/main','refs/heads/master',upstream,...others].find(r=>others.includes(r))
+    return {others,base}
+  }
+
   const flags=['diff','--no-ext-diff','--no-textconv','--find-renames','--no-color']
+  // Fast single-file patch path: skip full-repo numstat, for-each-ref and untracked file scanning.
+  if (request.file!=null) {
+    const filePath=String(request.file)
+    if (filePath.endsWith('/')) return {patch:'未跟踪的目录或嵌套仓库，请在对应的仓库查看变更。',truncated:false}
+    const context=Number(request.context ?? 3)
+    if (![3,20,10000].includes(context)) throw new Error('无效的上下文行数')
+    const unified='--unified='+context
+    if (request.scope==='working') {
+      const tracked=git(root,['ls-files','--error-unmatch','--',filePath],{optional:true}).trim()
+      const result=!tracked
+        ? git(root,['diff','--no-index','--no-ext-diff','--no-textconv',unified,'--','/dev/null',filePath],{noIndex:true,patch:true})
+        : git(root,[...flags,head || git(root,['hash-object','-t','tree','--stdin'],{input:''}).trim(),unified,'--',filePath],{patch:true})
+      const lines=result.text.split('\n')
+      return {patch:lines.slice(0,2000).join('\n').slice(0,180000),truncated:result.truncated || lines.length>2000 || result.text.length>180000}
+    }
+    if (request.scope==='staged') {
+      const result=git(root,[...flags,'--cached',unified,'--',filePath],{patch:true})
+      const lines=result.text.split('\n')
+      return {patch:lines.slice(0,2000).join('\n').slice(0,180000),truncated:result.truncated || lines.length>2000 || result.text.length>180000}
+    }
+    if (request.scope==='branch') {
+      const {base}=pickBase()
+      if (!head || !base) throw new Error('该仓库缺少可比较的分支')
+      const mb=git(root,['merge-base',head,base]).trim()
+      const result=git(root,[...flags,mb,head,unified,'--',filePath],{patch:true})
+      const lines=result.text.split('\n')
+      return {patch:lines.slice(0,2000).join('\n').slice(0,180000),truncated:result.truncated || lines.length>2000 || result.text.length>180000}
+    }
+    throw new Error('未知比较范围')
+  }
+
+  const {others,base}=pickBase()
+  const response={branch:branch || head.slice(0,9) || '尚无提交',bases:others,base,files:[]}
   switch (request.scope) {
     case 'working': flags.push(head || git(root,['hash-object','-t','tree','--stdin'],{input:''}).trim()); break
     case 'staged': flags.push('--cached'); break
@@ -897,16 +940,20 @@ function gitChanges(request) {
     let name=m[3], previous
     if (!name) { previous=stats[++i];name=stats[++i] }
     response.files.push({path:name,previous,added:m[1]==='-'?null:Number(m[1]),removed:m[2]==='-'?null:Number(m[2]),binary:m[1]==='-'})
+    if (response.files.length>=400) { response.note='变更文件过多，已显示前 400 个'; break }
   }
-  if (request.scope==='working') {
-    const newFiles=git(root,['ls-files','--others','--exclude-standard','-z']).split('\0').filter(Boolean)
+  if (request.scope==='working' && response.files.length<400) {
+    // --directory collapses untracked build/worktree directories into 1 entry instead of thousands of files.
+    const newFiles=git(root,['ls-files','--others','--exclude-standard','--directory','-z']).split('\0').filter(Boolean)
+    let counted=0
     for (const name of newFiles) {
-      // New text files count as all-added lines, like the rest of the list.
+      if (response.files.length>=400) { response.note='变更文件过多，已显示前 400 个'; break }
       const entry={path:name,untracked:true}
-      if (!name.endsWith('/')) {
+      if (!name.endsWith('/') && counted<80) {
+        counted++
         try {
           const full=path.join(root,name), size=fs.statSync(full).size
-          if (size<=2*1024*1024) {
+          if (size<=512*1024) {
             const data=fs.readFileSync(full)
             if (data.includes(0)) entry.binary=true
             else { entry.added=data.length ? data.toString('utf8').split('\n').length-(data.at(-1)===10?1:0) : 0; entry.removed=0 }
@@ -916,25 +963,68 @@ function gitChanges(request) {
       response.files.push(entry)
     }
   }
-  if (request.file!=null) {
-    const f=response.files.find(f=>f.path===request.file)
-    if (!f) throw new Error('此文件的变更已更新，请刷新列表')
-    if (f.untracked && f.path.endsWith('/')) return {patch:'未跟踪的目录或嵌套仓库，请在对应的仓库查看变更。',truncated:false}
-    const context=Number(request.context ?? 3)
-    if (![3,20,10000].includes(context)) throw new Error('无效的上下文行数')
-    const unified='--unified='+context
-    const result=f.untracked
-      ? git(root,['diff','--no-index','--no-ext-diff','--no-textconv',unified,'--','/dev/null',f.path],{noIndex:true,patch:true})
-      : git(root,[...flags,unified,'--',...(f.previous?[f.previous]:[]),f.path],{patch:true})
-    const lines=result.text.split('\n')
-    return {patch:lines.slice(0,2000).join('\n').slice(0,160000),truncated:result.truncated || lines.length>2000 || result.text.length>160000}
-  }
   return response
+}
+
+function readFilePreview(request) {
+  let raw=String(request.path || '').trim()
+  if (!raw) throw new Error('文件路径为空')
+  if (raw.startsWith('~/')) raw=path.join(os.homedir(),raw.slice(2))
+  let target=path.isAbsolute(raw) ? raw : (request.root ? path.resolve(request.root,raw) : path.resolve(raw))
+  if (!fs.existsSync(target) && request.root && !path.isAbsolute(raw)) {
+    const base=path.basename(raw)
+    // Fast git index lookup finds files at any depth (e.g. python/sglang/srt/models/dots.py) in ~20 ms.
+    const r=spawnSync('git',['-C',request.root,'ls-files'],{encoding:'utf8',maxBuffer:8*1024*1024,timeout:4000})
+    if (r.status===0 && r.stdout) {
+      const files=r.stdout.split('\n')
+      const hit=files.find(f=>f===raw || f.endsWith('/'+raw)) || files.find(f=>path.basename(f)===base)
+      if (hit) {
+        const candidate=path.join(request.root,hit)
+        if (fs.existsSync(candidate)) target=candidate
+      }
+    }
+    if (!fs.existsSync(target)) {
+      const stack=[[request.root,0]]
+      while (stack.length) {
+        const [dir,depth]=stack.pop()
+        if (depth>5) continue
+        let entries=[]; try { entries=fs.readdirSync(dir,{withFileTypes:true}) } catch { continue }
+        for (const e of entries) {
+          if (e.name.startsWith('.') || e.name==='node_modules' || e.name==='.build') continue
+          const full=path.join(dir,e.name)
+          if (e.isFile() && (full.endsWith('/'+raw) || e.name===base)) { target=full; stack.length=0; break }
+          if (e.isDirectory() && depth<5) stack.push([full,depth+1])
+        }
+      }
+    }
+  }
+  if (!fs.existsSync(target)) throw new Error('文件不存在或已移动：'+raw)
+  const st=fs.statSync(target)
+  if (st.isDirectory()) {
+    const entries=fs.readdirSync(target,{withFileTypes:true}).slice(0,200).map(e=>e.name+(e.isDirectory()?'/':''))
+    return {kind:'dir',path:target,entries}
+  }
+  const ext=path.extname(target).toLowerCase()
+  const imageTypes={'.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp','.gif':'image/gif','.bmp':'image/bmp'}
+  if (imageTypes[ext]) {
+    if (st.size>8*1024*1024) throw new Error('图片超过 8 MB，暂不支持远程预览')
+    return {kind:'image',path:target,mediaType:imageTypes[ext],data:fs.readFileSync(target).toString('base64')}
+  }
+  const limit=512*1024
+  const fd=fs.openSync(target,'r')
+  try {
+    const len=Math.min(st.size,limit), buf=Buffer.alloc(len)
+    if (len>0) fs.readSync(fd,buf,0,len,0)
+    if (buf.subarray(0,4096).includes(0)) return {kind:'binary',path:target,size:st.size}
+    const text=buf.toString('utf8')
+    return {kind:'text',path:target,text,truncated:st.size>limit,size:st.size}
+  } finally { fs.closeSync(fd) }
 }
 
 async function main() {
   const request = JSON.parse(Buffer.from(process.argv.at(-1),'base64').toString())
   if (request.op==='changes') return gitChanges(request)
+  if (request.op==='readFile') return readFilePreview(request)
   if (request.op==='quota') return quotaSnapshot(request.agent)
   if (request.op==='priceRead' || request.op==='priceSave') {
     const file=priceFile(request.provider,request.model)
