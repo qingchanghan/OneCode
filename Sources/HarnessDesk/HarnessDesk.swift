@@ -128,7 +128,7 @@ enum Worker {
         guard !SnapshotTour.requested else { return }
         let byHost = Dictionary(grouping: list.filter { !$0.isEmpty && !warmed.contains($0.key) }, by: \.host)
         for (host, rows) in byHost {
-            let recent = Array(rows.sorted { $0.updated > $1.updated }.prefix(10))
+            let recent = Array(rows.sorted { $0.updated > $1.updated }.prefix(25))
             recent.forEach { warmed.insert($0.key) }
             Task.detached(priority: .background) {
                 for session in recent {

@@ -667,6 +667,33 @@ function publicItems(agent,r) {
 
 // Newer Codex versions retain completed conversations in the paginated store
 // after retiring their JSONL. Only read fields shown in the native transcript.
+/// Whole-conversation search for Codex threads kept only in its SQLite store. Indices follow the
+/// same filter and order as codexStoredHistory, so a hit can be paged to exactly.
+function codexStoredSearch(id, needle) {
+  const versions = entries(codex).map(e => e.name).filter(n => /^thread_history_\d+\.sqlite$/.test(n))
+    .sort((a,b) => Number(b.match(/\d+/)[0]) - Number(a.match(/\d+/)[0]))
+  if (!versions.length) return null
+  return withDatabase(path.join(codex, versions[0]), db => {
+    const kinds = ['userMessage','agentMessage','plan','commandExecution','mcpToolCall','dynamicToolCall',
+      'webSearch','fileChange','imageView','imageGeneration','collabAgentToolCall','subAgentActivity','contextCompaction']
+    const where = "thread_id=? AND (item_type IN (" + kinds.map(() => '?').join(',') +
+      ") OR (item_type='reasoning' AND json_array_length(item_json,'$.summary')>0))"
+    if (!db.prepare('SELECT 1 FROM thread_items WHERE thread_id=? LIMIT 1').get(id)) return null
+    const hits = []
+    let index = 0, total = 0
+    for (const row of db.prepare("SELECT item_type AS type, CASE WHEN item_type IN ('userMessage','agentMessage') THEN item_json END AS item FROM thread_items WHERE "+where+" ORDER BY rollout_ordinal").iterate(id,...kinds)) {
+      total++
+      const at = index++
+      if (!row.item || hits.length >= 500) continue
+      const item = codexStoredItem(JSON.parse(row.item))
+      if ((item.kind !== 'user' && item.kind !== 'assistant') || item.activityType) continue
+      const position = item.text.toLowerCase().indexOf(needle)
+      if (position >= 0) hits.push({index: at, kind: item.kind, snippet: item.text.slice(Math.max(0, position - 30), position + needle.length + 50).replace(/\s+/g, ' ')})
+    }
+    return {hits, total, truncated: hits.length >= 500}
+  })
+}
+
 function codexStoredHistory(id, limit, before, request) {
   const versions = entries(codex).map(e => e.name).filter(n => /^thread_history_\d+\.sqlite$/.test(n))
     .sort((a,b) => Number(b.match(/\d+/)[0]) - Number(a.match(/\d+/)[0]))
@@ -899,7 +926,11 @@ async function main() {
   const before = Number.isSafeInteger(request.before) && request.before >= 0 ? request.before : Infinity
   if (!file || !fs.existsSync(file)) {
     if (request.agent === 'Codex') {
-      if (request.op==='search') throw new Error('此会话的正文保存在 Codex 数据库中，暂不支持全文搜索')
+      if (request.op==='search') {
+        const found = codexStoredSearch(request.id, request.query.trim().toLowerCase())
+        if (found) return found
+        throw new Error('Codex 有此会话的索引，但当前主机没有保存可读取的正文。')
+      }
       const stored = codexStoredHistory(request.id,request.op==='image'?1:limit,request.op==='image'?request.index+1:before,request)
       if (stored) return request.op==='history'?{...stored,revision}:stored
       throw new Error('Codex 有此会话的索引，但当前主机没有保存可读取的正文。')

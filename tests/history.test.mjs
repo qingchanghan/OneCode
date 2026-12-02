@@ -88,6 +88,12 @@ test('Codex database-only conversations can be opened and paged with public reas
   assert.deepEqual(last.items.map(v=>v.text),['pwd\n/repo','finished'])
   assert.deepEqual(run(last.start).items.map(v=>v.text),['start','visible'])
   assert.ok(last.items.every(v=>v.turnDurationMs===undefined))
+  // Whole-conversation search uses the same indices as the pages.
+  const found = JSON.parse(execFileSync(process.execPath,['--no-warnings',worker,
+    Buffer.from(JSON.stringify({op:'search',agent:'Codex',id:'target',query:'FINISH'})).toString('base64')],
+    {env:{...process.env,CODEX_HOME:home}}))
+  assert.deepEqual(found.hits.map(h=>[h.index,h.kind]),[[5,'assistant']])
+  assert.equal(found.total,last.total)
   const modern = new DatabaseSync(join(home,'thread_history_1.sqlite'))
   modern.exec("ALTER TABLE thread_items ADD COLUMN turn_id; ALTER TABLE thread_turns ADD COLUMN turn_id; ALTER TABLE thread_turns ADD COLUMN duration_ms")
   modern.prepare('UPDATE thread_items SET turn_id=?').run('turn-1')
