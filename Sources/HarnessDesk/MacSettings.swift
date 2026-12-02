@@ -202,7 +202,7 @@ struct PairingPanel: View {
                             Button { reveal = true } label: {
                                 Label("显示二维码", systemImage: "eye").font(.callout.weight(.medium))
                                     .padding(.horizontal, 10).padding(.vertical, 6)
-                                    .background(.regularMaterial, in: Capsule())
+                                    .background(.regularMaterial, in: Capsule(style: .circular))
                             }.buttonStyle(.plain)
                         }
                     }.frame(width: 166, height: 166)

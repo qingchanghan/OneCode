@@ -68,7 +68,7 @@ struct QuickSwitcher: View {
                                     Text(RelativeStamp.short(s.updated)).font(.system(size: 11)).foregroundStyle(.tertiary)
                                     if n == index { Image(systemName: "return").font(.system(size: 10)).foregroundStyle(.secondary) }
                                 }.padding(.horizontal, 12).frame(height: 46)
-                                    .background(n == index ? Color.accentColor.opacity(scheme == .dark ? 0.25 : 0.12) : .clear,
+                                    .background(n == index ? Theme.ink.opacity(scheme == .dark ? 0.25 : 0.12) : .clear,
                                                 in: RoundedRectangle(cornerRadius: 8))
                                     .contentShape(Rectangle())
                             }.buttonStyle(.plain).id(n)

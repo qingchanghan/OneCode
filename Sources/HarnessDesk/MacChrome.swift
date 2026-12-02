@@ -50,7 +50,7 @@ struct WorkspaceHeader<Subtitle: View, Trailing: View>: View {
             if !sidebarVisible { Button(action: toggleSidebar) { Image(systemName: "sidebar.left") }
                 .buttonStyle(ChromeIconStyle()).accessibilityLabel("显示侧栏").help("显示侧栏 (⌃⌘S)") }
             if let title {
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 5) {
                     Text(verbatim: title).font(Theme.Font.title).lineLimit(1)
                     subtitle.font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
                 }.allowsHitTesting(false)
@@ -58,11 +58,12 @@ struct WorkspaceHeader<Subtitle: View, Trailing: View>: View {
             Spacer(minLength: 8)
             trailing
         }.padding(.leading, sidebarVisible ? 16 : MacChrome.windowControlsInset)
-            .padding(.trailing, 12).frame(height: MacChrome.barHeight)
+            // Title plus a row of chips needs more room than a bare title.
+            .padding(.trailing, 12).frame(height: Subtitle.self == EmptyView.self ? MacChrome.barHeight : 56)
             .background { TitlebarDragArea() }
             // Opaque, so nothing scrolled beneath shows through the title.
             .background(HeaderFill())
-            .overlay(alignment: .bottom) { Divider().opacity(scrolled ? 0.7 : 0).allowsHitTesting(false) }
+            .overlay(alignment: .bottom) { HeaderRule(visible: scrolled) }
             .shadow(color: .black.opacity(scrolled ? 0.04 : 0), radius: 3, y: 2)
             .zIndex(1)
     }
@@ -125,6 +126,12 @@ struct SendCircleStyle: ButtonStyle {
             .animation(Theme.quick, value: configuration.isPressed)
             .animation(Theme.quick, value: active)
     }
+}
+
+private struct HeaderRule: View {
+    let visible: Bool
+    @Environment(\.colorScheme) private var scheme
+    var body: some View { Theme.border(scheme).frame(height: 1).opacity(visible ? 1 : 0).allowsHitTesting(false) }
 }
 
 private struct HeaderFill: View {

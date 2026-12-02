@@ -158,7 +158,7 @@ struct TurnSettings: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("下一轮设置").font(.system(size: 13, weight: .semibold))
                     Text(modified ? "已调整，仅对下一条消息生效" : "沿用会话当前的原生设置")
-                        .font(.system(size: 11)).foregroundStyle(modified ? Color.accentColor : .secondary)
+                        .font(.system(size: 11)).foregroundStyle(modified ? Theme.ink : .secondary)
                 }
                 Spacer()
                 Button("恢复原生") { options = TurnOptions() }
@@ -254,7 +254,7 @@ struct TurnSettings: View {
             HStack {
                 Text(title).font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
                 Spacer()
-                if let trailing { Text(trailing).font(.system(size: 11, weight: .medium)).foregroundStyle(Color.accentColor) }
+                if let trailing { Text(trailing).font(.system(size: 11, weight: .medium)).foregroundStyle(Theme.ink) }
             }
             content()
         }.padding(.horizontal, 14).padding(.vertical, 10)
@@ -276,7 +276,7 @@ struct TurnSettings: View {
                     }
                 }
                 Spacer(minLength: 4)
-                if selected { Image(systemName: "checkmark").font(.system(size: 11, weight: .bold)).foregroundStyle(Color.accentColor) }
+                if selected { Image(systemName: "checkmark").font(.system(size: 11, weight: .bold)).foregroundStyle(Theme.ink) }
             }.padding(.horizontal, 8).frame(minHeight: 36).contentShape(Rectangle())
         }.buttonStyle(RowStyle(selected: selected)).id(m.id)
     }
@@ -286,7 +286,7 @@ struct TurnSettings: View {
         var body: some View {
             Text(text).font(.system(size: 9.5, weight: .medium)).foregroundStyle(.secondary)
                 .padding(.horizontal, 5).padding(.vertical, 1)
-                .background(Color.primary.opacity(0.07), in: Capsule())
+                .background(Color.primary.opacity(0.07), in: Capsule(style: .circular))
         }
     }
 
@@ -299,7 +299,7 @@ struct TurnSettings: View {
             @State private var hovering = false
             var body: some View {
                 configuration.label
-                    .background(Color.accentColor.opacity(selected ? 0.12 : 0), in: RoundedRectangle(cornerRadius: 6))
+                    .background(Theme.ink.opacity(selected ? 0.12 : 0), in: RoundedRectangle(cornerRadius: 6))
                     .background(Color.primary.opacity(configuration.isPressed ? 0.09 : hovering ? 0.05 : 0), in: RoundedRectangle(cornerRadius: 6))
                     .onHover { hovering = $0 }
             }

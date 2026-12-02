@@ -438,7 +438,7 @@ struct MacSidebar: View {
             }
         } label: {
             Image(systemName: hostFilter.isEmpty && agentFilter.isEmpty ? "line.3.horizontal.decrease" : "line.3.horizontal.decrease.circle.fill")
-                .foregroundStyle(hostFilter.isEmpty && agentFilter.isEmpty ? Color.secondary : Color.accentColor)
+                .foregroundStyle(hostFilter.isEmpty && agentFilter.isEmpty ? Color.secondary : Theme.ink)
         }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().frame(width: 26)
             .help("按机器或 Agent 筛选")
     }
@@ -560,9 +560,16 @@ struct MacSidebar: View {
                 // Machine marker in a fixed column, so it lines up from row to row.
                 Group { if session.host != "local" && hostFilter.isEmpty && showsProject { HostDot(host: session.host) } }
                     .frame(width: 8)
-                Text(runs.running.contains(session.key) ? "回复中" : RelativeStamp.short(session.updated, grouped: mode == .recent && showsProject))
-                    .font(.system(size: 11)).foregroundStyle(runs.running.contains(session.key) ? Theme.accent(scheme) : Theme.text3(scheme))
-                    .monospacedDigit().fixedSize()
+                if runs.running.contains(session.key) {
+                    // Spinner and label in the time column: the busiest state is the easiest to spot.
+                    HStack(spacing: 4) {
+                        ProgressView().controlSize(.small).scaleEffect(0.62).frame(width: 11, height: 11)
+                        Text("回复中").font(.system(size: 11, weight: .medium)).foregroundStyle(Theme.accent(scheme))
+                    }.fixedSize().help("正在回复")
+                } else {
+                    Text(RelativeStamp.short(session.updated, grouped: mode == .recent && showsProject))
+                        .font(.system(size: 11)).foregroundStyle(Theme.text3(scheme)).monospacedDigit().fixedSize()
+                }
             }.padding(.leading, Theme.Space.s + indent).padding(.trailing, Theme.Space.s).frame(height: 30)
                 .background(selected ? Theme.accentSoft(scheme) : .clear, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
                 .contentShape(Rectangle())
@@ -606,9 +613,9 @@ struct MacSidebar: View {
                         .font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.text2(scheme)).monospacedDigit()
                     Image(systemName: "chevron.up").font(.system(size: 8, weight: .semibold)).foregroundStyle(Theme.text3(scheme))
                 }.padding(.horizontal, 10).frame(height: 26)
-                    .background(Theme.subtle(scheme), in: Capsule())
-                    .overlay(Capsule().strokeBorder(Theme.border(scheme), lineWidth: 0.6))
-                    .contentShape(Capsule())
+                    .background(Theme.subtle(scheme), in: Capsule(style: .circular))
+                    .overlay(Capsule(style: .circular).strokeBorder(Theme.border(scheme), lineWidth: 0.6))
+                    .contentShape(Capsule(style: .circular))
             }.buttonStyle(.plain)
                 .popover(isPresented: $hostsOpen, arrowEdge: .top) { hostsPanel }
             Spacer()
@@ -675,15 +682,7 @@ struct AgentTile: View {
             .frame(width: 20, height: 20)
             .background(scheme == .dark ? Color.white.opacity(0.07) : Color.white, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(Theme.border(scheme), lineWidth: 0.6))
-            .overlay(alignment: .bottomTrailing) {
-                if running {
-                    // The native spinner: animated by AppKit, so a running conversation costs no SwiftUI frames.
-                    ProgressView().controlSize(.mini).scaleEffect(0.6).frame(width: 11, height: 11)
-                        .background(Circle().fill(Theme.sidebar(scheme)))
-                        .offset(x: 4, y: 4)
-                        .help("正在回复")
-                }
-            }
+
     }
 }
 
@@ -691,14 +690,14 @@ struct AgentTile: View {
 struct HostDot: View {
     let host: String
     var body: some View {
-        Circle().fill(Self.color(host)).frame(width: 6, height: 6).help(host).accessibilityLabel(host)
+        RoundedRectangle(cornerRadius: 1.5).fill(Self.color(host)).frame(width: 6, height: 6).help(host).accessibilityLabel(host)
     }
     /// A stable, muted colour per machine name.
     static func color(_ host: String) -> Color {
         // Calm hues only: nothing that reads as an error or an unread badge.
-        let palette: [Color] = [Color(red: 0.42, green: 0.55, blue: 0.72), Color(red: 0.50, green: 0.46, blue: 0.70),
-                                Color(red: 0.36, green: 0.60, blue: 0.58), Color(red: 0.55, green: 0.58, blue: 0.64),
-                                Color(red: 0.62, green: 0.56, blue: 0.42)]
+        // Blues, violet and slate only: green reads as "online", red and pink as errors.
+        let palette: [Color] = [Color(red: 0.42, green: 0.55, blue: 0.76), Color(red: 0.55, green: 0.48, blue: 0.74),
+                                Color(red: 0.50, green: 0.55, blue: 0.64), Color(red: 0.36, green: 0.47, blue: 0.66)]
         let sum = host.unicodeScalars.reduce(0) { ($0 &* 31 &+ Int($1.value)) & 0xffff }
         return palette[sum % palette.count]
     }

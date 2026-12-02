@@ -57,7 +57,12 @@ enum SnapshotTour {
             for w in NSApp.windows { print("window", w.className, w.isVisible, w.level.rawValue, w.frame) }
         }
         let windows = NSApp.windows.filter { $0.isVisible && $0.frame.width > 8 && $0.frame.height > 8 }
-            .sorted { $0.level.rawValue == $1.level.rawValue ? $0.orderedIndex > $1.orderedIndex : $0.level.rawValue < $1.level.rawValue }
+            .sorted { a, b in
+                // Popovers are child windows whose ordering index is unreliable: always draw them last.
+                let pa = a.className.contains("Popover"), pb = b.className.contains("Popover")
+                if pa != pb { return pb }
+                return a.level.rawValue == b.level.rawValue ? a.orderedIndex > b.orderedIndex : a.level.rawValue < b.level.rawValue
+            }
         guard let main = mainWindow else { return }
         let bounds = windows.reduce(main.frame) { $0.union($1.frame) }
         let scale = main.backingScaleFactor

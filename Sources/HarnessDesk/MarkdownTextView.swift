@@ -238,6 +238,26 @@ final class ReplyTextView: NSTextView {
         super.drawBackground(in: rect)
         guard let storage = textStorage, let layout = layoutManager, let container = textContainer else { return }
         let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        // Inline code: a rounded chip around the glyphs of each line, not the whole line height.
+        storage.enumerateAttribute(.inlineCode, in: NSRange(location: 0, length: storage.length)) { value, range, _ in
+            guard value != nil else { return }
+            let glyphs = layout.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+            let font = storage.attribute(.font, at: range.location, effectiveRange: nil) as? NSFont ?? .monospacedSystemFont(ofSize: 12, weight: .regular)
+            // Per line, the tight bounds of just these glyphs (enclosing rects start at the line's indent).
+            var pieces = [NSRect]()
+            layout.enumerateLineFragments(forGlyphRange: glyphs) { _, _, _, lineGlyphs, _ in
+                let part = NSIntersectionRange(lineGlyphs, glyphs)
+                if part.length > 0 { pieces.append(layout.boundingRect(forGlyphRange: part, in: container)) }
+            }
+            for rect in pieces {
+                // Keep the chip to the font's own height, centred on the glyphs' baseline area.
+                let height = ceil(font.ascender - font.descender) + 3
+                let chip = NSRect(x: rect.minX - 2.5, y: rect.maxY - height - (rect.height - height) * 0.35, width: rect.width + 5, height: height)
+                    .offsetBy(dx: self.textContainerOrigin.x, dy: self.textContainerOrigin.y)
+                NSColor.labelColor.withAlphaComponent(dark ? 0.09 : 0.055).setFill()
+                NSBezierPath(roundedRect: chip, xRadius: 4, yRadius: 4).fill()
+            }
+        }
         if let hoverRow {
             Theme.inkNS.withAlphaComponent(dark ? 0.10 : 0.05).setFill()
             hoverRow.insetBy(dx: 1, dy: 0.5).fill()
@@ -397,6 +417,7 @@ extension NSAttributedString.Key {
     static let tableFrame = NSAttributedString.Key("OneCodeTableFrame")
     static let quoteBlock = NSAttributedString.Key("OneCodeQuote")
     static let tableHeader = NSAttributedString.Key("OneCodeTableHeader")
+    static let inlineCode = NSAttributedString.Key("OneCodeInlineCode")
     /// A file link shown in monospace; copied back as a plain link, not code.
     static let mdFileChip = NSAttributedString.Key("OneCodeFileChip")
     /// Markdown written before this paragraph's text when copied ("## ", "- ", "> 1. ").
@@ -469,7 +490,7 @@ enum MarkdownAttributed {
                 if let intent = run.inlinePresentationIntent {
                     if intent.contains(.code) {
                         f = .monospacedSystemFont(ofSize: font.pointSize - 0.5, weight: .regular)
-                        attrs[.backgroundColor] = NSColor.labelColor.withAlphaComponent(0.075)
+                        attrs[.inlineCode] = true   // drawn as a rounded chip by ReplyTextView
                     }
                     var traits: NSFontDescriptor.SymbolicTraits = []
                     if intent.contains(.stronglyEmphasized) { traits.insert(.bold) }

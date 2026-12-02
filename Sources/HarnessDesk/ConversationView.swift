@@ -153,7 +153,7 @@ struct Conversation: View {
     // MARK: header
 
     private var header: some View {
-        WorkspaceHeader(sidebarVisible: sidebarVisible, title: session.shortTitle, toggleSidebar: toggleSidebar, scrolled: scrolledDown,
+        WorkspaceHeader(sidebarVisible: sidebarVisible, title: session.shortTitle, toggleSidebar: toggleSidebar, scrolled: !events.isEmpty,
                         subtitle: {
                             // One style for every fact: small chips, the state last with a live dot.
                             HStack(spacing: 6) {
@@ -302,7 +302,7 @@ struct Conversation: View {
         ScrollViewReader { scroll in
             ScrollView {
                 VStack(spacing: 0) {
-                Color.clear.frame(height: 0)
+                Color.clear.frame(height: 1)
                     .background { GeometryReader { marker in
                         Color.clear.preference(key: TopEdge.self, value: marker.frame(in: .named("transcript")).minY)
                     } }
@@ -354,6 +354,11 @@ struct Conversation: View {
             .modifier(FollowSizeChanges(active: following && before == nil))
             .coordinateSpace(name: "transcript")
             .clipped()
+            // Lines scrolling under the header fade out instead of being cut mid-glyph.
+            .overlay(alignment: .top) {
+                LinearGradient(colors: [Theme.canvas(scheme), Theme.canvas(scheme).opacity(0)], startPoint: .top, endPoint: .bottom)
+                    .frame(height: 16).allowsHitTesting(false)
+            }
             .background { GeometryReader { box in Color.clear.onAppear { viewport = box.size.height }.onChange(of: box.size.height) { _, h in viewport = h } } }
             .onPreferenceChange(TopEdge.self) { top in
                 let moved = top < -6
@@ -384,8 +389,8 @@ struct Conversation: View {
                         }
                         .foregroundStyle(fresh ? Theme.accent(scheme) : Theme.text2(scheme))
                         .padding(.horizontal, 12).frame(height: 28)
-                        .background(.regularMaterial, in: Capsule())
-                        .overlay { Capsule().strokeBorder(fresh ? Theme.accent(scheme).opacity(0.35) : Theme.border(scheme), lineWidth: 0.8) }
+                        .background(.regularMaterial, in: Capsule(style: .circular))
+                        .overlay { Capsule(style: .circular).strokeBorder(fresh ? Theme.accent(scheme).opacity(0.35) : Theme.border(scheme), lineWidth: 0.8) }
                         .shadow(color: Theme.Shadow.float(scheme).color, radius: 12, y: 4)
                     }.buttonStyle(.plain).padding(.bottom, 12).help("回到底部").accessibilityLabel(fresh ? "有新消息，回到底部" : "回到底部")
                         .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -509,7 +514,7 @@ struct Conversation: View {
                         Spacer(minLength: 4)
                         Button { self.feedback = nil } label: { Image(systemName: "xmark") }.accessibilityLabel("关闭提示").buttonStyle(.plain).foregroundStyle(.tertiary)
                     } else if operation == "steer" {
-                        ProgressView().controlSize(.mini)
+                        ProgressView().controlSize(.small).scaleEffect(0.62).frame(width: 11, height: 11)
                         Text(session.canSteer ? "\(session.agent) 正在回复 · 现在发送会引导当前轮" : "\(session.agent) 正在回复 · 一次一轮，可以先停止")
                             .foregroundStyle(.secondary)
                     } else {
@@ -564,14 +569,14 @@ struct Conversation: View {
             .background(DeskInk.raised(scheme).opacity(0.75), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             .overlay {
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .strokeBorder(dropping || composerFocused ? Theme.accent(scheme).opacity(dropping ? 1 : 0.55) : Theme.border(scheme),
+                    .strokeBorder(dropping || composerFocused ? Theme.accent(scheme).opacity(dropping ? 1 : (scheme == .dark ? 0.32 : 0.45)) : Theme.border(scheme),
                                   lineWidth: dropping ? 2 : 1)
                     .allowsHitTesting(false)
             }
             // Focus glow: a soft accent ring outside the card.
             .background {
                 RoundedRectangle(cornerRadius: 19, style: .continuous).fill(Theme.accentSoft(scheme)).padding(-3)
-                    .opacity(composerFocused ? 1 : 0)
+                    .opacity(composerFocused ? (scheme == .dark ? 0.5 : 1) : 0)
             }
             .shadow(color: Theme.Shadow.float(scheme).color, radius: Theme.Shadow.float(scheme).radius, y: Theme.Shadow.float(scheme).y)
             .shadow(color: .black.opacity(scheme == .dark ? 0.3 : 0.04), radius: 1, y: 1)
@@ -601,11 +606,11 @@ struct Conversation: View {
                 if let info = nativeInfo, let effort = options.effectiveEffort(info, choice) {
                     Text(TurnOptions.name(effort)).foregroundStyle(.secondary)
                 }
-                if options != TurnOptions() { Circle().fill(Color.accentColor).frame(width: 5, height: 5).help("已调整下一轮设置") }
+                if options != TurnOptions() { Circle().fill(Theme.ink).frame(width: 5, height: 5).help("已调整下一轮设置") }
                 Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold)).foregroundStyle(.secondary)
             }.font(.system(size: 12)).padding(.horizontal, 9).frame(height: 28)
-                .background(Color.primary.opacity(settingsOpen ? 0.09 : 0.05), in: Capsule())
-                .contentShape(Capsule())
+                .background(Color.primary.opacity(settingsOpen ? 0.09 : 0.05), in: Capsule(style: .circular))
+                .contentShape(Capsule(style: .circular))
         }.buttonStyle(.plain).help(owner?.running == true ? "当前轮结束后可调整" : "下一轮的模型、思考强度和速度")
             .disabled(owner?.running == true || sending)
             .popover(isPresented: $settingsOpen, arrowEdge: .top) {
@@ -898,7 +903,7 @@ private struct LiveDot: View {
     let color: Color
     let pulsing: Bool
     var body: some View {
-        if pulsing { ProgressView().controlSize(.mini).scaleEffect(0.55).frame(width: 9, height: 9) }
+        if pulsing { ProgressView().controlSize(.small).scaleEffect(0.62).frame(width: 11, height: 11) }
         else { Circle().fill(color).frame(width: 6, height: 6) }
     }
 }

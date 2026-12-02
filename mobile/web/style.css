@@ -243,3 +243,13 @@ details.notice.failed > summary {color:#d97706}
 #breadcrumb .liveState.on::before {content:"";display:inline-block;width:8px;height:8px;margin-right:4px;border-radius:50%;border:1.5px solid var(--accent);border-top-color:transparent;vertical-align:-1px;animation:spin .9s linear infinite}
 #stop.primary {background:var(--accent);color:var(--on-accent);border-color:var(--accent)}
 #send.quiet {display:none}
+/* Narrow screens: machine and folder only (the byline already names the agent), each allowed more room. */
+@media (max-width: 560px) {
+  #breadcrumb .crumb:first-child {display:none}
+  #breadcrumb .crumb {max-width:46%}
+}
+details.notice {margin:6px 0 10px}
+/* Chips share the row: they shrink before the live state does, and only as much as needed. */
+#breadcrumb .crumb {flex:0 1 auto;min-width:0;max-width:none}
+#breadcrumb .liveState {flex:none}
+#breadcrumb .crumb:nth-child(2) {flex:none}  /* the machine stays readable; the folder gives way */

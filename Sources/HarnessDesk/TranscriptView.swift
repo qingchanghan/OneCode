@@ -47,7 +47,7 @@ struct TranscriptView: View {
                         // A light tint and a marker bar: findable at a glance without flooding long replies.
                         RoundedRectangle(cornerRadius: 10).fill(Color.yellow.opacity(scheme == .dark ? 0.06 : 0.12)).padding(-8)
                             .overlay(alignment: .leading) {
-                                Capsule().fill(Color.yellow.opacity(0.85)).frame(width: 3).padding(.leading, -14).padding(.vertical, -4)
+                                Capsule(style: .circular).fill(Color.yellow.opacity(0.85)).frame(width: 3).padding(.leading, -14).padding(.vertical, -4)
                             }
                     }
                 }
@@ -89,7 +89,7 @@ struct TranscriptView: View {
         }.frame(maxWidth: .infinity, alignment: .leading)
         .overlay(alignment: .leading) {
             if rangeAnchor == block.id {
-                Capsule().fill(Color.accentColor).frame(width: 3).padding(.leading, -14).padding(.vertical, -2)
+                Capsule(style: .circular).fill(Theme.ink).frame(width: 3).padding(.leading, -14).padding(.vertical, -2)
                     .help("多选起点：在另一条消息上右键「复制从标记处到这里」")
             }
         }
@@ -245,7 +245,7 @@ struct TranscriptView: View {
                 }.padding(.leading, 6)
                     // The timeline: one line threading every step's status node.
                     .background(alignment: .leading) {
-                        Capsule().fill(Theme.border(scheme)).frame(width: 2).padding(.leading, 18).padding(.vertical, 12)
+                        Capsule(style: .circular).fill(Theme.border(scheme)).frame(width: 2).padding(.leading, 18).padding(.vertical, 12)
                     }
                     .transition(.opacity.combined(with: .move(edge: .top)))
             }

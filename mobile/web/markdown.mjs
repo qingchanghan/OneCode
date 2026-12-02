@@ -172,8 +172,15 @@ export function inline(source, make, doc = globalThis.document) {
     if (m.index > last) out.push(span(value.slice(last, m.index)))
     last = m.index + m[0].length
     if (m[2] !== undefined) out.push(node('code', m[2].trim()))
-    else if (m[3] !== undefined || m[4] !== undefined) out.push(node('strong', m[3] ?? m[4]))
-    else if (m[5] !== undefined || m[6] !== undefined) out.push(node('em', m[5] ?? m[6]))
+    else if (m[3] !== undefined || m[4] !== undefined || m[5] !== undefined || m[6] !== undefined) {
+      // Emphasis may contain code or links ("**`0.75`**"): render its inside as inline Markdown too.
+      const tag = m[3] !== undefined || m[4] !== undefined ? 'strong' : 'em'
+      const el = node(tag)
+      const inner = inline(m[3] ?? m[4] ?? m[5] ?? m[6], make, doc)
+      if (el.append) el.append(...inner)
+      else el.textContent = inner.map(n => n.textContent || '').join('')
+      out.push(el)
+    }
     else if (m[8] !== undefined) {
       const safe = /^https?:\/\//i.test(m[8])
       const el = node(safe ? 'a' : 'span', m[7] || m[8])

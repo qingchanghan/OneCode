@@ -179,7 +179,7 @@ function renderList() {
       const context = [!grouped || !order.includes('agent') ? s.agent : null,
         !grouped || !order.includes('project') ? (s.project.split('/').filter(Boolean).pop() || '无项目') : null,
         !grouped || !order.includes('host') ? s.machine : null].filter(Boolean)
-      copy.append(node('strong',(s.title || s.id).trim().split('\n')[0]))
+      copy.append(node('strong',spaced((s.title || s.id).trim().split('\n')[0])))
       if (context.length || drafts.has(draftKey(s))) {
         const small=node('small',context.join(' · '))
         if (drafts.has(draftKey(s))) small.prepend(node('b','草稿 ','draftTag'))
@@ -401,6 +401,10 @@ function prettyModel(raw) {
   // Other families: "gemini-4-neon" → "Gemini 4 Neon".
   if (name!==name.toLowerCase() || name.includes(' ')) return name
   return name.split('-').map(w=>w ? w[0].toUpperCase()+w.slice(1) : w).join(' ')
+}
+// A space between Chinese and Latin letters or digits, as in most titles.
+function spaced(text) {
+  return text.replace(/([\u3400-\u9fff])([A-Za-z0-9])/g,'$1 $2').replace(/([A-Za-z0-9])([\u3400-\u9fff])/g,'$1 $2')
 }
 // 550.1M, 12.4K: readable at a glance.
 function compactCount(n) {
@@ -624,7 +628,7 @@ function select(s) {
   byId('older').hidden=true;byId('latest').hidden=true;byId('meter').textContent='';delete byId('meter').dataset.signature
   for(const id of ['chathead','foot']) byId(id).hidden=false
   byId('empty').hidden=true
-  byId('title').textContent=s.title||s.id
+  byId('title').textContent=spaced(String(s.title||s.id))
   // Agent, machine and folder as matching chips, the connection state last.
   const crumbs=byId('breadcrumb'); crumbs.replaceChildren()
   for (const text of [s.agent,s.machine,(s.project||'').split('/').filter(Boolean).pop()].filter(Boolean)) crumbs.append(node('span',text,'crumb'))
@@ -892,7 +896,7 @@ byId('renameChat').onclick=async()=>{
   if(title==null || !title.trim() || title.trim()===s.title) return
   try {
     await rpc({op:'rename',agent:s.agent,id:s.id,target:s.target,text:title.trim()})
-    s.title=title.trim(); if(active===s) byId('title').textContent=s.title
+    s.title=title.trim(); if(active===s) byId('title').textContent=spaced(String(s.title))
     byId('detailsPanel').close(); notice('已重命名'); void loadList()
   } catch(e) {notice(e.message)}
 }

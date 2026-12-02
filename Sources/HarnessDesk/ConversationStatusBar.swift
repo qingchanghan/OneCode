@@ -96,8 +96,8 @@ struct ConversationStatusBar: View {
             }
             .font(.system(size: 11)).foregroundStyle(Theme.text3(scheme))
             .padding(.horizontal, 8).frame(height: 22)
-            .background(Theme.subtle(scheme).opacity(showAll || hoveringBar ? 1 : 0), in: Capsule())
-            .contentShape(Capsule())
+            .background(Theme.subtle(scheme).opacity(showAll || hoveringBar ? 1 : 0), in: Capsule(style: .circular))
+            .contentShape(Capsule(style: .circular))
         }
         .buttonStyle(.plain)
         .onHover { hoveringBar = $0 }
@@ -105,6 +105,9 @@ struct ConversationStatusBar: View {
         .accessibilityLabel("会话统计")
         .accessibilityValue(Meter.allCases.map { summary($0, width: 1000) }.joined(separator: "，"))
         .popover(isPresented: $showAll, arrowEdge: .top) { summaryPopover }
+        .onReceive(NotificationCenter.default.publisher(for: .oneCodeTour)) { note in
+            if note.userInfo?["command"] as? String == "stats" { showAll = true }
+        }
         .frame(maxWidth: .infinity).frame(height: 24)
         #endif
     }
@@ -303,7 +306,7 @@ struct ConversationStatusBar: View {
                     ForEach(parts, id: \.0) { key, title, fee in
                         (Self.feeColors[key] ?? .gray).frame(width: max(1, geo.size.width * fee / total - 1)).help(title + " " + MetricFormat.money(fee, currency))
                     }
-                }.clipShape(Capsule())
+                }.clipShape(Capsule(style: .circular))
             }.frame(height: 6)
             if let top {
                 Text("主要来自\(top.1)：\(MetricFormat.money(top.2, currency))，约 \(MetricFormat.percent(top.2 / total))")
@@ -326,14 +329,14 @@ struct ConversationStatusBar: View {
             if let used = c.used {
                 let prefix = c.projected == true || c.source == "composition" ? "≈ " : ""
                 row(c.source == "composition" ? "按当前分项估算" : c.source == "previous" ? "最近有效输入" : c.projected == true ? "预计下次输入" : "最近一次输入",
-                    prefix + used.formatted() + (c.window.map { " / " + $0.formatted() } ?? "") + " tok")
+                    prefix + MetricFormat.compact(used) + (c.window.map { " / " + MetricFormat.compact($0) } ?? "") + " tok")
             } else if let window = c.window { row("上下文窗口", window.formatted() + " tok") }
             if let ratio = c.ratio {
                 // Segments add up to the occupied share of the window.
                 GeometryReader { geo in
                     let sum = values.compactMap { $0 }.reduce(0, +)
                     ZStack(alignment: .leading) {
-                        Capsule().fill(Color.secondary.opacity(0.16))
+                        Capsule(style: .circular).fill(Color.secondary.opacity(0.16))
                         HStack(spacing: 0) {
                             if sum > 0 {
                                 ForEach(0..<4) { i in
@@ -341,14 +344,14 @@ struct ConversationStatusBar: View {
                                 }
                             } else { contextColors[2].frame(width: geo.size.width * min(1, ratio)) }
                         }
-                    }.clipShape(Capsule())
+                    }.clipShape(Capsule(style: .circular))
                 }.frame(height: 6)
             }
             ForEach(0..<4) { i in
                 if let value = values[i] {
                     HStack(spacing: 7) {
                         RoundedRectangle(cornerRadius: 2).fill(contextColors[i]).frame(width: 7, height: 7)
-                        row(names[i], "≈ " + value.formatted() + " tok")
+                        row(names[i], "≈ " + MetricFormat.compact(value) + " tok").help(value.formatted() + " tok")
                     }
                 }
             }

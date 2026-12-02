@@ -197,7 +197,7 @@ struct MessageRow: View {
                             Text("自动继续目标" + (round.isEmpty ? "" : " · " + round))
                         }.font(.system(size: 11.5, weight: .medium)).foregroundStyle(.secondary)
                             .padding(.horizontal, 10).padding(.vertical, 4)
-                            .background(Color.primary.opacity(0.05), in: Capsule())
+                            .background(Color.primary.opacity(0.05), in: Capsule(style: .circular))
                             .frame(maxWidth: .infinity)
                             .help(event.text).contextMenu { copyItems }
                     } else {
@@ -588,7 +588,7 @@ private struct MarkdownBlock: View {
                         Group {
                             if let checked = item.checked {
                                 Image(systemName: checked ? "checkmark.square.fill" : "square")
-                                    .foregroundStyle(checked ? Color.accentColor : .secondary)
+                                    .foregroundStyle(checked ? Theme.ink : .secondary)
                             } else if ordered {
                                 Text(verbatim: "\(start + n).").monospacedDigit().foregroundStyle(.secondary)
                             } else {

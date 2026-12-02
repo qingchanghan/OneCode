@@ -23,7 +23,7 @@ enum Theme {
             ? NSColor(red: 0.62, green: 0.68, blue: 0.90, alpha: 1) : NSColor(red: 0.24, green: 0.30, blue: 0.55, alpha: 1)
     }
     #endif
-    /// The accent as one colour that follows light and dark mode (for tint and Color.accentColor uses).
+    /// The accent as one colour that follows light and dark mode (for tint and Theme.ink uses).
     static let ink: Color = {
         #if os(macOS)
         return Color(nsColor: NSColor(name: nil) { appearance in

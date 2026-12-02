@@ -111,6 +111,10 @@ class Host:
             # Running states come from a background check, so the list itself never waits for them.
             if time.monotonic() - self.running_time > 6 and not self.running_task:
                 self.running_task = asyncio.create_task(self.refresh_running(self.index))
+            if self.running_time == 0 and self.running_task:
+                # The very first list waits briefly, so a phone's first screen already shows what is replying.
+                try: await asyncio.wait_for(asyncio.shield(self.running_task), 2.5)
+                except (asyncio.TimeoutError, Exception): pass
             return {"host":self.config["name"], "sessions":[dict(s, running=True) if s["agent"]+"/"+s["id"] in self.running else s for s in self.index]}
         if op=="folders":
             return await asyncio.to_thread(query,"local",{"op":"folders","path":data.get("project") or "~"})

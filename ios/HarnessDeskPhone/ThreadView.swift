@@ -240,6 +240,8 @@ struct ThreadView: View {
         withAnimation { proxy.scrollTo("block-\(hits[min(hitIndex, hits.count - 1)])", anchor: .center) }
     }
 
+    private var stopPrimary: Bool { draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && photo == nil }
+
     private var statusColor: Color {
         if statusError != nil { return .orange }
         guard let owner else { return .secondary.opacity(0.5) }
@@ -397,7 +399,10 @@ struct ThreadView: View {
                                     if stopping { ProgressView().controlSize(.small) }
                                     else { Image(systemName: "stop.fill").font(.system(size: 11)) }
                                 }.frame(width: 34, height: 34)
-                                    .overlay { Circle().strokeBorder(Color.primary.opacity(0.35), lineWidth: 1.5) }
+                                    // The main action while a reply runs and nothing is typed: solid accent.
+                                    .foregroundStyle(stopPrimary ? (scheme == .dark ? Color(red: 0.06, green: 0.08, blue: 0.14) : .white) : Color.primary)
+                                    .background { if stopPrimary { Circle().fill(Theme.accent(scheme)) } }
+                                    .overlay { if !stopPrimary { Circle().strokeBorder(Theme.borderStrong(scheme), lineWidth: 1) } }
                             }.buttonStyle(.plain).disabled(stopping).accessibilityLabel("停止当前轮")
                         }
                         if owner?.running == true && session.agent == "DeepSeek Harness" {

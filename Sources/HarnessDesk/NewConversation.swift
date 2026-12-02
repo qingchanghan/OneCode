@@ -86,7 +86,7 @@ struct NewConversationPage: View {
                                     .frame(minHeight: 70, maxHeight: 160)
                             }.font(.system(size: 14)).padding(10)
                                 .background(DeskInk.raised(scheme), in: RoundedRectangle(cornerRadius: 12))
-                                .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(focused ? Color.accentColor.opacity(0.6) : MacChrome.outline.opacity(0.7)) }
+                                .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(focused ? Theme.ink.opacity(0.6) : MacChrome.outline.opacity(0.7)) }
                             if readOnlyLocalCodex {
                                 Label("本机 Codex Desktop 的会话在 OneCode 中只读：创建后请在 Codex 里发送。", systemImage: "info.circle")
                                     .font(.caption).foregroundStyle(.secondary)
@@ -137,7 +137,7 @@ struct NewConversationPage: View {
             switch name {
             case "Codex": return host == "local" ? "本机只读" : "可发送与引导"
             case "DeepSeek Harness": return "可发送与引导"
-            default: return "首轮由 CLI 执行"
+            default: return "通过 CLI 发送"
             }
         }()
         return Button { agent = name } label: {
@@ -148,8 +148,8 @@ struct NewConversationPage: View {
                     Text(hint).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
                 }
             }.padding(12).frame(maxWidth: .infinity, alignment: .leading)
-                .background(on ? Color.accentColor.opacity(scheme == .dark ? 0.16 : 0.07) : DeskInk.raised(scheme), in: RoundedRectangle(cornerRadius: 11))
-                .overlay { RoundedRectangle(cornerRadius: 11).strokeBorder(on ? Color.accentColor : MacChrome.outline.opacity(0.7), lineWidth: on ? 1.5 : 1) }
+                .background(on ? Theme.ink.opacity(scheme == .dark ? 0.16 : 0.07) : DeskInk.raised(scheme), in: RoundedRectangle(cornerRadius: 11))
+                .overlay { RoundedRectangle(cornerRadius: 11).strokeBorder(on ? Theme.ink : MacChrome.outline.opacity(0.7), lineWidth: on ? 1.5 : 1) }
                 .contentShape(Rectangle())
         }.buttonStyle(.plain)
     }
@@ -191,10 +191,10 @@ private struct Chip<Label: View>: View {
         Button(action: action) {
             HStack(spacing: 6) { label() }.font(.system(size: 12.5, weight: selected ? .semibold : .regular))
                 .padding(.horizontal, 12).frame(height: 30)
-                .background(selected ? Color.accentColor.opacity(scheme == .dark ? 0.2 : 0.1) : DeskInk.raised(scheme), in: Capsule())
-                .overlay { Capsule().strokeBorder(selected ? Color.accentColor : MacChrome.outline.opacity(0.7)) }
-                .contentShape(Capsule())
-        }.buttonStyle(.plain)
+                .background(selected ? Theme.ink.opacity(scheme == .dark ? 0.2 : 0.1) : DeskInk.raised(scheme), in: Capsule(style: .circular))
+                .overlay { Capsule(style: .circular).strokeBorder(selected ? Theme.ink.opacity(0.8) : Theme.border(scheme), lineWidth: selected ? 1.2 : 1) }
+                .contentShape(Capsule(style: .circular))
+        }.buttonStyle(.plain).focusEffectDisabled()   // the square focus ring cut through the capsule
     }
 }
 
@@ -210,7 +210,7 @@ private struct FlowChips: View {
                 Button { pick(path) } label: {
                     HStack(spacing: 6) {
                         Image(systemName: path == selected ? "checkmark.circle.fill" : "clock.arrow.circlepath")
-                            .foregroundStyle(path == selected ? Color.accentColor : .secondary).frame(width: 14)
+                            .foregroundStyle(path == selected ? Theme.ink : .secondary).frame(width: 14)
                         Text(URL(fileURLWithPath: path).lastPathComponent).font(.system(size: 12.5, weight: .medium))
                         Text(verbatim: path).font(.system(size: 11, design: .monospaced)).foregroundStyle(.tertiary)
                             .lineLimit(1).truncationMode(.head)

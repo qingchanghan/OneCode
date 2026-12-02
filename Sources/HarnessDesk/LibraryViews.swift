@@ -356,7 +356,7 @@ struct SessionDetails: View {
                             Text("\(Self.compact(used)) / \(Self.compact(window)) tok").foregroundStyle(.secondary).monospacedDigit()
                         }
                     }
-                    ProgressView(value: ratio).tint(ratio > 0.85 ? .orange : .accentColor)
+                    ProgressView(value: ratio).tint(ratio > 0.85 ? .orange : Theme.ink)
                 }
             } else if let window = info?.context?.contextWindow ?? usage?.window {
                 section("上下文") {
@@ -396,7 +396,7 @@ struct SessionDetails: View {
                                 Spacer()
                                 Text("\(Int(w.usedPercent.rounded()))% 已用").monospacedDigit()
                             }.font(.callout)
-                            ProgressView(value: min(1, max(0, w.usedPercent / 100))).tint(w.usedPercent > 85 ? .orange : .accentColor)
+                            ProgressView(value: min(1, max(0, w.usedPercent / 100))).tint(w.usedPercent > 85 ? .orange : Theme.ink)
                             if let reset = w.resetsAt {
                                 Text("重置于 " + Date(timeIntervalSince1970: Double(reset)).formatted(date: .abbreviated, time: .shortened))
                                     .font(.caption).foregroundStyle(.tertiary)

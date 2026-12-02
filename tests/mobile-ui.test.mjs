@@ -32,6 +32,7 @@ test('block Markdown keeps lists, tables, quotes and code out of plain paragraph
   assert.deepEqual(table.rows, [['1','x | y']])
   assert.equal(blocks.at(-1).language, 'swift')
   assert.match(plainText('- 一\n- 二\n\n**粗体**'), /• 一\n• 二\n粗体/)
+  assert.equal(plainText('全是 **`0.75`**'), '全是 0.75')   // code inside bold is not shown with backticks
 })
 
 test('an activity run is summarised by what it did', async () => {
