@@ -75,6 +75,7 @@ struct Conversation: View {
         return Array(Set(allHits).union(local)).sorted()
     }
     @State private var scrollRequest = 0
+    @Environment(\.openSettings) private var openSettings
     @State private var viewport: CGFloat = 600
     @State private var dropping = false
 
@@ -218,6 +219,8 @@ struct Conversation: View {
                         Button("在终端中 SSH 到项目") { ProjectOpener.ssh(session.host, session.project) }
                     }
                 }
+                Divider()
+                Button("设置…") { openSettings() }
             } label: { Image(systemName: "ellipsis") }.accessibilityLabel("更多操作")
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                 .frame(width: 28, height: 28).help("更多").accessibilityLabel("更多")

@@ -271,6 +271,7 @@ struct MacSidebar: View {
     let canBack: Bool
     let canForward: Bool
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.openSettings) private var openSettings
     @ObservedObject private var runs = RunWatcher.shared
     @State private var recentLimit = 80
     @State private var collapsed = Set<String>()
@@ -643,6 +644,14 @@ struct MacSidebar: View {
             }.buttonStyle(.plain)
                 .popover(isPresented: $hostsOpen, arrowEdge: .top) { hostsPanel }
             Spacer()
+            Button { openSettings() } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "gearshape").font(.system(size: 12))
+                    Text("设置").font(.system(size: 12, weight: .medium))
+                }
+                .foregroundStyle(Theme.text2(scheme))
+                .padding(.horizontal, 8).frame(height: 26).contentShape(Rectangle())
+            }.buttonStyle(SidebarRowStyle()).help("设置 (⌘,)").accessibilityLabel("设置")
         }.padding(.horizontal, 10).frame(height: 40)
     }
 
