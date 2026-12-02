@@ -6,6 +6,7 @@ private final class TranscriptPlan {
     let blocks: [ActivityBlock]
     let headed: Set<Int>
     let userSide: Set<Int>
+    let userImages: (byUser: [Int: [ImageReference]], consumed: Set<Int>)
     let replies: [Int: (text: String, at: Double?, durationMs: Int?)]
     let shownModels: [Int: (model: String, changed: Bool)]
     let contextAttach: (byUser: [Int: [Event]], consumed: Set<Int>)
@@ -16,6 +17,7 @@ private final class TranscriptPlan {
         self.blocks = blocks
         self.headed = headed
         self.userSide = TranscriptView.userAttachments(blocks)
+        self.userImages = TranscriptView.groupedUserImages(blocks)
         self.replies = TranscriptView.replyEnds(blocks, suppressTrailingCommentary: isRunning)
         self.shownModels = TranscriptView.changedModels(blocks, headed: headed)
         self.contextAttach = TranscriptView.userContextAttachments(blocks)
@@ -73,16 +75,18 @@ struct TranscriptView: View {
         let blocks = plan.blocks
         let headed = plan.headed
         let userSide = plan.userSide
+        let userImages = plan.userImages
         let replies = plan.replies
         let shownModels = plan.shownModels
         let contextAttach = plan.contextAttach
+        let skipped = contextAttach.consumed.union(userImages.consumed)
         let range = self.range
         ForEach(Array(blocks.enumerated()), id: \.element.id) { index, block in
-            if contextAttach.consumed.contains(block.id) {
+            if skipped.contains(block.id) {
                 EmptyView()
             } else {
                 let prev = index > 0 ? blocks[index - 1] : nil
-                let isTurnStart = Self.startsNewTurn(block, after: prev, consumed: contextAttach.consumed, all: blocks, index: index, replies: replies)
+                let isTurnStart = Self.startsNewTurn(block, after: prev, consumed: skipped, all: blocks, index: index, replies: replies)
                 Group {
                     if block.isProcess {
                         VStack(alignment: .leading, spacing: 10) {
@@ -109,10 +113,12 @@ struct TranscriptView: View {
                         Group {
                             if let reply = replies[block.id] {
                                 ReplyEnd(text: reply.text, at: reply.at, durationMs: reply.durationMs) {
-                                    messageColumn(block, event, headed: headed, userSide: userSide, models: shownModels, attachedContext: contextAttach.byUser[block.id])
+                                    messageColumn(block, event, headed: headed, userSide: userSide, models: shownModels,
+                                                  attachedContext: contextAttach.byUser[block.id], attachedImages: userImages.byUser[block.id])
                                 }
                             } else {
-                                messageColumn(block, event, headed: headed, userSide: userSide, models: shownModels, attachedContext: contextAttach.byUser[block.id])
+                                messageColumn(block, event, headed: headed, userSide: userSide, models: shownModels,
+                                              attachedContext: contextAttach.byUser[block.id], attachedImages: userImages.byUser[block.id])
                             }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -164,10 +170,17 @@ struct TranscriptView: View {
 
     @ViewBuilder private func messageColumn(_ block: ActivityBlock, _ event: Event, headed: Set<Int>, userSide: Set<Int>,
                                             models: [Int: (model: String, changed: Bool)] = [:],
-                                            attachedContext: [Event]? = nil) -> some View {
+                                            attachedContext: [Event]? = nil,
+                                            attachedImages: [ImageReference]? = nil) -> some View {
         VStack(alignment: event.kind == "user" ? .trailing : .leading, spacing: 6) {
             if event.kind == "assistant" && headed.contains(block.id) { byline(models[block.id]) }
-            MessageRow(event: event, position: block.id, fromUser: event.kind == "attachment" && userSide.contains(block.id))
+            // User-uploaded screenshots sit right-aligned in a compact strip above the user bubble.
+            if let attachedImages, !attachedImages.isEmpty {
+                HStack(spacing: 6) {
+                    ForEach(attachedImages, id: \.self) { InlineImage(reference: $0, compact: true) }
+                }
+            }
+            MessageRow(event: event, position: block.id, fromUser: event.kind == "attachment" && (userSide.contains(block.id) || event.fromUser == true))
             if let attachedContext, !attachedContext.isEmpty {
                 ContextAttachmentStrip(events: attachedContext)
             }
@@ -249,13 +262,50 @@ struct TranscriptView: View {
         return result
     }
 
+    /// Attachments immediately BEFORE or AFTER a user message belong to that user message and render
+    /// right-aligned as compact thumbnails above the user bubble (DSH & Codex emit images before text).
+    static func groupedUserImages(_ blocks: [ActivityBlock]) -> (byUser: [Int: [ImageReference]], consumed: Set<Int>) {
+        var byUser = [Int: [ImageReference]](), consumed = Set<Int>()
+        var pending = [(id: Int, images: [ImageReference])]()
+        var lastUserId: Int? = nil
+        for block in blocks {
+            if block.isContextOnly { continue }
+            if block.isProcess {
+                pending.removeAll(); lastUserId = nil; continue
+            }
+            guard let event = block.events.first else { continue }
+            if event.kind == "attachment", let imgs = event.images, !imgs.isEmpty {
+                if let uid = lastUserId {
+                    // Trailing attachment directly after a user message (e.g. Codex trailing image).
+                    byUser[uid, default: []].append(contentsOf: imgs)
+                    consumed.insert(block.id)
+                } else {
+                    pending.append((block.id, imgs))
+                }
+            } else if event.kind == "user", event.backgroundNotice == nil, event.goalRound == nil {
+                if !pending.isEmpty {
+                    for p in pending {
+                        byUser[block.id, default: []].append(contentsOf: p.images)
+                        consumed.insert(p.id)
+                    }
+                    pending.removeAll()
+                }
+                lastUserId = block.id
+            } else {
+                pending.removeAll()
+                lastUserId = nil
+            }
+        }
+        return (byUser, consumed)
+    }
+
     /// Attachments that directly follow a user message belong to that message.
     static func userAttachments(_ blocks: [ActivityBlock]) -> Set<Int> {
         var result = Set<Int>(), previous: String?
         for block in blocks where !block.isProcess {
-            guard let kind = block.events.first?.kind else { continue }
-            if kind == "attachment" && previous == "user" { result.insert(block.id); continue }
-            previous = kind
+            guard let event = block.events.first else { continue }
+            if event.kind == "attachment" && (previous == "user" || event.fromUser == true) { result.insert(block.id); continue }
+            previous = event.kind
         }
         return result
     }

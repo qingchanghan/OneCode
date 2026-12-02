@@ -679,7 +679,7 @@ function publicItems(agent,r) {
       if (['text','input_text','output_text'].includes(b.type)) push(role,b.text,activityType)
       if (['image','input_image','image_url'].includes(b.type)) {
         const image=imageBlock(b)
-        items.push({kind:'attachment',text:image?.name || '图片附件', images:image ? [image] : []})
+        items.push({kind:'attachment',text:image?.name || '图片附件', images:image ? [image] : [], ...(role==='user' ? {fromUser:true} : {})})
       }
       if (['tool_use','toolCall','tool_call'].includes(b.type)) push('tool',b.name,undefined,toolMeta(b.name,b.input,b.id))
       if (b.type === 'tool_result') push('tool',visibleText(b.content),'result',{callID:b.tool_use_id,toolStatus:b.is_error===true?'failed':undefined})

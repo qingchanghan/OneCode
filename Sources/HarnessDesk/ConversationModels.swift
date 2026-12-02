@@ -30,6 +30,8 @@ struct Event: Decodable, Hashable {
     var turnId: String? = nil
     var turnDurationMs: Int? = nil
     var images: [ImageReference]? = nil
+    /// True when an attachment event came from the user's own message.
+    var fromUser: Bool? = nil
     var activityType: String? = nil
     var callID, toolName, command, toolStatus: String?
     var subject: String? = nil

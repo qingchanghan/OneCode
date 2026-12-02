@@ -33,8 +33,10 @@ private final class ImageMemo: @unchecked Sendable {
     func set(_ key: String, _ image: CGImage, _ data: Data) { cache.setObject(Entry(image, data), forKey: key as NSString) }
 }
 
-private struct InlineImage: View {
+struct InlineImage: View {
     let reference: ImageReference
+    /// Compact 72×72 right-aligned thumbnail for user-uploaded screenshots above the user bubble.
+    var compact: Bool = false
     @Environment(\.sessionImage) private var load
     @State private var image: CGImage?
     @State private var original: Data?
@@ -46,6 +48,7 @@ private struct InlineImage: View {
     @Environment(\.colorScheme) private var scheme
 
     private var caption: String? {
+        if compact { return nil }
         let name = reference.name.trimmingCharacters(in: .whitespacesAndNewlines)
         let generic = name.isEmpty || ["image.png", "image.jpg", "image.webp", "图片", "attachment"].contains(name.lowercased())
         if !generic { return name }
@@ -56,7 +59,7 @@ private struct InlineImage: View {
     var body: some View {
         Group {
             if let image {
-                let size = InlineImageSize.fit(width: image.width, height: image.height)
+                let size = compact ? CGSize(width: 72, height: 72) : InlineImageSize.fit(width: image.width, height: image.height)
                 VStack(alignment: .leading, spacing: 4) {
                     Button { zoomed = true } label: {
                         Image(decorative: image, scale: 1).resizable().scaledToFill()
@@ -71,11 +74,11 @@ private struct InlineImage: View {
                 }
             } else if let issue {
                 Button { self.issue = nil; retry += 1 } label: {
-                    Label("图片加载失败，点按重试", systemImage: "photo.badge.exclamationmark")
+                    Label(compact ? "重试" : "图片加载失败，点按重试", systemImage: "photo.badge.exclamationmark")
                 }.buttonStyle(.borderless).font(.caption).help(issue)
             } else if load != nil {
-                RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(0.05))
-                    .frame(width: 160, height: 110).overlay { ProgressView().controlSize(.small) }
+                RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.primary.opacity(0.05))
+                    .frame(width: compact ? 72 : 160, height: compact ? 72 : 110).overlay { ProgressView().controlSize(.small) }
             }
         }.task(id: retry) {
             guard let load, image == nil else { return }
@@ -277,7 +280,13 @@ struct MessageRow: View {
                 #endif
             }
             if let images = event.images {
-                ForEach(images, id: \.self) { InlineImage(reference: $0) }
+                if trailing {
+                    HStack(spacing: 6) {
+                        ForEach(images, id: \.self) { InlineImage(reference: $0, compact: true) }
+                    }
+                } else {
+                    ForEach(images, id: \.self) { InlineImage(reference: $0) }
+                }
             }
             if event.truncated { Text("内容已截断").font(.caption).foregroundStyle(.secondary) }
         }
@@ -296,7 +305,7 @@ struct MessageRow: View {
         #endif
     }
 
-    private var trailing: Bool { event.kind == "user" || (event.kind == "attachment" && fromUser) }
+    private var trailing: Bool { event.kind == "user" || (event.kind == "attachment" && (fromUser || event.fromUser == true)) }
     private var copyText: String { event.kind == "user" ? event.displayText : event.text }
 
     #if os(macOS)
