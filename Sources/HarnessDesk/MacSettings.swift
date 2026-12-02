@@ -165,7 +165,14 @@ private struct PhoneSettings: View {
     }
     private var running: Bool { if case .running = host { return true }; return false }
     private func refresh() {
-        host = PhoneHost.state()
+        // launchctl runs off the main thread; Settings must never stall the app.
+        Task.detached(priority: .userInitiated) {
+            let state = PhoneHost.state()
+            await MainActor.run { apply(state) }
+        }
+    }
+    @MainActor private func apply(_ state: PhoneHost.State) {
+        host = state
         if case .stopped(let last) = host, !last.isEmpty { note = "最近日志：" + last }
     }
 }

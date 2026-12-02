@@ -130,6 +130,21 @@ struct Conversation: View {
             switch note.userInfo?["command"] as? String {
             case "settings": settingsOpen = true
             case "details": inspector = true
+            case "grow":
+                // Stress test: imitate a streaming reply — new Markdown (a table and code) every 0.3 s.
+                let seconds = Double(note.userInfo?["argument"] as? String ?? "") ?? 10
+                Task { @MainActor in
+                    let end = Date().addingTimeInterval(seconds)
+                    var n = 0
+                    while Date() < end {
+                        n += 1
+                        let text = "第 \(n) 段输出\n\n| 列 | 值 |\n|---|---:|\n| a | \(n) |\n| b | \(n * 2) |\n\n```python\nx = \(n)\nprint(x)\n```\n\n" + String(repeating: "继续输出一些文字。", count: n % 7 + 1)
+                        let stick = following && before == nil
+                        events.append(Event(kind: "assistant", text: text, truncated: false)); revision += 1
+                        if stick { scrollRequest += 1 }
+                        try? await Task.sleep(nanoseconds: 300_000_000)
+                    }
+                }
             case "findFirst": hitIndex = 0
             case "find":
                 withAnimation(.easeOut(duration: 0.12)) { finding = true }
@@ -302,10 +317,6 @@ struct Conversation: View {
         ScrollViewReader { scroll in
             ScrollView {
                 VStack(spacing: 0) {
-                Color.clear.frame(height: 1)
-                    .background { GeometryReader { marker in
-                        Color.clear.preference(key: TopEdge.self, value: marker.frame(in: .named("transcript")).minY)
-                    } }
                 LazyVStack(alignment: .leading, spacing: 20) {
                     if pageStart > 0 || before != nil {
                         HStack(spacing: 10) {
@@ -351,7 +362,6 @@ struct Conversation: View {
                 }
             }
             .defaultScrollAnchor(.bottom)
-            .modifier(FollowSizeChanges(active: following && before == nil))
             .coordinateSpace(name: "transcript")
             .clipped()
             // Lines scrolling under the header fade out instead of being cut mid-glyph.
@@ -360,15 +370,13 @@ struct Conversation: View {
                     .frame(height: 16).allowsHitTesting(false)
             }
             .background { GeometryReader { box in Color.clear.onAppear { viewport = box.size.height }.onChange(of: box.size.height) { _, h in viewport = h } } }
-            .onPreferenceChange(TopEdge.self) { top in
-                let moved = top < -6
-                if moved != scrolledDown { withAnimation(Theme.quick) { scrolledDown = moved } }
-            }
             .onPreferenceChange(BottomEdge.self) { edge in
                 // The end marker is lazily created: when it is gone we are far from the bottom.
-                let near = edge < viewport + 60
+                // Two thresholds, so a small reflow can never flip the state back and forth: each flip
+                // changes the scroll anchor and moves the content, which used to flip it again (a hang).
+                let near = following ? edge < viewport + 180 : edge < viewport + 40
                 if near != following {
-                    withAnimation(Theme.quick) { following = near }
+                    following = near
                     seenCount = near ? nil : events.count
                 }
             }
@@ -394,6 +402,17 @@ struct Conversation: View {
                         .shadow(color: Theme.Shadow.float(scheme).color, radius: 12, y: 4)
                     }.buttonStyle(.plain).padding(.bottom, 12).help("回到底部").accessibilityLabel(fresh ? "有新消息，回到底部" : "回到底部")
                         .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .oneCodeTour)) { note in
+                // Stress-test commands: the same scrolls as the back-to-bottom button and reading upward.
+                switch note.userInfo?["command"] as? String {
+                case "toBottom": withAnimation(Theme.spring) { scroll.scrollTo("bottom", anchor: .bottom) }
+                case "toTop": if let first = ActivityBlock.timeline(events, start: pageStart).first {
+                    withAnimation(Theme.spring) { scroll.scrollTo("block-\(first.id)", anchor: .top) } }
+                case "toMiddle": let blocks = ActivityBlock.timeline(events, start: pageStart)
+                    if !blocks.isEmpty { withAnimation(Theme.spring) { scroll.scrollTo("block-\(blocks[blocks.count / 2].id)", anchor: .center) } }
+                default: break
                 }
             }
             .onChange(of: inspector) { _, _ in

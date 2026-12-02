@@ -28,16 +28,25 @@ enum Worker {
         let script: URL
         if let packaged, FileManager.default.fileExists(atPath: packaged.path) { script = packaged }
         else { script = Bundle.module.bundleURL.appendingPathComponent("Resources/hdesk.py") }
+        // Every request has a deadline: a stalled SSH link or native service must surface as an error,
+        // not leave the view waiting forever ("检查连接…").
+        let limit: Double = args.contains("create") ? 240 : args.contains("sync-phone-host") ? 180 : 60
         return try await Task.detached {
             let p = Process(), out = Pipe(), stdin = Pipe()
             p.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
             p.arguments = [script.path] + args
             p.standardOutput = out; p.standardError = out; p.standardInput = stdin
             try p.run()
+            let expired = DispatchWorkItem { if p.isRunning { p.terminate() } }
+            DispatchQueue.global().asyncAfter(deadline: .now() + limit, execute: expired)
+            defer { expired.cancel() }
             try stdin.fileHandleForWriting.write(contentsOf: Data(input.utf8))
             try stdin.fileHandleForWriting.close()
             let data = out.fileHandleForReading.readDataToEndOfFile()
             p.waitUntilExit()
+            if p.terminationReason == .uncaughtSignal {
+                throw ClientError.message("请求超时（\(Int(limit)) 秒），请检查这台机器的连接后重试")
+            }
             guard p.terminationStatus == 0 else {
                 throw ClientError.message(String(decoding: data.suffix(1300), as: UTF8.self))
             }
@@ -190,6 +199,7 @@ final class ConversationCache: @unchecked Sendable {
     init() {
         NSApplication.shared.setActivationPolicy(.regular)
         if !SnapshotTour.requested { AppAppearance.apply() }
+        HangWatchdog.shared.start()
         SnapshotTour.startIfRequested()
         if !SnapshotTour.requested {
             DispatchQueue.global(qos: .utility).async { PhoneHost.sync() }

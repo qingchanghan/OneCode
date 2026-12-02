@@ -34,6 +34,7 @@ enum SnapshotTour {
                         window.setFrame(frame, display: true)
                     }
                 case "theme": AppAppearance.set(argument)     // the same path as the setting and menu
+                case "freeze": usleep(UInt32((Double(argument) ?? 5) * 1_000_000))   // watchdog self-test: block the main thread
                 case "appearance":
                     NSApp.appearance = NSAppearance(named: argument == "dark" ? .darkAqua : .aqua)
                 default:
