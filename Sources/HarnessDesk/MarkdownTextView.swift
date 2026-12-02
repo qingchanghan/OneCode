@@ -267,23 +267,26 @@ final class ReplyTextView: NSTextView {
         super.drawBackground(in: rect)
         guard let storage = textStorage, let layout = layoutManager, let container = textContainer else { return }
         let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        // Inline code: a rounded chip around the glyphs of each line, not the whole line height.
+        // Helper: vertically centres a chip around the actual glyph baseline (excluding lineSpacing,
+        // which Cocoa adds below the baseline — anchoring to rect.maxY used to drop chips downward like an ugly shadow).
+        func chipRect(for part: NSRange, lineRect: NSRect, font: NSFont, padX: CGFloat, padY: CGFloat) -> NSRect {
+            let bounds = layout.boundingRect(forGlyphRange: part, in: container)
+            let baseline = lineRect.minY + layout.location(forGlyphAt: part.location).y
+            let top = baseline - font.ascender - padY
+            let height = ceil(font.ascender - font.descender) + padY * 2
+            return NSRect(x: bounds.minX - padX, y: top, width: bounds.width + padX * 2, height: height)
+                .offsetBy(dx: self.textContainerOrigin.x, dy: self.textContainerOrigin.y)
+        }
+        // Inline code: a quiet, tightly centred chip around the glyphs of each line.
         storage.enumerateAttribute(.inlineCode, in: NSRange(location: 0, length: storage.length)) { value, range, _ in
             guard value != nil else { return }
             let glyphs = layout.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
             let font = storage.attribute(.font, at: range.location, effectiveRange: nil) as? NSFont ?? .monospacedSystemFont(ofSize: 12, weight: .regular)
-            // Per line, the tight bounds of just these glyphs (enclosing rects start at the line's indent).
-            var pieces = [NSRect]()
-            layout.enumerateLineFragments(forGlyphRange: glyphs) { _, _, _, lineGlyphs, _ in
+            layout.enumerateLineFragments(forGlyphRange: glyphs) { lineRect, _, _, lineGlyphs, _ in
                 let part = NSIntersectionRange(lineGlyphs, glyphs)
-                if part.length > 0 { pieces.append(layout.boundingRect(forGlyphRange: part, in: container)) }
-            }
-            for rect in pieces {
-                // Keep the chip to the font's own height, centred on the glyphs' baseline area.
-                let height = ceil(font.ascender - font.descender) + 3
-                let chip = NSRect(x: rect.minX - 2.5, y: rect.maxY - height - (rect.height - height) * 0.35, width: rect.width + 5, height: height)
-                    .offsetBy(dx: self.textContainerOrigin.x, dy: self.textContainerOrigin.y)
-                NSColor.labelColor.withAlphaComponent(dark ? 0.09 : 0.055).setFill()
+                guard part.length > 0 else { return }
+                let chip = chipRect(for: part, lineRect: lineRect, font: font, padX: 3, padY: 1.5)
+                NSColor.labelColor.withAlphaComponent(dark ? 0.075 : 0.048).setFill()
                 NSBezierPath(roundedRect: chip, xRadius: 4, yRadius: 4).fill()
             }
         }
@@ -291,16 +294,11 @@ final class ReplyTextView: NSTextView {
         storage.enumerateAttribute(.mdFileChip, in: NSRange(location: 0, length: storage.length)) { value, range, _ in
             guard value != nil else { return }
             let glyphs = layout.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
-            let font = storage.attribute(.font, at: NSMaxRange(range) - 1, effectiveRange: nil) as? NSFont ?? .monospacedSystemFont(ofSize: 12, weight: .regular)
-            var pieces = [NSRect]()
-            layout.enumerateLineFragments(forGlyphRange: glyphs) { _, _, _, lineGlyphs, _ in
+            let font = storage.attribute(.font, at: NSMaxRange(range) - 1, effectiveRange: nil) as? NSFont ?? .systemFont(ofSize: 12.5)
+            layout.enumerateLineFragments(forGlyphRange: glyphs) { lineRect, _, _, lineGlyphs, _ in
                 let part = NSIntersectionRange(lineGlyphs, glyphs)
-                if part.length > 0 { pieces.append(layout.boundingRect(forGlyphRange: part, in: container)) }
-            }
-            for rect in pieces {
-                let height = ceil(font.ascender - font.descender) + 4
-                let chip = NSRect(x: rect.minX - 4, y: rect.maxY - height - (rect.height - height) * 0.32, width: rect.width + 8, height: height)
-                    .offsetBy(dx: self.textContainerOrigin.x, dy: self.textContainerOrigin.y)
+                guard part.length > 0 else { return }
+                let chip = chipRect(for: part, lineRect: lineRect, font: font, padX: 4, padY: 1.5)
                 Theme.inkNS.withAlphaComponent(dark ? 0.14 : 0.07).setFill()
                 NSBezierPath(roundedRect: chip, xRadius: 5, yRadius: 5).fill()
             }
@@ -310,13 +308,13 @@ final class ReplyTextView: NSTextView {
             guard let bg = value as? NSColor else { return }
             let glyphs = layout.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
             let font = storage.attribute(.font, at: range.location, effectiveRange: nil) as? NSFont ?? .systemFont(ofSize: 12, weight: .medium)
-            let rect = layout.boundingRect(forGlyphRange: glyphs, in: container)
-            guard !rect.isEmpty else { return }
-            let height = ceil(font.ascender - font.descender) + 4
-            let pill = NSRect(x: rect.minX - 6, y: rect.maxY - height - (rect.height - height) * 0.35, width: rect.width + 12, height: height)
-                .offsetBy(dx: self.textContainerOrigin.x, dy: self.textContainerOrigin.y)
-            bg.setFill()
-            NSBezierPath(roundedRect: pill, xRadius: 5, yRadius: 5).fill()
+            layout.enumerateLineFragments(forGlyphRange: glyphs) { lineRect, _, _, lineGlyphs, _ in
+                let part = NSIntersectionRange(lineGlyphs, glyphs)
+                guard part.length > 0 else { return }
+                let pill = chipRect(for: part, lineRect: lineRect, font: font, padX: 6, padY: 1.5)
+                bg.setFill()
+                NSBezierPath(roundedRect: pill, xRadius: 5, yRadius: 5).fill()
+            }
         }
         if let hoverRow {
             Theme.inkNS.withAlphaComponent(dark ? 0.10 : 0.05).setFill()

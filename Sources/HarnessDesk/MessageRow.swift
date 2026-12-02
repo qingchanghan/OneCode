@@ -370,6 +370,7 @@ struct MessageRow: View {
 private struct UserBubble: View {
     let text: String
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.readingSize) private var readingSize
     @State private var expanded = false
     private var trimmed: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var lines: [Substring] { trimmed.split(separator: "\n", omittingEmptySubsequences: false) }
@@ -391,10 +392,11 @@ private struct UserBubble: View {
         return out.joined(separator: "\n")
     }
     var body: some View {
+        let base = readingSize ?? 13
         VStack(alignment: .leading, spacing: 6) {
             Text(verbatim: expanded || !long ? trimmed : preview + " …")
-                .font(looksLikeCode ? .system(size: 12, design: .monospaced) : nil)
-                .lineSpacing(looksLikeCode ? 2 : 6)
+                .font(looksLikeCode ? .system(size: max(11, base - 1), design: .monospaced) : .system(size: base))
+                .lineSpacing(looksLikeCode ? 2 : max(4, base * 0.45))
                 .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
             if long {
                 Button(expanded ? "收起" : "展开剩余约 \(max(1, displayLines - 6)) 行") { withAnimation(Theme.spring) { expanded.toggle() } }
@@ -688,6 +690,7 @@ private struct MessageTable: View {
     var alignments: [Int] = []
     @Environment(\.colorScheme) private var scheme
     @Environment(\.transcriptMainWidth) private var mainWidth
+    @Environment(\.readingSize) private var readingSize
 
     private static let rxNumeric = try! NSRegularExpression(pattern: #"^[-+−~≈]?[\d.,]+\s*(?:%|ms|s|x|×|GB|MB|KB|K|M|B|tok/s|TFLOPS|GiB|MiB)?(?:\s*(?:→|->)\s*[-+−~≈]?[\d.,]+\s*(?:%|ms|s|x|×|GB|MB|KB|K|M|B|tok/s|TFLOPS|GiB|MiB)?)?(?:\s*\([+-−]?[\d.]+%?\))?$"#)
     private static let rxFast = try! NSRegularExpression(pattern: #"^快\s*[\d.]+\s*%"#)
@@ -777,31 +780,32 @@ private struct MessageTable: View {
     private func cellView(row: Int, column: Int, shown: String, isNum: Bool, align: Alignment, textAlign: TextAlignment,
                           minW: CGFloat, scrolls: Bool) -> some View {
         let sticky = column == 0 && scrolls
+        let base = readingSize ?? 13
         Group {
             if row == 0 {
                 Text(verbatim: Self.plainText(shown))
-                    .font(.system(size: 12, weight: .medium))
+                    .font(.system(size: max(11, base - 1), weight: .medium))
                     .foregroundStyle(Theme.text2(scheme))
                     .fixedSize(horizontal: false, vertical: true)
             } else if let level = levelColor(shown) {
                 Text(Self.plainText(shown))
-                    .font(.system(size: 11.5, weight: .medium)).foregroundStyle(level)
+                    .font(.system(size: max(11, base - 1.5), weight: .medium)).foregroundStyle(level)
                     .padding(.horizontal, 7).padding(.vertical, 2)
                     .background(level.opacity(scheme == .dark ? 0.16 : 0.11), in: RoundedRectangle(cornerRadius: 5))
                     .fixedSize()
             } else if let delta = deltaColor(shown) {
                 Text(verbatim: Self.plainText(shown))
-                    .font(.system(size: 12.5, weight: .medium)).monospacedDigit()
+                    .font(.system(size: max(11, base - 0.5), weight: .medium)).monospacedDigit()
                     .foregroundStyle(delta).fixedSize()
             } else if isNum {
                 // Numeric cells never wrap (white-space: nowrap, tabular digits).
                 Text(verbatim: Self.plainText(shown))
-                    .font(.system(size: 12.5)).monospacedDigit()
+                    .font(.system(size: max(11, base - 0.5))).monospacedDigit()
                     .foregroundStyle(Theme.text1(scheme))
                     .lineLimit(1).fixedSize(horizontal: true, vertical: false)
             } else {
                 Text(Markdown.inline(shown))
-                    .font(.system(size: 12.5, weight: column == 0 ? .medium : .regular))
+                    .font(.system(size: max(11, base - 0.5), weight: column == 0 ? .medium : .regular))
                     .foregroundStyle(Theme.text1(scheme))
                     .fixedSize(horizontal: false, vertical: true)
             }

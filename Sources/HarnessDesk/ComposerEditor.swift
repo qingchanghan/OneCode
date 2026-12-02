@@ -118,6 +118,9 @@ struct ComposerEditor: NSViewRepresentable {
             let newFont = NSFont.systemFont(ofSize: fontSize)
             view.font = newFont
             view.typingAttributes[.font] = newFont
+            if let storage = view.textStorage, storage.length > 0 {
+                storage.addAttribute(.font, value: newFont, range: NSRange(location: 0, length: storage.length))
+            }
             view.needsDisplay = true
             context.coordinator.measure(view)
         }

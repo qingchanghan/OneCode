@@ -7,6 +7,8 @@ struct TranscriptView: View, Equatable {
     /// Monotonic counter incremented when `events` changes; lets Equatable skip body re-evaluation
     /// when unrelated Conversation state (draft typing, focus, status, metrics, following) changes.
     var revision: Int = 0
+    /// Must be part of Equatable so changing Settings → 文字大小 updates UserBubble and Markdown immediately.
+    var readingSize: CGFloat = 13
     /// True while the newest turn is still streaming (suppresses a premature footer on mid-turn commentary).
     var isRunning: Bool = false
     /// Message block that matches the find bar, highlighted.
@@ -18,7 +20,8 @@ struct TranscriptView: View, Equatable {
 
     static func == (lhs: TranscriptView, rhs: TranscriptView) -> Bool {
         guard lhs.start == rhs.start, lhs.agent == rhs.agent, lhs.expandAll == rhs.expandAll,
-              lhs.highlight == rhs.highlight, lhs.isRunning == rhs.isRunning, lhs.events.count == rhs.events.count else { return false }
+              lhs.highlight == rhs.highlight, lhs.isRunning == rhs.isRunning,
+              lhs.readingSize == rhs.readingSize, lhs.events.count == rhs.events.count else { return false }
         if lhs.revision > 0 && rhs.revision > 0 { return lhs.revision == rhs.revision }
         return lhs.events == rhs.events
     }
@@ -28,9 +31,9 @@ struct TranscriptView: View, Equatable {
     private var expandLevel: Int {
         Int(ProcessInfo.processInfo.environment["ONECODE_TOUR_EXPAND"] ?? "") ?? (expandAll ? 1 : 0)
     }
-    init(events: [Event], start: Int, agent: String, revision: Int = 0, isRunning: Bool = false, expandAll: Bool = false, highlight: Int? = nil) {
+    init(events: [Event], start: Int, agent: String, revision: Int = 0, readingSize: CGFloat = 13, isRunning: Bool = false, expandAll: Bool = false, highlight: Int? = nil) {
         self.events = events; self.start = start; self.agent = agent; self.revision = revision
-        self.isRunning = isRunning; self.highlight = highlight; self.expandAll = expandAll
+        self.readingSize = readingSize; self.isRunning = isRunning; self.highlight = highlight; self.expandAll = expandAll
         if expandAll {
             let all = Set(start..<(start + events.count))
             _expanded = State(initialValue: all); _details = State(initialValue: all)
@@ -550,6 +553,7 @@ private struct QuestionCard: View {
     let pairs: [Event.QuestionReply]
     @State private var folded = false
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.readingSize) private var readingSize
     private var answerSummary: String { pairs.map(\.answer).filter { !$0.isEmpty }.joined(separator: " / ") }
 
     var body: some View {
@@ -573,8 +577,8 @@ private struct QuestionCard: View {
             if !folded {
                 VStack(alignment: .leading, spacing: 8) {
                     ForEach(Array(pairs.enumerated()), id: \.offset) { _, pair in
-                        Text(verbatim: pair.question).font(.system(size: 13)).foregroundStyle(Theme.text1(scheme))
-                            .lineSpacing(4).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                        Text(verbatim: pair.question).font(.system(size: readingSize ?? 13)).foregroundStyle(Theme.text1(scheme))
+                            .lineSpacing(5).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                     }
                 }
             }

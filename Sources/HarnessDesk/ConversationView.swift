@@ -363,6 +363,7 @@ struct Conversation: View {
                         }.font(.system(size: 12)).buttonStyle(.borderless).frame(maxWidth: .infinity)
                     }
                     TranscriptView(events: events, start: pageStart, agent: session.agent, revision: revision,
+                                   readingSize: CGFloat(readingSize),
                                    isRunning: owner?.running == true && before == nil,
                                    expandAll: ProcessInfo.processInfo.environment["ONECODE_TOUR_EXPAND"] != nil,
                                    highlight: finding && !hits.isEmpty ? hits[min(hitIndex, hits.count - 1)] : nil)
