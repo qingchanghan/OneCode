@@ -363,6 +363,7 @@ struct Conversation: View {
                         }.font(.system(size: 12)).buttonStyle(.borderless).frame(maxWidth: .infinity)
                     }
                     TranscriptView(events: events, start: pageStart, agent: session.agent, revision: revision,
+                                   isRunning: owner?.running == true && before == nil,
                                    expandAll: ProcessInfo.processInfo.environment["ONECODE_TOUR_EXPAND"] != nil,
                                    highlight: finding && !hits.isEmpty ? hits[min(hitIndex, hits.count - 1)] : nil)
                         .equatable()
@@ -586,7 +587,7 @@ struct Conversation: View {
                     }
                 }
             }
-            ComposerEditor(text: $draft, placeholder: placeholder, height: $editorHeight, focus: focusToken, focused: $composerFocused,
+            ComposerEditor(text: $draft, placeholder: placeholder, height: $editorHeight, fontSize: CGFloat(readingSize), focus: focusToken, focused: $composerFocused,
                            onSubmit: { if canSend { Task { await send(operation, turn: operation == "steer" ? owner?.turn : nil) } } },
                            onPasteImage: { image in addPasted(image) })
                 .frame(height: editorHeight)

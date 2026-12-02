@@ -7,6 +7,8 @@ struct TranscriptView: View, Equatable {
     /// Monotonic counter incremented when `events` changes; lets Equatable skip body re-evaluation
     /// when unrelated Conversation state (draft typing, focus, status, metrics, following) changes.
     var revision: Int = 0
+    /// True while the newest turn is still streaming (suppresses a premature footer on mid-turn commentary).
+    var isRunning: Bool = false
     /// Message block that matches the find bar, highlighted.
     var highlight: Int? = nil
     @State private var expanded = Set<Int>()
@@ -16,7 +18,7 @@ struct TranscriptView: View, Equatable {
 
     static func == (lhs: TranscriptView, rhs: TranscriptView) -> Bool {
         guard lhs.start == rhs.start, lhs.agent == rhs.agent, lhs.expandAll == rhs.expandAll,
-              lhs.highlight == rhs.highlight, lhs.events.count == rhs.events.count else { return false }
+              lhs.highlight == rhs.highlight, lhs.isRunning == rhs.isRunning, lhs.events.count == rhs.events.count else { return false }
         if lhs.revision > 0 && rhs.revision > 0 { return lhs.revision == rhs.revision }
         return lhs.events == rhs.events
     }
@@ -26,9 +28,9 @@ struct TranscriptView: View, Equatable {
     private var expandLevel: Int {
         Int(ProcessInfo.processInfo.environment["ONECODE_TOUR_EXPAND"] ?? "") ?? (expandAll ? 1 : 0)
     }
-    init(events: [Event], start: Int, agent: String, revision: Int = 0, expandAll: Bool = false, highlight: Int? = nil) {
+    init(events: [Event], start: Int, agent: String, revision: Int = 0, isRunning: Bool = false, expandAll: Bool = false, highlight: Int? = nil) {
         self.events = events; self.start = start; self.agent = agent; self.revision = revision
-        self.highlight = highlight; self.expandAll = expandAll
+        self.isRunning = isRunning; self.highlight = highlight; self.expandAll = expandAll
         if expandAll {
             let all = Set(start..<(start + events.count))
             _expanded = State(initialValue: all); _details = State(initialValue: all)
@@ -39,7 +41,7 @@ struct TranscriptView: View, Equatable {
         let blocks = ActivityBlock.timeline(events, start: start)
         let headed = Self.headedBlocks(blocks)
         let userSide = Self.userAttachments(blocks)
-        let replies = Self.replyEnds(blocks)
+        let replies = Self.replyEnds(blocks, suppressTrailingCommentary: isRunning)
         let shownModels = Self.changedModels(blocks, headed: headed)
         let contextAttach = Self.userContextAttachments(blocks)
         let range = self.range
@@ -48,7 +50,7 @@ struct TranscriptView: View, Equatable {
                 EmptyView()
             } else {
                 let prev = index > 0 ? blocks[index - 1] : nil
-                let isTurnStart = Self.startsNewTurn(block, after: prev, consumed: contextAttach.consumed, all: blocks, index: index)
+                let isTurnStart = Self.startsNewTurn(block, after: prev, consumed: contextAttach.consumed, all: blocks, index: index, replies: replies)
                 Group {
                     if block.isProcess {
                         VStack(alignment: .leading, spacing: 10) {
@@ -153,11 +155,15 @@ struct TranscriptView: View, Equatable {
     }
 
     /// True when `block` starts a new visual turn (32 pt separation instead of 10 pt within a turn).
-    private static func startsNewTurn(_ block: ActivityBlock, after prev: ActivityBlock?, consumed: Set<Int>, all: [ActivityBlock], index: Int) -> Bool {
+    /// When the previous block already carries a `ReplyEnd` footer (28 pt), do not stack another 22 pt on top.
+    private static func startsNewTurn(_ block: ActivityBlock, after prev: ActivityBlock?, consumed: Set<Int>,
+                                      all: [ActivityBlock], index: Int,
+                                      replies: [Int: (text: String, at: Double?, durationMs: Int?)]) -> Bool {
         var i = index - 1
         while i >= 0 && consumed.contains(all[i].id) { i -= 1 }
         guard i >= 0 else { return false }
         let prior = all[i]
+        if replies[prior.id] != nil { return false }
         let curIsUser = !block.isProcess && block.events.first?.kind == "user" && block.events.first?.backgroundNotice == nil && block.events.first?.questionReplies == nil
         let prevIsUser = !prior.isProcess && prior.events.first?.kind == "user" && prior.events.first?.backgroundNotice == nil
         if curIsUser { return true }
@@ -185,11 +191,11 @@ struct TranscriptView: View, Equatable {
     }
 
     /// The last message block of each reply, with full Markdown, finish time, and total turn duration.
-    static func replyEnds(_ blocks: [ActivityBlock]) -> [Int: (text: String, at: Double?, durationMs: Int?)] {
+    static func replyEnds(_ blocks: [ActivityBlock], suppressTrailingCommentary: Bool = false) -> [Int: (text: String, at: Double?, durationMs: Int?)] {
         var result = [Int: (text: String, at: Double?, durationMs: Int?)]()
-        var texts = [String](), last: (id: Int, at: Double?)?, turnMs = 0, explicitTurnMs: Int?
-        func close() {
-            if let last, !texts.isEmpty {
+        var texts = [String](), last: (id: Int, at: Double?, isCommentary: Bool)?, turnMs = 0, explicitTurnMs: Int?
+        func close(final: Bool) {
+            if let last, !texts.isEmpty, !(final && suppressTrailingCommentary && last.isCommentary) {
                 let dur = explicitTurnMs ?? (turnMs > 0 ? turnMs : nil)
                 result[last.id] = (texts.joined(separator: "\n\n"), last.at, dur)
             }
@@ -202,12 +208,12 @@ struct TranscriptView: View, Equatable {
                 continue
             }
             guard !block.isProcess, let event = block.events.first else { continue }
-            if event.kind == "user" { close(); continue }
+            if event.kind == "user" { close(final: false); continue }
             if event.kind == "assistant" {
-                texts.append(event.text); last = (block.id, event.at)
+                texts.append(event.text); last = (block.id, event.at, event.activityType == "commentary")
             }
         }
-        close()
+        close(final: true)
         return result
     }
 
@@ -481,34 +487,25 @@ private struct ReplyEnd<Content: View>: View {
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
     var body: some View {
-        #if os(macOS)
-        // Overlay footer takes zero idle layout height so intra-turn gaps stay 10 pt (Item 13).
-        content
-            .overlay(alignment: .bottomLeading) {
-                HStack(spacing: 10) {
-                    CopyButton(label: "复制整段回复（Markdown）", size: 12) { text }
-                    if let meta = metaText {
-                        Text(meta).font(.system(size: 11)).foregroundStyle(.tertiary).monospacedDigit()
-                            .help(at.map { ReplyStamp.full.string(from: Date(timeIntervalSince1970: $0 / 1000)) } ?? "")
-                    }
-                }
-                .offset(y: 22)
-                .opacity(hovering ? 1 : 0)
-                .allowsHitTesting(hovering)
-                .animation(.easeOut(duration: 0.12), value: hovering)
-            }
-            .contentShape(Rectangle())
-            .onHover { hovering = $0 }
-        #else
-        VStack(alignment: .leading, spacing: 4) {
+        // One contiguous hover container covering both the reply and the action row 10 pt below it,
+        // so moving the cursor down onto the copy button never leaves the hover region or hides it.
+        VStack(alignment: .leading, spacing: 10) {
             content
             HStack(spacing: 10) {
                 CopyButton(label: "复制整段回复（Markdown）", size: 12) { text }
                 if let meta = metaText {
                     Text(meta).font(.system(size: 11)).foregroundStyle(.tertiary).monospacedDigit()
+                        .help(at.map { ReplyStamp.full.string(from: Date(timeIntervalSince1970: $0 / 1000)) } ?? "")
                 }
-            }.frame(height: 18)
+            }
+            .frame(height: 20)
+            .opacity(hovering ? 1 : 0)
+            .allowsHitTesting(hovering)
+            .animation(.easeOut(duration: 0.12), value: hovering)
         }
+        #if os(macOS)
+        .contentShape(Rectangle())
+        .onHover { hovering = $0 }
         #endif
     }
 }

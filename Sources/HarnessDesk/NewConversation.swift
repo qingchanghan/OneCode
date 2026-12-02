@@ -11,6 +11,7 @@ struct NewConversationPage: View {
     @Environment(\.colorScheme) private var scheme
     @AppStorage("new.host") private var host = "local"
     @AppStorage("new.agent") private var agent = "Codex"
+    @AppStorage("reading.size") private var readingSize = 13.0
     @State private var project = ""
     @State private var message = ""
     @State private var browsing = false
@@ -84,7 +85,7 @@ struct NewConversationPage: View {
                                 }
                                 TextEditor(text: $message).scrollContentBackground(.hidden).focused($focused)
                                     .frame(minHeight: 70, maxHeight: 160)
-                            }.font(.system(size: 14)).padding(10)
+                            }.font(.system(size: readingSize)).padding(10)
                                 .background(DeskInk.raised(scheme), in: RoundedRectangle(cornerRadius: 12))
                                 .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(focused ? Theme.ink.opacity(0.6) : MacChrome.outline.opacity(0.7)) }
                             if readOnlyLocalCodex {

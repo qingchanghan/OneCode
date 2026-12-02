@@ -7,6 +7,7 @@ struct ComposerEditor: NSViewRepresentable {
     @Binding var text: String
     var placeholder: String
     @Binding var height: CGFloat
+    var fontSize: CGFloat = 14
     var focus: Int = 0
     /// Whether the text view has keyboard focus (for the focus ring around the card).
     var focused: Binding<Bool>? = nil
@@ -68,8 +69,9 @@ struct ComposerEditor: NSViewRepresentable {
         func measure(_ view: NSTextView) {
             guard let manager = view.layoutManager, let container = view.textContainer else { return }
             manager.ensureLayout(for: container)
+            let minH = max(22, ceil(parent.fontSize * 1.65))
             let used = manager.usedRect(for: container).height + view.textContainerInset.height * 2
-            let next = min(max(used, 22), 200)
+            let next = min(max(used, minH), 220)
             if abs(next - parent.height) > 0.5 { DispatchQueue.main.async { self.parent.height = next } }
         }
     }
@@ -86,7 +88,7 @@ struct ComposerEditor: NSViewRepresentable {
         view.delegate = context.coordinator
         view.isRichText = false
         view.allowsUndo = true
-        view.font = .systemFont(ofSize: 14)
+        view.font = .systemFont(ofSize: fontSize)
         view.textColor = .labelColor
         view.drawsBackground = false
         view.textContainerInset = NSSize(width: 0, height: 2)
@@ -101,6 +103,7 @@ struct ComposerEditor: NSViewRepresentable {
         view.focusChanged = { [focused] value in DispatchQueue.main.async { if focused?.wrappedValue != value { focused?.wrappedValue = value } } }
         view.string = text
         scroll.documentView = view
+        context.coordinator.measure(view)
         DispatchQueue.main.async { view.window?.makeFirstResponder(view) }
         return scroll
     }
@@ -111,6 +114,13 @@ struct ComposerEditor: NSViewRepresentable {
         view.submit = onSubmit
         view.pasteImage = onPasteImage
         view.focusChanged = { [focused] value in DispatchQueue.main.async { if focused?.wrappedValue != value { focused?.wrappedValue = value } } }
+        if view.font?.pointSize != fontSize {
+            let newFont = NSFont.systemFont(ofSize: fontSize)
+            view.font = newFont
+            view.typingAttributes[.font] = newFont
+            view.needsDisplay = true
+            context.coordinator.measure(view)
+        }
         if view.placeholder != placeholder { view.placeholder = placeholder; view.needsDisplay = true }
         if view.string != text {
             view.string = text

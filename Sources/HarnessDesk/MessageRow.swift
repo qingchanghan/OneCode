@@ -629,7 +629,7 @@ private struct MarkdownBlock: View {
             Text(Markdown.inline(title)).font(Self.font(level, base: size)).fixedSize(horizontal: false, vertical: true)
                 .padding(.top, first ? 0 : (level <= 2 ? 16 : 12))
         case .paragraph(let text):
-            Text(Markdown.inline(text)).lineSpacing(4).fixedSize(horizontal: false, vertical: true)
+            Text(Markdown.inline(text)).lineSpacing(6).fixedSize(horizontal: false, vertical: true)
         case .code(let language, let code):
             CodePanel(language: language, code: code)
         case .quote(let inner):

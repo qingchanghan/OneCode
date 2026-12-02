@@ -683,10 +683,11 @@ enum MarkdownAttributed {
         var body: NSFont { .systemFont(ofSize: size) }
         var mono: NSFont { .monospacedSystemFont(ofSize: size - 1, weight: .regular) }
 
-        func style(indent: CGFloat, first: CGFloat? = nil, before: CGFloat = 0, after: CGFloat = 12,
+        func style(indent: CGFloat, first: CGFloat? = nil, before: CGFloat = 0, after: CGFloat = 14,
                    blocks: [NSTextBlock] = [], tabs: [CGFloat] = []) -> NSMutableParagraphStyle {
             let p = NSMutableParagraphStyle()
-            p.lineSpacing = size * 0.3
+            // Generous ~1.62x visual line height for comfortable Chinese/Latin Markdown reading.
+            p.lineSpacing = size * 0.52
             p.paragraphSpacing = after
             p.paragraphSpacingBefore = before
             p.headIndent = indent
@@ -879,33 +880,42 @@ enum MarkdownAttributed {
                         let check = item.checked.map { $0 ? "[x] " : "[ ] " } ?? ""
                         let continuation = lead + String(repeating: " ", count: source.count)
                         var rest = item.blocks
-                        // The first paragraph carries the marker on its first line.
+                        // The first paragraph carries the marker on its first line; continuation lines
+                        // inside the same item align cleanly under the text column (`inner`), not under the number.
                         if case .paragraph(let text) = rest.first {
                             rest.removeFirst()
-                            let line = NSMutableAttributedString(string: bullet + "\t", attributes: [.font: body, .foregroundColor: NSColor.secondaryLabelColor,
-                                                                                                    .mdSkip: true])
-                            line.append(inline(text, font: body, color: color))
-                            line.append(NSAttributedString(string: "\n"))
-                            line.addAttribute(.paragraphStyle, value: style(indent: inner, first: indent, after: 4, blocks: wrap, tabs: [inner]),
-                                              range: NSRange(location: 0, length: line.length))
-                            let all = NSRange(location: 0, length: line.length)
-                            line.addAttribute(.mdPrefix, value: lead + source + check, range: all)
-                            line.addAttribute(.mdList, value: true, range: all)
-                            out.append(line)
+                            let sublines = text.components(separatedBy: "\n")
+                            for (subIdx, subtext) in sublines.enumerated() {
+                                let isLastSub = subIdx == sublines.count - 1
+                                let line = NSMutableAttributedString()
+                                if subIdx == 0 {
+                                    line.append(NSAttributedString(string: bullet + "\t",
+                                                                   attributes: [.font: body, .foregroundColor: NSColor.secondaryLabelColor, .mdSkip: true]))
+                                }
+                                line.append(inline(subtext, font: body, color: color))
+                                line.append(NSAttributedString(string: "\n"))
+                                let p = style(indent: inner, first: subIdx == 0 ? indent : inner,
+                                              after: isLastSub ? 8 : 4, blocks: wrap, tabs: subIdx == 0 ? [inner] : [])
+                                let all = NSRange(location: 0, length: line.length)
+                                line.addAttribute(.paragraphStyle, value: p, range: all)
+                                line.addAttribute(.mdPrefix, value: subIdx == 0 ? (lead + source + check) : continuation, range: all)
+                                line.addAttribute(.mdList, value: true, range: all)
+                                out.append(line)
+                            }
                         } else {
                             let line = NSMutableAttributedString(string: bullet + "\n", attributes: [.font: body, .foregroundColor: NSColor.secondaryLabelColor,
                                                                                                     .mdSkip: true, .mdPrefix: lead + source + check, .mdList: true])
-                            line.addAttribute(.paragraphStyle, value: style(indent: indent, after: 2, blocks: wrap), range: NSRange(location: 0, length: line.length))
+                            line.addAttribute(.paragraphStyle, value: style(indent: indent, after: 4, blocks: wrap), range: NSRange(location: 0, length: line.length))
                             out.append(line)
                         }
                         append(rest, indent: inner, quote: quote, lead: continuation, inList: true, into: out)
                     }
                     if let last = out.string.last, last == "\n", out.length > 0 {
-                        // A little air after the whole list.
+                        // Breathing room after the whole list.
                         var range = NSRange()
                         if let p = out.attribute(.paragraphStyle, at: out.length - 1, effectiveRange: &range) as? NSParagraphStyle,
                            let copy = p.mutableCopy() as? NSMutableParagraphStyle {
-                            copy.paragraphSpacing = max(copy.paragraphSpacing, 10)
+                            copy.paragraphSpacing = max(copy.paragraphSpacing, 14)
                             out.addAttribute(.paragraphStyle, value: copy, range: range)
                         }
                     }

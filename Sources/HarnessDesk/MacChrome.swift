@@ -58,8 +58,11 @@ struct WorkspaceHeader<Subtitle: View, Trailing: View>: View {
             Spacer(minLength: 8)
             trailing
         }.padding(.leading, sidebarVisible ? 16 : MacChrome.windowControlsInset)
-            // Title plus a row of chips needs more room than a bare title.
-            .padding(.trailing, 12).frame(height: Subtitle.self == EmptyView.self ? MacChrome.barHeight : 56)
+            // Extra top breathing room under the frameless titlebar so the title never hugs the window top edge.
+            .padding(.trailing, 12)
+            .padding(.top, Subtitle.self == EmptyView.self ? 4 : 12)
+            .padding(.bottom, Subtitle.self == EmptyView.self ? 0 : 8)
+            .frame(height: Subtitle.self == EmptyView.self ? MacChrome.barHeight : 66)
             .background { TitlebarDragArea() }
             // Opaque, so nothing scrolled beneath shows through the title.
             .background(HeaderFill())
