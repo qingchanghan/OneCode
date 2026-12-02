@@ -97,7 +97,14 @@ struct ActivityBlock: Identifiable {
     let id: Int
     let events: [Event]
     let isProcess: Bool
+    /// Grouped steps for process blocks, computed once when the block is built (avoids repeated grouping per render).
+    let steps: [ActivityStep]
     var durationMs: Int?
+
+    init(id: Int, events: [Event], isProcess: Bool, durationMs: Int? = nil) {
+        self.id = id; self.events = events; self.isProcess = isProcess; self.durationMs = durationMs
+        self.steps = isProcess ? ActivityStep.group(events: events, startId: id) : []
+    }
 
     /// True when this process block contains only native context wrappers (instructions / environment).
     var isContextOnly: Bool {
@@ -109,7 +116,7 @@ struct ActivityBlock: Identifiable {
         if let ms = durationMs, ms >= 0 { return ms }
         let times = events.compactMap(\.at).filter { $0 > 0 }
         if let first = times.min(), let last = times.max(), last > first { return Int(last - first) }
-        let stepDurations = ActivityStep.group(self).compactMap(\.durationMs)
+        let stepDurations = steps.compactMap(\.durationMs)
         if !stepDurations.isEmpty { return stepDurations.reduce(0, +) }
         return nil
     }
@@ -172,7 +179,36 @@ enum ToolCommand {
         let isFileWrite: Bool
     }
 
+    private final class ParsedBox { let value: Parsed; init(_ v: Parsed) { value = v } }
+    private static let parseCache: NSCache<NSString, ParsedBox> = { let c = NSCache<NSString, ParsedBox>(); c.countLimit = 1200; return c }()
+    private static let rxDirectiveYield = try! NSRegularExpression(pattern: #""yield_time_ms"\s*:\s*(\d+)"#)
+    private static let rxWriteYield = try! NSRegularExpression(pattern: #"yield_time_ms\s*:\s*(\d+)"#)
+    private static let rxFileHeredocs = [
+        try! NSRegularExpression(pattern: #"(?:^|&&\s*|;\s*)cat\s+>>?\s*['"]?([^\s'"<>]+)['"]?\s*<<-?\s*['"]?([A-Za-z0-9_]+)['"]?"#),
+        try! NSRegularExpression(pattern: #"(?:^|&&\s*|;\s*)cat\s+<<-?\s*['"]?([A-Za-z0-9_]+)['"]?\s*>>?\s*['"]?([^\s'"<>]+)['"]?"#),
+        try! NSRegularExpression(pattern: #"(?:^|&&\s*|;\s*)tee\s+(?:-a\s+)?['"]?([^\s'"<>]+)['"]?\s*<<-?\s*['"]?([A-Za-z0-9_]+)['"]?"#),
+    ]
+    private static let rxInterpHeredoc = try! NSRegularExpression(pattern: #"\b(python3?|node|bash|sh|zsh|ruby|perl)\b[^<\n]*<<-?\s*['"]?([A-Za-z0-9_]+)['"]?"#)
+    private static let rxCmdProp = try! NSRegularExpression(pattern: #"\bcmd\s*:\s*(["'`])"#)
+    private static let rxCharsProp = try! NSRegularExpression(pattern: #"\bchars\s*:\s*(["'`])"#)
+    private static let rxWorkdirProp = try! NSRegularExpression(pattern: #"\bworkdir\s*:\s*(["'`])"#)
+    private static let rxMappedArr = try! NSRegularExpression(pattern: #"\[([^\]]+)\]\s*\.map\s*\("#)
+    private static let rxBindings = [
+        try! NSRegularExpression(pattern: #"(?:const|let|var|,)\s*([A-Za-z_]\w*)\s*=\s*["']([^"'\n]+)["']"#),
+        try! NSRegularExpression(pattern: #"store\(\s*["']([^"']+)["']\s*,\s*["']([^"'\n]+)["']\s*\)"#),
+    ]
+    private static let rxWorkdirVar = try! NSRegularExpression(pattern: #"\bworkdir\s*:\s*(?:load\(\s*["']([^"']+)["']\s*\)|([A-Za-z_]\w*))"#)
+    private static let rxLoadHelper = try! NSRegularExpression(pattern: #"\$\{\s*load\(\s*["']([^"']+)["']\s*\)\s*\}"#)
+
     static func parse(_ raw: String, fallbackSubject: String? = nil) -> Parsed {
+        let cacheKey = (fallbackSubject.map { raw + "\u{1f}" + $0 } ?? raw) as NSString
+        if let hit = parseCache.object(forKey: cacheKey) { return hit.value }
+        let parsed = parseUncached(raw, fallbackSubject: fallbackSubject)
+        parseCache.setObject(ParsedBox(parsed), forKey: cacheKey)
+        return parsed
+    }
+
+    private static func parseUncached(_ raw: String, fallbackSubject: String? = nil) -> Parsed {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         // 1. Strip internal `// @exec: {...}` directive lines, remembering yield_time_ms if any.
         var directiveYield: Int?
@@ -180,7 +216,7 @@ enum ToolCommand {
         for line in trimmed.components(separatedBy: .newlines) {
             let t = line.trimmingCharacters(in: .whitespaces)
             if t.hasPrefix("// @exec:") || t.hasPrefix("//@exec:") {
-                if let ms = firstInt(in: t, pattern: #""yield_time_ms"\s*:\s*(\d+)"#) { directiveYield = ms }
+                if let ms = firstInt(in: t, rx: rxDirectiveYield) { directiveYield = ms }
                 continue
             }
             keptLines.append(line)
@@ -195,8 +231,8 @@ enum ToolCommand {
 
         // 3. `tools.write_stdin(...)` without `exec_command`: wait or stdin input.
         if body.contains("write_stdin") && !body.contains("exec_command") {
-            let yieldMs = firstInt(in: body, pattern: #"yield_time_ms\s*:\s*(\d+)"#) ?? directiveYield
-            let chars = extractStringProp(in: body, key: "chars") ?? ""
+            let yieldMs = firstInt(in: body, rx: rxWriteYield) ?? directiveYield
+            let chars = extractAllStringProps(in: body, rx: rxCharsProp).first ?? ""
             if chars.isEmpty {
                 let label = yieldMs.map { "等待终端输出 · \(formatSeconds($0))" } ?? "等待终端输出"
                 return Parsed(kind: .wait(ms: yieldMs), shell: "", workdir: nil, title: label, isMonospaceTitle: false, isFileWrite: false)
@@ -209,7 +245,7 @@ enum ToolCommand {
         if body.contains("exec_command") {
             let bindings = extractBindings(in: body)
             let workdir = extractWorkdir(in: body, bindings: bindings)
-            var commands = extractAllStringProps(in: body, key: "cmd")
+            var commands = extractAllStringProps(in: body, rx: rxCmdProp)
             if commands.isEmpty { commands = extractMappedArrayCommands(in: body) }
             let joined = commands.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
             let rawShell: String
@@ -281,14 +317,9 @@ enum ToolCommand {
     }
 
     private static func matchFileHeredoc(_ line: String) -> (path: String, delimiter: String)? {
-        let patterns = [
-            #"(?:^|&&\s*|;\s*)cat\s+>>?\s*['"]?([^\s'"<>]+)['"]?\s*<<-?\s*['"]?([A-Za-z0-9_]+)['"]?"#,
-            #"(?:^|&&\s*|;\s*)cat\s+<<-?\s*['"]?([A-Za-z0-9_]+)['"]?\s*>>?\s*['"]?([^\s'"<>]+)['"]?"#,
-            #"(?:^|&&\s*|;\s*)tee\s+(?:-a\s+)?['"]?([^\s'"<>]+)['"]?\s*<<-?\s*['"]?([A-Za-z0-9_]+)['"]?"#,
-        ]
-        for (i, pat) in patterns.enumerated() {
-            guard let rx = try? NSRegularExpression(pattern: pat),
-                  let m = rx.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
+        guard line.contains("<<") else { return nil }
+        for (i, rx) in rxFileHeredocs.enumerated() {
+            guard let m = rx.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
                   let r1 = Range(m.range(at: 1), in: line), let r2 = Range(m.range(at: 2), in: line) else { continue }
             let a = String(line[r1]), b = String(line[r2])
             return i == 1 ? (b, a) : (a, b)
@@ -297,9 +328,8 @@ enum ToolCommand {
     }
 
     private static func matchInterpreterHeredoc(_ line: String) -> (label: String, delimiter: String)? {
-        let pat = #"\b(python3?|node|bash|sh|zsh|ruby|perl)\b[^<\n]*<<-?\s*['"]?([A-Za-z0-9_]+)['"]?"#
-        guard let rx = try? NSRegularExpression(pattern: pat),
-              let m = rx.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
+        guard line.contains("<<") else { return nil }
+        guard let m = rxInterpHeredoc.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
               let r1 = Range(m.range(at: 1), in: line), let r2 = Range(m.range(at: 2), in: line) else { return nil }
         let cmd = String(line[r1]).lowercased(), delim = String(line[r2])
         let label: String
@@ -331,9 +361,8 @@ enum ToolCommand {
         return s.truncatingRemainder(dividingBy: 1) == 0 ? "\(Int(s)) 秒" : String(format: "%.1f 秒", s)
     }
 
-    private static func firstInt(in text: String, pattern: String) -> Int? {
-        guard let rx = try? NSRegularExpression(pattern: pattern),
-              let m = rx.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+    private static func firstInt(in text: String, rx: NSRegularExpression) -> Int? {
+        guard let m = rx.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
               let r = Range(m.range(at: 1), in: text) else { return nil }
         return Int(text[r])
     }
@@ -372,8 +401,7 @@ enum ToolCommand {
         return out.isEmpty ? nil : (out, s.endIndex)
     }
 
-    private static func extractAllStringProps(in text: String, key: String) -> [String] {
-        guard let rx = try? NSRegularExpression(pattern: #"\b"# + key + #"\s*:\s*(["'`])"#) else { return [] }
+    private static func extractAllStringProps(in text: String, rx: NSRegularExpression) -> [String] {
         var out = [String]()
         var searchStart = text.startIndex
         while searchStart < text.endIndex {
@@ -387,13 +415,8 @@ enum ToolCommand {
         return out
     }
 
-    private static func extractStringProp(in text: String, key: String) -> String? {
-        extractAllStringProps(in: text, key: key).first
-    }
-
     private static func extractMappedArrayCommands(in text: String) -> [String] {
-        guard let rx = try? NSRegularExpression(pattern: #"\[([^\]]+)\]\s*\.map\s*\("#),
-              let m = rx.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+        guard let m = rxMappedArr.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
               let r = Range(m.range(at: 1), in: text) else { return [] }
         let slice = String(text[r])
         var out = [String]()
@@ -409,12 +432,7 @@ enum ToolCommand {
 
     private static func extractBindings(in text: String) -> [String: String] {
         var map = [String: String]()
-        let pats = [
-            #"(?:const|let|var|,)\s*([A-Za-z_]\w*)\s*=\s*["']([^"'\n]+)["']"#,
-            #"store\(\s*["']([^"']+)["']\s*,\s*["']([^"'\n]+)["']\s*\)"#,
-        ]
-        for pat in pats {
-            guard let rx = try? NSRegularExpression(pattern: pat) else { continue }
+        for rx in rxBindings {
             for m in rx.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
                 guard let r1 = Range(m.range(at: 1), in: text), let r2 = Range(m.range(at: 2), in: text) else { continue }
                 map[String(text[r1])] = String(text[r2])
@@ -424,13 +442,11 @@ enum ToolCommand {
     }
 
     private static func extractWorkdir(in text: String, bindings: [String: String]) -> String? {
-        // 1. Literal workdir: "/path/to/dir"
-        if let literal = extractStringProp(in: text, key: "workdir"), !literal.isEmpty {
+        guard text.contains("workdir") else { return nil }
+        if let literal = extractAllStringProps(in: text, rx: rxWorkdirProp).first, !literal.isEmpty {
             return shortPath(literal)
         }
-        // 2. workdir: load("w") or workdir: w
-        if let rx = try? NSRegularExpression(pattern: #"\bworkdir\s*:\s*(?:load\(\s*["']([^"']+)["']\s*\)|([A-Za-z_]\w*))"#),
-           let m = rx.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) {
+        if let m = rxWorkdirVar.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) {
             let key: String? = (m.range(at: 1).location != NSNotFound ? Range(m.range(at: 1), in: text) : Range(m.range(at: 2), in: text)).map { String(text[$0]) }
             if let key, let resolved = bindings[key], !resolved.isEmpty { return shortPath(resolved) }
         }
@@ -443,14 +459,13 @@ enum ToolCommand {
     }
 
     private static func cleanTemplateHelpers(_ shell: String, bindings: [String: String]) -> String {
+        guard shell.contains("load(") else { return shell }
         var out = shell
-        if let rx = try? NSRegularExpression(pattern: #"\$\{\s*load\(\s*["']([^"']+)["']\s*\)\s*\}"#) {
-            let matches = rx.matches(in: out, range: NSRange(out.startIndex..., in: out)).reversed()
-            for m in matches {
-                guard let full = Range(m.range, in: out), let keyR = Range(m.range(at: 1), in: out) else { continue }
-                let key = String(out[keyR])
-                out.replaceSubrange(full, with: bindings[key] ?? "$\(key)")
-            }
+        let matches = rxLoadHelper.matches(in: out, range: NSRange(out.startIndex..., in: out)).reversed()
+        for m in matches {
+            guard let full = Range(m.range, in: out), let keyR = Range(m.range(at: 1), in: out) else { continue }
+            let key = String(out[keyR])
+            out.replaceSubrange(full, with: bindings[key] ?? "$\(key)")
         }
         return out
     }
@@ -459,24 +474,71 @@ enum ToolCommand {
 struct ActivityStep: Identifiable {
     let id: Int
     let event: Event
-    var results: [Event] = []
+    let results: [Event]
+    let parsedCommand: ToolCommand.Parsed?
+    let output: String
+    let exitCode: Int?
+    let durationMs: Int?
+    let status: String?
+    var failed: Bool { status == "失败" || (exitCode.map { $0 != 0 } ?? false) }
 
-    static func group(_ block: ActivityBlock) -> [Self] {
-        var steps = [Self](), calls = [String:Int]()
-        for (offset, event) in block.events.enumerated() {
-            if event.activityType == "result", let call = event.callID, let index = calls[call] {
-                steps[index].results.append(event)
-            } else {
-                if event.kind == "tool", event.activityType != "result", let call = event.callID { calls[call] = steps.count }
-                steps.append(Self(id:block.id+offset,event:event))
+    init(id: Int, event: Event, results: [Event] = []) {
+        self.id = id; self.event = event; self.results = results
+        self.parsedCommand = (event.command.flatMap { $0.isEmpty ? nil : ToolCommand.parse($0, fallbackSubject: event.subject) })
+        let out: String
+        if !results.isEmpty { out = results.count == 1 ? results[0].text : results.map(\.text).joined(separator: "\n") }
+        else if let cmd = event.command, event.text.hasPrefix(cmd + "\n") { out = String(event.text.dropFirst(cmd.count + 1)) }
+        else if event.text == event.toolName || event.text == event.command || event.text == event.subject { out = "" }
+        else { out = event.text }
+        self.output = out
+
+        let code: Int?
+        let tail = String(out.suffix(500))
+        if (tail.contains("exit") || tail.contains("Exit")),
+           let match = Self.rxExitCode.matches(in: tail, range: NSRange(tail.startIndex..., in: tail)).last {
+            var found: Int?
+            for g in 1...3 where match.range(at: g).location != NSNotFound {
+                if let r = Range(match.range(at: g), in: tail), let n = Int(tail[r]) { found = n; break }
             }
+            code = found
+        } else { code = nil }
+        self.exitCode = code
+
+        if let start = event.at, let end = results.last?.at, end >= start {
+            self.durationMs = Int(end - start)
+        } else {
+            let head = String(out.prefix(240))
+            if head.contains("Wall time"),
+               let m = Self.rxWallTime.firstMatch(in: head, range: NSRange(head.startIndex..., in: head)),
+               let r = Range(m.range(at: 1), in: head), let sec = Double(head[r]) {
+                self.durationMs = Int(round(sec * 1000))
+            } else { self.durationMs = nil }
         }
-        return steps
+
+        let state = results.last?.toolStatus ?? event.toolStatus
+        if ["failed", "error", "declined"].contains(state ?? "") || (code != nil && code != 0) { self.status = "失败" }
+        else if ["completed", "success", "succeeded"].contains(state ?? "") { self.status = "成功" }
+        else if state == "inProgress" { self.status = "进行中" }
+        else if !results.isEmpty { self.status = "成功" }
+        else { self.status = nil }
     }
 
-    var parsedCommand: ToolCommand.Parsed? {
-        guard let cmd = event.command, !cmd.isEmpty else { return nil }
-        return ToolCommand.parse(cmd, fallbackSubject: event.subject)
+    static func group(_ block: ActivityBlock) -> [Self] {
+        block.steps
+    }
+
+    static func group(events: [Event], startId: Int) -> [Self] {
+        var raw = [(id: Int, event: Event, results: [Event])](), calls = [String: Int]()
+        raw.reserveCapacity(events.count)
+        for (offset, event) in events.enumerated() {
+            if event.activityType == "result", let call = event.callID, let index = calls[call] {
+                raw[index].results.append(event)
+            } else {
+                if event.kind == "tool", event.activityType != "result", let call = event.callID { calls[call] = raw.count }
+                raw.append((startId + offset, event, []))
+            }
+        }
+        return raw.map { Self(id: $0.id, event: $0.event, results: $0.results) }
     }
 
     /// Clean command for display in the expanded step box (never contains `tools.exec_command` / `@exec`).
@@ -638,47 +700,8 @@ struct ActivityStep: Identifiable {
         if text.hasPrefix("#") { text = String(text.drop { $0 == "#" }).trimmingCharacters(in: .whitespaces) }
         return text.replacingOccurrences(of: "**", with: "").replacingOccurrences(of: "`", with: "")
     }
-    /// Text the call produced, without repeating its name or command.
-    var output: String {
-        if !results.isEmpty { return results.map(\.text).joined(separator:"\n") }
-        if let cmd=event.command, event.text.hasPrefix(cmd+"\n") { return String(event.text.dropFirst(cmd.count+1)) }
-        if event.text == event.toolName || event.text == event.command || event.text == event.subject { return "" }
-        return event.text
-    }
-    var status: String? {
-        let state=results.last?.toolStatus ?? event.toolStatus
-        if ["failed","error","declined"].contains(state ?? "") { return "失败" }
-        if let code = exitCode, code != 0 { return "失败" }
-        if ["completed","success","succeeded"].contains(state ?? "") { return "成功" }
-        if state == "inProgress" { return "进行中" }
-        if !results.isEmpty { return "成功" }
-        return nil
-    }
-    var failed: Bool { status == "失败" || (exitCode.map { $0 != 0 } ?? false) }
-
-    /// Parsed exit code when the tool output reports one (`[exit code: 0]`, `Exit code: 0`, `"exit_code":1`).
-    var exitCode: Int? {
-        let tail = String(output.suffix(500))
-        let pattern = #"(?:\[exit code:\s*(-?\d+)\]|(?:Exit code|exit code|exited with code):\s*(-?\d+)|"exit_code"\s*:\s*(-?\d+))"#
-        guard let regex = try? NSRegularExpression(pattern: pattern),
-              let match = regex.matches(in: tail, range: NSRange(tail.startIndex..., in: tail)).last else { return nil }
-        for g in 1...3 where match.range(at: g).location != NSNotFound {
-            if let r = Range(match.range(at: g), in: tail), let code = Int(tail[r]) { return code }
-        }
-        return nil
-    }
-
-    /// Step execution duration in milliseconds from native timestamps or Codex's `Wall time X.X seconds`.
-    var durationMs: Int? {
-        if let start = event.at, let end = results.last?.at, end >= start { return Int(end - start) }
-        let head = String(output.prefix(240))
-        if let rx = try? NSRegularExpression(pattern: #"Wall time:?\s*(\d+(?:\.\d+)?)\s*seconds?"#),
-           let m = rx.firstMatch(in: head, range: NSRange(head.startIndex..., in: head)),
-           let r = Range(m.range(at: 1), in: head), let sec = Double(head[r]) {
-            return Int(round(sec * 1000))
-        }
-        return nil
-    }
+    private static let rxExitCode = try! NSRegularExpression(pattern: #"(?:\[exit code:\s*(-?\d+)\]|(?:Exit code|exit code|exited with code):\s*(-?\d+)|"exit_code"\s*:\s*(-?\d+))"#)
+    private static let rxWallTime = try! NSRegularExpression(pattern: #"Wall time:?\s*(\d+(?:\.\d+)?)\s*seconds?"#)
 
     /// Compact duration shown at the right edge of a timeline row (`0.8s`, `18s`, `2:13`).
     var shortDuration: String? {
@@ -1052,13 +1075,19 @@ enum ModelName {
 }
 
 enum TitleSpacing {
+    private static let cache: NSCache<NSString, NSString> = { let c = NSCache<NSString, NSString>(); c.countLimit = 2000; return c }()
     /// A space between Chinese and Latin letters or digits, as in most of the titles.
     static func apply(_ text: String) -> String {
+        if text.utf8.allSatisfy({ $0 < 0x80 }) { return text }
+        let key = text as NSString
+        if let hit = cache.object(forKey: key) { return hit as String }
         var out = "", previous: Character?
+        out.reserveCapacity(text.utf8.count + 8)
         for c in text {
             if let p = previous, (isHan(p) && isLatin(c)) || (isLatin(p) && isHan(c)) { out.append(" ") }
             out.append(c); previous = c
         }
+        cache.setObject(out as NSString, forKey: key)
         return out
     }
     private static func isHan(_ c: Character) -> Bool {

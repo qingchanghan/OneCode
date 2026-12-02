@@ -1,9 +1,12 @@
 import SwiftUI
 
-struct TranscriptView: View {
+struct TranscriptView: View, Equatable {
     let events: [Event]
     let start: Int
     let agent: String
+    /// Monotonic counter incremented when `events` changes; lets Equatable skip body re-evaluation
+    /// when unrelated Conversation state (draft typing, focus, status, metrics, following) changes.
+    var revision: Int = 0
     /// Message block that matches the find bar, highlighted.
     var highlight: Int? = nil
     @State private var expanded = Set<Int>()
@@ -11,13 +14,21 @@ struct TranscriptView: View {
     @State private var rangeAnchor: Int?
     @Environment(\.colorScheme) private var scheme
 
+    static func == (lhs: TranscriptView, rhs: TranscriptView) -> Bool {
+        guard lhs.start == rhs.start, lhs.agent == rhs.agent, lhs.expandAll == rhs.expandAll,
+              lhs.highlight == rhs.highlight, lhs.events.count == rhs.events.count else { return false }
+        if lhs.revision > 0 && rhs.revision > 0 { return lhs.revision == rhs.revision }
+        return lhs.events == rhs.events
+    }
+
     private var expandAll = false
     /// Development aid: ONECODE_TOUR_EXPAND=2 also opens every step detail; =3 opens outputs too.
     private var expandLevel: Int {
         Int(ProcessInfo.processInfo.environment["ONECODE_TOUR_EXPAND"] ?? "") ?? (expandAll ? 1 : 0)
     }
-    init(events: [Event], start: Int, agent: String, expandAll: Bool = false, highlight: Int? = nil) {
-        self.events = events; self.start = start; self.agent = agent; self.highlight = highlight; self.expandAll = expandAll
+    init(events: [Event], start: Int, agent: String, revision: Int = 0, expandAll: Bool = false, highlight: Int? = nil) {
+        self.events = events; self.start = start; self.agent = agent; self.revision = revision
+        self.highlight = highlight; self.expandAll = expandAll
         if expandAll {
             let all = Set(start..<(start + events.count))
             _expanded = State(initialValue: all); _details = State(initialValue: all)

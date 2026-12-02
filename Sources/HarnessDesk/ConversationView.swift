@@ -50,7 +50,7 @@ struct Conversation: View {
     @State private var ownerError = ""
     @State private var historyRequest = 0
     @State private var sourceRevision: String?
-    @State private var revision = 0
+    @State private var revision = 1
     @State private var following = true
     @State private var pending = [String]()
     @AppStorage("reading.size") private var readingSize = 13.0
@@ -118,8 +118,17 @@ struct Conversation: View {
             if let native = ref.nativeId { return try await Worker.call(args + ["attachment", session.agent, session.id, native]) }
             return try await Worker.call(args + ["image", session.agent, session.id, String(ref.index), String(ref.part)])
         }
-        .task(id: owner?.connected) { if owner?.connected == true { await loadInfo() } }
+        .task(id: owner?.connected) {
+            if owner?.connected == true && nativeInfo == nil { await loadInfo() }
+        }
         .task {
+            // If a freshly cached page is already painted, let the UI finish its switch frame cleanly
+            // before spawning background refresh subprocesses.
+            if !events.isEmpty && owner?.running != true,
+               let cached = ConversationCache.shared.entry(session.key),
+               Date().timeIntervalSince(cached.stamp) < 8 {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+            }
             while !Task.isCancelled {
                 await refresh(waitForChange: true)
                 let delay: UInt64 = sourceRevision != nil && before == nil && trouble.isEmpty ? 100_000_000 : 3_000_000_000
@@ -336,9 +345,10 @@ struct Conversation: View {
                             }
                         }.font(.system(size: 12)).buttonStyle(.borderless).frame(maxWidth: .infinity)
                     }
-                    TranscriptView(events: events, start: pageStart, agent: session.agent,
+                    TranscriptView(events: events, start: pageStart, agent: session.agent, revision: revision,
                                    expandAll: ProcessInfo.processInfo.environment["ONECODE_TOUR_EXPAND"] != nil,
                                    highlight: finding && !hits.isEmpty ? hits[min(hitIndex, hits.count - 1)] : nil)
+                        .equatable()
                         .font(.system(size: readingSize))
                     if before == nil {
                         // Sent messages show at once; the native record replaces them when it lands.
@@ -716,10 +726,11 @@ struct Conversation: View {
             let watch = waitForChange && cursor == nil ? (sourceRevision.map { ["--after", $0] } ?? []) : []
             let h: History = try await Worker.call(args + ["history", session.agent, session.id] + paging + watch)
             guard request == historyRequest, cursor == before, !Task.isCancelled else { return }
+            let unchanged = sourceRevision != nil && sourceRevision == h.revision && !events.isEmpty && pageStart == h.start
             sourceRevision = h.revision
             if cursor == nil { ConversationCache.shared.store(session.key, history: h) }
             pageStart = h.start
-            if events != h.items {
+            if !unchanged && events != h.items {
                 // Decide before the new rows change the layout, which would make us look scrolled up.
                 let stick = following && cursor == nil
                 // New messages at the end fade in; a page swap (switching, paging) is instant.

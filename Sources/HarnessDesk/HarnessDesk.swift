@@ -172,6 +172,33 @@ final class ConversationCache: @unchecked Sendable {
             entry.history = history; entry.stamp = Date()
             entries[key] = entry; touch(key)
         }
+        // Pre-parse the newest visible Markdown replies and recent tool commands off the main thread
+        // so switching into this conversation paints immediately without Foundation Markdown jank.
+        let replies = Array(history.items.filter { $0.kind == "assistant" }.suffix(14))
+        let tools = Array(history.items.filter { $0.command != nil }.suffix(40))
+        Task.detached(priority: .utility) {
+            for e in replies {
+                let blocks = Markdown.blocks(e.text)
+                for block in blocks {
+                    switch block {
+                    case .paragraph(let t), .heading(_, let t): _ = Markdown.inline(t)
+                    case .list(_, _, let items):
+                        for item in items {
+                            for b in item.blocks {
+                                if case .paragraph(let t) = b { _ = Markdown.inline(t) }
+                            }
+                        }
+                    case .table(let h, _, let rows):
+                        for cell in h { _ = Markdown.inline(cell) }
+                        for row in rows { for cell in row { _ = Markdown.inline(cell) } }
+                    default: break
+                    }
+                }
+            }
+            for e in tools {
+                if let cmd = e.command, !cmd.isEmpty { _ = ToolCommand.parse(cmd, fallbackSubject: e.subject) }
+            }
+        }
     }
     func store(_ key: String, owner: Owner?) { locked { entries[key]?.owner = owner } }
     func store(_ key: String, info: NativeInfo) { locked { entries[key]?.info = info } }

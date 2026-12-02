@@ -432,11 +432,16 @@ final class ReplyTextView: NSTextView {
     // MARK: code copy buttons
 
     private var copyButtons = [NSButton]()
+    private var lastButtonKey: MarkdownAttributed.Key?
+    private var lastButtonWidth: CGFloat = -1
     override func layout() { super.layout(); placeCopyButtons() }
     override func setFrameSize(_ size: NSSize) { super.setFrameSize(size); placeCopyButtons() }
 
     /// A small copy button on the top-right of each code block, as before the switch to one text view.
     func placeCopyButtons() {
+        let w = bounds.width.rounded()
+        if lastButtonKey == renderedKey && lastButtonWidth == w { return }
+        lastButtonKey = renderedKey; lastButtonWidth = w
         guard let storage = textStorage, let layout = layoutManager, let container = textContainer else { return }
         var marks = [(NSRange, CodeBlockMark)]()
         storage.enumerateAttribute(.codeBlock, in: NSRange(location: 0, length: storage.length)) { value, range, _ in
@@ -561,11 +566,29 @@ enum MarkdownAttributed {
         return out
     }
 
+    private static let rxLinkStrip = try! NSRegularExpression(pattern: #"\[([^\]]+)\]\([^)]+\)"#)
+    private static let rxFastDelta = try! NSRegularExpression(pattern: #"^快\s*[\d.]+\s*%"#)
+    private static let rxSlowDelta = try! NSRegularExpression(pattern: #"^慢\s*[\d.]+\s*%"#)
+    private static let rxNumericCell = try! NSRegularExpression(pattern: #"^[-+−~≈]?[\d.,]+\s*(?:%|ms|s|x|×|GB|MB|KB|K|M|B|tok/s)?(?:\s*(?:→|->)\s*[-+−~≈]?[\d.,]+\s*(?:%|ms|s|x|×|GB|MB|KB|K|M|B|tok/s)?)?(?:\s*\([+-−]?[\d.]+%?\))?$"#)
+    private static let rxMultiSpace = try! NSRegularExpression(pattern: #" {2,}"#)
+    private static var docIcons = [String: NSImage]()
+    private static func docIcon(pointSize: CGFloat, dark: Bool) -> NSImage? {
+        let key = "\(Int(pointSize * 2))-\(dark)"
+        if let hit = docIcons[key] { return hit }
+        let iconTint = dark ? NSColor(red: 0.56, green: 0.63, blue: 0.90, alpha: 0.85)
+                            : NSColor(red: 0.20, green: 0.24, blue: 0.42, alpha: 0.78)
+        let img = NSImage(systemSymbolName: "doc.text", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: pointSize, weight: .regular)
+                .applying(.init(paletteColors: [iconTint])))
+        if let img { docIcons[key] = img }
+        return img
+    }
+
     /// Display width of a cell: CJK counts double, Markdown syntax does not count.
     static func displayWidth(_ text: String) -> Int {
         var plain = text.replacingOccurrences(of: "**", with: "").replacingOccurrences(of: "`", with: "")
-        if let regex = try? NSRegularExpression(pattern: #"\[([^\]]+)\]\([^)]+\)"#) {
-            plain = regex.stringByReplacingMatches(in: plain, range: NSRange(plain.startIndex..., in: plain), withTemplate: "$1")
+        if plain.contains("](") {
+            plain = rxLinkStrip.stringByReplacingMatches(in: plain, range: NSRange(plain.startIndex..., in: plain), withTemplate: "$1")
         }
         return plain.unicodeScalars.reduce(0) { $0 + ($1.value > 0x2E80 ? 2 : 1) }
     }
@@ -628,10 +651,12 @@ enum MarkdownAttributed {
     /// Speedup / regression cell colouring: "快 x%" green, "慢 x%" red (Item 16).
     static func deltaColor(_ text: String, dark: Bool) -> NSColor? {
         let clean = text.replacingOccurrences(of: "**", with: "").trimmingCharacters(in: .whitespaces)
-        if clean.range(of: #"^快\s*[\d.]+\s*%"#, options: .regularExpression) != nil {
+        guard clean.hasPrefix("快") || clean.hasPrefix("慢") else { return nil }
+        let range = NSRange(clean.startIndex..., in: clean)
+        if rxFastDelta.firstMatch(in: clean, range: range) != nil {
             return dark ? NSColor(red: 0.42, green: 0.82, blue: 0.54, alpha: 1) : NSColor(red: 0.08, green: 0.52, blue: 0.25, alpha: 1)
         }
-        if clean.range(of: #"^慢\s*[\d.]+\s*%"#, options: .regularExpression) != nil {
+        if rxSlowDelta.firstMatch(in: clean, range: range) != nil {
             return dark ? NSColor(red: 0.95, green: 0.46, blue: 0.46, alpha: 1) : NSColor(red: 0.78, green: 0.15, blue: 0.15, alpha: 1)
         }
         return nil
@@ -710,18 +735,16 @@ enum MarkdownAttributed {
                         attrs[.foregroundColor] = Theme.inkNS
                         attrs[.mdFileChip] = true
                         // Collapse stray double spaces (e.g. "SBO  调度代码").
-                        let cleaned = piece.replacingOccurrences(of: #" {2,}"#, with: " ", options: .regularExpression)
+                        let cleaned = piece.contains("  ")
+                            ? MarkdownAttributed.rxMultiSpace.stringByReplacingMatches(in: piece, range: NSRange(piece.startIndex..., in: piece), withTemplate: " ")
+                            : piece
                         if cleaned.count <= 30 {
                             // Word joiner keeps short CJK/Latin file chips on one line as a single unit.
                             piece = cleaned.map { $0 == " " ? "\u{00A0}" : String($0) }.joined(separator: "\u{2060}")
                         } else {
                             piece = cleaned
                         }
-                        let iconTint = dark ? NSColor(red: 0.56, green: 0.63, blue: 0.90, alpha: 0.85)
-                                            : NSColor(red: 0.20, green: 0.24, blue: 0.42, alpha: 0.78)
-                        if let symbol = NSImage(systemSymbolName: "doc.text", accessibilityDescription: nil)?
-                            .withSymbolConfiguration(.init(pointSize: font.pointSize - 2, weight: .regular)
-                                .applying(.init(paletteColors: [iconTint]))) {
+                        if let symbol = MarkdownAttributed.docIcon(pointSize: font.pointSize - 2, dark: dark) {
                             let attachment = NSTextAttachment()
                             attachment.image = symbol
                             attachment.bounds = NSRect(x: 0, y: floor((f.capHeight - symbol.size.height) / 2),
@@ -886,10 +909,11 @@ enum MarkdownAttributed {
                     table.setWidth(indent, type: .absoluteValueType, for: .margin, edge: .minX)
                     table.setWidth(10, type: .absoluteValueType, for: .margin, edge: .maxY)
                     // Numeric & comparison columns (e.g. "97.32% → 97.28%", "40.46 ms") use tabular digits.
-                    let numPattern = #"^[-+−~≈]?[\d.,]+\s*(?:%|ms|s|x|×|GB|MB|KB|K|M|B|tok/s)?(?:\s*(?:→|->)\s*[-+−~≈]?[\d.,]+\s*(?:%|ms|s|x|×|GB|MB|KB|K|M|B|tok/s)?)?(?:\s*\([+-−]?[\d.]+%?\))?$"#
                     let numeric = (0..<table.numberOfColumns).map { column in
                         let values = rows.compactMap { column < $0.count ? $0[column].trimmingCharacters(in: .whitespaces) : nil }.filter { !$0.isEmpty }
-                        return !values.isEmpty && values.allSatisfy { $0.range(of: numPattern, options: .regularExpression) != nil }
+                        return !values.isEmpty && values.allSatisfy {
+                            MarkdownAttributed.rxNumericCell.firstMatch(in: $0, range: NSRange($0.startIndex..., in: $0)) != nil
+                        }
                     }
                     // Hoist "≈" prefixes from numeric columns into the header so digits align cleanly (Item 16).
                     let hoistApprox = (0..<table.numberOfColumns).map { column in

@@ -277,8 +277,12 @@ struct MacSidebar: View {
     @State private var collapsed = Set<String>()
     @State private var expandedProjects = Set<String>()
     @State private var hostsOpen = false
-    @State private var prefetching: Task<Void, Never>?
-    @State private var hovered: String?
+    /// Non-observed hover prefetch handle: moving the pointer across rows must not re-render the sidebar.
+    private final class HoverPrefetch {
+        var key: String?
+        var task: Task<Void, Never>?
+    }
+    @State private var hoverPrefetch = HoverPrefetch()
     @State private var renaming: Session?
     @State private var drafted = Drafts.keys
     @State private var newTitle = ""
@@ -461,10 +465,12 @@ struct MacSidebar: View {
 
     @ViewBuilder private var recentList: some View {
         let rows = filtered
+        let duplicates = Self.duplicateTitles(in: rows)
+        let localOnly = markLocalOnly
         let pinned = store.search.isEmpty ? pins.compactMap { key in rows.first { $0.key == key } } : []
         if !pinned.isEmpty {
             heading("置顶", symbol: "pin")
-            ForEach(pinned, id: \.key) { row($0, keyPrefix: "pin") }
+            ForEach(pinned, id: \.key) { row($0, keyPrefix: "pin", localOnly: localOnly, duplicates: duplicates) }
         }
         let visible = Array(rows.prefix(recentLimit))
         let buckets = Dictionary(grouping: visible) { Bucket.of($0.updated) }
@@ -472,7 +478,7 @@ struct MacSidebar: View {
             if let items = buckets[bucket] {
                 heading(bucket.title)
                 // Reordering when a conversation moves to the top glides instead of jumping.
-                ForEach(items, id: \.key) { session in row(session).transition(.opacity) }
+                ForEach(items, id: \.key) { session in row(session, localOnly: localOnly, duplicates: duplicates).transition(.opacity) }
                     .animation(Theme.spring, value: items.map(\.key))
             }
         }
@@ -500,7 +506,10 @@ struct MacSidebar: View {
     }
 
     @ViewBuilder private var projectList: some View {
-        let groups = Dictionary(grouping: filtered) { $0.host + "\u{1f}" + $0.project }
+        let rows = filtered
+        let duplicates = Self.duplicateTitles(in: rows)
+        let localOnly = markLocalOnly
+        let groups = Dictionary(grouping: rows) { $0.host + "\u{1f}" + $0.project }
             .map { ProjectGroup(id: $0.key, host: $0.value[0].host, project: $0.value[0].project, sessions: $0.value) }
             .sorted { ($0.sessions.first?.updated ?? 0) > ($1.sessions.first?.updated ?? 0) }
         let names = Dictionary(grouping: groups, by: \.name).filter { $0.value.count > 1 }.keys
@@ -527,7 +536,9 @@ struct MacSidebar: View {
                 }
             if open {
                 let all = expandedProjects.contains(group.id)
-                ForEach(group.sessions.prefix(all ? group.sessions.count : 5), id: \.key) { row($0, indent: 16, showsProject: false) }
+                ForEach(group.sessions.prefix(all ? group.sessions.count : 5), id: \.key) {
+                    row($0, indent: 16, showsProject: false, localOnly: localOnly, duplicates: duplicates)
+                }
                 if group.sessions.count > 5 {
                     Button(all ? "收起" : "显示全部 \(group.sessions.count) 个") {
                         if all { expandedProjects.remove(group.id) } else { expandedProjects.insert(group.id) }
@@ -556,16 +567,17 @@ struct MacSidebar: View {
     }
 
     /// Titles that appear more than once in the visible list get a quiet disambiguating tag (Item 25).
-    private var duplicateTitles: Set<String> {
-        var counts = [String: Int]()
-        for s in filtered { counts[s.shortTitle, default: 0] += 1 }
+    /// Computed ONCE per list render instead of per row (avoids O(N²) scans on every click).
+    private static func duplicateTitles(in list: [Session]) -> Set<String> {
+        var counts = [String: Int](minimumCapacity: list.count)
+        for s in list { counts[s.shortTitle, default: 0] += 1 }
         return Set(counts.filter { $0.value > 1 }.keys)
     }
 
-    private func row(_ session: Session, keyPrefix: String = "", indent: CGFloat = 0, showsProject: Bool = true) -> some View {
+    private func row(_ session: Session, keyPrefix: String = "", indent: CGFloat = 0, showsProject: Bool = true,
+                     localOnly: Bool = false, duplicates: Set<String> = []) -> some View {
         let selected = session.key == store.selected?.key && !creating
-        let localOnly = markLocalOnly
-        let duplicate = duplicateTitles.contains(session.shortTitle)
+        let duplicate = duplicates.contains(session.shortTitle)
         let disambiguator: String? = duplicate ? (
             !session.folder.isEmpty && !session.shortTitle.contains(session.folder)
                 ? session.folder
@@ -620,15 +632,18 @@ struct MacSidebar: View {
             .help([session.title, session.agent + " · " + session.machine, session.project].filter { !$0.isEmpty }.joined(separator: "\n"))
             .onHover { inside in
                 if inside {
-                    hovered = session.key
-                    prefetching?.cancel()
+                    hoverPrefetch.key = session.key
+                    hoverPrefetch.task?.cancel()
                     guard session.key != store.selected?.key else { return }
-                    prefetching = Task {
+                    hoverPrefetch.task = Task {
                         try? await Task.sleep(nanoseconds: 120_000_000)
                         guard !Task.isCancelled else { return }
                         await ConversationCache.shared.prefetch(session)
                     }
-                } else if hovered == session.key { hovered = nil; prefetching?.cancel() }
+                } else if hoverPrefetch.key == session.key {
+                    hoverPrefetch.key = nil
+                    hoverPrefetch.task?.cancel()
+                }
             }
             .contextMenu {
                 if session.canControl && !(session.host == "local" && session.agent == "Codex") {
