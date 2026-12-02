@@ -376,6 +376,7 @@ struct MacSidebar: View {
                         }.frame(maxWidth: .infinity).padding(.top, 40)
                     }
                 }.padding(.horizontal, 8).padding(.bottom, 12)
+                    .overlayScrollbars()
             }.onChange(of: store.selected?.key) { _, key in
                 guard let key else { return }
                 withAnimation(.easeOut(duration: 0.15)) { reader.scrollTo(key) }
@@ -554,15 +555,36 @@ struct MacSidebar: View {
         return remote > store.sessions.count - remote
     }
 
+    /// Titles that appear more than once in the visible list get a quiet disambiguating tag (Item 25).
+    private var duplicateTitles: Set<String> {
+        var counts = [String: Int]()
+        for s in filtered { counts[s.shortTitle, default: 0] += 1 }
+        return Set(counts.filter { $0.value > 1 }.keys)
+    }
+
     private func row(_ session: Session, keyPrefix: String = "", indent: CGFloat = 0, showsProject: Bool = true) -> some View {
         let selected = session.key == store.selected?.key && !creating
         let localOnly = markLocalOnly
+        let duplicate = duplicateTitles.contains(session.shortTitle)
+        let disambiguator: String? = duplicate ? (
+            !session.folder.isEmpty && !session.shortTitle.contains(session.folder)
+                ? session.folder
+                : String(session.id.suffix(4))
+        ) : nil
         return Button { open(session) } label: {
             HStack(spacing: Theme.Space.s) {
                 AgentTile(agent: session.agent, running: runs.running.contains(session.key))
-                Text(verbatim: session.shortTitle).font(.system(size: 13, weight: selected ? .medium : .regular)).lineLimit(1)
-                    .foregroundStyle(selected ? Theme.accent(scheme)
-                                     : session.archived == true || hidden.contains(session.key) ? Theme.text3(scheme) : Theme.text1(scheme))
+                HStack(spacing: 5) {
+                    Text(verbatim: session.shortTitle).font(.system(size: 13, weight: selected ? .medium : .regular)).lineLimit(1)
+                        .foregroundStyle(selected ? Theme.accent(scheme)
+                                         : session.archived == true || hidden.contains(session.key) ? Theme.text3(scheme) : Theme.text1(scheme))
+                    if let disambiguator {
+                        Text(verbatim: disambiguator).font(.system(size: 10.5)).foregroundStyle(Theme.text3(scheme)).lineLimit(1)
+                            .padding(.horizontal, 4).frame(height: 16)
+                            .background(Theme.subtle(scheme), in: RoundedRectangle(cornerRadius: 4))
+                            .fixedSize()
+                    }
+                }
                 Spacer(minLength: Theme.Space.xs)
                 if drafted.contains(session.key) && !selected {
                     Image(systemName: "pencil.line").font(.system(size: 10)).foregroundStyle(Theme.accent(scheme)).help("有未发送的草稿")
@@ -859,8 +881,10 @@ struct SegmentedPills<Value: Hashable>: View {
                         .background {
                             if on {
                                 RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .fill(scheme == .dark ? Color.white.opacity(0.12) : .white)
-                                    .shadow(color: .black.opacity(scheme == .dark ? 0.3 : 0.08), radius: 1.5, y: 1)
+                                    .fill(scheme == .dark ? Color.white.opacity(0.15) : .white)
+                                    .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .strokeBorder(Color.white.opacity(scheme == .dark ? 0.08 : 0), lineWidth: 0.6))
+                                    .shadow(color: .black.opacity(scheme == .dark ? 0.35 : 0.08), radius: 1.5, y: 1)
                                     .matchedGeometryEffect(id: "pill", in: pill)
                             }
                         }

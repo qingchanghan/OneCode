@@ -1,4 +1,4 @@
-import {meters,activityRuns,activitySteps,runSummary} from './conversation.mjs'
+import {meters,activityRuns,activitySteps,runSummary,unwrapCommand,parseQuestionReplies} from './conversation.mjs'
 import {inline as inlineMarkdown, plainText, render as renderMarkdown, codeTokens} from './markdown.mjs'
 import {exchange, importKey, PairingError} from './transport.mjs'
 const byId = id => document.getElementById(id)
@@ -456,6 +456,20 @@ function timelineItems(events,start) {
       const event=run.items[0]
       const notice=backgroundNotice(event)
       if (notice) { awaitingByline=true; return noticeRow(notice,event) }
+      const qa=parseQuestionReplies(event)
+      if (qa) {
+        awaitingByline=true
+        const wrap=node('div',null,'qaTurn')
+        const card=node('div',null,'qaCard')
+        const head=node('div',null,'qaHead')
+        head.append(node('strong',(current?.agent || 'Agent')+' 提问'), node('span','✓ 已回答','qaBadge'))
+        card.append(head)
+        for (const p of qa) card.append(node('p',p.question,'qaQ'))
+        wrap.append(card)
+        const ans=qa.map(p=>p.answer).filter(Boolean).join('\n')
+        if (ans) wrap.append(renderEvent({...event, text:ans}))
+        return wrap
+      }
       if (event.kind==='user') awaitingByline=true
       const showsByline = event.kind==='assistant' && awaitingByline
       if (showsByline) awaitingByline=false
@@ -472,10 +486,15 @@ function timelineItems(events,start) {
     for (const {id,event,results} of steps) {
       const label=({diff:'文件修改',goal:'目标',clock:'时间上下文',tool:'工具调用',summary:'思考摘要',result:'工具结果'})[event.activityType || event.kind] || '步骤'
       const named=event.kind==='tool' && event.toolName
-      let title=(event.summary || event.subject || event.command || (named ? '' : event.text) || label).split('\n').find(l=>l.trim()) || label
+      const parsed=event.command ? unwrapCommand(event.command, event.subject) : null
+      let title=(event.summary && !/@exec|tools\./.test(event.summary) ? event.summary : null) || parsed?.title || event.subject || (named ? '' : event.text) || label
+      title=String(title).split('\n').find(l=>l.trim()) || label
       // Reasoning summaries start with a Markdown heading; show it as text.
       if (event.kind==='summary') title=title.replace(/^#+\s*/,'').replace(/\*\*|__|`/g,'')
-      const detail=disclosure('step'+id,(named ? event.toolName : label)+' · '+title.slice(0,90))
+      const msStep=(event.at && results[results.length-1]?.at >= event.at) ? results[results.length-1].at - event.at : null
+      const durTag=msStep>=50 ? (msStep<10000 ? (msStep/1000).toFixed(1)+'s' : msStep<60000 ? Math.floor(msStep/1000)+'s' : Math.floor(msStep/60000)+':'+String(Math.floor(msStep%60000/1000)).padStart(2,'0')) : ''
+      const isExec=named && /^(exec|bash|shell|commandexecution|exec_command|run_command)$/i.test(event.toolName) && parsed?.kind!=='wait'
+      const detail=disclosure('step'+id,[(isExec ? '' : (parsed?.kind==='wait' ? '等待' : (named ? event.toolName : label))), title.slice(0,90), durTag].filter(Boolean).join(' · '))
       const status=results[results.length-1]?.toolStatus || event.toolStatus
       if (event.activityType === 'diff') {
         const own=named && event.text===event.toolName ? null : event.text
@@ -486,16 +505,16 @@ function timelineItems(events,start) {
         markdown(prose,event.text)
         detail.append(prose)
       } else {
-        const cmd=event.command ? '$ '+event.command : (event.subject || null)
+        const cleanCmd=parsed ? (parsed.shell ? '$ '+parsed.shell : null) : (event.subject && !/@exec|tools\./.test(event.subject) ? event.subject : null)
         const own=named && (event.text===event.toolName || event.text===event.command || event.text===event.subject) ? null : event.text
         const out=[own,...results.map(r=>r.text)].filter(Boolean).join('\n')
         const box=node('div',null,'stepBox')
-        if (cmd) {
+        if (cleanCmd) {
           const bar=node('div',null,'stepCmd')
-          const pre=node('pre',cmd)
+          const pre=node('pre',cleanCmd)
           const wrapBtn=node('button','换行','wrapToggle'); wrapBtn.type='button'
           wrapBtn.onclick=()=>{const on=box.classList.toggle('wrap'); wrapBtn.classList.toggle('on',on)}
-          bar.append(pre,wrapBtn,copyButton(()=>event.command || cmd,'复制命令'))
+          bar.append(pre,wrapBtn,copyButton(()=>parsed?.shell || cleanCmd,'复制命令'))
           box.append(bar)
         }
         if (out) {

@@ -62,20 +62,49 @@ struct Event: Decodable, Hashable {
         return round.map { "第 \($0) 轮" } ?? ""
     }
 
-    var displayText: String {
-        guard kind == "user" else { return text }
+    /// An agent question and the user's answer parsed from `<send_user_message_question_reply>`.
+    struct QuestionReply: Hashable {
+        let question: String
+        let answer: String
+    }
+
+    var questionReplies: [QuestionReply]? {
+        guard kind == "user" else { return nil }
         let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let opening = "<send_user_message_question_reply>", closing = "</send_user_message_question_reply>"
-        if value.hasPrefix(opening), value.hasSuffix(closing) {
-            let payload = value.dropFirst(opening.count).dropLast(closing.count)
-            if let answers = try? JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [[String: Any]] {
-                let pairs = answers.compactMap { row -> String? in
-                    guard let question = row["question"] as? String, let answer = row["answer"] as? String else { return nil }
-                    return question + "\n" + answer
-                }
-                if !pairs.isEmpty && pairs.count == answers.count { return pairs.joined(separator: "\n\n") }
-            }
+        guard value.hasPrefix(opening), value.hasSuffix(closing) else { return nil }
+        let payload = value.dropFirst(opening.count).dropLast(closing.count)
+        guard let rows = try? JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [[String: Any]] else { return nil }
+        let pairs = rows.compactMap { row -> QuestionReply? in
+            guard let q = row["question"] as? String, let a = row["answer"] as? String else { return nil }
+            let qt = q.trimmingCharacters(in: .whitespacesAndNewlines)
+            let at = a.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !qt.isEmpty else { return nil }
+            return QuestionReply(question: qt, answer: at)
         }
+        return pairs.isEmpty ? nil : pairs
+    }
+
+    /// Context-only user wrappers injected by native clients (Codex apps, DSH runtime/checkpoint/skill blocks).
+    var isContextWrapper: Bool {
+        if ["instructions", "environment"].contains(activityType ?? "") { return true }
+        guard kind == "user" else { return false }
+        let v = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (v.hasPrefix("<external_codex_apps_") && v.hasSuffix(">"))
+            || v.hasPrefix("<system-reminder>")
+            || v.hasPrefix("Current runtime context.")
+            || v.hasPrefix("This is an automatically generated checkpoint")
+            || v == "</compacted-summary>"
+            || v.hasPrefix("## Primary Request and Intent")
+    }
+
+    var displayText: String {
+        guard kind == "user" else { return text }
+        // User bubble holds ONLY what the user actually wrote; the agent's question renders in QuestionCard.
+        if let replies = questionReplies {
+            return replies.map(\.answer).filter { !$0.isEmpty }.joined(separator: "\n")
+        }
+        let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if value.hasPrefix("# Files mentioned by the user:"), let request = value.range(of: "\n## My request:\n") {
             let names = value[..<request.lowerBound].components(separatedBy: .newlines).filter { $0.hasPrefix("## ") }
                 .map { String($0.dropFirst(3).components(separatedBy: ": ").first ?? "") }
@@ -85,6 +114,7 @@ struct Event: Decodable, Hashable {
         return text
     }
     var activityLabel: String {
+        if isContextWrapper && activityType == nil { return "页面上下文" }
         switch activityType {
         case "clock": return "时间上下文"
         case "goal": return "目标"
@@ -100,7 +130,12 @@ struct Event: Decodable, Hashable {
             }
         }
     }
-    var isActivity: Bool { ["tool", "summary", "activity"].contains(kind) || activityType != nil }
+    /// Progress commentary is promoted to primary prose between collapsed tool runs; context wrappers fold away.
+    var isActivity: Bool {
+        if activityType == "commentary" { return false }
+        if isContextWrapper { return true }
+        return ["tool", "summary", "activity"].contains(kind) || activityType != nil
+    }
 }
 struct Usage: Decodable {
     let prompt, output, cached, window, fresh: Int?

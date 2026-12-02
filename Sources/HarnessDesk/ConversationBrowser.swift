@@ -98,11 +98,33 @@ struct ActivityBlock: Identifiable {
     let events: [Event]
     let isProcess: Bool
     var durationMs: Int?
+
+    /// True when this process block contains only native context wrappers (instructions / environment).
+    var isContextOnly: Bool {
+        isProcess && !events.isEmpty && events.allSatisfy { $0.isContextWrapper }
+    }
+
+    /// Best duration for this block: native turn duration, timestamp span across events, or sum of step durations.
+    var effectiveDurationMs: Int? {
+        if let ms = durationMs, ms >= 0 { return ms }
+        let times = events.compactMap(\.at).filter { $0 > 0 }
+        if let first = times.min(), let last = times.max(), last > first { return Int(last - first) }
+        let stepDurations = ActivityStep.group(self).compactMap(\.durationMs)
+        if !stepDurations.isEmpty { return stepDurations.reduce(0, +) }
+        return nil
+    }
+
     var durationText: String? {
-        guard let ms = durationMs, ms >= 0 else { return nil }
-        if ms < 1000 { return "< 1 秒" }
+        guard let ms = effectiveDurationMs, ms >= 0 else { return nil }
+        return Self.formatDuration(ms)
+    }
+
+    static func formatDuration(_ ms: Int) -> String {
+        if ms < 1000 { return String(format: "%.1fs", max(0.1, Double(ms) / 1000)) }
         let seconds = ms / 1000
-        return seconds < 60 ? "\(seconds) 秒" : "\(seconds / 60) 分 \(seconds % 60) 秒"
+        if seconds < 60 { return "\(seconds) 秒" }
+        let mins = seconds / 60, rem = seconds % 60
+        return rem == 0 ? "\(mins) 分" : "\(mins) 分 \(rem) 秒"
     }
 
     static func timeline(_ items: [Event], start: Int) -> [Self] {
@@ -115,7 +137,8 @@ struct ActivityBlock: Identifiable {
         for (index, event) in items.enumerated() {
             let position = start + index
             if event.isActivity {
-                if let previous = pending.last, previous.turnId != event.turnId { flush() }
+                // Keep context-wrapper groups separate from tool execution runs so they can attach to the user bubble.
+                if let previous = pending.last, previous.turnId != event.turnId || previous.isContextWrapper != event.isContextWrapper { flush() }
                 if pending.isEmpty { first = position }
                 pending.append(event)
             } else {
@@ -124,15 +147,312 @@ struct ActivityBlock: Identifiable {
             }
         }
         flush()
-        // A native turn can contain multiple activity runs separated by messages.
-        // Show its duration once, next to the final visible run in that turn.
+        // Attach turn duration to the final tool run of each turn (earlier runs in the same turn
+        // compute their own timestamp span via `effectiveDurationMs`).
         var timed = Set<String>()
-        for i in blocks.indices.reversed() where blocks[i].isProcess {
+        for i in blocks.indices.reversed() where blocks[i].isProcess && !blocks[i].isContextOnly {
             guard let event = blocks[i].events.first, let turn = event.turnId,
                   let ms = event.turnDurationMs, timed.insert(turn).inserted else { continue }
             blocks[i].durationMs = ms
         }
         return blocks
+    }
+}
+
+/// Unwraps Codex JS exec wrappers (`tools.exec_command`, `tools.write_stdin`, `// @exec:`),
+/// extracts clean shell commands + workdir, and builds human-readable titles for heredocs/scripts.
+enum ToolCommand {
+    enum Kind: Equatable { case shell, wait(ms: Int?), stdin, raw }
+    struct Parsed: Equatable {
+        let kind: Kind
+        let shell: String
+        let workdir: String?
+        let title: String
+        let isMonospaceTitle: Bool
+        let isFileWrite: Bool
+    }
+
+    static func parse(_ raw: String, fallbackSubject: String? = nil) -> Parsed {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 1. Strip internal `// @exec: {...}` directive lines, remembering yield_time_ms if any.
+        var directiveYield: Int?
+        var keptLines = [String]()
+        for line in trimmed.components(separatedBy: .newlines) {
+            let t = line.trimmingCharacters(in: .whitespaces)
+            if t.hasPrefix("// @exec:") || t.hasPrefix("//@exec:") {
+                if let ms = firstInt(in: t, pattern: #""yield_time_ms"\s*:\s*(\d+)"#) { directiveYield = ms }
+                continue
+            }
+            keptLines.append(line)
+        }
+        let body = keptLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // 2. Empty after stripping directive → wait step.
+        if body.isEmpty {
+            let label = formatWait(directiveYield)
+            return Parsed(kind: .wait(ms: directiveYield), shell: "", workdir: nil, title: label, isMonospaceTitle: false, isFileWrite: false)
+        }
+
+        // 3. `tools.write_stdin(...)` without `exec_command`: wait or stdin input.
+        if body.contains("write_stdin") && !body.contains("exec_command") {
+            let yieldMs = firstInt(in: body, pattern: #"yield_time_ms\s*:\s*(\d+)"#) ?? directiveYield
+            let chars = extractStringProp(in: body, key: "chars") ?? ""
+            if chars.isEmpty {
+                let label = yieldMs.map { "等待终端输出 · \(formatSeconds($0))" } ?? "等待终端输出"
+                return Parsed(kind: .wait(ms: yieldMs), shell: "", workdir: nil, title: label, isMonospaceTitle: false, isFileWrite: false)
+            }
+            let one = firstMeaningfulLine(chars) ?? chars
+            return Parsed(kind: .stdin, shell: chars, workdir: nil, title: "终端输入：\(one)", isMonospaceTitle: false, isFileWrite: false)
+        }
+
+        // 4. Codex JS wrapper: `tools.exec_command({workdir:..., cmd:...})` or `[...].map(cmd => tools.exec_command(...))`.
+        if body.contains("exec_command") {
+            let bindings = extractBindings(in: body)
+            let workdir = extractWorkdir(in: body, bindings: bindings)
+            var commands = extractAllStringProps(in: body, key: "cmd")
+            if commands.isEmpty { commands = extractMappedArrayCommands(in: body) }
+            let joined = commands.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawShell: String
+            if !joined.isEmpty {
+                rawShell = joined
+            } else if let fb = fallbackSubject?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !fb.isEmpty, !fb.contains("tools."), !fb.contains("@exec") {
+                rawShell = fb
+            } else {
+                rawShell = body
+            }
+            // Replace JS template-literal helpers like `${load("ss")}` with shell variables (`$ss`) so `load(` never leaks.
+            let cleanShell = cleanTemplateHelpers(rawShell, bindings: bindings)
+            let summary = smartShellTitle(cleanShell)
+            return Parsed(kind: .shell, shell: cleanShell, workdir: workdir, title: summary.title,
+                          isMonospaceTitle: summary.monospace, isFileWrite: summary.isFileWrite)
+        }
+
+        // 5. Plain shell command.
+        let summary = smartShellTitle(body)
+        return Parsed(kind: .shell, shell: body, workdir: nil, title: summary.title,
+                      isMonospaceTitle: summary.monospace, isFileWrite: summary.isFileWrite)
+    }
+
+    static func smartShellTitle(_ shell: String) -> (title: String, monospace: Bool, isFileWrite: Bool) {
+        let lines = shell.components(separatedBy: .newlines)
+        // Check for heredoc writing a file or running an interpreter near the start of the script.
+        for (idx, line) in lines.prefix(6).enumerated() {
+            let t = line.trimmingCharacters(in: .whitespaces)
+            if t.isEmpty || isBoilerplate(t) { continue }
+            // File write heredoc: `cat > file <<'EOF'`, `cat <<'EOF' > file`, `tee file <<'EOF'`
+            if let fileWrite = matchFileHeredoc(t) {
+                let count = heredocBodyCount(lines: lines, startAfter: idx, delimiter: fileWrite.delimiter)
+                let base = fileWrite.path.split(separator: "/").last.map(String.init) ?? fileWrite.path
+                let suffix = count > 0 ? " · \(count) 行" : ""
+                return ("写入 \(base)\(suffix)", false, true)
+            }
+            // Interpreter heredoc: `python3 - <<'PY'`, `node - <<'JS'`, `bash <<'SH'`
+            if let interp = matchInterpreterHeredoc(t) {
+                let count = heredocBodyCount(lines: lines, startAfter: idx, delimiter: interp.delimiter)
+                let suffix = count > 0 ? " · \(count) 行" : ""
+                return ("运行 \(interp.label) 脚本\(suffix)", false, false)
+            }
+            break
+        }
+        // Otherwise pick the first non-boilerplate meaningful line.
+        let first = firstMeaningfulLine(shell) ?? lines.first?.trimmingCharacters(in: .whitespaces) ?? shell
+        return (first, true, false)
+    }
+
+    private static func isBoilerplate(_ t: String) -> Bool {
+        if t.hasPrefix("#") { return true }
+        let lower = t.lowercased()
+        if lower == "set -e" || lower == "set -u" || lower == "set -eu" || lower == "set -ex"
+            || lower == "set -eux" || lower == "set -euo pipefail" || lower == "set -eo pipefail"
+            || lower.hasPrefix("set -o ") || lower.hasPrefix("shopt ") { return true }
+        if t == #"cd "$(dirname "$0")""# || t == "cd '$(dirname \"$0\")'" { return true }
+        return false
+    }
+
+    private static func firstMeaningfulLine(_ text: String) -> String? {
+        for raw in text.prefix(1500).components(separatedBy: .newlines) {
+            let t = raw.trimmingCharacters(in: .whitespaces)
+            if t.isEmpty || isBoilerplate(t) { continue }
+            return t
+        }
+        return text.prefix(400).components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }.first { !$0.isEmpty }
+    }
+
+    private static func matchFileHeredoc(_ line: String) -> (path: String, delimiter: String)? {
+        let patterns = [
+            #"(?:^|&&\s*|;\s*)cat\s+>>?\s*['"]?([^\s'"<>]+)['"]?\s*<<-?\s*['"]?([A-Za-z0-9_]+)['"]?"#,
+            #"(?:^|&&\s*|;\s*)cat\s+<<-?\s*['"]?([A-Za-z0-9_]+)['"]?\s*>>?\s*['"]?([^\s'"<>]+)['"]?"#,
+            #"(?:^|&&\s*|;\s*)tee\s+(?:-a\s+)?['"]?([^\s'"<>]+)['"]?\s*<<-?\s*['"]?([A-Za-z0-9_]+)['"]?"#,
+        ]
+        for (i, pat) in patterns.enumerated() {
+            guard let rx = try? NSRegularExpression(pattern: pat),
+                  let m = rx.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
+                  let r1 = Range(m.range(at: 1), in: line), let r2 = Range(m.range(at: 2), in: line) else { continue }
+            let a = String(line[r1]), b = String(line[r2])
+            return i == 1 ? (b, a) : (a, b)
+        }
+        return nil
+    }
+
+    private static func matchInterpreterHeredoc(_ line: String) -> (label: String, delimiter: String)? {
+        let pat = #"\b(python3?|node|bash|sh|zsh|ruby|perl)\b[^<\n]*<<-?\s*['"]?([A-Za-z0-9_]+)['"]?"#
+        guard let rx = try? NSRegularExpression(pattern: pat),
+              let m = rx.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
+              let r1 = Range(m.range(at: 1), in: line), let r2 = Range(m.range(at: 2), in: line) else { return nil }
+        let cmd = String(line[r1]).lowercased(), delim = String(line[r2])
+        let label: String
+        if cmd.hasPrefix("python") { label = "Python" }
+        else if cmd == "node" { label = "Node.js" }
+        else if cmd == "ruby" { label = "Ruby" }
+        else if cmd == "perl" { label = "Perl" }
+        else { label = "Shell" }
+        return (label, delim)
+    }
+
+    private static func heredocBodyCount(lines: [String], startAfter idx: Int, delimiter: String) -> Int {
+        var count = 0
+        for line in lines.dropFirst(idx + 1) {
+            if line.trimmingCharacters(in: .whitespaces) == delimiter { break }
+            count += 1
+        }
+        return count
+    }
+
+    private static func formatWait(_ ms: Int?) -> String {
+        guard let ms, ms > 0 else { return "等待" }
+        return "等待 \(formatSeconds(ms))"
+    }
+
+    private static func formatSeconds(_ ms: Int) -> String {
+        if ms < 1000 { return "\(ms) 毫秒" }
+        let s = Double(ms) / 1000
+        return s.truncatingRemainder(dividingBy: 1) == 0 ? "\(Int(s)) 秒" : String(format: "%.1f 秒", s)
+    }
+
+    private static func firstInt(in text: String, pattern: String) -> Int? {
+        guard let rx = try? NSRegularExpression(pattern: pattern),
+              let m = rx.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              let r = Range(m.range(at: 1), in: text) else { return nil }
+        return Int(text[r])
+    }
+
+    /// Reads JS string literal starting at `quoteIndex` (which must be `"`, `'`, or `` ` ``).
+    private static func readJSString(_ s: String, from quoteIndex: String.Index) -> (value: String, end: String.Index)? {
+        let quote = s[quoteIndex]
+        guard quote == "\"" || quote == "'" || quote == "`" else { return nil }
+        var i = s.index(after: quoteIndex)
+        var out = ""
+        while i < s.endIndex {
+            let c = s[i]
+            if c == "\\" {
+                let next = s.index(after: i)
+                guard next < s.endIndex else { break }
+                let esc = s[next]
+                switch esc {
+                case "n": out.append("\n")
+                case "r": out.append("\r")
+                case "t": out.append("\t")
+                case "\\": out.append("\\")
+                case "\"": out.append("\"")
+                case "'": out.append("'")
+                case "`": out.append("`")
+                case "$": out.append("$")
+                default: out.append(esc)
+                }
+                i = s.index(after: next)
+                continue
+            }
+            if c == quote { return (out, s.index(after: i)) }
+            out.append(c)
+            i = s.index(after: i)
+        }
+        // Truncated command: return what we parsed so far.
+        return out.isEmpty ? nil : (out, s.endIndex)
+    }
+
+    private static func extractAllStringProps(in text: String, key: String) -> [String] {
+        guard let rx = try? NSRegularExpression(pattern: #"\b"# + key + #"\s*:\s*(["'`])"#) else { return [] }
+        var out = [String]()
+        var searchStart = text.startIndex
+        while searchStart < text.endIndex {
+            let nsRange = NSRange(searchStart..<text.endIndex, in: text)
+            guard let m = rx.firstMatch(in: text, range: nsRange),
+                  let qRange = Range(m.range(at: 1), in: text),
+                  let parsed = readJSString(text, from: qRange.lowerBound) else { break }
+            out.append(parsed.value)
+            searchStart = parsed.end
+        }
+        return out
+    }
+
+    private static func extractStringProp(in text: String, key: String) -> String? {
+        extractAllStringProps(in: text, key: key).first
+    }
+
+    private static func extractMappedArrayCommands(in text: String) -> [String] {
+        guard let rx = try? NSRegularExpression(pattern: #"\[([^\]]+)\]\s*\.map\s*\("#),
+              let m = rx.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              let r = Range(m.range(at: 1), in: text) else { return [] }
+        let slice = String(text[r])
+        var out = [String]()
+        var idx = slice.startIndex
+        while idx < slice.endIndex {
+            if slice[idx] == "\"" || slice[idx] == "'" || slice[idx] == "`",
+               let parsed = readJSString(slice, from: idx) {
+                out.append(parsed.value); idx = parsed.end
+            } else { idx = slice.index(after: idx) }
+        }
+        return out
+    }
+
+    private static func extractBindings(in text: String) -> [String: String] {
+        var map = [String: String]()
+        let pats = [
+            #"(?:const|let|var|,)\s*([A-Za-z_]\w*)\s*=\s*["']([^"'\n]+)["']"#,
+            #"store\(\s*["']([^"']+)["']\s*,\s*["']([^"'\n]+)["']\s*\)"#,
+        ]
+        for pat in pats {
+            guard let rx = try? NSRegularExpression(pattern: pat) else { continue }
+            for m in rx.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
+                guard let r1 = Range(m.range(at: 1), in: text), let r2 = Range(m.range(at: 2), in: text) else { continue }
+                map[String(text[r1])] = String(text[r2])
+            }
+        }
+        return map
+    }
+
+    private static func extractWorkdir(in text: String, bindings: [String: String]) -> String? {
+        // 1. Literal workdir: "/path/to/dir"
+        if let literal = extractStringProp(in: text, key: "workdir"), !literal.isEmpty {
+            return shortPath(literal)
+        }
+        // 2. workdir: load("w") or workdir: w
+        if let rx = try? NSRegularExpression(pattern: #"\bworkdir\s*:\s*(?:load\(\s*["']([^"']+)["']\s*\)|([A-Za-z_]\w*))"#),
+           let m = rx.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) {
+            let key: String? = (m.range(at: 1).location != NSNotFound ? Range(m.range(at: 1), in: text) : Range(m.range(at: 2), in: text)).map { String(text[$0]) }
+            if let key, let resolved = bindings[key], !resolved.isEmpty { return shortPath(resolved) }
+        }
+        return nil
+    }
+
+    private static func shortPath(_ path: String) -> String {
+        let parts = path.split(separator: "/")
+        return parts.count <= 2 ? path : parts.suffix(2).joined(separator: "/")
+    }
+
+    private static func cleanTemplateHelpers(_ shell: String, bindings: [String: String]) -> String {
+        var out = shell
+        if let rx = try? NSRegularExpression(pattern: #"\$\{\s*load\(\s*["']([^"']+)["']\s*\)\s*\}"#) {
+            let matches = rx.matches(in: out, range: NSRange(out.startIndex..., in: out)).reversed()
+            for m in matches {
+                guard let full = Range(m.range, in: out), let keyR = Range(m.range(at: 1), in: out) else { continue }
+                let key = String(out[keyR])
+                out.replaceSubrange(full, with: bindings[key] ?? "$\(key)")
+            }
+        }
+        return out
     }
 }
 
@@ -153,11 +473,60 @@ struct ActivityStep: Identifiable {
         }
         return steps
     }
+
+    var parsedCommand: ToolCommand.Parsed? {
+        guard let cmd = event.command, !cmd.isEmpty else { return nil }
+        return ToolCommand.parse(cmd, fallbackSubject: event.subject)
+    }
+
+    /// Clean command for display in the expanded step box (never contains `tools.exec_command` / `@exec`).
+    var cleanCommand: String? {
+        guard let p = parsedCommand else { return nil }
+        return p.shell.isEmpty ? nil : p.shell
+    }
+
+    var workdir: String? { parsedCommand?.workdir }
+
+    var isWaitStep: Bool {
+        if let name = event.toolName?.lowercased(), name == "wait" || name == "sleep" { return true }
+        if case .wait = parsedCommand?.kind { return true }
+        return false
+    }
+
+    var isDefaultExec: Bool {
+        guard event.kind == "tool", event.activityType == nil else { return false }
+        let n = (event.toolName ?? "").lowercased()
+        return ["exec", "bash", "shell", "commandexecution", "exec_command", "run_command"].contains(n) && !isWaitStep
+    }
+
+    /// Concise Chinese type badge shown ONLY when the step is not a default shell command (Item 4).
+    var typeTag: String? {
+        if isDefaultExec { return nil }
+        if isWaitStep { return "等待" }
+        if event.activityType == "diff" { return "修改" }
+        if event.activityType == "clock" { return "时间" }
+        if event.activityType == "goal" { return "目标" }
+        if event.kind == "summary" { return "思考" }
+        let n = (event.toolName ?? "").lowercased()
+        if n.contains("question") || n.contains("user_input") { return "提问" }
+        if n.contains("read") || n == "view" { return "读取" }
+        if n.contains("edit") || n.contains("write") || n.contains("patch") { return "编辑" }
+        if n.contains("grep") || n.contains("glob") || n == "search" || n.contains("find") || n == "ls" || n.contains("list") { return "搜索" }
+        if n.contains("web") || n.contains("fetch") || n.contains("browser") { return "网页" }
+        if n.contains("agent") || n == "task" { return "子代理" }
+        if n.contains("todo") || n.contains("plan") { return "计划" }
+        if n.contains("skill") { return "技能" }
+        if n.contains("job") { return "任务" }
+        return event.toolName
+    }
+
     var symbol: String {
+        if isWaitStep { return "clock" }
         if event.activityType == "diff" { return "doc.badge.plus" }
         if event.activityType == "clock" { return "clock" }
         if event.activityType == "goal" { return "target" }
-        let name=(event.toolName ?? "").lowercased()
+        let name = (event.toolName ?? "").lowercased()
+        if name.contains("question") || name.contains("user_input") { return "questionmark.bubble" }
         if name.contains("read") || name == "view" { return "doc.text" }
         if name.contains("grep") || name.contains("glob") || name == "search" || name.contains("find") { return "magnifyingglass" }
         if name.contains("web") || name.contains("fetch") || name.contains("browser") { return "globe" }
@@ -166,20 +535,22 @@ struct ActivityStep: Identifiable {
         if name.contains("agent") || name == "task" { return "person.2" }
         if name.contains("skill") { return "sparkles" }
         if name.contains("todo") || name.contains("plan") { return "checklist" }
+        if parsedCommand?.isFileWrite == true { return "pencil" }
         if event.kind == "tool" { return "terminal" }
         return event.kind == "summary" ? "text.alignleft" : "text.bubble"
     }
-    /// One-line description of a run of steps, e.g. "运行 3 条命令 · 读取 2 个文件".
+
+    /// One-line concrete summary of a run of steps (no vague "其他 N 步").
     static func summary(_ steps: [ActivityStep]) -> String {
-        // Context the native client injected (project rules, environment, clock, goal).
         let context: Set<String> = ["instructions", "environment", "clock", "goal"]
-        if !steps.isEmpty, steps.allSatisfy({ context.contains($0.event.activityType ?? "") }) {
+        if !steps.isEmpty, steps.allSatisfy({ $0.event.isContextWrapper || context.contains($0.event.activityType ?? "") }) {
             var seen = [String]()
             for step in steps where !seen.contains(step.event.activityLabel) { seen.append(step.event.activityLabel) }
             return seen.joined(separator: " · ")
         }
-        var commands = 0, reads = 0, edits = 0, searches = 0, web = 0, thoughts = 0, other = 0
+        var commands = 0, reads = 0, edits = 0, searches = 0, web = 0, thoughts = 0, waits = 0, questions = 0, agents = 0, plans = 0
         for step in steps {
+            if step.isWaitStep { waits += 1; continue }
             switch step.symbol {
             case "terminal": commands += 1
             case "doc.text": reads += 1
@@ -187,43 +558,74 @@ struct ActivityStep: Identifiable {
             case "magnifyingglass", "folder": searches += 1
             case "globe": web += 1
             case "text.alignleft": thoughts += 1
-            default: other += 1
+            case "questionmark.bubble": questions += 1
+            case "person.2": agents += 1
+            case "checklist", "sparkles": plans += 1
+            default: commands += 1
             }
         }
         var parts = [String]()
         if commands > 0 { parts.append("运行 \(commands) 条命令") }
-        if edits > 0 { parts.append("修改 \(edits) 个文件") }
+        if edits > 0 { parts.append("编辑 \(edits) 个文件") }
         if reads > 0 { parts.append("读取 \(reads) 个文件") }
         if searches > 0 { parts.append("搜索 \(searches) 次") }
         if web > 0 { parts.append("访问网页 \(web) 次") }
-        if parts.isEmpty && steps.count == 1, let only = steps.first {
-            // A lone non-tool step (time context, progress note) is clearer by its own label.
-            let label = only.event.activityType == "clock" ? only.event.activityLabel : only.title
-            return String(label.prefix(60))
-        }
-        if parts.isEmpty && thoughts > 0 { parts.append("思考") }
-        if other > 0 && parts.count < 3 { parts.append(parts.isEmpty ? "\(other) 个步骤" : "其他 \(other) 步") }
-        return parts.prefix(3).joined(separator: " · ")
+        if agents > 0 { parts.append("子代理 \(agents) 次") }
+        if questions > 0 { parts.append("向用户提问") }
+        if waits > 0 && parts.count < 3 { parts.append("等待 \(waits) 次") }
+        if thoughts > 0 && parts.isEmpty { parts.append(thoughts == 1 ? "思考" : "思考 \(thoughts) 次") }
+        if plans > 0 && parts.isEmpty { parts.append("更新计划") }
+        let failedCount = steps.filter(\.failed).count
+        if failedCount > 0 { parts.append("\(failedCount) 条失败") }
+        if parts.isEmpty, let only = steps.first { return String(only.title.prefix(60)) }
+        return parts.prefix(4).joined(separator: " · ")
     }
-    /// Tool name shown before the title, for native tool calls only.
+
+    /// Legacy name accessor kept for callers; timeline uses `typeTag` now.
     var name: String? {
         guard event.kind == "tool", event.activityType == nil, let tool = event.toolName, !tool.isEmpty else { return nil }
         return tool
     }
+
     private static func firstLine(_ text: String) -> String? {
         text.prefix(600).split(whereSeparator: \.isNewline).lazy
             .map { $0.trimmingCharacters(in: .whitespaces) }.first { !$0.isEmpty }
     }
+
+    /// True when `title` is a literal shell command or path (renders in monospace).
+    var isMonospaceTitle: Bool {
+        if let summary = event.summary?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !summary.isEmpty, !summary.contains("@exec"), !summary.contains("tools.") { return false }
+        if let parsed = parsedCommand { return parsed.isMonospaceTitle }
+        if event.kind == "summary" || isWaitStep { return false }
+        if event.subject != nil && event.kind == "tool" { return true }
+        return false
+    }
+
     var title: String {
         if event.activityType == "clock" { return event.activityLabel }
-        for candidate in [event.summary, event.subject, event.command] {
-            if let candidate, let line = Self.firstLine(candidate) { return line }
+        let lowerTool = (event.toolName ?? "").lowercased()
+        if lowerTool.contains("request_user_input") || lowerTool == "ask_user_question" { return "向用户提问" }
+        // Prefer model-authored description when clean.
+        if let summary = event.summary?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !summary.isEmpty, !summary.contains("@exec"), !summary.contains("tools."),
+           let line = Self.firstLine(summary) {
+            return line
+        }
+        // Unwrapped command (heredoc title, wait label, or first meaningful shell line).
+        if let parsed = parsedCommand, !parsed.title.isEmpty { return parsed.title }
+        if isWaitStep {
+            if let ms = durationMs, ms >= 1000 { return "等待 \(ActivityBlock.formatDuration(ms))" }
+            return "等待任务完成"
+        }
+        if let subj = event.subject, !subj.contains("@exec"), !subj.contains("tools."), let line = Self.firstLine(subj) {
+            return line
         }
         if let tool = event.toolName, event.text == tool { return tool }
         let line = Self.firstLine(event.text) ?? event.activityLabel
-        // Reasoning summaries start with a Markdown heading ("**Comparing logs**"); show it as text.
         return event.kind == "summary" ? Self.unmarked(line) : line
     }
+
     /// A paragraph without a leading "#" heading marker (bold stays, it renders).
     static func headingless(_ text: String) -> String {
         text.hasPrefix("#") ? String(text.drop { $0 == "#" }).trimmingCharacters(in: .whitespaces) : text
@@ -246,20 +648,73 @@ struct ActivityStep: Identifiable {
     var status: String? {
         let state=results.last?.toolStatus ?? event.toolStatus
         if ["failed","error","declined"].contains(state ?? "") { return "失败" }
+        if let code = exitCode, code != 0 { return "失败" }
         if ["completed","success","succeeded"].contains(state ?? "") { return "成功" }
         if state == "inProgress" { return "进行中" }
+        if !results.isEmpty { return "成功" }
         return nil
     }
-    /// Parsed exit code when the tool output reports one (`[exit code: 0]`, `Exit code: 0`, etc.).
+    var failed: Bool { status == "失败" || (exitCode.map { $0 != 0 } ?? false) }
+
+    /// Parsed exit code when the tool output reports one (`[exit code: 0]`, `Exit code: 0`, `"exit_code":1`).
     var exitCode: Int? {
-        let tail = String(output.suffix(400))
-        let pattern = #"(?:\[exit code:\s*(-?\d+)\]|(?:Exit code|exit code|exited with code):\s*(-?\d+))"#
+        let tail = String(output.suffix(500))
+        let pattern = #"(?:\[exit code:\s*(-?\d+)\]|(?:Exit code|exit code|exited with code):\s*(-?\d+)|"exit_code"\s*:\s*(-?\d+))"#
         guard let regex = try? NSRegularExpression(pattern: pattern),
               let match = regex.matches(in: tail, range: NSRange(tail.startIndex..., in: tail)).last else { return nil }
-        for g in 1...2 where match.range(at: g).location != NSNotFound {
+        for g in 1...3 where match.range(at: g).location != NSNotFound {
             if let r = Range(match.range(at: g), in: tail), let code = Int(tail[r]) { return code }
         }
         return nil
+    }
+
+    /// Step execution duration in milliseconds from native timestamps or Codex's `Wall time X.X seconds`.
+    var durationMs: Int? {
+        if let start = event.at, let end = results.last?.at, end >= start { return Int(end - start) }
+        let head = String(output.prefix(240))
+        if let rx = try? NSRegularExpression(pattern: #"Wall time:?\s*(\d+(?:\.\d+)?)\s*seconds?"#),
+           let m = rx.firstMatch(in: head, range: NSRange(head.startIndex..., in: head)),
+           let r = Range(m.range(at: 1), in: head), let sec = Double(head[r]) {
+            return Int(round(sec * 1000))
+        }
+        return nil
+    }
+
+    /// Compact duration shown at the right edge of a timeline row (`0.8s`, `18s`, `2:13`).
+    var shortDuration: String? {
+        guard let ms = durationMs, ms >= 50 else { return nil }
+        return Self.compactDuration(ms)
+    }
+
+    static func compactDuration(_ ms: Int) -> String {
+        if ms < 10_000 { return String(format: "%.1fs", max(0.1, Double(ms) / 1000)) }
+        let sec = ms / 1000
+        if sec < 60 { return "\(sec)s" }
+        return "\(sec / 60):\(String(format: "%02d", sec % 60))"
+    }
+
+    /// Live status for a running turn: what step is currently active, total step count, and start time.
+    struct LiveState {
+        let label: String
+        let stepCount: Int
+        let startedAt: Double?
+    }
+
+    static func liveStatus(events: [Event], start: Int) -> LiveState {
+        // Slice events after the newest user message.
+        let tailStart = events.lastIndex(where: { $0.kind == "user" && !$0.isContextWrapper && $0.backgroundNotice == nil })
+            .map { $0 + 1 } ?? 0
+        let tail = Array(events[tailStart...])
+        let blocks = ActivityBlock.timeline(tail, start: start + tailStart)
+        let allSteps = blocks.filter { $0.isProcess && !$0.isContextOnly }.flatMap { ActivityStep.group($0) }
+        let startedAt = tail.compactMap(\.at).filter { $0 > 0 }.min()
+        if let active = allSteps.last(where: { $0.status == "进行中" }) ?? allSteps.last {
+            let short = String(active.title.prefix(36))
+            let verb = active.isWaitStep || active.title.hasPrefix("等待") || active.title.hasPrefix("写入") || active.title.hasPrefix("运行")
+                ? "正在\(short)" : "正在运行 \(short)"
+            return LiveState(label: verb, stepCount: allSteps.count, startedAt: startedAt)
+        }
+        return LiveState(label: "正在思考", stepCount: 0, startedAt: startedAt)
     }
 }
 
@@ -545,7 +1000,7 @@ enum MessageSpan {
         return events.enumerated().compactMap { offset, event in
             let index = start + offset
             guard index >= low, index <= high, ["user", "assistant"].contains(event.kind), !event.isActivity,
-                  event.backgroundNotice == nil else { return nil }
+                  event.activityType != "commentary", event.backgroundNotice == nil else { return nil }
             return event
         }
     }

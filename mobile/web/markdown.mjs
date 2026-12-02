@@ -261,6 +261,12 @@ export function render(parent, text, options = {}) {
           if (['高','较高','大','❌','失败','阻塞','Blocking'].includes(t)) return 'err'
           return null
         }
+        const deltaOf = s => {
+          const t = String(s || '').replace(/\*\*/g, '').trim()
+          if (/^快\s*[\d.]+\s*%/.test(t)) return 'ok'
+          if (/^慢\s*[\d.]+\s*%/.test(t)) return 'err'
+          return null
+        }
         block.header.forEach((cell, i) => {
           const th = el('th', null, compact[i] ? 'compact' : undefined); th.style.textAlign = block.alignments[i]; th.append(...spans(cell)); head.append(th)
         })
@@ -269,8 +275,9 @@ export function render(parent, text, options = {}) {
           const tr = el('tr')
           row.forEach((cell, i) => {
             const td = el('td', null, compact[i] ? 'compact' : undefined); td.style.textAlign = block.alignments[i]
-            const grade = gradeOf(cell)
+            const grade = gradeOf(cell), delta = !grade ? deltaOf(cell) : null
             if (grade) td.append(el('span', String(cell).replace(/\*\*/g, '').trim(), 'grade grade-' + grade))
+            else if (delta) td.append(el('span', String(cell).replace(/\*\*/g, '').trim(), 'delta-' + delta))
             else td.append(...spans(cell))
             tr.append(td)
           })

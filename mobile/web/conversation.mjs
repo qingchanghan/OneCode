@@ -59,12 +59,78 @@ export function meters(history,info) {
 export function activityRuns(events,start) {
   const runs=[]
   for (const [index,event] of events.entries()) {
-    const process=!event.images?.length && (event.activityType || ['tool','activity','summary','attachment'].includes(event.kind))
+    const isComment = event.activityType === 'commentary'
+    const isContext = ['instructions','environment'].includes(event.activityType) ||
+      (event.kind==='user' && /^<external_codex_apps_[a-z_]+>[\s\S]*<\/external_codex_apps_[a-z_]+>$/.test((event.text||'').trim()))
+    const process=!isComment && !event.images?.length && (isContext || event.activityType || ['tool','activity','summary','attachment'].includes(event.kind))
     const last=runs[runs.length-1]
-    if (process && last?.process && last.turn===event.turnId) last.items.push(event)
-    else runs.push({id:start+index,turn:event.turnId,process:!!process,items:[event]})
+    if (process && last?.process && last.turn===event.turnId && !!last.contextOnly===isContext) last.items.push(event)
+    else runs.push({id:start+index,turn:event.turnId,process:!!process,contextOnly:isContext,items:[event]})
   }
   return runs
+}
+
+/// Unwraps Codex JS exec wrappers (`tools.exec_command`, `tools.write_stdin`, `// @exec:`)
+/// and extracts clean shell commands + readable titles for heredocs/scripts.
+export function unwrapCommand(raw, fallbackSubject) {
+  let yieldMs = null
+  const kept = []
+  for (const line of String(raw || '').trim().split('\n')) {
+    const t = line.trim()
+    if (/^\/\/\s*@exec:/.test(t)) {
+      const m = t.match(/"yield_time_ms"\s*:\s*(\d+)/)
+      if (m) yieldMs = Number(m[1])
+      continue
+    }
+    kept.push(line)
+  }
+  const body = kept.join('\n').trim()
+  const fmtWait = ms => !ms ? '等待' : ms < 1000 ? `等待 ${ms} 毫秒` : `等待 ${ms % 1000 === 0 ? ms/1000 : (ms/1000).toFixed(1)} 秒`
+  if (!body) return {kind:'wait', shell:'', title:fmtWait(yieldMs), mono:false}
+  if (/write_stdin/.test(body) && !/exec_command/.test(body)) {
+    const ym = body.match(/yield_time_ms\s*:\s*(\d+)/); if (ym) yieldMs = Number(ym[1])
+    const cm = body.match(/chars\s*:\s*(["'])([\s\S]*?)\1/)
+    if (!cm || !cm[2]) return {kind:'wait', shell:'', title:'等待终端输出' + (yieldMs ? ' · ' + fmtWait(yieldMs).replace(/^等待 /,'') : ''), mono:false}
+    return {kind:'stdin', shell:cm[2], title:'终端输入：' + cm[2].split('\n')[0], mono:false}
+  }
+  let shell = body
+  if (/exec_command/.test(body)) {
+    const unq = (q, s) => q === '"' ? (()=>{try{return JSON.parse('"'+s+'"')}catch{return s}})() : s.replace(/\\(.)/g,'$1')
+    const found = [...body.matchAll(/\bcmd\s*:\s*(["'`])((?:\\[\s\S]|(?!\1)[^\\])*)\1/g)].map(m => unq(m[1], m[2]))
+    shell = found.length ? found.join('\n') : (fallbackSubject && !/tools\.|@exec/.test(fallbackSubject) ? fallbackSubject : body)
+  }
+  const lines = shell.split('\n')
+  const boiler = l => !l || l.startsWith('#') || /^set\s+-[euox]+(\s+pipefail)?$/i.test(l) || /^set\s+-o\s+/i.test(l) || /^shopt\s+/i.test(l)
+  for (let i = 0; i < Math.min(6, lines.length); i++) {
+    const t = lines[i].trim()
+    if (boiler(t)) continue
+    const fm = t.match(/cat\s+>>?\s*['"]?([^\s'"<>]+)['"]?\s*<<-?\s*['"]?(\w+)['"]?/) || t.match(/tee\s+(?:-a\s+)?['"]?([^\s'"<>]+)['"]?\s*<<-?\s*['"]?(\w+)['"]?/)
+    if (fm) {
+      let n = 0; for (let j = i + 1; j < lines.length && lines[j].trim() !== fm[2]; j++) n++
+      return {kind:'shell', shell, title:`写入 ${fm[1].split('/').pop()}${n ? ` · ${n} 行` : ''}`, mono:false}
+    }
+    const im = t.match(/\b(python3?|node|bash|sh|zsh|ruby|perl)\b[^<\n]*<<-?\s*['"]?(\w+)['"]?/)
+    if (im) {
+      let n = 0; for (let j = i + 1; j < lines.length && lines[j].trim() !== im[2]; j++) n++
+      const lang = im[1].startsWith('python') ? 'Python' : im[1]==='node' ? 'Node.js' : im[1]==='ruby' ? 'Ruby' : im[1]==='perl' ? 'Perl' : 'Shell'
+      return {kind:'shell', shell, title:`运行 ${lang} 脚本${n ? ` · ${n} 行` : ''}`, mono:false}
+    }
+    return {kind:'shell', shell, title:t, mono:true}
+  }
+  return {kind:'shell', shell, title:(lines.find(l => !boiler(l.trim())) || lines[0] || '').trim(), mono:true}
+}
+
+export function parseQuestionReplies(event) {
+  if (event?.kind !== 'user') return null
+  const v = String(event.text || '').trim()
+  const open = '<send_user_message_question_reply>', close = '</send_user_message_question_reply>'
+  if (!v.startsWith(open) || !v.endsWith(close)) return null
+  try {
+    const rows = JSON.parse(v.slice(open.length, -close.length))
+    if (!Array.isArray(rows)) return null
+    const pairs = rows.filter(r => r && typeof r.question === 'string' && r.question.trim()).map(r => ({question:r.question.trim(), answer:String(r.answer || '').trim()}))
+    return pairs.length ? pairs : null
+  } catch { return null }
 }
 
 export function activitySteps(run) {

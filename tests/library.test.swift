@@ -47,7 +47,7 @@ enum LibraryChecks {
         let timed = Event(kind: "tool", text: "read", truncated: false, turnId: "a", turnDurationMs: 72000)
         let next = Event(kind: "tool", text: "write", truncated: false, turnId: "b", turnDurationMs: 700)
         let withTimes = ActivityBlock.timeline([timed, events[3], timed, next], start: 100)
-        precondition(withTimes.map(\.durationText) == [nil, nil, "1 分 12 秒", "< 1 秒"])
+        precondition(withTimes.map(\.durationText) == [nil, nil, "1 分 12 秒", "0.7s"])
         var call = Event(kind:"tool",text:"exec",truncated:false)
         call.callID="a";call.command="pwd"
         var other=call;other.callID="b";other.command="date"
@@ -126,11 +126,24 @@ enum LibraryChecks {
         precondition(ModelName.pretty("claude-opus-5-5") == "Claude Opus 5.5" && ModelName.pretty("gpt-6.2-astra") == "GPT-6.2 Astra"
                      && ModelName.pretty("gemini-4-neon") == "Gemini 4 Neon", "model names")
         precondition(TitleSpacing.apply("Mac软件界面优化建议") == "Mac 软件界面优化建议" && TitleSpacing.apply("审查 MR 1180") == "审查 MR 1180", "title spacing")
-        let okStep = ActivityStep(id: 0, event: Event(kind: "tool", text: "ls", truncated: false, command: "ls"),
-                                  results: [Event(kind: "tool", text: "a.txt\n[exit code: 0]", truncated: false, activityType: "result")])
-        let failStep = ActivityStep(id: 1, event: Event(kind: "tool", text: "false", truncated: false, command: "false"),
-                                    results: [Event(kind: "tool", text: "boom\n[exit code: 2]", truncated: false, activityType: "result")])
-        precondition(okStep.exitCode == 0 && failStep.exitCode == 2, "exit code parsing")
+        let okStep = ActivityStep(id: 0, event: Event(kind: "tool", text: "ls", truncated: false, command: "ls", at: 1000),
+                                  results: [Event(kind: "tool", text: "a.txt\n[exit code: 0]", truncated: false, activityType: "result", at: 1800)])
+        let failStep = ActivityStep(id: 1, event: Event(kind: "tool", text: "false", truncated: false, command: "false", at: 2000),
+                                    results: [Event(kind: "tool", text: "boom\n[exit code: 2]", truncated: false, activityType: "result", at: 20000)])
+        precondition(okStep.exitCode == 0 && failStep.exitCode == 2 && failStep.failed, "exit code parsing")
+        precondition(okStep.shortDuration == "0.8s" && failStep.shortDuration == "18s" && ActivityStep.compactDuration(133_000) == "2:13", "step durations")
+        // P0 #1: Agent question separates from user bubble
+        let qaEvent = Event(kind: "user", text: "<send_user_message_question_reply>\n[{\"question\":\"请确认共享机？\",\"answer\":\"可以用\"}]\n</send_user_message_question_reply>", truncated: false)
+        precondition(qaEvent.questionReplies?.count == 1 && qaEvent.questionReplies?[0].question == "请确认共享机？" && qaEvent.displayText == "可以用", "Q&A separation")
+        // P0 #2 & #3 & P1 #6: Unwrap tools.exec_command, strip // @exec:, heredoc titles
+        let wrapped = ToolCommand.parse("const w=\"/data/work/repo\";text(await tools.exec_command({workdir:load(\"w\"),login:false,cmd:`set -euo pipefail\ncat > orchestrate.sh <<'SH'\n#!/bin/bash\necho hi\necho bye\nSH`}))")
+        precondition(!wrapped.shell.contains("tools.exec_command") && wrapped.workdir == "work/repo" && wrapped.title == "写入 orchestrate.sh · 3 行", "unwrap + heredoc: \(wrapped)")
+        let pyScript = ToolCommand.parse("python3 - <<'PY'\nimport sys\nprint(1)\nPY")
+        precondition(pyScript.title == "运行 Python 脚本 · 2 行" && !pyScript.isMonospaceTitle, "python heredoc: \(pyScript)")
+        let execWait = ToolCommand.parse("// @exec: {\"yield_time_ms\": 1000}\ntext(await tools.write_stdin({session_id:9715,chars:\"\",yield_time_ms:58000}))")
+        precondition(!execWait.title.contains("@exec") && execWait.title.contains("等待") && execWait.shell.isEmpty, "wait step: \(execWait)")
+        // P1 #7: commentary is promoted out of process runs
+        precondition(!Event(kind: "assistant", text: "进展说明", truncated: false, activityType: "commentary").isActivity, "commentary promoted")
         let token = ConnectionToken.encode(Data(repeating: 0x05, count: 32))
         let key = ConnectionToken.encode(Data(repeating: 0x2a, count: 32))
         let url = "https://example.com:8443/#t=\(token)&k=\(key)"

@@ -29,35 +29,63 @@ struct TranscriptView: View {
         let headed = Self.headedBlocks(blocks)
         let userSide = Self.userAttachments(blocks)
         let replies = Self.replyEnds(blocks)
-        let models = Self.turnModels(blocks, headed: headed)
+        let shownModels = Self.changedModels(blocks, headed: headed)
+        let contextAttach = Self.userContextAttachments(blocks)
         let range = self.range
-        ForEach(blocks) { block in
-            if block.isProcess {
-                VStack(alignment: .leading, spacing: 8) {
-                    if headed.contains(block.id) { byline(models[block.id]) }
-                    processCard(block)
-                }
-            } else if let event = block.events.first, let notice = event.backgroundNotice {
-                NoticeRow(notice: notice, at: event.at).id("block-\(block.id)")
-            } else if let event = block.events.first {
+        ForEach(Array(blocks.enumerated()), id: \.element.id) { index, block in
+            if contextAttach.consumed.contains(block.id) {
+                EmptyView()
+            } else {
+                let prev = index > 0 ? blocks[index - 1] : nil
+                let isTurnStart = Self.startsNewTurn(block, after: prev, consumed: contextAttach.consumed, all: blocks, index: index)
                 Group {
-                    if let reply = replies[block.id] {
-                        ReplyEnd(text: reply.text, at: reply.at) { messageColumn(block, event, headed: headed, userSide: userSide, models: models) }
-                    } else { messageColumn(block, event, headed: headed, userSide: userSide, models: models) }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background {
-                    if highlight == block.id {
-                        // A light tint and a marker bar: findable at a glance without flooding long replies.
-                        RoundedRectangle(cornerRadius: 10).fill(Color.yellow.opacity(scheme == .dark ? 0.06 : 0.12)).padding(-8)
-                            .overlay(alignment: .leading) {
-                                Capsule(style: .circular).fill(Color.yellow.opacity(0.85)).frame(width: 3).padding(.leading, -14).padding(.vertical, -4)
+                    if block.isProcess {
+                        VStack(alignment: .leading, spacing: 10) {
+                            if headed.contains(block.id) { byline(shownModels[block.id]) }
+                            processCard(block)
+                        }
+                    } else if let event = block.events.first, let notice = event.backgroundNotice {
+                        NoticeRow(notice: notice, at: event.at).id("block-\(block.id)")
+                    } else if let event = block.events.first, let qa = event.questionReplies {
+                        // Agent question lives on the assistant side; user bubble contains ONLY the user's answer.
+                        VStack(alignment: .leading, spacing: 12) {
+                            QuestionCard(agent: agent, pairs: qa)
+                            if !event.displayText.isEmpty {
+                                MessageRow(event: event, position: block.id, fromUser: true)
                             }
+                            if let attached = contextAttach.byUser[block.id] {
+                                ContextAttachmentStrip(events: attached)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .id("block-\(block.id)")
+                        .environment(\.messageRange, range)
+                    } else if let event = block.events.first {
+                        Group {
+                            if let reply = replies[block.id] {
+                                ReplyEnd(text: reply.text, at: reply.at, durationMs: reply.durationMs) {
+                                    messageColumn(block, event, headed: headed, userSide: userSide, models: shownModels, attachedContext: contextAttach.byUser[block.id])
+                                }
+                            } else {
+                                messageColumn(block, event, headed: headed, userSide: userSide, models: shownModels, attachedContext: contextAttach.byUser[block.id])
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background {
+                            if highlight == block.id {
+                                RoundedRectangle(cornerRadius: 10).fill(Color.yellow.opacity(scheme == .dark ? 0.06 : 0.12)).padding(-8)
+                                    .overlay(alignment: .leading) {
+                                        Capsule(style: .circular).fill(Color.yellow.opacity(0.85)).frame(width: 3).padding(.leading, -14).padding(.vertical, -4)
+                                    }
+                            }
+                        }
+                        .id("block-\(block.id)")
+                        .environment(\.messageRange, range)
+                        .transition(.opacity)
                     }
                 }
-                .id("block-\(block.id)")
-                .environment(\.messageRange, range)
-                .transition(.opacity)
+                // Three-tier spacing: 32 pt between turns (22 + base 10), 10 pt within a turn.
+                .padding(.top, isTurnStart ? 22 : 0)
             }
         }
     }
@@ -73,24 +101,32 @@ struct TranscriptView: View {
         }
     }
 
-    private func byline(_ model: String?) -> some View {
+    private func byline(_ badge: (model: String, changed: Bool)?) -> some View {
         HStack(spacing: 7) {
             AgentMark(agent: agent, size: 18)
             Text(agent).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Theme.text2(scheme))
-            if let model, !model.isEmpty {
-                Text(verbatim: ModelName.pretty(model)).font(.system(size: 11, weight: .medium)).foregroundStyle(Theme.text2(scheme))
+            if let badge, !badge.model.isEmpty {
+                Text(verbatim: ModelName.pretty(badge.model))
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(badge.changed ? Theme.accent(scheme) : Theme.text2(scheme))
                     .padding(.horizontal, 6).frame(height: 18)
-                    .background(Theme.subtle(scheme), in: RoundedRectangle(cornerRadius: Theme.Radius.chip, style: .continuous))
-                    .help(model)
+                    .background(badge.changed ? Theme.accentSoft(scheme) : Theme.subtle(scheme),
+                                in: RoundedRectangle(cornerRadius: Theme.Radius.chip, style: .continuous))
+                    .help(badge.changed ? "模型切换为 \(badge.model)" : badge.model)
             }
         }
     }
 
-    @ViewBuilder private func messageColumn(_ block: ActivityBlock, _ event: Event, headed: Set<Int>, userSide: Set<Int>, models: [Int: String] = [:]) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if event.kind == "assistant" && headed.contains(block.id) { byline(models[block.id] ?? event.model) }
+    @ViewBuilder private func messageColumn(_ block: ActivityBlock, _ event: Event, headed: Set<Int>, userSide: Set<Int>,
+                                            models: [Int: (model: String, changed: Bool)] = [:],
+                                            attachedContext: [Event]? = nil) -> some View {
+        VStack(alignment: event.kind == "user" ? .trailing : .leading, spacing: 6) {
+            if event.kind == "assistant" && headed.contains(block.id) { byline(models[block.id]) }
             MessageRow(event: event, position: block.id, fromUser: event.kind == "attachment" && userSide.contains(block.id))
-        }.frame(maxWidth: .infinity, alignment: .leading)
+            if let attachedContext, !attachedContext.isEmpty {
+                ContextAttachmentStrip(events: attachedContext)
+            }
+        }.frame(maxWidth: .infinity, alignment: event.kind == "user" ? .trailing : .leading)
         .overlay(alignment: .leading) {
             if rangeAnchor == block.id {
                 Capsule(style: .circular).fill(Theme.ink).frame(width: 3).padding(.leading, -14).padding(.vertical, -2)
@@ -105,17 +141,60 @@ struct TranscriptView: View {
                      copy: { Clipboard.copy(MessageSpan.rangeMarkdown(events, start: start, agent: agent, $0, $1)) })
     }
 
-    /// The last message block of each reply, with the reply's full Markdown and the time it finished.
-    static func replyEnds(_ blocks: [ActivityBlock]) -> [Int: (text: String, at: Double?)] {
-        var result = [Int: (text: String, at: Double?)](), texts = [String](), last: (id: Int, at: Double?)?
-        func close() {
-            if let last, !texts.isEmpty { result[last.id] = (texts.joined(separator: "\n\n"), last.at) }
-            texts = []; last = nil
+    /// True when `block` starts a new visual turn (32 pt separation instead of 10 pt within a turn).
+    private static func startsNewTurn(_ block: ActivityBlock, after prev: ActivityBlock?, consumed: Set<Int>, all: [ActivityBlock], index: Int) -> Bool {
+        var i = index - 1
+        while i >= 0 && consumed.contains(all[i].id) { i -= 1 }
+        guard i >= 0 else { return false }
+        let prior = all[i]
+        let curIsUser = !block.isProcess && block.events.first?.kind == "user" && block.events.first?.backgroundNotice == nil && block.events.first?.questionReplies == nil
+        let prevIsUser = !prior.isProcess && prior.events.first?.kind == "user" && prior.events.first?.backgroundNotice == nil
+        if curIsUser { return true }
+        if prevIsUser && (block.isProcess || block.events.first?.kind == "assistant") { return true }
+        return false
+    }
+
+    /// Context-only blocks (project instructions, runtime environment) right before a user bubble attach under it.
+    static func userContextAttachments(_ blocks: [ActivityBlock]) -> (byUser: [Int: [Event]], consumed: Set<Int>) {
+        var byUser = [Int: [Event]](), consumed = Set<Int>(), pending = [ActivityBlock]()
+        for block in blocks {
+            if block.isContextOnly {
+                pending.append(block)
+            } else if !block.isProcess, let e = block.events.first, e.kind == "user", e.backgroundNotice == nil {
+                if !pending.isEmpty {
+                    byUser[block.id] = pending.flatMap(\.events)
+                    for b in pending { consumed.insert(b.id) }
+                    pending.removeAll()
+                }
+            } else {
+                pending.removeAll()
+            }
         }
-        for block in blocks where !block.isProcess {
-            guard let event = block.events.first else { continue }
+        return (byUser, consumed)
+    }
+
+    /// The last message block of each reply, with full Markdown, finish time, and total turn duration.
+    static func replyEnds(_ blocks: [ActivityBlock]) -> [Int: (text: String, at: Double?, durationMs: Int?)] {
+        var result = [Int: (text: String, at: Double?, durationMs: Int?)]()
+        var texts = [String](), last: (id: Int, at: Double?)?, turnMs = 0, explicitTurnMs: Int?
+        func close() {
+            if let last, !texts.isEmpty {
+                let dur = explicitTurnMs ?? (turnMs > 0 ? turnMs : nil)
+                result[last.id] = (texts.joined(separator: "\n\n"), last.at, dur)
+            }
+            texts = []; last = nil; turnMs = 0; explicitTurnMs = nil
+        }
+        for block in blocks {
+            if block.isProcess && !block.isContextOnly {
+                if let explicit = block.events.first?.turnDurationMs, explicit > 0 { explicitTurnMs = explicit }
+                else if let ms = block.effectiveDurationMs { turnMs += ms }
+                continue
+            }
+            guard !block.isProcess, let event = block.events.first else { continue }
             if event.kind == "user" { close(); continue }
-            if event.kind == "assistant" { texts.append(event.text); last = (block.id, event.at) }
+            if event.kind == "assistant" {
+                texts.append(event.text); last = (block.id, event.at)
+            }
         }
         close()
         return result
@@ -132,8 +211,24 @@ struct TranscriptView: View {
         return result
     }
 
-    /// The agent name appears once per reply, on its first message after the user spoke.
-    /// The model of each turn, keyed by the block that carries the byline: the first reply that names one.
+    /// Model badge shown only on the first turn that has a model and whenever the model changes (Item 11).
+    static func changedModels(_ blocks: [ActivityBlock], headed: Set<Int>) -> [Int: (model: String, changed: Bool)] {
+        let raw = turnModels(blocks, headed: headed)
+        var out = [Int: (model: String, changed: Bool)]()
+        var previous: String?
+        for block in blocks where headed.contains(block.id) {
+            guard let model = raw[block.id], !model.isEmpty else { continue }
+            if previous == nil {
+                out[block.id] = (model, false)
+            } else if model != previous {
+                out[block.id] = (model, true)
+            }
+            previous = model
+        }
+        return out
+    }
+
+    /// The model of each turn, keyed by the block that carries the byline.
     static func turnModels(_ blocks: [ActivityBlock], headed: Set<Int>) -> [Int: String] {
         var result = [Int: String](), current: Int?
         for block in blocks {
@@ -147,11 +242,11 @@ struct TranscriptView: View {
         return result
     }
 
-    /// The first block of each agent turn (tool steps or a reply) carries the agent's name,
-    /// so the steps read as the agent's work rather than part of the message above.
+    /// The first block of each agent turn (tool steps or a reply) carries the agent's name.
     static func headedBlocks(_ blocks: [ActivityBlock]) -> Set<Int> {
         var result = Set<Int>(), awaiting = true
         for block in blocks {
+            if block.isContextOnly { continue }
             guard let first = block.events.first else { continue }
             if !block.isProcess && first.kind == "user" { awaiting = true; continue }
             if !block.isProcess && first.kind != "assistant" { continue }
@@ -170,7 +265,8 @@ struct TranscriptView: View {
         let steps = ActivityStep.group(block)
         let positions = block.id..<(block.id + block.events.count)
         let open = expandAll || !expanded.isDisjoint(with: positions)
-        let failed = steps.contains { $0.status == "失败" }
+        let failed = steps.contains(where: \.failed)
+        let running = steps.contains(where: { $0.status == "进行中" })
         return VStack(alignment: .leading, spacing: 4) {
             Button {
                 withAnimation(Theme.spring) {
@@ -179,16 +275,23 @@ struct TranscriptView: View {
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "chevron.right").font(.system(size: 9, weight: .bold))
-                        .rotationEffect(.degrees(open ? 90 : 0)).frame(width: 12)
+                        .foregroundStyle(Theme.text3(scheme))
+                        .rotationEffect(.degrees(open ? 90 : 0)).frame(width: 11)
+                    // Leading summary status icon: ✓ / ✕ / spinning arc (Item 10).
+                    if running {
+                        AccentSpinner(size: 11, lineWidth: 1.6)
+                    } else if failed {
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(Theme.error(scheme)).font(.system(size: 11))
+                    } else {
+                        Image(systemName: "checkmark.circle").foregroundStyle(Theme.ok(scheme).opacity(0.85)).font(.system(size: 11))
+                    }
                     Text(ActivityStep.summary(steps)).lineLimit(1)
-                    if failed { Image(systemName: "exclamationmark.circle.fill").foregroundStyle(Theme.error(scheme)).font(.system(size: 11)) }
-                    else if steps.contains(where: { $0.status == "进行中" }) { AccentSpinner(size: 11, lineWidth: 1.6) }
                     if let duration = block.durationText {
-                        Text("·").foregroundStyle(.tertiary)
-                        Text(duration).monospacedDigit()
+                        Text("·").foregroundStyle(Theme.text3(scheme))
+                        Text(duration).foregroundStyle(Theme.text3(scheme)).monospacedDigit()
                     }
                     Spacer(minLength: 0)
-                }.font(.system(size: 12.5)).foregroundStyle(.secondary)
+                }.font(.system(size: 12.5)).foregroundStyle(Theme.text2(scheme))
                     .padding(.vertical, 5).padding(.horizontal, 6).contentShape(Rectangle())
             }.buttonStyle(ProcessRowStyle()).accessibilityValue(open ? "已展开" : "已收起")
             if open {
@@ -199,20 +302,40 @@ struct TranscriptView: View {
                             withAnimation(Theme.spring) { if !details.insert(step.id).inserted { details.remove(step.id) } }
                         } label: {
                             HStack(spacing: 7) {
+                                // One clean status icon per step (Item 4).
                                 StepNode(status: step.status)
-                                Image(systemName: step.symbol).font(.system(size: 11)).frame(width: 14).foregroundStyle(Theme.text3(scheme))
-                                if let name = step.name {
-                                    Text(verbatim: name).font(.system(size: 11.5, design: .monospaced)).foregroundStyle(.tertiary)
-                                        .lineLimit(1).layoutPriority(1)
+                                // Non-default tool tag only when not a shell command (Item 4).
+                                let shownTitle = (step.typeTag == "等待" && step.title.hasPrefix("等待"))
+                                    ? step.title.dropFirst(2).trimmingCharacters(in: .whitespaces) : step.title
+                                if let tag = step.typeTag {
+                                    Text(verbatim: tag).font(.system(size: 10.5, weight: .medium))
+                                        .foregroundStyle(Theme.text2(scheme))
+                                        .padding(.horizontal, 5).frame(height: 17)
+                                        .background(Theme.subtle(scheme), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                                        .layoutPriority(1)
                                 }
-                                if step.name == nil || step.title != step.name {
-                                    Text(verbatim: step.title).font(.system(size: 12.5)).foregroundStyle(.primary.opacity(0.78))
-                                        .lineLimit(1).truncationMode(.tail)
+                                // Monospace for shell commands, sans-serif for prose descriptions / heredoc labels (Items 5, 6).
+                                Text(verbatim: shownTitle.isEmpty ? step.title : shownTitle)
+                                    .font(step.isMonospaceTitle ? .system(size: 12, design: .monospaced) : .system(size: 12.5))
+                                    .foregroundStyle(step.failed ? Theme.error(scheme) : Theme.text1(scheme).opacity(0.84))
+                                    .lineLimit(1).truncationMode(.tail)
+                                Spacer(minLength: 8)
+                                // Non-zero exit code in red + right-aligned compact duration (Item 8).
+                                if step.failed {
+                                    Text(step.exitCode.map { "exit \($0)" } ?? "失败")
+                                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                        .foregroundStyle(Theme.error(scheme))
+                                        .padding(.horizontal, 5).frame(height: 17)
+                                        .background(Theme.error(scheme).opacity(scheme == .dark ? 0.16 : 0.10),
+                                                    in: RoundedRectangle(cornerRadius: 4, style: .continuous))
                                 }
-                                Spacer(minLength: 0)
+                                if let dur = step.shortDuration {
+                                    Text(verbatim: dur).font(.system(size: 11, design: .monospaced))
+                                        .foregroundStyle(Theme.text3(scheme)).monospacedDigit().fixedSize()
+                                }
                             }.padding(.vertical, 4).padding(.horizontal, 6).contentShape(Rectangle())
                         }.buttonStyle(ProcessRowStyle()).accessibilityValue(visible ? "已展开" : "已收起")
-                        if visible { stepDetail(step).padding(.leading, 50).padding(.bottom, 6).transition(.opacity) }
+                        if visible { stepDetail(step).padding(.leading, 30).padding(.bottom, 6).transition(.opacity) }
                     }
                 }.padding(.leading, 6)
                     // The timeline: one line threading every step's status node.
@@ -246,6 +369,7 @@ struct ProcessRowStyle: ButtonStyle {
 private struct ReplyEnd<Content: View>: View {
     let text: String
     let at: Double?
+    var durationMs: Int? = nil
     @ViewBuilder let content: Content
     /// ONECODE_TOUR_HOVER shows every footer, for screenshots that cannot hover. Touch screens always show it.
     #if os(macOS)
@@ -253,17 +377,23 @@ private struct ReplyEnd<Content: View>: View {
     #else
     @State private var hovering = true
     #endif
+    private var metaText: String? {
+        var parts = [String]()
+        if let at { parts.append(ReplyStamp.stamp(at)) }
+        if let ms = durationMs, ms >= 1000 { parts.append("用时 " + ActivityBlock.formatDuration(ms)) }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 4) {
             content
             HStack(spacing: 10) {
                 CopyButton(label: "复制整段回复（Markdown）", size: 12) { text }
-                if let at {
-                    Text(ReplyStamp.stamp(at)).font(.system(size: 11)).foregroundStyle(.tertiary).monospacedDigit()
-                        .help(ReplyStamp.full.string(from: Date(timeIntervalSince1970: at / 1000)))
+                if let meta = metaText {
+                    Text(meta).font(.system(size: 11)).foregroundStyle(.tertiary).monospacedDigit()
+                        .help(at.map { ReplyStamp.full.string(from: Date(timeIntervalSince1970: $0 / 1000)) } ?? "")
                 }
             }
-            .frame(height: 20)
+            .frame(height: 18)
             .opacity(hovering ? 1 : 0)
             .animation(.easeOut(duration: 0.12), value: hovering)
         }
@@ -271,6 +401,93 @@ private struct ReplyEnd<Content: View>: View {
         .contentShape(Rectangle())
         .onHover { hovering = $0 }
         #endif
+    }
+}
+
+/// Agent question rendered on the assistant side (Item 1): shows the question with an answered status
+/// that can fold down to one compact line ("✓ 已回答：<回答内容>").
+private struct QuestionCard: View {
+    let agent: String
+    let pairs: [Event.QuestionReply]
+    @State private var folded = false
+    @Environment(\.colorScheme) private var scheme
+    private var answerSummary: String { pairs.map(\.answer).filter { !$0.isEmpty }.joined(separator: " / ") }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 7) {
+                AgentMark(agent: agent, size: 16)
+                Text("\(agent) 提问").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.text2(scheme))
+                Spacer(minLength: 8)
+                Button { withAnimation(Theme.spring) { folded.toggle() } } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "checkmark.circle.fill").font(.system(size: 10.5)).foregroundStyle(Theme.ok(scheme))
+                        Text(folded && !answerSummary.isEmpty ? "已回答：\(answerSummary)" : "已回答")
+                            .font(.system(size: 11.5, weight: .medium)).foregroundStyle(Theme.text2(scheme)).lineLimit(1)
+                        Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold)).foregroundStyle(Theme.text3(scheme))
+                            .rotationEffect(.degrees(folded ? -90 : 0))
+                    }
+                    .padding(.horizontal, 8).frame(height: 22)
+                    .background(Theme.ok(scheme).opacity(scheme == .dark ? 0.14 : 0.09), in: Capsule(style: .circular))
+                }.buttonStyle(.plain)
+            }
+            if !folded {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(Array(pairs.enumerated()), id: \.offset) { _, pair in
+                        Text(verbatim: pair.question).font(.system(size: 13)).foregroundStyle(Theme.text1(scheme))
+                            .lineSpacing(4).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 14).padding(.vertical, 11)
+        .frame(maxWidth: 620, alignment: .leading)
+        .background(Theme.raised(scheme), in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
+                .strokeBorder(Theme.border(scheme), lineWidth: 0.8)
+        }
+    }
+}
+
+/// Quiet right-aligned context strip tucked under the user bubble (Item 12).
+private struct ContextAttachmentStrip: View {
+    let events: [Event]
+    @State private var open = false
+    @Environment(\.colorScheme) private var scheme
+    private var labels: String {
+        var seen = [String]()
+        for e in events where !seen.contains(e.activityLabel) { seen.append(e.activityLabel) }
+        return seen.joined(separator: " · ")
+    }
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 6) {
+            Button { withAnimation(Theme.spring) { open.toggle() } } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "paperclip").font(.system(size: 10))
+                    Text("附带：" + labels)
+                }
+                .font(.system(size: 11)).foregroundStyle(Theme.text3(scheme))
+                .padding(.horizontal, 6).padding(.vertical, 2)
+                .contentShape(Rectangle())
+            }.buttonStyle(.plain)
+            if open {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(Array(events.enumerated()), id: \.offset) { _, e in
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(e.activityLabel).font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.text2(scheme))
+                            ScrollView(.vertical) {
+                                Text(verbatim: e.text).font(.system(size: 11, design: .monospaced)).foregroundStyle(Theme.text2(scheme))
+                                    .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                            }.frame(maxHeight: 160)
+                        }
+                    }
+                }
+                .padding(10).frame(maxWidth: 540, alignment: .leading)
+                .background(Theme.raised(scheme), in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous).strokeBorder(Theme.border(scheme)))
+            }
+        }
     }
 }
 
@@ -445,12 +662,12 @@ private struct StepDetail: View {
     }
 
     private var input: (text: String, label: String)? {
-        if let command = step.event.command { return ("$ " + command, "命令") }
-        if let subject = step.event.subject { return (subject, "参数") }
+        if let clean = step.cleanCommand { return ("$ " + clean, "命令") }
+        if let subject = step.event.subject, !subject.contains("tools."), !subject.contains("@exec") { return (subject, "参数") }
         return nil
     }
     private var outputLines: [Substring] { step.output.split(separator: "\n", omittingEmptySubsequences: false) }
-    private var failed: Bool { step.status == "失败" || (step.exitCode.map { $0 != 0 } ?? false) }
+    private var failed: Bool { step.failed }
     private var outputStatus: String {
         if let code = step.exitCode { return "输出 · exit \(code)" }
         if step.status == "失败" { return "输出 · 失败" }
@@ -475,6 +692,14 @@ private struct StepDetail: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            if let workdir = step.workdir {
+                HStack(spacing: 4) {
+                    Image(systemName: "folder").font(.system(size: 9.5))
+                    Text(verbatim: workdir).lineLimit(1).truncationMode(.middle)
+                }
+                .font(.system(size: 10.5, design: .monospaced)).foregroundStyle(Theme.text3(scheme))
+                .padding(.horizontal, 12).padding(.top, 8).padding(.bottom, 0)
+            }
             if let input {
                 Group {
                     if wrap {
@@ -541,7 +766,8 @@ private struct StepDetail: View {
                 .onHover { hoverOutput = $0 }
                 #endif
             } else if input == nil {
-                Text("原生记录没有保存这次调用的参数或输出").font(.system(size: 12)).foregroundStyle(Theme.text3(scheme)).padding(12)
+                Text(step.isWaitStep ? "已等待终端输出" : "原生记录没有保存这次调用的参数或输出")
+                    .font(.system(size: 12)).foregroundStyle(Theme.text3(scheme)).padding(12)
             }
             if step.event.truncated || step.results.contains(where: { $0.truncated }) {
                 Text("原生记录预览已截断").font(.system(size: 11)).foregroundStyle(Theme.text3(scheme)).padding(.horizontal, 12).padding(.bottom, 8)

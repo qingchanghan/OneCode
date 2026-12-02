@@ -30,4 +30,41 @@ extension View {
                 .ignoresSafeArea()
         }
     }
+
+    /// Uses macOS overlay thin scrollbars that only appear while scrolling (Item 22),
+    /// unless the user explicitly chose "Always" in System Settings → Appearance → Show scroll bars.
+    func overlayScrollbars() -> some View {
+        background(OverlayScrollerAccessor().allowsHitTesting(false))
+    }
+}
+
+private struct OverlayScrollerAccessor: NSViewRepresentable {
+    func makeNSView(context: Context) -> Probe { Probe() }
+    // Never mutate NSScrollView during updateNSView: calling scrollerStyle triggers tile() -> layout loop.
+    func updateNSView(_ view: Probe, context: Context) {}
+
+    final class Probe: NSView {
+        private var applied = false
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard !applied, window != nil else { return }
+            applied = true
+            DispatchQueue.main.async { [weak self] in self?.apply() }
+        }
+        func apply() {
+            let pref = UserDefaults.standard.persistentDomain(forName: UserDefaults.globalDomain)?["AppleShowScrollBars"] as? String
+            guard pref != "Always" else { return }
+            let configure: (NSScrollView) -> Void = { sv in
+                if sv.scrollerStyle != .overlay { sv.scrollerStyle = .overlay }
+                if !sv.autohidesScrollers { sv.autohidesScrollers = true }
+            }
+            if let sv = enclosingScrollView { configure(sv); return }
+            var cur = superview
+            for _ in 0..<4 {
+                if let sv = cur as? NSScrollView { configure(sv); return }
+                if let sv = cur?.subviews.first(where: { $0 is NSScrollView }) as? NSScrollView { configure(sv); return }
+                cur = cur?.superview
+            }
+        }
+    }
 }

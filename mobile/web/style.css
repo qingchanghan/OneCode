@@ -273,8 +273,16 @@ strong,b {font-weight:600}
   .grade-warn {color:#fbbf24;background:rgb(251 191 36 / .16)}
   .grade-err {color:#f87171;background:rgb(248 113 113 / .16)}
 }
-.fileChip {display:inline-flex;align-items:center;gap:4px;padding:0 6px;border-radius:5px;background:var(--accent-soft);color:var(--accent);font:12.5px/1.55 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:nowrap;text-decoration:none}
+.fileChip {display:inline-flex;align-items:center;gap:4px;padding:0 6px;border-radius:5px;background:var(--accent-soft);color:var(--accent);font-size:13px;line-height:1.55;white-space:nowrap;text-decoration:none}
 .fileChip::before {content:"📄";font-size:11px;opacity:.78}
+.delta-ok {color:#15803d;font-weight:500;font-variant-numeric:tabular-nums}
+.delta-err {color:#b91c1c;font-weight:500;font-variant-numeric:tabular-nums}
+@media(prefers-color-scheme:dark) {.delta-ok {color:#6ee794}.delta-err {color:#f87171}}
+.qaTurn {display:flex;flex-direction:column;gap:10px}
+.qaCard {border:1px solid var(--line);border-radius:10px;background:var(--process);padding:10px 13px;max-width:600px}
+.qaHead {display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;font-size:12px;color:var(--muted)}
+.qaBadge {padding:2px 8px;border-radius:99px;background:rgb(23 163 74 / .1);color:var(--live);font-weight:500;font-size:11.5px}
+.qaQ {font-size:14px;line-height:1.55;color:var(--ink)}
 .reasoningProse {border-left:2px solid var(--line);padding:2px 0 2px 12px;color:var(--muted);font-size:13.5px;line-height:1.6}
 .reasoningProse p+p {margin-top:6px}
 .stepBox {border:1px solid var(--line);border-radius:8px;background:var(--process);overflow:hidden;margin:4px 0}

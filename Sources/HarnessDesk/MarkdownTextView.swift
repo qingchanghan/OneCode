@@ -94,10 +94,22 @@ final class ReplyTextView: NSTextView {
         let area = NSTrackingArea(rect: bounds, options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self)
         addTrackingArea(area); tracking = area
     }
-    override func mouseExited(with event: NSEvent) { super.mouseExited(with: event); hoverRow = nil }
+    private var hoverCodeRects = [(NSRect, NSButton, Bool)]()
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        hoverRow = nil
+        updateHoverButtons(at: nil)
+    }
     override func mouseMoved(with event: NSEvent) {
         super.mouseMoved(with: event)
-        hoverRow = tableRow(at: convert(event.locationInWindow, from: nil))
+        let pt = convert(event.locationInWindow, from: nil)
+        hoverRow = tableRow(at: pt)
+        updateHoverButtons(at: pt)
+    }
+    private func updateHoverButtons(at point: NSPoint?) {
+        for (rect, button, compact) in hoverCodeRects where compact {
+            button.isHidden = point.map { !rect.contains($0) } ?? true
+        }
     }
     /// The laid-out rectangle of the body row under the point (not the header).
     private func tableRow(at point: NSPoint) -> NSRect? {
@@ -190,6 +202,7 @@ final class ReplyTextView: NSTextView {
                 if attrs[.mdSkip] != nil { return }
                 var piece = ns.substring(with: run)
                     .replacingOccurrences(of: "\n", with: "")
+                    .replacingOccurrences(of: "\u{2028}", with: "，")
                     .replacingOccurrences(of: "\u{2060}", with: "")
                     .replacingOccurrences(of: "\u{00A0}", with: " ")
                 guard !piece.isEmpty else { return }
@@ -372,7 +385,7 @@ final class ReplyTextView: NSTextView {
             if SnapshotTour.requested { print("tour table", Int(card.minX), Int(card.minY), Int(card.width), Int(card.height), "header h", Int(entry.header.height)) }
         }
         storage.enumerateAttribute(.codeBlock, in: NSRange(location: 0, length: storage.length)) { value, range, _ in
-            guard value is CodeBlockMark else { return }
+            guard let mark = value as? CodeBlockMark else { return }
             let glyphs = layout.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
             // Used rects exclude paragraph spacing, which TextKit drops after the last paragraph of the text.
             var box = NSRect.null
@@ -380,30 +393,38 @@ final class ReplyTextView: NSTextView {
             guard !box.isNull else { return }
             let style = storage.attribute(.paragraphStyle, at: range.location, effectiveRange: nil) as? NSParagraphStyle
             let left = max(0, (style?.headIndent ?? 14) - 14)
-            let header: CGFloat = 28
-            let panel = NSRect(x: left, y: box.minY - 10 - header, width: container.size.width - left, height: box.height + 20 + header)
-                .offsetBy(dx: textContainerOrigin.x, dy: textContainerOrigin.y)
-            let path = NSBezierPath(roundedRect: panel, xRadius: 10, yRadius: 10)
-            NSColor.labelColor.withAlphaComponent(dark ? 0.06 : 0.03).setFill(); path.fill()
-            // Header strip: a slightly deeper band with the language, divided from the code by a hairline.
-            NSGraphicsContext.saveGraphicsState()
-            path.addClip()
-            NSColor.labelColor.withAlphaComponent(dark ? 0.05 : 0.035).setFill()
-            NSRect(x: panel.minX, y: panel.minY, width: panel.width, height: header).fill()
-            NSColor.separatorColor.withAlphaComponent(0.6).setFill()
-            NSRect(x: panel.minX, y: panel.minY + header - 0.5, width: panel.width, height: 0.5).fill()
-            NSGraphicsContext.restoreGraphicsState()
-            let mark = value as! CodeBlockMark
-            let label = mark.language.isEmpty ? "代码" : mark.language
-            (label as NSString).draw(at: NSPoint(x: panel.minX + 14, y: panel.minY + 7),
-                                     withAttributes: [.font: NSFont.systemFont(ofSize: 11, weight: .medium), .foregroundColor: NSColor.secondaryLabelColor])
-            NSColor.separatorColor.setStroke(); path.lineWidth = 0.5; path.stroke()
-            if SnapshotTour.requested {
-                let firstLine = layout.lineFragmentUsedRect(forGlyphAt: glyphs.location, effectiveRange: nil).offsetBy(dx: textContainerOrigin.x, dy: textContainerOrigin.y)
-                let button = copyButtons.first { $0.identifier?.rawValue == mark.code }?.frame
-                print("tour codepanel", label, "panel y", Int(panel.minY), "h", Int(panel.height), "code top", Int(firstLine.minY),
-                      "code inset", Int(firstLine.minX - panel.minX + 14), "last bottom", Int(box.maxY + textContainerOrigin.y),
-                      "button y", button.map { Int($0.minY) } ?? -1)
+            if mark.compact {
+                // Single-line untagged code block: compact rounded strip, no header bar, hover-only copy (Item 18).
+                let panel = NSRect(x: left, y: box.minY - 8, width: container.size.width - left, height: box.height + 16)
+                    .offsetBy(dx: textContainerOrigin.x, dy: textContainerOrigin.y)
+                let path = NSBezierPath(roundedRect: panel, xRadius: 8, yRadius: 8)
+                NSColor.labelColor.withAlphaComponent(dark ? 0.065 : 0.035).setFill(); path.fill()
+                NSColor.labelColor.withAlphaComponent(dark ? 0.12 : 0.08).setStroke(); path.lineWidth = 0.6; path.stroke()
+            } else {
+                let header: CGFloat = 28
+                let panel = NSRect(x: left, y: box.minY - 10 - header, width: container.size.width - left, height: box.height + 20 + header)
+                    .offsetBy(dx: textContainerOrigin.x, dy: textContainerOrigin.y)
+                let path = NSBezierPath(roundedRect: panel, xRadius: 10, yRadius: 10)
+                NSColor.labelColor.withAlphaComponent(dark ? 0.06 : 0.03).setFill(); path.fill()
+                // Header strip: a slightly deeper band with the language, divided from the code by a hairline.
+                NSGraphicsContext.saveGraphicsState()
+                path.addClip()
+                NSColor.labelColor.withAlphaComponent(dark ? 0.05 : 0.035).setFill()
+                NSRect(x: panel.minX, y: panel.minY, width: panel.width, height: header).fill()
+                NSColor.separatorColor.withAlphaComponent(0.6).setFill()
+                NSRect(x: panel.minX, y: panel.minY + header - 0.5, width: panel.width, height: 0.5).fill()
+                NSGraphicsContext.restoreGraphicsState()
+                let label = mark.language.isEmpty ? "代码" : mark.language
+                (label as NSString).draw(at: NSPoint(x: panel.minX + 14, y: panel.minY + 7),
+                                         withAttributes: [.font: NSFont.systemFont(ofSize: 11, weight: .medium), .foregroundColor: NSColor.secondaryLabelColor])
+                NSColor.separatorColor.setStroke(); path.lineWidth = 0.5; path.stroke()
+                if SnapshotTour.requested {
+                    let firstLine = layout.lineFragmentUsedRect(forGlyphAt: glyphs.location, effectiveRange: nil).offsetBy(dx: textContainerOrigin.x, dy: textContainerOrigin.y)
+                    let button = copyButtons.first { $0.identifier?.rawValue == mark.code }?.frame
+                    print("tour codepanel", label, "panel y", Int(panel.minY), "h", Int(panel.height), "code top", Int(firstLine.minY),
+                          "code inset", Int(firstLine.minX - panel.minX + 14), "last bottom", Int(box.maxY + textContainerOrigin.y),
+                          "button y", button.map { Int($0.minY) } ?? -1)
+                }
             }
         }
     }
@@ -417,9 +438,9 @@ final class ReplyTextView: NSTextView {
     /// A small copy button on the top-right of each code block, as before the switch to one text view.
     func placeCopyButtons() {
         guard let storage = textStorage, let layout = layoutManager, let container = textContainer else { return }
-        var marks = [(NSRange, String)]()
+        var marks = [(NSRange, CodeBlockMark)]()
         storage.enumerateAttribute(.codeBlock, in: NSRange(location: 0, length: storage.length)) { value, range, _ in
-            if let mark = value as? CodeBlockMark { marks.append((range, mark.code)) }
+            if let mark = value as? CodeBlockMark { marks.append((range, mark)) }
         }
         while copyButtons.count > marks.count { copyButtons.removeLast().removeFromSuperview() }
         while copyButtons.count < marks.count {
@@ -431,15 +452,30 @@ final class ReplyTextView: NSTextView {
             button.frame.size = NSSize(width: 22, height: 22)
             addSubview(button); copyButtons.append(button)
         }
-        for (index, (range, code)) in marks.enumerated() {
+        hoverCodeRects.removeAll()
+        for (index, (range, mark)) in marks.enumerated() {
             let glyphs = layout.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
             let rect = layout.boundingRect(forGlyphRange: glyphs, in: container)
             let button = copyButtons[index]
-            button.identifier = NSUserInterfaceItemIdentifier(code)
+            button.identifier = NSUserInterfaceItemIdentifier(mark.code)
             var used = NSRect.null
             layout.enumerateLineFragments(forGlyphRange: glyphs) { _, u, _, _, _ in used = used.union(u) }
-            // Centred in the header strip.
-            button.frame.origin = NSPoint(x: bounds.width - 30, y: (used.isNull ? rect.minY : used.minY) - 10 - 28 + 3)
+            let box = used.isNull ? rect : used
+            let style = storage.attribute(.paragraphStyle, at: range.location, effectiveRange: nil) as? NSParagraphStyle
+            let left = max(0, (style?.headIndent ?? 14) - 14)
+            if mark.compact {
+                let panel = NSRect(x: left, y: box.minY - 8, width: container.size.width - left, height: box.height + 16)
+                    .offsetBy(dx: textContainerOrigin.x, dy: textContainerOrigin.y)
+                button.frame.origin = NSPoint(x: bounds.width - 28, y: panel.midY - 11)
+                button.isHidden = true
+                hoverCodeRects.append((panel, button, true))
+            } else {
+                let panel = NSRect(x: left, y: box.minY - 10 - 28, width: container.size.width - left, height: box.height + 48)
+                    .offsetBy(dx: textContainerOrigin.x, dy: textContainerOrigin.y)
+                button.frame.origin = NSPoint(x: bounds.width - 30, y: box.minY - 10 - 28 + 3)
+                button.isHidden = false
+                hoverCodeRects.append((panel, button, false))
+            }
         }
     }
 
@@ -464,7 +500,13 @@ final class TableMark: NSObject {}
 final class CodeBlockMark: NSObject {
     let code: String
     let language: String
-    init(_ code: String, language: String = "") { self.code = code; self.language = language }
+    /// Single-line untagged blocks skip the header bar and reveal copy only on hover (Item 18).
+    let compact: Bool
+    init(_ code: String, language: String = "") {
+        self.code = code; self.language = language
+        let untagged = language.isEmpty || ["text", "plain", "plaintext"].contains(language.lowercased())
+        self.compact = untagged && !code.contains("\n")
+    }
 }
 
 extension NSAttributedString.Key {
@@ -583,13 +625,40 @@ enum MarkdownAttributed {
         }
     }
 
+    /// Speedup / regression cell colouring: "快 x%" green, "慢 x%" red (Item 16).
+    static func deltaColor(_ text: String, dark: Bool) -> NSColor? {
+        let clean = text.replacingOccurrences(of: "**", with: "").trimmingCharacters(in: .whitespaces)
+        if clean.range(of: #"^快\s*[\d.]+\s*%"#, options: .regularExpression) != nil {
+            return dark ? NSColor(red: 0.42, green: 0.82, blue: 0.54, alpha: 1) : NSColor(red: 0.08, green: 0.52, blue: 0.25, alpha: 1)
+        }
+        if clean.range(of: #"^慢\s*[\d.]+\s*%"#, options: .regularExpression) != nil {
+            return dark ? NSColor(red: 0.95, green: 0.46, blue: 0.46, alpha: 1) : NSColor(red: 0.78, green: 0.15, blue: 0.15, alpha: 1)
+        }
+        return nil
+    }
+
+    /// Long first-column cells like "12 月 2 日，随机 token，固定输入 65,536 tokens" split cleanly
+    /// into a primary headline + muted smaller subtitle on the next line (Item 16).
+    static func splitColumnZero(_ text: String) -> (lead: String, detail: String)? {
+        guard displayWidth(text) > 20, !text.contains("\n"), !text.contains("](") else { return nil }
+        for sep in ["，", ", "] {
+            if let range = text.range(of: sep) {
+                let lead = String(text[..<range.lowerBound]).trimmingCharacters(in: .whitespaces)
+                let detail = String(text[range.upperBound...]).trimmingCharacters(in: .whitespaces)
+                let w = displayWidth(lead)
+                if w >= 4 && w <= 22 && !detail.isEmpty { return (lead, detail) }
+            }
+        }
+        return nil
+    }
+
     private struct Builder {
         let size: CGFloat
         let dark: Bool
         var body: NSFont { .systemFont(ofSize: size) }
         var mono: NSFont { .monospacedSystemFont(ofSize: size - 1, weight: .regular) }
 
-        func style(indent: CGFloat, first: CGFloat? = nil, before: CGFloat = 0, after: CGFloat = 10,
+        func style(indent: CGFloat, first: CGFloat? = nil, before: CGFloat = 0, after: CGFloat = 12,
                    blocks: [NSTextBlock] = [], tabs: [CGFloat] = []) -> NSMutableParagraphStyle {
             let p = NSMutableParagraphStyle()
             p.lineSpacing = size * 0.3
@@ -630,8 +699,14 @@ enum MarkdownAttributed {
                         attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
                         attrs[.underlineColor] = Theme.inkNS.withAlphaComponent(0.30)
                     } else {
-                        // Local file references: one unbreakable soft chip (icon + name), no underline.
-                        f = .monospacedSystemFont(ofSize: font.pointSize - 1, weight: .regular)
+                        // Local file references: one unbreakable soft chip in sans-serif (Item 15), no underline.
+                        // Glue any preceding "· " separator to this chip so "·" never strands at the end of a line.
+                        if out.string.hasSuffix("· ") {
+                            out.replaceCharacters(in: NSRange(location: out.length - 1, length: 1), with: "\u{00A0}\u{2060}")
+                        } else if out.string.hasSuffix("·") {
+                            out.append(NSAttributedString(string: "\u{2060}", attributes: [.font: font]))
+                        }
+                        f = .systemFont(ofSize: font.pointSize - 0.5, weight: .regular)
                         attrs[.foregroundColor] = Theme.inkNS
                         attrs[.mdFileChip] = true
                         // Collapse stray double spaces (e.g. "SBO  调度代码").
@@ -702,8 +777,9 @@ enum MarkdownAttributed {
                     tag(line, lead)
                     out.append(line)
                 case .code(let language, let code):
+                    let mark = CodeBlockMark(code, language: language)
                     let text = NSMutableAttributedString(string: code + "\n", attributes: [.font: mono, .foregroundColor: NSColor.labelColor,
-                                                                                         .codeBlock: CodeBlockMark(code, language: language)])
+                                                                                         .codeBlock: mark])
                     let highlighted = CodePanel.highlighted(code, language: language, dark: dark)
                     for run in highlighted.runs {
                         guard let color = run.swiftUI.foregroundColor else { continue }
@@ -716,14 +792,14 @@ enum MarkdownAttributed {
                             text.addAttribute(.font, value: italic, range: range)
                         }
                     }
-                    // The panel itself is drawn by ReplyTextView (TextKit ignores plain text blocks here);
-                    // indents leave room for its padding.
+                    // The panel itself is drawn by ReplyTextView; compact single-line blocks omit the header padding.
                     let lines = (code as NSString).components(separatedBy: "\n").count
                     var offset = 0
                     for (n, line) in (code + "\n").split(separator: "\n", omittingEmptySubsequences: false).dropLast().enumerated() {
-                        // The first line leaves room above for the panel's header strip (language + copy).
-                        let p = style(indent: indent + 14, before: n == 0 ? 42 : 0, after: n == lines - 1 ? 20 : 0, blocks: wrap)
-                        p.tailIndent = -14
+                        let before: CGFloat = n == 0 ? (mark.compact ? 12 : 42) : 0
+                        let after: CGFloat = n == lines - 1 ? (mark.compact ? 16 : 20) : 0
+                        let p = style(indent: indent + 14, before: before, after: after, blocks: wrap)
+                        p.tailIndent = mark.compact ? -32 : -14
                         p.lineSpacing = 2
                         let length = (String(line) as NSString).length + 1
                         text.addAttribute(.paragraphStyle, value: p, range: NSRange(location: offset, length: min(length, text.length - offset)))
@@ -809,10 +885,15 @@ enum MarkdownAttributed {
                     table.setValue(100, type: .percentageValueType, for: .width)
                     table.setWidth(indent, type: .absoluteValueType, for: .margin, edge: .minX)
                     table.setWidth(10, type: .absoluteValueType, for: .margin, edge: .maxY)
-                    // Columns whose body cells are all numbers are right-aligned with tabular digits.
+                    // Numeric & comparison columns (e.g. "97.32% → 97.28%", "40.46 ms") use tabular digits.
+                    let numPattern = #"^[-+−~≈]?[\d.,]+\s*(?:%|ms|s|x|×|GB|MB|KB|K|M|B|tok/s)?(?:\s*(?:→|->)\s*[-+−~≈]?[\d.,]+\s*(?:%|ms|s|x|×|GB|MB|KB|K|M|B|tok/s)?)?(?:\s*\([+-−]?[\d.]+%?\))?$"#
                     let numeric = (0..<table.numberOfColumns).map { column in
                         let values = rows.compactMap { column < $0.count ? $0[column].trimmingCharacters(in: .whitespaces) : nil }.filter { !$0.isEmpty }
-                        return !values.isEmpty && values.allSatisfy { $0.range(of: #"^[-+−~≈]?[\d.,]+\s*(%|ms|s|x|×|GB|MB|KB|K|M|B|tok/s)?$"#, options: .regularExpression) != nil }
+                        return !values.isEmpty && values.allSatisfy { $0.range(of: numPattern, options: .regularExpression) != nil }
+                    }
+                    // Hoist "≈" prefixes from numeric columns into the header so digits align cleanly (Item 16).
+                    let hoistApprox = (0..<table.numberOfColumns).map { column in
+                        numeric[column] && rows.contains { column < $0.count && $0[column].contains("≈") }
                     }
                     let mark = TableMark()
                     let all = [header] + rows
@@ -834,13 +915,27 @@ enum MarkdownAttributed {
                             let number = r > 0 && numeric[column]
                             let font = r == 0 ? NSFont.systemFont(ofSize: size - 1, weight: .medium)
                                 : number ? NSFont.monospacedDigitSystemFont(ofSize: size - 0.5, weight: .regular) : NSFont.systemFont(ofSize: size - 0.5)
-                            let raw = column < cells.count ? cells[column].trimmingCharacters(in: .whitespaces) : ""
-                            // Column 0 bold softens to Medium so the left column does not look heavy black.
-                            let text = inline(raw, font: font, color: r == 0 ? .secondaryLabelColor : color, strongWeight: column == 0 ? .medium : .semibold)
-                            // Grades (低 / 中 / 较高) read at a glance as green, amber and red pills.
+                            var raw = column < cells.count ? cells[column].trimmingCharacters(in: .whitespaces) : ""
+                            if r == 0 && hoistApprox[column] && !raw.contains("≈") { raw += "（≈）" }
+                            else if r > 0 && hoistApprox[column] { raw = raw.replacingOccurrences(of: "≈", with: "") }
+
+                            let text: NSMutableAttributedString
+                            if r > 0 && column == 0, let split = MarkdownAttributed.splitColumnZero(raw) {
+                                text = inline(split.lead, font: font, color: color, strongWeight: .medium)
+                                text.append(NSAttributedString(string: "\u{2028}", attributes: [.font: font]))
+                                text.append(inline(split.detail, font: NSFont.systemFont(ofSize: size - 2), color: .secondaryLabelColor, strongWeight: .medium))
+                            } else {
+                                // Column 0 bold softens to Medium so the left column does not look heavy black.
+                                text = inline(raw, font: font, color: r == 0 ? .secondaryLabelColor : color, strongWeight: column == 0 ? .medium : .semibold)
+                            }
+                            // Grades (低 / 中 / 较高) as pills; speedup/regression (快 x% / 慢 x%) in green/red (Item 16).
                             if r > 0, let badge = MarkdownAttributed.levelBadge(raw, dark: dark), text.length > 0 {
                                 text.addAttributes([.foregroundColor: badge.fg, .levelBadge: badge.bg,
                                                     .font: NSFont.systemFont(ofSize: size - 1, weight: .medium)],
+                                                   range: NSRange(location: 0, length: text.length))
+                            } else if r > 0, let delta = MarkdownAttributed.deltaColor(raw, dark: dark), text.length > 0 {
+                                text.addAttributes([.foregroundColor: delta,
+                                                    .font: NSFont.monospacedDigitSystemFont(ofSize: size - 0.5, weight: .medium)],
                                                    range: NSRange(location: 0, length: text.length))
                             }
                             text.addAttribute(.tableFrame, value: mark, range: NSRange(location: 0, length: text.length))

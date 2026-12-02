@@ -174,28 +174,34 @@ function safeTime(value) {
   const iso = typeof value === 'string' ? value : ''
   return Date.parse(iso) || (Number.isFinite(value) ? value : 0)
 }
-// Sessions the native client never named get their first real user message as a title.
+const GENERIC_TITLE = /^(greeting|nice to meet you|hello|hi|hey|test|你好|您好|回复问候|问候|打招呼|新会话|新会话（尚无消息）|new chat|untitled)[!！.。…]*$/i
+const isGenericTitle = t => !t || GENERIC_TITLE.test(String(t).trim()) || /·\s*新会话/.test(String(t))
+// Sessions the native client never named (or named only from a greeting) get their first substantive user prompt.
 async function firstUserLine(agent, file, compressed = false) {
   if (!file || !fs.existsSync(file)) return ''
-  let seen = 0
+  let seen = 0, fallback = ''
   try {
     for await (const r of records(file, compressed)) {
-      if (++seen > 400) break
+      if (++seen > 600) break
       let text = ''
       if (agent === 'Codex') {
         const p = r.payload || {}
         if (r.type === 'response_item' && p.type === 'message' && p.role === 'user') {
           text = visibleText(p.content)
-          if (codexContextKind(text) || /^<(environment_context|user_instructions|turn_aborted)/.test(text.trim())) text = ''
+          if (codexContextKind(text) || /^<(environment_context|user_instructions|turn_aborted|external_codex_apps_|send_user_message_question_reply)/.test(text.trim())) text = ''
         }
       } else if (r.type === 'user/message' && r.data?.source?.kind !== 'time-context') {
         text = visibleText(r.data?.content)
+        if (/^<(goal_round|send_user_message_question_reply)/.test(text.trim())) text = ''
       }
       text = text.replace(/^# Files mentioned by the user:[\s\S]*?## My request:\n/, '').trim()
-      if (text) return text.split('\n').find(l => l.trim())?.trim().slice(0, 180) || ''
+      const line = text.split('\n').find(l => l.trim())?.trim().slice(0, 180) || ''
+      if (!line) continue
+      if (!fallback) fallback = line
+      if (!GENERIC_TITLE.test(line) && line.replace(/\s+/g, '').length >= 5) return line
     }
   } catch {}
-  return ''
+  return fallback
 }
 async function scanCodex() {
   const db = entries(codex).map(e => e.name).filter(x => /^state_\d+\.sqlite$/.test(x))
@@ -211,7 +217,9 @@ async function scanCodex() {
     try { const source = JSON.parse(r.source); subagent = source === 'subagent' || !!source?.subagent } catch { subagent = r.source === 'subagent' }
     // `name` is the user's rename (thread/name/set); `title` is the generated one.
     let title = r.name || r.title || (subagent && r.agent_nickname) || r.first_user_message || r.preview
-    if (!title || title === r.id) title = await firstUserLine('Codex', r.rollout_path, String(r.rollout_path || '').endsWith('.zst')) || '新会话（尚无消息）'
+    if (!r.name && (!title || title === r.id || isGenericTitle(title))) {
+      title = await firstUserLine('Codex', r.rollout_path, String(r.rollout_path || '').endsWith('.zst')) || title || '新会话（尚无消息）'
+    }
     add('Codex',r.id,title,r.cwd,r.updated_at*1000,r.rollout_path,!!r.archived,subagent)
   }
 }
@@ -252,7 +260,9 @@ async function scanDsh() {
         for await (const r of records(file,file.endsWith('.zstd'))) { cwd = r.cwd; break }
       }
       let title = record?.rows?.title?.val
-      if (!title || title === s.name) title = await firstUserLine('DeepSeek Harness', file, file.endsWith('.zstd')) || '新会话（尚无消息）'
+      if (!title || title === s.name || isGenericTitle(title)) {
+        title = await firstUserLine('DeepSeek Harness', file, file.endsWith('.zstd')) || title || '新会话（尚无消息）'
+      }
       add('DeepSeek Harness',s.name,title,cwd,fs.statSync(file).mtimeMs,file)
     }
   }
@@ -306,6 +316,7 @@ function codexContextKind(text) {
   const environmentEnd = '</environment_context>'
   if (value.startsWith('<environment_context>') && value.endsWith(environmentEnd) &&
       value.indexOf(environmentEnd) === value.length - environmentEnd.length) return 'environment'
+  if (/^<external_codex_apps_[a-z_]+>[\s\S]*<\/external_codex_apps_[a-z_]+>$/.test(value)) return 'environment'
   const instructionsEnd = '</INSTRUCTIONS>'
   if (value.startsWith('# AGENTS.md instructions') && value.includes('\n<INSTRUCTIONS>') &&
       value.endsWith(instructionsEnd) && value.indexOf(instructionsEnd) === value.length - instructionsEnd.length) return 'instructions'

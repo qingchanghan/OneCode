@@ -323,9 +323,10 @@ private struct UserBubble: View {
     let text: String
     @Environment(\.colorScheme) private var scheme
     @State private var expanded = false
-    private var lines: [Substring] { text.split(separator: "\n", omittingEmptySubsequences: false) }
+    private var trimmed: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var lines: [Substring] { trimmed.split(separator: "\n", omittingEmptySubsequences: false) }
     /// Pasted logs, commands and JSON read better in monospace, without word-justified wrapping.
-    private var looksLikeCode: Bool { PastedText.isCodeLike(text) }
+    private var looksLikeCode: Bool { PastedText.isCodeLike(trimmed) }
     /// Folding goes by how tall the text will be on screen, not by its raw line count:
     /// a long line wraps into several. About 64 characters fit per line in the bubble.
     private var displayLines: Int {
@@ -343,15 +344,15 @@ private struct UserBubble: View {
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(verbatim: expanded || !long ? text : preview + " …")
+            Text(verbatim: expanded || !long ? trimmed : preview + " …")
                 .font(looksLikeCode ? .system(size: 12, design: .monospaced) : nil)
-                .lineSpacing(looksLikeCode ? 2 : 0)
+                .lineSpacing(looksLikeCode ? 2 : 6)
                 .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
             if long {
                 Button(expanded ? "收起" : "展开剩余约 \(max(1, displayLines - 6)) 行") { withAnimation(Theme.spring) { expanded.toggle() } }
                     .buttonStyle(.plain).font(.system(size: 11.5, weight: .medium)).foregroundStyle(Theme.accent(scheme))
             }
-        }.padding(.vertical, 10).padding(.horizontal, 14)
+        }.padding(.vertical, 10).padding(.horizontal, 15)
             .foregroundStyle(Theme.text1(scheme))
             .background(Theme.accentSoft(scheme), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }

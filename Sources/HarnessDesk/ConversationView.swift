@@ -160,7 +160,7 @@ struct Conversation: View {
                     draft = last.text.split(separator: "\n", omittingEmptySubsequences: false).prefix(3).map { "> " + $0 }.joined(separator: "\n") + "\n\n"
                 }
             case "send": if canSend { Task { await send(operation, turn: operation == "steer" ? owner?.turn : nil) } }
-            case "close": settingsOpen = false; inspector = false
+            case "close": settingsOpen = false; inspector = false; finding = false; findText = ""
             default: break
             }
         }
@@ -177,10 +177,11 @@ struct Conversation: View {
                                 HeaderChip(symbol: session.host == "local" ? "laptopcomputer" : "server.rack", text: session.machine)
                                 if !session.project.isEmpty { HeaderChip(symbol: "folder", text: session.folder).help(session.project) }
                                 if session.canControl {
+                                    // Running state lives in the sidebar and live status row; header shows calm connection state (Item 21).
                                     HStack(spacing: 4) {
-                                        LiveDot(color: statusColor, pulsing: owner?.running == true)
+                                        LiveDot(color: statusColor, pulsing: false)
                                         Text(headerStatus)
-                                    }.foregroundStyle(owner?.running == true ? Theme.running(scheme) : Theme.text2(scheme))
+                                    }.foregroundStyle(Theme.text2(scheme))
                                 }
                             }
                         }) {
@@ -230,12 +231,12 @@ struct Conversation: View {
     private var statusColor: Color {
         if !ownerError.isEmpty { return Theme.warn(scheme) }
         guard let owner else { return Theme.text3(scheme) }
-        return owner.running ? Theme.running(scheme) : owner.connected ? Theme.ok(scheme) : Theme.text3(scheme)
+        return owner.connected ? Theme.ok(scheme) : Theme.text3(scheme)
     }
     private var headerStatus: String {
         if !ownerError.isEmpty { return "连接异常" }
         guard let owner else { return "检查连接…" }
-        return owner.running ? "正在回复" : owner.connected ? "已连接" : "未连接"
+        return owner.connected ? "已连接" : "未连接"
     }
 
     // MARK: export
@@ -320,7 +321,8 @@ struct Conversation: View {
         ScrollViewReader { scroll in
             ScrollView {
                 VStack(spacing: 0) {
-                LazyVStack(alignment: .leading, spacing: 20) {
+                // Base 10 pt intra-turn spacing; turns add 22 pt (total 32 pt between turns, Item 13).
+                LazyVStack(alignment: .leading, spacing: 10) {
                     if pageStart > 0 || before != nil {
                         HStack(spacing: 10) {
                             if pageStart > 0 {
@@ -351,10 +353,13 @@ struct Conversation: View {
                             }.help("已送达原生服务，等待写入记录")
                         }
                     }
-                    if owner?.running == true && before == nil { RunningIndicator(agent: session.agent).transition(.opacity) }
+                    if owner?.running == true && before == nil {
+                        LiveStatusRow(agent: session.agent, events: events, start: pageStart).transition(.opacity)
+                    }
                 }.padding(.top, 28).padding(.bottom, 20).frame(maxWidth: MacChrome.readingWidth)
                     .padding(.horizontal, 28)
                     .frame(maxWidth: .infinity)
+                    .overlayScrollbars()
                 // Outside the lazy stack so its position is always reported.
                 Color.clear.frame(height: 1).id("bottom")
                     .background {
@@ -527,7 +532,8 @@ struct Conversation: View {
 
     private var composerCard: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if operation == "steer" || operation == "queue" || feedback != nil {
+            // While running, steering hint lives in the placeholder instead of a separate banner (Item 19).
+            if operation == "queue" || feedback != nil {
                 HStack(spacing: 6) {
                     if let feedback {
                         Image(systemName: feedback.error ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
@@ -535,10 +541,6 @@ struct Conversation: View {
                         Text(feedback.text).foregroundStyle(.secondary).lineLimit(2).textSelection(.enabled)
                         Spacer(minLength: 4)
                         Button { self.feedback = nil } label: { Image(systemName: "xmark") }.accessibilityLabel("关闭提示").buttonStyle(.plain).foregroundStyle(.tertiary)
-                    } else if operation == "steer" {
-                        AccentSpinner(size: 11, lineWidth: 1.6)
-                        Text(session.canSteer ? "\(session.agent) 正在回复 · 现在发送会引导当前轮" : "\(session.agent) 正在回复 · 一次一轮，可以先停止")
-                            .foregroundStyle(.secondary)
                     } else {
                         Image(systemName: "tray.and.arrow.down").foregroundStyle(.secondary)
                         Text("原生服务未连接 · 消息会加入 Codex 原生队列").foregroundStyle(.secondary)
@@ -562,6 +564,7 @@ struct Conversation: View {
                     Button { chooseImages() } label: { Image(systemName: "plus") }.accessibilityLabel("添加图片")
                         .buttonStyle(ChromeIconStyle()).help("添加图片（也可直接粘贴或拖入）").disabled(sending)
                     modelButton
+                    effortButton
                 }
                 Spacer(minLength: 4)
                 if owner?.running == true && owner?.connected == true {
@@ -590,14 +593,14 @@ struct Conversation: View {
             .background(DeskInk.raised(scheme), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             .overlay {
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .strokeBorder(dropping || composerFocused ? Theme.accent(scheme).opacity(dropping ? 1 : (scheme == .dark ? 0.50 : 0.42)) : Theme.border(scheme),
+                    .strokeBorder(dropping || composerFocused ? Theme.accent(scheme).opacity(dropping ? 1 : (scheme == .dark ? 0.55 : 0.45)) : Theme.border(scheme),
                                   lineWidth: dropping ? 2 : 1)
                     .allowsHitTesting(false)
             }
-            // Subtle outer accent ring only when focused — crisp single halo, never a thick grey border.
+            // Focus glow: 4 px soft accent ring outside the border (Item 19).
             .overlay {
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .stroke(Theme.accent(scheme).opacity(scheme == .dark ? 0.16 : 0.10), lineWidth: 3)
+                RoundedRectangle(cornerRadius: 19, style: .continuous)
+                    .stroke(Theme.accentSoft(scheme), lineWidth: 4)
                     .padding(-2)
                     .opacity(composerFocused ? 1 : 0)
                     .allowsHitTesting(false)
@@ -611,7 +614,7 @@ struct Conversation: View {
     private var placeholder: String {
         if owner?.running == true && !session.canSteer { return "\(session.agent) 正在回复，结束后可以继续发送" }
         switch operation {
-        case "steer": return "补充或纠正当前轮…"
+        case "steer": return "补充或纠正当前轮（发送将引导当前轮）"
         case "queue": return "写下要排队的消息…"
         default: return "给 \(session.agent) 发消息"
         }
@@ -625,16 +628,13 @@ struct Conversation: View {
                     Image(systemName: "bolt.fill").foregroundStyle(.orange).help(TurnSettings.tierName(tier))
                 }
                 let choice = nativeInfo.flatMap { options.selected(in: $0) }
-                Text(choice?.label ?? options.model ?? nativeInfo?.model ?? "模型").lineLimit(1).foregroundStyle(.primary)
-                if let info = nativeInfo, let effort = options.effectiveEffort(info, choice) {
-                    Text(TurnOptions.name(effort)).foregroundStyle(.secondary)
-                }
-                if options != TurnOptions() { Circle().fill(Theme.ink).frame(width: 5, height: 5).help("已调整下一轮设置") }
-                Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold)).foregroundStyle(.secondary)
+                Text(choice?.label ?? options.model ?? nativeInfo?.model ?? "模型").lineLimit(1).foregroundStyle(Theme.text1(scheme))
+                if options.model != nil || options.serviceTier != nil { Circle().fill(Theme.accent(scheme)).frame(width: 5, height: 5).help("已调整下一轮模型") }
+                Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold)).foregroundStyle(Theme.text3(scheme))
             }.font(.system(size: 12)).padding(.horizontal, 9).frame(height: 28)
-                .background(Color.primary.opacity(settingsOpen ? 0.09 : 0.05), in: Capsule(style: .circular))
+                .background(Theme.subtle(scheme).opacity(settingsOpen ? 1.5 : 1), in: Capsule(style: .circular))
                 .contentShape(Capsule(style: .circular))
-        }.buttonStyle(.plain).help(owner?.running == true ? "当前轮结束后可调整" : "下一轮的模型、思考强度和速度")
+        }.buttonStyle(.plain).help(owner?.running == true ? "当前轮结束后可调整" : "选择下一轮的模型与速度")
             .disabled(owner?.running == true || sending)
             .popover(isPresented: $settingsOpen, arrowEdge: .top) {
                 Group {
@@ -643,6 +643,41 @@ struct Conversation: View {
                     else { ProgressView("读取原生模型目录").padding().frame(width: 280) }
                 }.task { await loadInfo() }
             }
+    }
+
+    /// Separate reasoning-effort selector next to the model pill (Item 19).
+    @ViewBuilder private var effortButton: some View {
+        if let info = nativeInfo, let choice = options.selected(in: info), !choice.efforts.isEmpty {
+            let current = options.effectiveEffort(info, choice)
+            Menu {
+                ForEach(choice.efforts, id: \.self) { level in
+                    Button {
+                        options.model = choice.model; options.provider = choice.provider; options.effort = level
+                    } label: {
+                        HStack {
+                            Text(TurnOptions.name(level) + (level == choice.defaultEffort ? "（默认）" : ""))
+                            if level == current { Image(systemName: "checkmark") }
+                        }
+                    }
+                }
+                if options.effort != nil {
+                    Divider()
+                    Button("恢复原生强度") { options.effort = nil }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "gauge.with.dots.needle.67percent").font(.system(size: 10.5)).foregroundStyle(Theme.text3(scheme))
+                    Text(current.map(TurnOptions.name) ?? "默认").lineLimit(1).foregroundStyle(Theme.text2(scheme))
+                    if options.effort != nil { Circle().fill(Theme.accent(scheme)).frame(width: 5, height: 5) }
+                    Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold)).foregroundStyle(Theme.text3(scheme))
+                }.font(.system(size: 12)).padding(.horizontal, 9).frame(height: 28)
+                    .background(Theme.subtle(scheme), in: Capsule(style: .circular))
+                    .contentShape(Capsule(style: .circular))
+            }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+            .help(owner?.running == true ? "当前轮结束后可调整" : "下一轮的推理强度")
+            .disabled(owner?.running == true || sending)
+        }
     }
 
     // MARK: data
@@ -783,14 +818,34 @@ struct Conversation: View {
     }
 }
 
-/// Animated hint below the transcript while the native agent is working.
-private struct RunningIndicator: View {
+/// Live running status line below the transcript (Item 9): shows the current step, count and elapsed time.
+private struct LiveStatusRow: View {
     let agent: String
+    let events: [Event]
+    let start: Int
+    @Environment(\.colorScheme) private var scheme
     var body: some View {
-        HStack(spacing: 8) {
-            AgentMark(agent: agent, size: 16)
-            AccentSpinner(size: 13, lineWidth: 1.8)
-            Text("正在处理…").font(.system(size: 13)).foregroundStyle(.secondary)
+        let live = ActivityStep.liveStatus(events: events, start: start)
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            let elapsed: String? = live.startedAt.flatMap { t in
+                let ms = Int(context.date.timeIntervalSince1970 * 1000 - t)
+                return ms >= 1000 ? ActivityStep.compactDuration(ms) : nil
+            }
+            HStack(spacing: 8) {
+                AccentSpinner(size: 12, lineWidth: 1.7)
+                Text(verbatim: live.label)
+                    .font(.system(size: 12.5, weight: .medium)).foregroundStyle(Theme.text1(scheme)).lineLimit(1).truncationMode(.tail)
+                if live.stepCount > 0 {
+                    Text("· 第 \(live.stepCount) 步").font(.system(size: 12)).foregroundStyle(Theme.text3(scheme)).monospacedDigit()
+                }
+                if let elapsed {
+                    Text("· \(elapsed)").font(.system(size: 12, design: .monospaced)).foregroundStyle(Theme.text3(scheme)).monospacedDigit()
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 12).padding(.vertical, 8)
+            .background(Theme.raised(scheme), in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous).strokeBorder(Theme.border(scheme), lineWidth: 0.7))
         }
     }
 }
