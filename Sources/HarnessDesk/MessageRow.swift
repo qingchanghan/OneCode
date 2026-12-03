@@ -696,11 +696,8 @@ struct MarkdownView: View {
     private static func needsSwiftUI(_ block: Markdown.Block) -> Bool {
         switch block {
         case .image, .codeComments, .visualize: return true
-        case .code(let language, let code):
-            if language.lowercased() == "html" { return true }
-            // Only route genuinely long multi-line code/command blocks (3+ lines with >105 char lines) to CodePanel for wide expansion.
-            let lines = code.split(separator: "\n", omittingEmptySubsequences: false)
-            return lines.count >= 3 && lines.contains { $0.count > 105 }
+        case .code(let language, _):
+            return language.lowercased() == "html"
         case .table(let header, _, let rows): return MessageTable.needsWideLayout(header: header, rows: rows)
         case .quote(let inner): return inner.contains(where: needsSwiftUI)
         case .list(_, _, let items): return items.contains { $0.blocks.contains(where: needsSwiftUI) }

@@ -64,6 +64,7 @@ struct Conversation: View {
     @State private var following = true
     @State private var pending = [String]()
     @AppStorage("reading.size") private var readingSize = 13.0
+    @AppStorage("reading.wide") private var wideReading = false
     @State private var finding = false
     @State private var stopping = false
     @State private var findText = ""
@@ -271,6 +272,8 @@ struct Conversation: View {
                     Button("在 Codex 中继续") { ProjectOpener.codex(sessionId: session.id) }
                     Divider()
                 }
+                Toggle("宽屏排版（展开长代码与表格）", isOn: $wideReading)
+                Divider()
                 if session.canControl && !(session.host == "local" && session.agent == "Codex") {
                     Button("重命名…") {
                         NotificationCenter.default.post(name: .oneCodeTour, object: nil, userInfo: ["command": "renameKey", "argument": session.key])
@@ -441,7 +444,7 @@ struct Conversation: View {
                             }
                         }
                 }.padding(.top, 28).padding(.bottom, 56)
-                    .frame(maxWidth: MacChrome.readingWidth, alignment: .leading)
+                    .frame(maxWidth: wideReading ? 1160 : MacChrome.readingWidth, alignment: .leading)
                     .padding(.horizontal, 28)
                     .frame(minWidth: 0, maxWidth: .infinity)
                     .environment(\.transcriptMainWidth, viewportWidth)
