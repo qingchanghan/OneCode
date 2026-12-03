@@ -33,6 +33,13 @@ struct ThreadView: View {
     @State private var planMemo = TranscriptPlanMemo()
     @State private var following = true
     @State private var pending = [String]()
+    @State private var loadingOlder = false
+    @State private var loadingNewer = false
+    @State private var refreshingLatest = false
+    @State private var olderError: String?
+    @State private var lastAutoOlderAt = Date.distantPast
+    @State private var lastAutoNewerAt = Date.distantPast
+    @State private var isPrepending = false
     @State private var stopping = false
     @State private var renaming = false
     @State private var newTitle = ""
@@ -46,68 +53,105 @@ struct ThreadView: View {
 
     private struct Delivery: Equatable { let text: String; let error: Bool }
     private struct PollKey: Equatable { let active: Bool; let before: Int?; let revision: Int }
+    private struct ScrollEdges: Equatable { let nearBottom, nearTop, pullUp: Bool }
 
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 18) {
-                    if let page {
-                        if page.start > 0 {
-                            Button { selectPage(page.start) } label: {
-                                Label("加载更早的消息", systemImage: "arrow.up").font(.footnote)
-                            }.frame(maxWidth: .infinity).padding(.bottom, 4)
-                        }
-                        TranscriptView(events: page.items, start: page.start, agent: session.agent,
-                                       revision: planRevision, memo: planMemo,
-                                       isRunning: owner?.running == true && before == nil,
-                                       highlight: finding && !hits.isEmpty ? hits[min(hitIndex, hits.count - 1)] : nil)
-                        if before == nil {
-                            ForEach(pending, id: \.self) { text in
-                                HStack(alignment: .bottom, spacing: 6) {
-                                    Spacer(minLength: 44)
-                                    ProgressView().controlSize(.mini).padding(.bottom, 8)
-                                    Text(verbatim: text).padding(.vertical, 10).padding(.horizontal, 14)
-                                        .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 16))
-                                        .foregroundStyle(.secondary)
+                VStack(spacing: 0) {
+                    LazyVStack(alignment: .leading, spacing: 18) {
+                        if let page {
+                            if page.start > 0 {
+                                HStack(spacing: 8) {
+                                    if loadingOlder {
+                                        ProgressView().controlSize(.small)
+                                        Text("正在加载更早的消息…").font(.footnote).foregroundStyle(.secondary)
+                                    } else if let olderError {
+                                        Text(olderError).font(.caption).foregroundStyle(.orange).lineLimit(1)
+                                        Button("重试") { Task { await loadOlder(proxy: proxy) } }.font(.footnote)
+                                    } else {
+                                        Button { Task { await loadOlder(proxy: proxy) } } label: {
+                                            Label("下滑自动加载更早消息", systemImage: "arrow.down").font(.caption).foregroundStyle(.tertiary)
+                                        }.buttonStyle(.plain)
+                                    }
+                                }.frame(maxWidth: .infinity).padding(.bottom, 4)
+                            }
+                            TranscriptView(events: page.items, start: page.start, agent: session.agent,
+                                           revision: planRevision, memo: planMemo,
+                                           isRunning: owner?.running == true && before == nil,
+                                           highlight: finding && !hits.isEmpty ? hits[min(hitIndex, hits.count - 1)] : nil)
+                            if before == nil {
+                                ForEach(pending, id: \.self) { text in
+                                    HStack(alignment: .bottom, spacing: 6) {
+                                        Spacer(minLength: 44)
+                                        ProgressView().controlSize(.mini).padding(.bottom, 8)
+                                        Text(verbatim: text).padding(.vertical, 10).padding(.horizontal, 14)
+                                            .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 16))
+                                            .foregroundStyle(.secondary)
+                                    }
                                 }
                             }
-                        }
-                        if owner?.running == true && before == nil {
-                            HStack(spacing: 8) {
-                                ProgressView().controlSize(.small)
-                                Text("正在处理…").font(.footnote).foregroundStyle(.secondary)
+                            if owner?.running == true && before == nil {
+                                HStack(spacing: 8) {
+                                    ProgressView().controlSize(.small)
+                                    Text("执行中…").font(.footnote).foregroundStyle(.secondary)
+                                }
                             }
+                            if loadingNewer || refreshingLatest {
+                                HStack(spacing: 8) {
+                                    ProgressView().controlSize(.small)
+                                    Text("正在加载最新消息…").font(.footnote).foregroundStyle(.secondary)
+                                }.frame(maxWidth: .infinity).padding(.top, 2)
+                            }
+                            if page.items.isEmpty {
+                                ContentUnavailableView("暂无消息", systemImage: "bubble.left",
+                                                       description: Text(owner?.connected == true ? "在下面写第一条消息。" : "这个会话还没有内容。"))
+                                    .padding(.top, 60)
+                            }
+                        } else if historyError == nil {
+                            ProgressView("正在读取会话").frame(maxWidth: .infinity).padding(.top, 60)
                         }
-                        if page.items.isEmpty {
-                            ContentUnavailableView("暂无消息", systemImage: "bubble.left",
-                                                   description: Text(owner?.connected == true ? "在下面写第一条消息。" : "这个会话还没有内容。"))
-                                .padding(.top, 60)
+                        if let historyError {
+                            VStack(spacing: 10) {
+                                Image(systemName: "exclamationmark.triangle").font(.title2).foregroundStyle(.orange)
+                                Text(historyError).font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                                Button("重试") { Task { await refreshPage() } }.buttonStyle(.bordered)
+                            }.frame(maxWidth: .infinity).padding(.top, 40)
                         }
-                    } else if historyError == nil {
-                        ProgressView("正在读取会话").frame(maxWidth: .infinity).padding(.top, 60)
-                    }
-                    if let historyError {
-                        VStack(spacing: 10) {
-                            Image(systemName: "exclamationmark.triangle").font(.title2).foregroundStyle(.orange)
-                            Text(historyError).font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                            Button("重试") { Task { await refreshPage() } }.buttonStyle(.bordered)
-                        }.frame(maxWidth: .infinity).padding(.top, 40)
-                    }
+                    }.padding(.horizontal, 14).padding(.top, 16).padding(.bottom, 12)
                     Color.clear.frame(height: 1).id("end")
-                }.padding(.horizontal, 14).padding(.vertical, 16)
+                }
             }
             .defaultScrollAnchor(before == nil ? .bottom : .top, for: .initialOffset)
-            // Keep the newest message in view while it grows, unless the reader scrolled up.
-            .defaultScrollAnchor(before == nil && following ? .bottom : nil, for: .sizeChanges)
-            .onScrollGeometryChange(for: Bool.self) { geometry in
-                // visibleRect spans the area under the composer, which is the bottom content inset.
-                geometry.contentSize.height + geometry.contentInsets.bottom - geometry.visibleRect.maxY < 120
-            } action: { _, nearEnd in following = nearEnd }
+            // Keep the newest message in view while it grows, unless the reader scrolled up or we are prepending older rows.
+            .defaultScrollAnchor(before == nil && following && !isPrepending ? .bottom : nil, for: .sizeChanges)
+            .onScrollGeometryChange(for: ScrollEdges.self) { geometry in
+                let maxContentY = geometry.contentSize.height + geometry.contentInsets.bottom
+                let distBottom = maxContentY - geometry.visibleRect.maxY
+                let topEdge = geometry.visibleRect.minY + geometry.contentInsets.top
+                let scrollable = geometry.contentSize.height > max(240, geometry.containerSize.height * 0.65)
+                let nearBottom = distBottom < 120
+                let nearTop = scrollable && topEdge < 140
+                let pullUp = scrollable && (geometry.visibleRect.maxY - maxContentY) > 34
+                return ScrollEdges(nearBottom: nearBottom, nearTop: nearTop, pullUp: pullUp)
+            } action: { old, edges in
+                following = edges.nearBottom
+                // 下滑（滚近顶部）：自动加载此前的消息
+                if edges.nearTop && !old.nearTop, let p = page, p.start > 0, !loadingOlder {
+                    Task { await loadOlder(proxy: proxy) }
+                }
+                // 上滑（滚近底部）：如果在更早分页则自动往后翻页；已在最新底部且继续上拉则立即刷新最新消息
+                if edges.nearBottom && !old.nearBottom, before != nil, !loadingNewer {
+                    Task { await loadNewer(proxy: proxy) }
+                } else if edges.pullUp && !old.pullUp, before == nil, !refreshingLatest {
+                    Task { await refreshLatest(proxy: proxy) }
+                }
+            }
             .onChange(of: page?.items) { old, _ in
-                guard before == nil && (following || old == nil) else { return }
+                guard !isPrepending, before == nil && (following || old == nil) else { return }
                 proxy.scrollTo("end", anchor: .bottom)
                 // Lazy rows settle their heights after the first pass; land on the real bottom.
-                Task { try? await Task.sleep(for: .milliseconds(120)); proxy.scrollTo("end", anchor: .bottom) }
+                Task { try? await Task.sleep(for: .milliseconds(120)); if !isPrepending { proxy.scrollTo("end", anchor: .bottom) } }
             }
             .scrollDismissesKeyboard(.interactively)
             .onChange(of: findText) { _, _ in hitIndex = max(0, hits.count - 1); jumpTo(proxy) }
@@ -306,18 +350,138 @@ struct ThreadView: View {
         page = nil
         before = cursor
         historyError = nil
+        olderError = nil
     }
 
-    private func refreshPage() async {
+    /// 下滑接近顶部时无缝向前拼接更早的消息，同时锚定当前阅读位置避免跳屏。
+    private func loadOlder(proxy: ScrollViewProxy) async {
+        guard !loadingOlder, let current = page, current.start > 0 else { return }
+        guard Date().timeIntervalSince(lastAutoOlderAt) > 0.6 else { return }
+        loadingOlder = true; olderError = nil; lastAutoOlderAt = Date()
+        defer { loadingOlder = false }
+        var command = Command(op: "history", agent: session.agent, id: session.id)
+        command.before = current.start
+        do {
+            let older = try await relay.call(command, as: History.self)
+            guard !Task.isCancelled, !older.items.isEmpty else { return }
+            let anchorIndex = current.start
+            // Combine older + current into one continuous slice; cap at 1,200 events to keep mobile memory smooth.
+            let combined = older.items + current.items
+            let maxWindow = 1200
+            let trimmed: [Event]
+            let nextBefore: Int?
+            if combined.count > maxWindow {
+                trimmed = Array(combined.prefix(maxWindow))
+                nextBefore = older.start + trimmed.count
+            } else {
+                trimmed = combined
+                nextBefore = before
+            }
+            let merged = History(
+                revision: current.revision,
+                items: trimmed,
+                total: max(current.total, older.total),
+                start: older.start,
+                usage: current.usage,
+                goal: current.goal,
+                quota: current.quota,
+                todos: current.todos,
+                metrics: current.metrics
+            )
+            isPrepending = true
+            before = nextBefore
+            planRevision += 1
+            page = merged
+            let anchorID = "block-\(anchorIndex)"
+            proxy.scrollTo(anchorID, anchor: .top)
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(70))
+                proxy.scrollTo(anchorID, anchor: .top)
+                try? await Task.sleep(for: .milliseconds(120))
+                isPrepending = false
+            }
+        } catch {
+            if !Task.isCancelled { olderError = error.localizedDescription }
+        }
+    }
+
+    /// 浏览更早窗口时，上滑到底部自动向后翻页，直到无缝接回最新消息。
+    private func loadNewer(proxy: ScrollViewProxy) async {
+        guard !loadingNewer, let current = page, let curBefore = before else { return }
+        guard Date().timeIntervalSince(lastAutoNewerAt) > 0.6 else { return }
+        loadingNewer = true; lastAutoNewerAt = Date()
+        defer { loadingNewer = false }
+        let step = 300
+        let nextCursor: Int? = (curBefore + step >= current.total) ? nil : (curBefore + step)
+        var command = Command(op: "history", agent: session.agent, id: session.id)
+        command.before = nextCursor
+        do {
+            let newer = try await relay.call(command, as: History.self)
+            guard !Task.isCancelled else { return }
+            let overlap = max(0, (current.start + current.items.count) - newer.start)
+            let tail = overlap < newer.items.count ? Array(newer.items.dropFirst(overlap)) : []
+            let combined = current.items + tail
+            let maxWindow = 1200
+            let dropHead = max(0, combined.count - maxWindow)
+            let finalItems = dropHead > 0 ? Array(combined.dropFirst(dropHead)) : combined
+            let finalStart = current.start + dropHead
+            let merged = History(
+                revision: newer.revision ?? current.revision,
+                items: finalItems,
+                total: max(current.total, newer.total),
+                start: finalStart,
+                usage: newer.usage ?? current.usage,
+                goal: newer.goal ?? current.goal,
+                quota: newer.quota ?? current.quota,
+                todos: newer.todos ?? current.todos,
+                metrics: newer.metrics ?? current.metrics
+            )
+            before = nextCursor
+            planRevision += 1
+            page = merged
+            if nextCursor == nil {
+                proxy.scrollTo("end", anchor: .bottom)
+            }
+        } catch {
+            if !Task.isCancelled { delivery = Delivery(text: error.localizedDescription, error: true) }
+        }
+    }
+
+    /// 已在底部时继续上拉，立刻强制刷新最新消息与运行态（带轻触觉反馈）。
+    private func refreshLatest(proxy: ScrollViewProxy) async {
+        guard !refreshingLatest, before == nil else { return }
+        guard Date().timeIntervalSince(lastAutoNewerAt) > 1.0 else { return }
+        refreshingLatest = true; lastAutoNewerAt = Date()
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        defer { refreshingLatest = false }
+        async let state: Void = refreshOwner()
+        await refreshPage(force: true)
+        await state
+        if following { proxy.scrollTo("end", anchor: .bottom) }
+    }
+
+    private func refreshPage(force: Bool = false) async {
         let cursor = before
         var command = Command(op: "history", agent: session.agent, id: session.id)
         command.before = cursor
-        if cursor == nil { command.after = page?.revision }
+        if cursor == nil && !force { command.after = page?.revision }
         do {
             let result = try await relay.call(command, as: History.self)
             guard !Task.isCancelled, before == cursor else { return }
-            if page?.items != result.items || page?.start != result.start { planRevision += 1 }
-            page = result
+            let finalPage: History
+            // Preserve earlier messages that the reader already scrolled up to load!
+            if cursor == nil, let existing = page, existing.start < result.start {
+                let keepCount = min(existing.items.count, result.start - existing.start)
+                let combined = Array(existing.items.prefix(keepCount)) + result.items
+                finalPage = History(
+                    revision: result.revision, items: combined, total: result.total, start: existing.start,
+                    usage: result.usage, goal: result.goal, quota: result.quota, todos: result.todos, metrics: result.metrics
+                )
+            } else {
+                finalPage = result
+            }
+            if page?.items != finalPage.items || page?.start != finalPage.start { planRevision += 1 }
+            page = finalPage
             historyError = nil
             if !pending.isEmpty {
                 let recorded = Set(result.items.filter { $0.kind == "user" }.suffix(6).map { $0.displayText.trimmingCharacters(in: .whitespacesAndNewlines) })
@@ -333,7 +497,10 @@ struct ThreadView: View {
             owner = result
             statusError = nil
         } catch {
-            if !Task.isCancelled { owner = nil; statusError = error.localizedDescription }
+            if !Task.isCancelled {
+                if owner?.connected != true { owner = nil }
+                statusError = error.localizedDescription
+            }
         }
     }
 
