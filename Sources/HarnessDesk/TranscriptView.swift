@@ -1,56 +1,20 @@
 import SwiftUI
 
-/// Precomputed layout metadata for one transcript page so SwiftUI body re-evaluations
-/// (from typing, hover, status or metrics updates) do an O(1) cache lookup instead of rebuilding blocks.
-private final class TranscriptPlan {
-    let blocks: [ActivityBlock]
-    let headed: Set<Int>
-    let userSide: Set<Int>
-    let userImages: (byUser: [Int: [ImageReference]], consumed: Set<Int>)
-    let replies: [Int: (text: String, at: Double?, durationMs: Int?)]
-    let shownModels: [Int: (model: String, changed: Bool)]
-    let contextAttach: (byUser: [Int: [Event]], consumed: Set<Int>)
-
-    init(events: [Event], start: Int, isRunning: Bool) {
-        let blocks = ActivityBlock.timeline(events, start: start)
-        let headed = TranscriptView.headedBlocks(blocks)
-        self.blocks = blocks
-        self.headed = headed
-        self.userSide = TranscriptView.userAttachments(blocks)
-        self.userImages = TranscriptView.groupedUserImages(blocks)
-        self.replies = TranscriptView.replyEnds(blocks, suppressTrailingCommentary: isRunning)
-        self.shownModels = TranscriptView.changedModels(blocks, headed: headed)
-        self.contextAttach = TranscriptView.userContextAttachments(blocks)
-    }
-
-    private static let cache: NSCache<NSString, TranscriptPlan> = {
-        let c = NSCache<NSString, TranscriptPlan>(); c.countLimit = 24; return c
-    }()
-
-    static func get(events: [Event], start: Int, revision: Int, isRunning: Bool) -> TranscriptPlan {
-        // Key includes first/last event identity so different conversations with the same revision never collide.
-        let firstHash = events.first?.text.prefix(40).hashValue ?? 0
-        let lastHash = events.last?.text.suffix(40).hashValue ?? 0
-        let key = "\(start):\(revision):\(events.count):\(isRunning ? 1 : 0):\(firstHash):\(lastHash)" as NSString
-        if let hit = cache.object(forKey: key) { return hit }
-        let plan = TranscriptPlan(events: events, start: start, isRunning: isRunning)
-        cache.setObject(plan, forKey: key)
-        return plan
-    }
-}
-
 struct TranscriptView: View {
     let events: [Event]
     let start: Int
     let agent: String
-    /// Monotonic counter incremented when `events` changes, used to key `TranscriptPlan.cache`.
+    /// Monotonic counter incremented when `events` changes, scoped to the owning Conversation's `memo`.
     var revision: Int = 0
+    /// Conversation-scoped single-entry memo (never shared across sessions).
+    var memo: TranscriptPlanMemo? = nil
     /// Kept for call-site compatibility; actual font sizing flows via @Environment(\.readingSize).
     var readingSize: CGFloat = 13
     /// True while the newest turn is still streaming (suppresses a premature footer on mid-turn commentary).
     var isRunning: Bool = false
     /// Message block that matches the find bar, highlighted.
     var highlight: Int? = nil
+    @State private var fallbackMemo = TranscriptPlanMemo()
     @State private var expanded = Set<Int>()
     @State private var details = Set<Int>()
     @State private var rangeAnchor: Int?
@@ -61,9 +25,9 @@ struct TranscriptView: View {
     private var expandLevel: Int {
         Int(ProcessInfo.processInfo.environment["ONECODE_TOUR_EXPAND"] ?? "") ?? (expandAll ? 1 : 0)
     }
-    init(events: [Event], start: Int, agent: String, revision: Int = 0, readingSize: CGFloat = 13, isRunning: Bool = false, expandAll: Bool = false, highlight: Int? = nil) {
+    init(events: [Event], start: Int, agent: String, revision: Int = 0, memo: TranscriptPlanMemo? = nil, readingSize: CGFloat = 13, isRunning: Bool = false, expandAll: Bool = false, highlight: Int? = nil) {
         self.events = events; self.start = start; self.agent = agent; self.revision = revision
-        self.readingSize = readingSize; self.isRunning = isRunning; self.highlight = highlight; self.expandAll = expandAll
+        self.memo = memo; self.readingSize = readingSize; self.isRunning = isRunning; self.highlight = highlight; self.expandAll = expandAll
         if expandAll {
             let all = Set(start..<(start + events.count))
             _expanded = State(initialValue: all); _details = State(initialValue: all)
@@ -71,7 +35,7 @@ struct TranscriptView: View {
     }
 
     var body: some View {
-        let plan = TranscriptPlan.get(events: events, start: start, revision: revision, isRunning: isRunning)
+        let plan = (memo ?? fallbackMemo).plan(events: events, start: start, revision: revision, isRunning: isRunning)
         let blocks = plan.blocks
         let headed = plan.headed
         let userSide = plan.userSide
@@ -216,143 +180,21 @@ struct TranscriptView: View {
         return false
     }
 
-    /// Context-only blocks (project instructions, runtime environment) right before a user bubble attach under it.
     static func userContextAttachments(_ blocks: [ActivityBlock]) -> (byUser: [Int: [Event]], consumed: Set<Int>) {
-        var byUser = [Int: [Event]](), consumed = Set<Int>(), pending = [ActivityBlock]()
-        for block in blocks {
-            if block.isContextOnly {
-                pending.append(block)
-            } else if !block.isProcess, let e = block.events.first, e.kind == "user", e.backgroundNotice == nil {
-                if !pending.isEmpty {
-                    byUser[block.id] = pending.flatMap(\.events)
-                    for b in pending { consumed.insert(b.id) }
-                    pending.removeAll()
-                }
-            } else {
-                pending.removeAll()
-            }
-        }
-        return (byUser, consumed)
+        TranscriptPlan.userContextAttachments(blocks)
     }
-
-    /// The last message block of each reply, with full Markdown, finish time, and total turn duration.
     static func replyEnds(_ blocks: [ActivityBlock], suppressTrailingCommentary: Bool = false) -> [Int: (text: String, at: Double?, durationMs: Int?)] {
-        var result = [Int: (text: String, at: Double?, durationMs: Int?)]()
-        var texts = [String](), last: (id: Int, at: Double?, isCommentary: Bool)?, turnMs = 0, explicitTurnMs: Int?
-        func close(final: Bool) {
-            if let last, !texts.isEmpty, !(final && suppressTrailingCommentary && last.isCommentary) {
-                let dur = explicitTurnMs ?? (turnMs > 0 ? turnMs : nil)
-                result[last.id] = (texts.joined(separator: "\n\n"), last.at, dur)
-            }
-            texts = []; last = nil; turnMs = 0; explicitTurnMs = nil
-        }
-        for block in blocks {
-            if block.isProcess && !block.isContextOnly {
-                if let explicit = block.events.first?.turnDurationMs, explicit > 0 { explicitTurnMs = explicit }
-                else if let ms = block.effectiveDurationMs { turnMs += ms }
-                continue
-            }
-            guard !block.isProcess, let event = block.events.first else { continue }
-            if event.kind == "user" { close(final: false); continue }
-            if event.kind == "assistant" {
-                texts.append(event.text); last = (block.id, event.at, event.activityType == "commentary")
-            }
-        }
-        close(final: true)
-        return result
+        TranscriptPlan.replyEnds(blocks, suppressTrailingCommentary: suppressTrailingCommentary)
     }
-
-    /// Attachments immediately BEFORE or AFTER a user message belong to that user message and render
-    /// right-aligned as compact thumbnails above the user bubble (DSH & Codex emit images before text).
     static func groupedUserImages(_ blocks: [ActivityBlock]) -> (byUser: [Int: [ImageReference]], consumed: Set<Int>) {
-        var byUser = [Int: [ImageReference]](), consumed = Set<Int>()
-        var pending = [(id: Int, images: [ImageReference])]()
-        var lastUserId: Int? = nil
-        for block in blocks {
-            if block.isContextOnly { continue }
-            if block.isProcess {
-                pending.removeAll(); lastUserId = nil; continue
-            }
-            guard let event = block.events.first else { continue }
-            if event.kind == "attachment", let imgs = event.images, !imgs.isEmpty {
-                if let uid = lastUserId {
-                    // Trailing attachment directly after a user message (e.g. Codex trailing image).
-                    byUser[uid, default: []].append(contentsOf: imgs)
-                    consumed.insert(block.id)
-                } else {
-                    pending.append((block.id, imgs))
-                }
-            } else if event.kind == "user", event.backgroundNotice == nil, event.goalRound == nil {
-                if !pending.isEmpty {
-                    for p in pending {
-                        byUser[block.id, default: []].append(contentsOf: p.images)
-                        consumed.insert(p.id)
-                    }
-                    pending.removeAll()
-                }
-                lastUserId = block.id
-            } else {
-                pending.removeAll()
-                lastUserId = nil
-            }
-        }
-        return (byUser, consumed)
+        TranscriptPlan.groupedUserImages(blocks)
     }
-
-    /// Attachments that directly follow a user message belong to that message.
-    static func userAttachments(_ blocks: [ActivityBlock]) -> Set<Int> {
-        var result = Set<Int>(), previous: String?
-        for block in blocks where !block.isProcess {
-            guard let event = block.events.first else { continue }
-            if event.kind == "attachment" && (previous == "user" || event.fromUser == true) { result.insert(block.id); continue }
-            previous = event.kind
-        }
-        return result
-    }
-
-    /// Model badge shown only on the first turn that has a model and whenever the model changes (Item 11).
+    static func userAttachments(_ blocks: [ActivityBlock]) -> Set<Int> { TranscriptPlan.userAttachments(blocks) }
     static func changedModels(_ blocks: [ActivityBlock], headed: Set<Int>) -> [Int: (model: String, changed: Bool)] {
-        let raw = turnModels(blocks, headed: headed)
-        var out = [Int: (model: String, changed: Bool)]()
-        var previous: String?
-        for block in blocks where headed.contains(block.id) {
-            guard let model = raw[block.id], !model.isEmpty else { continue }
-            if previous == nil {
-                out[block.id] = (model, false)
-            } else if model != previous {
-                out[block.id] = (model, true)
-            }
-            previous = model
-        }
-        return out
+        TranscriptPlan.changedModels(blocks, headed: headed)
     }
-
-    /// The model of each turn, keyed by the block that carries the byline.
-    static func turnModels(_ blocks: [ActivityBlock], headed: Set<Int>) -> [Int: String] {
-        var result = [Int: String](), current: Int?
-        for block in blocks {
-            if headed.contains(block.id) { current = block.id }
-            guard let first = block.events.first else { continue }
-            if !block.isProcess && first.kind == "user" && first.backgroundNotice == nil { current = nil; continue }
-            if let id = current, result[id] == nil, let model = block.events.first(where: { $0.kind == "assistant" && $0.model != nil })?.model {
-                result[id] = model
-            }
-        }
-        return result
-    }
-
-    /// The first block of each agent turn (tool steps or a reply) carries the agent's name.
-    static func headedBlocks(_ blocks: [ActivityBlock]) -> Set<Int> {
-        var result = Set<Int>(), awaiting = true
-        for block in blocks {
-            if block.isContextOnly { continue }
-            guard let first = block.events.first else { continue }
-            if !block.isProcess && first.kind == "user" { awaiting = true; continue }
-            if !block.isProcess && first.kind != "assistant" { continue }
-            if awaiting { result.insert(block.id); awaiting = false }
-        }
-        return result
-    }
+    static func turnModels(_ blocks: [ActivityBlock], headed: Set<Int>) -> [Int: String] { TranscriptPlan.turnModels(blocks, headed: headed) }
+    static func headedBlocks(_ blocks: [ActivityBlock]) -> Set<Int> { TranscriptPlan.headedBlocks(blocks) }
 
     @ViewBuilder private func mergedDetail(_ group: MergedStep) -> some View {
         let diffs = group.steps.compactMap(\.diffText)

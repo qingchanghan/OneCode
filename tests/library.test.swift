@@ -150,6 +150,57 @@ enum LibraryChecks {
             precondition(alt == "截图" && src == "/tmp/a b.png", "nested image parse")
         } else { preconditionFailure("expected nested image block: \(imgBlocks)") }
         precondition(imgBlocks.contains(.rule), "rule block parsed")
+
+        // TranscriptPlanMemo isolation & invalidation regression tests:
+        // 1. Two independent conversations with identical start, revision=1, count, isRunning, first 40 chars and last 40 chars
+        //    must NEVER share a plan or reply copy text.
+        let sharedFirst = String(repeating: "A", count: 48) + " common-head"
+        let sharedLast = "common-tail " + String(repeating: "Z", count: 48)
+        let sessionA = [
+            Event(kind: "user", text: sharedFirst, truncated: false),
+            Event(kind: "assistant", text: "Session-A unique body", truncated: false),
+            Event(kind: "assistant", text: sharedLast, truncated: false)
+        ]
+        let sessionB = [
+            Event(kind: "user", text: sharedFirst, truncated: false),
+            Event(kind: "assistant", text: "Session-B completely different body", truncated: false),
+            Event(kind: "assistant", text: sharedLast, truncated: false)
+        ]
+        let memoA = TranscriptPlanMemo()
+        let memoB = TranscriptPlanMemo()
+        let planA = memoA.plan(events: sessionA, start: 0, revision: 1, isRunning: false)
+        let planB = memoB.plan(events: sessionB, start: 0, revision: 1, isRunning: false)
+        precondition(planA !== planB, "independent sessions must never share a TranscriptPlan instance")
+        precondition(planA.blocks[1].events.first?.text == "Session-A unique body", "session A keeps its own blocks")
+        precondition(planB.blocks[1].events.first?.text == "Session-B completely different body", "session B keeps its own blocks")
+        precondition(planA.replies[2]?.text == "Session-A unique body\n\n" + sharedLast, "session A copy text matches A")
+        precondition(planB.replies[2]?.text == "Session-B completely different body\n\n" + sharedLast, "session B copy text matches B")
+
+        // 2. O(1) reuse when (start, revision, isRunning) are unchanged, and rebuild on start or isRunning change.
+        let planAReused = memoA.plan(events: sessionA, start: 0, revision: 1, isRunning: false)
+        precondition(planAReused === planA, "unchanged (start, revision, isRunning) must hit O(1) memo")
+        let planAPaged = memoA.plan(events: sessionA, start: 100, revision: 1, isRunning: false)
+        precondition(planAPaged !== planA && planAPaged.blocks[0].id == 100, "changing pageStart must rebuild")
+        let planARunning = memoA.plan(events: sessionA, start: 0, revision: 1, isRunning: true)
+        precondition(planARunning !== planA, "changing isRunning must rebuild")
+
+        // 3. Same-session middle-event update (same count, same first 40 chars, same last 40 chars) must NEVER reuse old plan.
+        let sessionAUpdated = [
+            Event(kind: "user", text: sharedFirst, truncated: false),
+            Event(kind: "assistant", text: "Session-A UPDATED middle message", truncated: false),
+            Event(kind: "assistant", text: sharedLast, truncated: false)
+        ]
+        let planA2 = memoA.plan(events: sessionAUpdated, start: 0, revision: 2, isRunning: false)
+        precondition(planA2 !== planA && planA2.blocks[1].events.first?.text == "Session-A UPDATED middle message", "middle update with bumped revision must rebuild")
+        precondition(planA2.replies[2]?.text == "Session-A UPDATED middle message\n\n" + sharedLast, "updated copy text matches new middle content")
+
+        // 4. Fallback revision==0 path also detects middle-event changes by full [Event] equality.
+        let fallbackMemo = TranscriptPlanMemo()
+        let f1 = fallbackMemo.plan(events: sessionA, start: 0, revision: 0, isRunning: false)
+        let f1Again = fallbackMemo.plan(events: sessionA, start: 0, revision: 0, isRunning: false)
+        precondition(f1Again === f1, "revision==0 reuses when events are identical")
+        let f2 = fallbackMemo.plan(events: sessionAUpdated, start: 0, revision: 0, isRunning: false)
+        precondition(f2 !== f1 && f2.replies[2]?.text == "Session-A UPDATED middle message\n\n" + sharedLast, "revision==0 rebuilds when middle event changes")
         // P0 #1: Agent question separates from user bubble
         let qaEvent = Event(kind: "user", text: "<send_user_message_question_reply>\n[{\"question\":\"请确认共享机？\",\"answer\":\"可以用\"}]\n</send_user_message_question_reply>", truncated: false)
         precondition(qaEvent.questionReplies?.count == 1 && qaEvent.questionReplies?[0].question == "请确认共享机？" && qaEvent.displayText == "可以用", "Q&A separation")

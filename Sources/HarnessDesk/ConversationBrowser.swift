@@ -1275,3 +1275,185 @@ enum TitleSpacing {
     }
     private static func isLatin(_ c: Character) -> Bool { c.isASCII && (c.isLetter || c.isNumber) }
 }
+
+/// Precomputed layout metadata for one transcript page.
+/// Never cached globally across sessions: each Conversation / ThreadView owns a single-entry `TranscriptPlanMemo`.
+final class TranscriptPlan {
+    let blocks: [ActivityBlock]
+    let headed: Set<Int>
+    let userSide: Set<Int>
+    let userImages: (byUser: [Int: [ImageReference]], consumed: Set<Int>)
+    let replies: [Int: (text: String, at: Double?, durationMs: Int?)]
+    let shownModels: [Int: (model: String, changed: Bool)]
+    let contextAttach: (byUser: [Int: [Event]], consumed: Set<Int>)
+
+    init(events: [Event], start: Int, isRunning: Bool) {
+        let blocks = ActivityBlock.timeline(events, start: start)
+        let headed = Self.headedBlocks(blocks)
+        self.blocks = blocks
+        self.headed = headed
+        self.userSide = Self.userAttachments(blocks)
+        self.userImages = Self.groupedUserImages(blocks)
+        self.replies = Self.replyEnds(blocks, suppressTrailingCommentary: isRunning)
+        self.shownModels = Self.changedModels(blocks, headed: headed)
+        self.contextAttach = Self.userContextAttachments(blocks)
+    }
+
+    static func userContextAttachments(_ blocks: [ActivityBlock]) -> (byUser: [Int: [Event]], consumed: Set<Int>) {
+        var byUser = [Int: [Event]](), consumed = Set<Int>(), pending = [ActivityBlock]()
+        for block in blocks {
+            if block.isContextOnly {
+                pending.append(block)
+            } else if !block.isProcess, let e = block.events.first, e.kind == "user", e.backgroundNotice == nil {
+                if !pending.isEmpty {
+                    byUser[block.id] = pending.flatMap(\.events)
+                    for b in pending { consumed.insert(b.id) }
+                    pending.removeAll()
+                }
+            } else {
+                pending.removeAll()
+            }
+        }
+        return (byUser, consumed)
+    }
+
+    static func replyEnds(_ blocks: [ActivityBlock], suppressTrailingCommentary: Bool = false) -> [Int: (text: String, at: Double?, durationMs: Int?)] {
+        var result = [Int: (text: String, at: Double?, durationMs: Int?)]()
+        var texts = [String](), last: (id: Int, at: Double?, isCommentary: Bool)?, turnMs = 0, explicitTurnMs: Int?
+        func close(final: Bool) {
+            if let last, !texts.isEmpty, !(final && suppressTrailingCommentary && last.isCommentary) {
+                let dur = explicitTurnMs ?? (turnMs > 0 ? turnMs : nil)
+                result[last.id] = (texts.joined(separator: "\n\n"), last.at, dur)
+            }
+            texts = []; last = nil; turnMs = 0; explicitTurnMs = nil
+        }
+        for block in blocks {
+            if block.isProcess && !block.isContextOnly {
+                if let explicit = block.events.first?.turnDurationMs, explicit > 0 { explicitTurnMs = explicit }
+                else if let ms = block.effectiveDurationMs { turnMs += ms }
+                continue
+            }
+            guard !block.isProcess, let event = block.events.first else { continue }
+            if event.kind == "user" { close(final: false); continue }
+            if event.kind == "assistant" {
+                texts.append(event.text); last = (block.id, event.at, event.activityType == "commentary")
+            }
+        }
+        close(final: true)
+        return result
+    }
+
+    static func groupedUserImages(_ blocks: [ActivityBlock]) -> (byUser: [Int: [ImageReference]], consumed: Set<Int>) {
+        var byUser = [Int: [ImageReference]](), consumed = Set<Int>()
+        var pending = [(id: Int, images: [ImageReference])]()
+        var lastUserId: Int? = nil
+        for block in blocks {
+            if block.isContextOnly { continue }
+            if block.isProcess {
+                pending.removeAll(); lastUserId = nil; continue
+            }
+            guard let event = block.events.first else { continue }
+            if event.kind == "attachment", let imgs = event.images, !imgs.isEmpty {
+                if let uid = lastUserId {
+                    byUser[uid, default: []].append(contentsOf: imgs)
+                    consumed.insert(block.id)
+                } else {
+                    pending.append((block.id, imgs))
+                }
+            } else if event.kind == "user", event.backgroundNotice == nil, event.goalRound == nil {
+                if !pending.isEmpty {
+                    for p in pending {
+                        byUser[block.id, default: []].append(contentsOf: p.images)
+                        consumed.insert(p.id)
+                    }
+                    pending.removeAll()
+                }
+                lastUserId = block.id
+            } else {
+                pending.removeAll()
+                lastUserId = nil
+            }
+        }
+        return (byUser, consumed)
+    }
+
+    static func userAttachments(_ blocks: [ActivityBlock]) -> Set<Int> {
+        var result = Set<Int>(), previous: String?
+        for block in blocks where !block.isProcess {
+            guard let event = block.events.first else { continue }
+            if event.kind == "attachment" && (previous == "user" || event.fromUser == true) { result.insert(block.id); continue }
+            previous = event.kind
+        }
+        return result
+    }
+
+    static func changedModels(_ blocks: [ActivityBlock], headed: Set<Int>) -> [Int: (model: String, changed: Bool)] {
+        let raw = turnModels(blocks, headed: headed)
+        var out = [Int: (model: String, changed: Bool)]()
+        var previous: String?
+        for block in blocks where headed.contains(block.id) {
+            guard let model = raw[block.id], !model.isEmpty else { continue }
+            if previous == nil {
+                out[block.id] = (model, false)
+            } else if model != previous {
+                out[block.id] = (model, true)
+            }
+            previous = model
+        }
+        return out
+    }
+
+    static func turnModels(_ blocks: [ActivityBlock], headed: Set<Int>) -> [Int: String] {
+        var result = [Int: String](), current: Int?
+        for block in blocks {
+            if headed.contains(block.id) { current = block.id }
+            guard let first = block.events.first else { continue }
+            if !block.isProcess && first.kind == "user" && first.backgroundNotice == nil { current = nil; continue }
+            if let id = current, result[id] == nil, let model = block.events.first(where: { $0.kind == "assistant" && $0.model != nil })?.model {
+                result[id] = model
+            }
+        }
+        return result
+    }
+
+    static func headedBlocks(_ blocks: [ActivityBlock]) -> Set<Int> {
+        var result = Set<Int>(), awaiting = true
+        for block in blocks {
+            if block.isContextOnly { continue }
+            guard let first = block.events.first else { continue }
+            if !block.isProcess && first.kind == "user" { awaiting = true; continue }
+            if !block.isProcess && first.kind != "assistant" { continue }
+            if awaiting { result.insert(block.id); awaiting = false }
+        }
+        return result
+    }
+}
+
+/// Conversation-scoped single-entry memo (plain non-Observable reference type, no SwiftUI state writes).
+/// Reuses the last `TranscriptPlan` in O(1) while `(start, revision, isRunning)` matches (when `revision > 0`),
+/// or by full `[Event]` equality when a caller omits `revision` (`revision == 0`).
+final class TranscriptPlanMemo {
+    private var cachedStart = -1
+    private var cachedRevision = -1
+    private var cachedRunning = false
+    private var cachedEvents: [Event]?
+    private var cachedPlan: TranscriptPlan?
+
+    func plan(events: [Event], start: Int, revision: Int, isRunning: Bool) -> TranscriptPlan {
+        if let plan = cachedPlan, cachedStart == start, cachedRunning == isRunning {
+            if revision > 0 && cachedRevision == revision {
+                return plan
+            }
+            if revision == 0 && cachedRevision == 0 && cachedEvents == events {
+                return plan
+            }
+        }
+        let fresh = TranscriptPlan(events: events, start: start, isRunning: isRunning)
+        cachedStart = start
+        cachedRevision = revision
+        cachedRunning = isRunning
+        cachedEvents = revision == 0 ? events : nil
+        cachedPlan = fresh
+        return fresh
+    }
+}

@@ -54,6 +54,7 @@ struct Conversation: View {
     @State private var historyRequest = 0
     @State private var sourceRevision: String?
     @State private var revision = 1
+    @State private var planMemo = TranscriptPlanMemo()
     @State private var following = true
     @State private var pending = [String]()
     @AppStorage("reading.size") private var readingSize = 13.0
@@ -371,6 +372,7 @@ struct Conversation: View {
                         }.font(.system(size: 12)).buttonStyle(.borderless).frame(maxWidth: .infinity)
                     }
                     TranscriptView(events: events, start: pageStart, agent: session.agent, revision: revision,
+                                   memo: planMemo,
                                    readingSize: CGFloat(readingSize),
                                    isRunning: owner?.running == true && before == nil,
                                    expandAll: ProcessInfo.processInfo.environment["ONECODE_TOUR_EXPAND"] != nil,

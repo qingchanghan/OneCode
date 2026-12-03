@@ -29,6 +29,8 @@ struct ThreadView: View {
     @State private var loadingImage = false
     @State private var submitting = false
     @State private var revision = 0
+    @State private var planRevision = 1
+    @State private var planMemo = TranscriptPlanMemo()
     @State private var following = true
     @State private var pending = [String]()
     @State private var stopping = false
@@ -56,6 +58,8 @@ struct ThreadView: View {
                             }.frame(maxWidth: .infinity).padding(.bottom, 4)
                         }
                         TranscriptView(events: page.items, start: page.start, agent: session.agent,
+                                       revision: planRevision, memo: planMemo,
+                                       isRunning: owner?.running == true && before == nil,
                                        highlight: finding && !hits.isEmpty ? hits[min(hitIndex, hits.count - 1)] : nil)
                         if before == nil {
                             ForEach(pending, id: \.self) { text in
@@ -303,6 +307,7 @@ struct ThreadView: View {
         do {
             let result = try await relay.call(command, as: History.self)
             guard !Task.isCancelled, before == cursor else { return }
+            if page?.items != result.items || page?.start != result.start { planRevision += 1 }
             page = result
             historyError = nil
             if !pending.isEmpty {
