@@ -167,11 +167,48 @@ async def new_codex_thread(rpc, cwd):
         pass
     return {"id":sid}
 
+def codex_recently_written_externally(sid, seconds=6):
+    """Detect whether native Codex Desktop just wrote to this unloaded thread in the last few seconds."""
+    home = Path(os.getenv("CODEX_HOME") or Path.home()/".codex")
+    for pattern in (f"sessions/*/*/*/*{sid}*.jsonl", f"sessions/*{sid}*.jsonl"):
+        for file in home.glob(pattern):
+            try:
+                if time.time() - file.stat().st_mtime < seconds:
+                    return True
+            except OSError:
+                continue
+    return False
+
+async def ensure_codex_daemon():
+    """On macOS, auto-start the official local `codex app-server daemon` if the default control socket isn't up yet."""
+    if os.getenv("CODEX_HOME") or os.getenv("ONECODE_NO_AUTO_DAEMON") == "1":
+        return False
+    cli = installed_mac_codex()
+    if not cli:
+        return False
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            cli, "app-server", "daemon", "start",
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL
+        )
+        await asyncio.wait_for(proc.wait(), 12)
+        return proc.returncode == 0
+    except Exception:
+        return False
+
 async def codex(req):
     try:
         return await connected_codex(req)
     except UnixClientConnectorError as exc:
         cause = exc.os_error.errno
+        if cause == errno.ENOENT:
+            # Auto-start local Codex app-server daemon once when installed locally.
+            if await ensure_codex_daemon():
+                try:
+                    return await connected_codex(req)
+                except UnixClientConnectorError as exc2:
+                    exc = exc2
+                    cause = exc2.os_error.errno
         if cause in (errno.ENOENT, errno.ECONNREFUSED, errno.ENOTSOCK):
             detail = "这台主机的 Codex 未开放实时连接。"
         elif cause in (errno.EACCES, errno.EPERM):
@@ -224,17 +261,19 @@ async def connected_codex(req):
                 if not cursor: break
             sid = req["id"]
             if sid not in loaded:
-                marker = created_thread_marker(sid)
-                if marker is None or not marker.is_file():
-                    if req["op"] == "status":
-                        return await offline_status("此会话尚未在这台主机的 Codex 实时服务中打开。", probe_queue=True)
-                    raise NativeError("原生服务尚未加载该会话")
                 if req["op"] == "status":
-                    await rpc("thread/read", {"threadId":sid,"includeTurns":False})
-                    return {"connected":True,"running":False,"detail":"发送时接入原生会话"}
-                if req["op"] == "interrupt": return {"accepted":True,"idle":True}
-                if req["op"] != "send": raise NativeError("这轮已经结束，引导未发送")
-                await rpc("thread/resume", {"threadId":sid})
+                    try:
+                        await rpc("thread/read", {"threadId": sid, "includeTurns": False})
+                        return {"connected": True, "running": False, "detail": "已就绪（发送时接入）"}
+                    except NativeError:
+                        return await offline_status("此会话尚未在这台主机的 Codex 索引中。", probe_queue=True)
+                if req["op"] == "interrupt":
+                    return {"accepted": True, "idle": True}
+                if req["op"] == "steer":
+                    raise NativeError("这轮已经结束，引导未发送")
+                if sys.platform == "darwin" and codex_recently_written_externally(sid):
+                    raise NativeError("原生 Codex Desktop 正在回复这条会话，请稍候或直接在 Codex 中继续，避免冲突")
+                await rpc("thread/resume", {"threadId": sid})
             async def active_turn():
                 """The in-progress turn from the newest few turns. Reading the whole thread with its
                 turns returned 120+ MB for long conversations, on every status check while running."""
@@ -280,6 +319,36 @@ def dsh_recently_written(sid, seconds=120):
             if time.time()-file.stat().st_mtime < seconds: return True
         except OSError: continue
     return False
+
+def _parse_dsh_inbox(inbox):
+    """Extract pending next-turn / next-step queued messages from DSH's `inbox` projection."""
+    out = []
+    if not isinstance(inbox, dict):
+        return out
+    for target in ("next-turn", "next-step"):
+        for item in (inbox.get(target) or []):
+            if not isinstance(item, dict):
+                continue
+            item_id = item.get("id") or item.get("itemId")
+            if not item_id:
+                continue
+            content = item.get("content")
+            if isinstance(content, list):
+                parts = []
+                for blk in content:
+                    if isinstance(blk, dict):
+                        if isinstance(blk.get("text"), str):
+                            parts.append(blk["text"])
+                        elif blk.get("type") == "image":
+                            parts.append("[图片]")
+                text = "\n".join(p for p in parts if p).strip()
+            elif isinstance(content, str):
+                text = content.strip()
+            else:
+                text = str(item.get("text") or "").strip()
+            if text:
+                out.append({"id": str(item_id), "text": text, "target": target})
+    return out
 
 def dsh_open_turn(sid):
     """Authoritative open-turn signal from DSH's own per-session projection cache (0.3 ms, no session/list)."""
@@ -386,7 +455,23 @@ async def deepseek(req, reuse_http=False):
                         "effort":selected.get("reasoningEffort"),
                         "context":{k:pressure[k] for k in ("contextWindow","pressureTokens","projectedTokens")
                                    if type(pressure.get(k)) is int and pressure[k]>=0}}
-            if req["op"]=="status":return {"connected":True,"running":running}
+            if req["op"]=="status":
+                queued=_parse_dsh_inbox(values.get("inbox"))
+                return {"connected":True,"running":running,"queued":queued}
+            if req["op"]=="updateQueue":
+                item_id = req.get("itemId") or ""
+                kind = req.get("queueAction") or ""
+                if not item_id or kind not in ("edit", "remove", "steer"):
+                    raise NativeError("排队消息操作无效")
+                if kind == "edit":
+                    new_text = (req.get("text") or "").strip()
+                    if not new_text:
+                        raise NativeError("编辑内容不能为空")
+                    action = {"kind": "edit", "content": [{"type": "text", "text": new_text}]}
+                else:
+                    action = {"kind": kind}
+                await rpc("session/updateQueue", {"request": {"sessionId": sid, "itemId": item_id, "action": action}})
+                return {"accepted": True}
             if req["op"]=="interrupt":
                 if not running: return {"accepted":True,"idle":True}
                 await rpc("session/cancel",{"request":{"sessionId":sid}})
@@ -584,8 +669,7 @@ async def dispatch(req, reuse_http=False):
         elif req["agent"] in ("Claude Code","Antigravity"): result = await new_cli_session(req)
         else: raise NativeError("未知 Agent")
         return dict(result, project=req["project"])
-    if req["op"]=="info" and req["agent"]=="Codex" and req.get("localDesktop"): return await stdio_codex(req)
-    if req.get("op") not in ("status","send","steer","queue","info","attachment","interrupt","rename"):raise NativeError("未知操作")
+    if req.get("op") not in ("status","send","steer","queue","info","attachment","interrupt","rename","updateQueue"):raise NativeError("未知操作")
     if req["op"]=="rename":
         title=req.get("title")
         if not isinstance(title,str) or not title.strip() or len(title)>200: raise NativeError("请输入 200 字以内的标题")
@@ -593,6 +677,9 @@ async def dispatch(req, reuse_http=False):
     if req["op"] in ("send","steer","queue") and not req.get("images") and not req.get("text","").strip():raise NativeError("请输入消息或图片")
     if req["op"]=="steer" and req.get("options"): raise NativeError("当前轮不能修改模型设置")
     if req["op"]=="attachment" and req["agent"]!="DeepSeek Harness": raise NativeError("此来源没有原生附件读取接口")
+    if req["op"]=="updateQueue":
+        if req["agent"]!="DeepSeek Harness": raise NativeError("仅 DeepSeek Harness 支持编辑/引导排队消息")
+        return await deepseek(req, reuse_http=reuse_http)
     if req["op"]=="queue":
         if req["agent"]!="Codex":raise NativeError("仅 Codex 支持此队列")
         return await stdio_codex(req)
@@ -724,6 +811,71 @@ async def follow_dsh_stream(sid, emit):
         except Exception:
             continue
 
+async def follow_codex_stream(sid, emit):
+    """Subscribe to Codex app-server-control.sock WebSocket for real-time token-by-token streaming."""
+    home = Path(os.getenv("CODEX_HOME") or Path.home()/".codex")
+    socket = (home/"app-server-control/app-server-control.sock").resolve()
+    if not socket.exists():
+        if not await ensure_codex_daemon():
+            return
+        socket = (home/"app-server-control/app-server-control.sock").resolve()
+        if not socket.exists():
+            return
+    try:
+        async with aiohttp.ClientSession(connector=aiohttp.UnixConnector(path=str(socket))) as session:
+            async with session.ws_connect("http://localhost/", max_msg_size=1024*1024*1024, heartbeat=20) as ws:
+                await ws.send_json({"id": 1, "method": "initialize",
+                                    "params": {"clientInfo": {"name": "onecode-stream", "version": "0.6.0"},
+                                               "capabilities": {"experimentalApi": True}}})
+                # Wait briefly for initialize reply
+                async for msg in ws:
+                    if msg.type != aiohttp.WSMsgType.TEXT: break
+                    d = json.loads(msg.data)
+                    if d.get("id") == 1: break
+                await ws.send_json({"method": "initialized"})
+                text, reasoning, active = "", "", False
+                last_sent = 0.0
+                dirty = False
+
+                def flush(force=False):
+                    nonlocal last_sent, dirty
+                    now = time.monotonic()
+                    if not force and (not dirty or now - last_sent < 0.065):
+                        return
+                    dirty = False
+                    last_sent = now
+                    emit({"event": "delta", "agent": "Codex", "id": sid,
+                          "text": text, "reasoning": reasoning, "active": active})
+
+                async for msg in ws:
+                    if msg.type != aiohttp.WSMsgType.TEXT:
+                        if msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+                            break
+                        continue
+                    try: d = json.loads(msg.data)
+                    except Exception: continue
+                    method = d.get("method")
+                    if not method: continue
+                    params = d.get("params") or {}
+                    tid = params.get("threadId") or (params.get("thread") or {}).get("id")
+                    if tid and tid != sid: continue
+                    if method == "turn/started":
+                        text, reasoning, active = "", "", True; dirty = True; flush(force=True)
+                    elif method == "item/agentMessage/delta":
+                        piece = params.get("delta")
+                        if isinstance(piece, str):
+                            text += piece; active = True; dirty = True; flush(force=False)
+                    elif method in ("item/reasoning/summaryTextDelta", "item/reasoning/textDelta"):
+                        piece = params.get("delta")
+                        if isinstance(piece, str):
+                            reasoning += piece; active = True; dirty = True; flush(force=False)
+                    elif method in ("turn/completed", "turn/cancelled"):
+                        active = False; text = ""; reasoning = ""; dirty = True; flush(force=True)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        pass
+
 async def daemon_loop():
     """Persistent NDJSON multiplexer: keeps aiohttp & DSH cookies warm, runs RPCs concurrently, exits cleanly on stdin EOF."""
     import sys
@@ -753,6 +905,13 @@ async def daemon_loop():
                     except asyncio.CancelledError:
                         pass
                 stream_tasks[key] = asyncio.create_task(runner())
+            elif agent == "Codex" and sid:
+                async def runner_codex():
+                    try:
+                        await follow_codex_stream(sid, send)
+                    except asyncio.CancelledError:
+                        pass
+                stream_tasks[key] = asyncio.create_task(runner_codex())
             send({"id": rid, "ok": True, "value": {"subscribed": True}})
             return
         if op == "unsubscribeStream":

@@ -149,12 +149,17 @@ class Host:
             request["localDesktop"]=sys.platform=="darwin"
             return await asyncio.wait_for(dispatch(request),30)
         cli = agent in ("Claude Code","Antigravity") and op in ("status","send","interrupt")
-        if not cli and (agent not in ("Codex","DeepSeek Harness") or (agent=="Codex" and sys.platform=="darwin")):
+        if not cli and agent not in ("Codex","DeepSeek Harness"):
             if op=="status": return {"connected":False,"running":False,"detail":"仅查看历史"}
             raise ValueError("这条会话仅支持阅读")
         if op == "status":
             return await asyncio.wait_for(dispatch(request), 25)
         if op == "interrupt":
+            return await asyncio.wait_for(dispatch(request), 25)
+        if op == "updateQueue":
+            request["itemId"] = data.get("itemId")
+            request["queueAction"] = data.get("queueAction")
+            request["text"] = data.get("text") or ""
             return await asyncio.wait_for(dispatch(request), 25)
         if op == "rename":
             request["title"]=data.get("text")

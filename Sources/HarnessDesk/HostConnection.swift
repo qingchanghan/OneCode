@@ -607,16 +607,13 @@ final class HostConnectionPool: @unchecked Sendable {
             let host = hosts[0]
             let req: [String: Any] = [
                 "op": "create", "agent": pos[1], "project": pos[2],
-                "text": input, "localDesktop": host == "local"
+                "text": input, "localDesktop": false
             ]
             return try await liveChannel(for: host).call(req, timeout: 200)
 
-        case "status", "send", "steer", "queue", "attachment", "info", "interrupt", "rename":
+        case "status", "send", "steer", "queue", "attachment", "info", "interrupt", "rename", "updateQueue":
             guard hosts.count == 1, pos.count >= 3 else { return nil }
             let host = hosts[0], agent = pos[1], id = pos[2]
-            if host == "local" && agent == "Codex" && ["send", "steer", "queue", "interrupt", "rename"].contains(op) {
-                throw ClientError.message("本机 Codex Desktop 会话仅供阅读，请在原生窗口发送或引导")
-            }
             if op == "info" && ["Claude Code", "Antigravity"].contains(agent) {
                 return try await queryChannel(for: host).call(["op": "quota", "agent": agent], timeout: 20)
             }
@@ -630,6 +627,7 @@ final class HostConnectionPool: @unchecked Sendable {
             if op == "info" { req["localDesktop"] = (host == "local") }
             if op == "rename" { req["title"] = input }
             if op == "attachment", pos.count >= 4 { req["attachmentId"] = pos[3] }
+            if op == "updateQueue", pos.count >= 5 { req["itemId"] = pos[3]; req["queueAction"] = pos[4] }
             if let turnId = flags["--turn-id"] { req["expectedTurnId"] = turnId }
             return try await liveChannel(for: host).call(req, timeout: 45)
 

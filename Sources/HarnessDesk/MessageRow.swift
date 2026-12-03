@@ -1521,3 +1521,105 @@ extension EnvironmentValues {
         set { self[MessageRangeKey.self] = newValue }
     }
 }
+
+/// Docked list of queued next-turn / next-step messages shown directly above the composer,
+/// matching DeepSeek Harness: supports inline Edit, Delete, and immediate Steer injection.
+struct QueuedMessagesDock: View {
+    let items: [QueuedMessage]
+    let running: Bool
+    var compact: Bool = false
+    let onEdit: (QueuedMessage, String) -> Void
+    let onRemove: (QueuedMessage) -> Void
+    let onSteer: (QueuedMessage) -> Void
+
+    @Environment(\.colorScheme) private var scheme
+    @State private var editingId: String? = nil
+    @State private var editDraft = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
+                if idx > 0 { Divider().opacity(0.55) }
+                row(item)
+            }
+        }
+        .background(Theme.raised(scheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Theme.border(scheme), lineWidth: 0.9)
+        }
+    }
+
+    @ViewBuilder private func row(_ item: QueuedMessage) -> some View {
+        let isEditing = editingId == item.id
+        let canSteer = running && item.target != "next-step"
+        if isEditing {
+            HStack(spacing: 8) {
+                Image(systemName: "bubble.left").font(.system(size: 11.5)).foregroundStyle(Theme.accent(scheme))
+                TextField("编辑排队消息", text: $editDraft, axis: .vertical)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: compact ? 13 : 12.5))
+                    .lineLimit(1...4)
+                    .onSubmit { commitEdit(item) }
+                Button("保存") { commitEdit(item) }
+                    .buttonStyle(.plain).font(.system(size: 11.5, weight: .semibold)).foregroundStyle(Theme.accent(scheme))
+                    .disabled(editDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                Button("取消") { editingId = nil; editDraft = "" }
+                    .buttonStyle(.plain).font(.system(size: 11.5)).foregroundStyle(Theme.text3(scheme))
+            }
+            .padding(.horizontal, 12).padding(.vertical, 8)
+        } else {
+            HStack(spacing: 8) {
+                Image(systemName: "bubble.left").font(.system(size: 11.5)).foregroundStyle(Theme.text3(scheme))
+                Text(verbatim: item.text)
+                    .font(.system(size: compact ? 13 : 12.5))
+                    .foregroundStyle(Theme.text1(scheme))
+                    .lineLimit(2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if item.target == "next-step" {
+                    Text("下一步").font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(Theme.accent(scheme))
+                        .padding(.horizontal, 5).frame(height: 17)
+                        .background(Theme.accentSoft(scheme), in: RoundedRectangle(cornerRadius: 4))
+                }
+                HStack(spacing: 4) {
+                    Button {
+                        editingId = item.id; editDraft = item.text
+                    } label: {
+                        Image(systemName: "square.and.pencil").font(.system(size: 11.5))
+                            .foregroundStyle(Theme.text2(scheme))
+                            .frame(width: 24, height: 24).contentShape(Rectangle())
+                    }.buttonStyle(.plain).help("编辑排队消息").accessibilityLabel("编辑排队消息")
+
+                    Button {
+                        onRemove(item)
+                    } label: {
+                        Image(systemName: "trash").font(.system(size: 11.5))
+                            .foregroundStyle(Theme.text2(scheme))
+                            .frame(width: 24, height: 24).contentShape(Rectangle())
+                    }.buttonStyle(.plain).help("删除排队消息").accessibilityLabel("删除排队消息")
+
+                    if canSteer {
+                        Button {
+                            onSteer(item)
+                        } label: {
+                            Image(systemName: "arrow.up").font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(Theme.accent(scheme))
+                                .frame(width: 24, height: 24)
+                                .background(Theme.accentSoft(scheme), in: RoundedRectangle(cornerRadius: 6))
+                                .contentShape(Rectangle())
+                        }.buttonStyle(.plain).help("立即引导（插话发送）").accessibilityLabel("立即引导发送")
+                    }
+                }
+            }
+            .padding(.horizontal, 12).padding(.vertical, 8)
+        }
+    }
+
+    private func commitEdit(_ item: QueuedMessage) {
+        let trimmed = editDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        editingId = nil; editDraft = ""
+        onEdit(item, trimmed)
+    }
+}

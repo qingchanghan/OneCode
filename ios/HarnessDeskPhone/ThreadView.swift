@@ -261,6 +261,17 @@ struct ThreadView: View {
                     TaskDockCard(tasks: activeTodos, isRunning: owner?.running == true, compact: true)
                         .padding(.horizontal, 12)
                 }
+                if let queued = owner?.queued, !queued.isEmpty, before == nil {
+                    QueuedMessagesDock(
+                        items: queued,
+                        running: owner?.running == true,
+                        compact: true,
+                        onEdit: { item, newText in Task { await mutateQueue(item, action: "edit", text: newText) } },
+                        onRemove: { item in Task { await mutateQueue(item, action: "remove") } },
+                        onSteer: { item in Task { await mutateQueue(item, action: "steer") } }
+                    )
+                    .padding(.horizontal, 12)
+                }
                 composer
             }
         }
@@ -488,6 +499,19 @@ struct ThreadView: View {
                 pending.removeAll { recorded.contains($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
             }
         } catch { if !Task.isCancelled { historyError = error.localizedDescription } }
+    }
+
+    private func mutateQueue(_ item: QueuedMessage, action: String, text: String = "") async {
+        var command = Command(op: "updateQueue", agent: session.agent, id: session.id, text: text)
+        command.itemId = item.id
+        command.queueAction = action
+        do {
+            _ = try await relay.call(command, as: Receipt.self)
+            delivery = Delivery(text: action == "remove" ? "已删除排队消息" : action == "steer" ? "已转为引导当前轮" : "已更新排队消息", error: false)
+            await refreshOwner()
+        } catch {
+            delivery = Delivery(text: error.localizedDescription, error: true)
+        }
     }
 
     private func refreshOwner() async {

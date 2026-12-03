@@ -241,5 +241,15 @@ struct TodoTask: Codable, Hashable, Identifiable {
 }
 
 struct History: Decodable { let revision: String?; let items: [Event]; let total, start: Int; let usage: Usage?; let goal: NativeGoal?; let quota: NativeQuota?; var todos: [TodoTask]? = nil; var metrics: SessionMetrics? = nil }
-struct Owner: Decodable { let connected, running: Bool; let detail, turn: String?; var canQueue: Bool? = nil }
+struct QueuedMessage: Codable, Identifiable, Equatable {
+    let id: String
+    let text: String
+    let target: String?
+}
+struct Owner: Decodable {
+    let connected, running: Bool
+    let detail, turn: String?
+    var canQueue: Bool? = nil
+    var queued: [QueuedMessage]? = nil
+}
 struct Receipt: Decodable { let accepted: Bool }

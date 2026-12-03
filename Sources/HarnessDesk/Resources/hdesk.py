@@ -163,12 +163,15 @@ def main():
     create = sub.add_parser("create")
     create.add_argument("agent")
     create.add_argument("project")
-    for op in ("status","send","steer","queue","info","attachment","interrupt","rename"):
+    for op in ("status","send","steer","queue","info","attachment","interrupt","rename","updateQueue"):
         command = sub.add_parser(op)
         command.add_argument("agent")
         command.add_argument("id")
         if op in ("send","steer"): command.add_argument("--structured",action="store_true")
         if op=="attachment": command.add_argument("attachment_id")
+        if op=="updateQueue":
+            command.add_argument("item_id")
+            command.add_argument("queue_action")
         if op in ("steer","interrupt"):
             command.add_argument("--turn-id", help="Codex 界面所显示的活动轮次 ID")
     args = ap.parse_args()
@@ -210,14 +213,12 @@ def main():
         return
     if args.op == "create":
         if len(hosts)!=1: ap.error("新建会话需要指定一台主机")
-        result = live(hosts[0],dict(op="create",agent=args.agent,project=args.project,text=sys.stdin.read(),localDesktop=hosts[0]=="local"))
+        result = live(hosts[0],dict(op="create",agent=args.agent,project=args.project,text=sys.stdin.read(),localDesktop=False))
         print(json.dumps(result))
         return
-    if args.op in ("status","send","steer","queue","attachment","info","interrupt","rename"):
+    if args.op in ("status","send","steer","queue","attachment","info","interrupt","rename","updateQueue"):
         if len(hosts)!=1: ap.error("实时操作需要指定一台主机")
-        if hosts[0]=="local" and sys.platform=="darwin" and args.agent=="Codex" and args.op in ("send","steer","queue","interrupt","rename"):
-            raise ValueError("本机 Codex Desktop 会话仅供阅读，请在原生窗口发送或引导")
-        text = sys.stdin.read() if args.op in ("send","steer","queue","rename") else ""
+        text = sys.stdin.read() if args.op in ("send","steer","queue","rename","updateQueue") else ""
         request = dict(op=args.op, agent=args.agent, id=args.id, text=text)
         if getattr(args,"structured",False):
             payload=json.loads(text)
@@ -225,6 +226,9 @@ def main():
         if args.op=="info": request["localDesktop"]=hosts[0]=="local"
         if args.op=="rename": request["title"]=text
         if args.op=="attachment": request["attachmentId"]=args.attachment_id
+        if args.op=="updateQueue":
+            request["itemId"]=args.item_id
+            request["queueAction"]=args.queue_action
         if getattr(args, "turn_id", None):
             request["expectedTurnId"] = args.turn_id
         if args.op=="info" and args.agent in ("Claude Code","Antigravity"):

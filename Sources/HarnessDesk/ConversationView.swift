@@ -64,6 +64,7 @@ struct Conversation: View {
     @State private var planMemo = TranscriptPlanMemo()
     @State private var following = true
     @State private var pending = [String]()
+    @State private var previewQueued = [QueuedMessage]()
     @State private var liveStream: LiveDelta? = nil
     @AppStorage("reading.size") private var readingSize = 13.0
     @AppStorage("reading.wide") private var wideReading = false
@@ -178,9 +179,9 @@ struct Conversation: View {
                     }
                 }
             }
-            // Real-time token-by-token live stream over live.py --daemon (DSH /api/remote.mux WebSocket).
+            // Real-time token-by-token live stream over live.py --daemon (DSH /api/remote.mux & Codex app-server WebSocket).
             let deltaTask = Task {
-                guard session.agent == "DeepSeek Harness" && session.canControl else { return }
+                guard (session.agent == "DeepSeek Harness" || session.agent == "Codex") && session.canControl else { return }
                 let stream = HostConnectionPool.shared.subscribeStream(host: session.host, agent: session.agent, id: session.id)
                 for await delta in stream {
                     guard !Task.isCancelled else { return }
@@ -265,6 +266,12 @@ struct Conversation: View {
             case "pasteImageTest":
                 if let arg = note.userInfo?["argument"] as? String, let data = try? Data(contentsOf: URL(fileURLWithPath: arg)) {
                     addPastedData(data, name: URL(fileURLWithPath: arg).lastPathComponent)
+                }
+            case "mockQueue":
+                if let arg = note.userInfo?["argument"] as? String, !arg.isEmpty {
+                    previewQueued = [QueuedMessage(id: "preview-1", text: arg, target: "next-turn")]
+                } else {
+                    previewQueued = []
                 }
             case "openFirstComment":
                 for ev in events.reversed() where ev.kind == "assistant" {
@@ -661,16 +668,21 @@ struct Conversation: View {
                 TaskDockCard(tasks: todos, isRunning: owner?.running == true)
                     .frame(maxWidth: MacChrome.readingWidth)
             }
+            let queued = (owner?.queued?.isEmpty == false ? owner?.queued : nil) ?? previewQueued
+            if !queued.isEmpty, before == nil {
+                QueuedMessagesDock(
+                    items: queued,
+                    running: owner?.running == true || !previewQueued.isEmpty,
+                    onEdit: { item, newText in Task { await mutateQueue(item, action: "edit", text: newText) } },
+                    onRemove: { item in Task { await mutateQueue(item, action: "remove") } },
+                    onSteer: { item in Task { await mutateQueue(item, action: "steer") } }
+                )
+                .frame(maxWidth: MacChrome.readingWidth)
+            }
             if session.canControl {
                 if canWrite { composerCard } else { readOnlyBar(connectionStatus, symbol: owner == nil && ownerError.isEmpty ? "ellipsis" : "bolt.horizontal.circle") }
             } else {
-                let isLocalCodex = session.host == "local" && session.agent == "Codex"
-                readOnlyBar(isLocalCodex
-                            ? "本机 Codex Desktop 的会话在这里只读，请在 Codex 中继续"
-                            : "\(session.agent) 的已有会话只能查看",
-                            symbol: "eye",
-                            actionTitle: isLocalCodex ? "在 Codex 中继续" : nil,
-                            action: isLocalCodex ? { ProjectOpener.codex(sessionId: session.id) } : nil)
+                readOnlyBar("\(session.agent) 的已有会话只能查看", symbol: "eye")
             }
             ConversationStatusBar(metrics: metrics, loading: loading, agent: session.agent)
                 .frame(maxWidth: MacChrome.readingWidth)
@@ -1022,6 +1034,17 @@ struct Conversation: View {
         }
         return handled
     }
+    private func mutateQueue(_ item: QueuedMessage, action: String, text: String = "") async {
+        do {
+            let _: Receipt = try await Worker.call(args + ["updateQueue", session.agent, session.id, item.id, action], input: text)
+            feedback = Feedback(text: action == "remove" ? "已删除排队消息" : action == "steer" ? "已转为引导当前轮" : "已更新排队消息", error: false)
+            await refreshStatus()
+            if action == "steer" { await loadHistory() }
+        } catch {
+            feedback = Feedback(text: error.localizedDescription, error: true)
+        }
+    }
+
     func interrupt() async {
         guard !stopping else { return }
         stopping = true; defer { stopping = false }
@@ -1061,9 +1084,12 @@ struct Conversation: View {
                 images.removeAll()
                 if opts != nil { options = TurnOptions(); await loadInfo() }
                 if draft == text { draft = "" }
+                let queuedToNextTurn = op == "send" && session.agent == "DeepSeek Harness" && owner?.running == true
                 feedback = op == "send" ? nil : Feedback(text: op == "queue" ? "已加入 Codex 原生队列" : "已送达当前轮", error: false)
                 following = true
-                if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if queuedToNextTurn {
+                    await refreshStatus()
+                } else if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     pending.append(text)
                     Task { @MainActor in
                         try? await Task.sleep(nanoseconds: 120_000_000_000)

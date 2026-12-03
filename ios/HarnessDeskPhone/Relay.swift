@@ -69,6 +69,8 @@ struct Command: Encodable {
     var options: [String:String]?
     var project: String?
     var attachmentId: String?
+    var itemId: String?
+    var queueAction: String?
     var index, part: Int?
     var ts = Int(Date().timeIntervalSince1970)
     /// Ask the host for compressed replies (understood by hosts from 0.6.1; older ones ignore it).

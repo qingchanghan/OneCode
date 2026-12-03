@@ -22,7 +22,7 @@ struct NewConversationPage: View {
     @FocusState private var focused: Bool
 
     private var needsMessage: Bool { agent == "Claude Code" || agent == "Antigravity" }
-    private var readOnlyLocalCodex: Bool { host == "local" && agent == "Codex" }
+    private var readOnlyLocalCodex: Bool { false }
     private var hasMessageDraft: Bool { !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     private var recentProjects: [String] {
         var seen = Set<String>()
@@ -201,8 +201,7 @@ struct NewConversationPage: View {
         let on = agent == name
         let hint: String = {
             switch name {
-            case "Codex": return host == "local" ? "本机只读" : "可发送与引导"
-            case "DeepSeek Harness": return "可发送与引导"
+            case "Codex", "DeepSeek Harness": return "可发送与引导"
             default: return "通过 CLI 发送"
             }
         }()
