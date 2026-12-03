@@ -521,7 +521,7 @@ function firstToken(stream) {
 
 // Latest-page reads of large append-only transcripts resume from a checkpoint saved at the
 // end of the previous read, instead of parsing the whole file again.
-const HISTORY_CACHE_VERSION = 3
+const HISTORY_CACHE_VERSION = 4
 let historyCacheDir
 /// First writable of $XDG_CACHE_HOME, ~/.cache and a private folder in the temp directory
 /// (some shared machines give users a home they cannot write to).
@@ -625,13 +625,18 @@ function toolMeta(name,args,id) {
   let subject=[args.file_path,args.filePath,args.path,args.pattern,args.query,list(args.queries),args.url,args.uri,
     args.cd,args.skill,args.objective,args.prompt].map(text).find(Boolean) ?? (name==='skill' ? text(args.name) : undefined)
   let summary=text(args.description) ?? text(args.title)
-  let diff, added, removed
+  let diff, added, removed, todos
   // Todo / plan updates: show "更新待办 · x/y 完成" + formatted checklist instead of generic edit.
   const todoItems = Array.isArray(args.todos) ? args.todos : Array.isArray(args.plan) ? args.plan : null
   if (todoItems && (lower.includes('todo') || lower.includes('plan'))) {
-    const done = todoItems.filter(x => x?.status === 'completed').length
-    summary = `更新待办 · ${done}/${todoItems.length} 完成`
-    subject = todoItems.map(x => (x?.status==='completed'?'✓ ':x?.status==='in_progress'?'◌ ':'○ ') + (x?.content || x?.step || '')).join('\n')
+    const normStatus = s => s==='completed' || s==='done' ? 'completed' : s==='in_progress' || s==='inProgress' ? 'in_progress' : 'pending'
+    todos = todoItems.map(x => ({
+      content: String(x?.content || x?.step || '').trim(),
+      status: normStatus(x?.status)
+    })).filter(x => x.content).slice(0, 60)
+    const done = todos.filter(x => x.status === 'completed').length
+    summary = `更新待办 · ${done}/${todos.length} 完成`
+    subject = todos.map(x => (x.status==='completed'?'✓ ':x.status==='in_progress'?'◌ ':'○ ') + x.content).join('\n')
   } else if (typeof args.old_string === 'string' || typeof args.new_string === 'string') {
     const d = buildEditDiff(args.old_string ?? '', args.new_string ?? '')
     diff = d.diff; added = d.added; removed = d.removed
@@ -660,7 +665,7 @@ function toolMeta(name,args,id) {
   }
   return {callID:typeof id==='string'?id:undefined,toolName:typeof name==='string'?name:undefined,
     command:command?.slice(0,12000),subject:(command?shell:subject)?.slice(0,1200),summary:summary?.slice(0,300),
-    ...(diff != null ? {diff, added, removed} : {})}
+    ...(diff != null ? {diff, added, removed} : {}), ...(todos ? {todos} : {})}
 }
 function publicItems(agent,r) {
   const items = []
@@ -1106,7 +1111,7 @@ async function main() {
     }
     throw new Error('原生索引中有此会话，当前找不到可读取的正文文件')
   }
-  let total=0, usage, timing, route, lastStep, quota, goal, dshWindow, ownedFrom=0
+  let total=0, usage, timing, route, lastStep, quota, goal, dshWindow, ownedFrom=0, latestTodos=null
   let replyModel
   const hits=[], needle=request.op==='search'?request.query.trim().toLowerCase():''
   let activeTurn, turnStart, lastPrompt, emptyAttempt=false
@@ -1120,11 +1125,11 @@ async function main() {
   // its output tokens arrive in the following per-response usage record. The
   // resulting speed includes time-to-first-token, so it is labelled an estimate.
   const cx={boundary:undefined,start:undefined,end:undefined,calls:new Map()}
-  const snapshot=()=>({replyModel,total,usage,timing,route,lastStep,quota,goal,dshWindow,ownedFrom,activeTurn,turnStart,lastPrompt,emptyAttempt,
+  const snapshot=()=>({replyModel,total,usage,timing,route,lastStep,quota,goal,dshWindow,ownedFrom,latestTodos,activeTurn,turnStart,lastPrompt,emptyAttempt,
     tokens,maxSeq,activity,items,durations:[...durations],costs:[...costs],turns:[...turns],calls:[...calls],claudeUsage:[...claudeUsage],
     cx:{boundary:cx.boundary,start:cx.start,end:cx.end,calls:[...cx.calls]}})
   const restore=st=>{
-    ({replyModel,total,usage,timing,route,lastStep,quota,goal,dshWindow,ownedFrom,activeTurn,turnStart,lastPrompt,emptyAttempt,tokens,maxSeq}=st)
+    ({replyModel,total,usage,timing,route,lastStep,quota,goal,dshWindow,ownedFrom,latestTodos,activeTurn,turnStart,lastPrompt,emptyAttempt,tokens,maxSeq}=st)
     Object.assign(activity,st.activity); items.splice(0,items.length,...st.items)
     for (const [k,v] of st.durations) durations.set(k,v)
     for (const [k,v] of st.costs) costs.set(k,v)
@@ -1269,6 +1274,7 @@ async function main() {
       quota={plan:'Claude Code',detail:[x.rateLimitType,x.status].filter(Boolean).join(' · ')}
     }
     for (const item of publicItems(request.agent,r)) {
+      if (Array.isArray(item.todos)) { latestTodos=item.todos; delete item.todos }
       if (item.kind==='assistant' && replyModel) item.model=String(replyModel).slice(0,80)
       const index=total++
       if (request.op==='search') {
@@ -1340,6 +1346,7 @@ async function main() {
     }
   }
   return {items,total,start:Math.max(0,Math.min(total,before)-items.length),usage,warnings,goal,quota,revision,
+    ...(latestTodos?.length ? {todos:latestTodos} : {}),
     metrics:{activity,tokens,context}}
 
 }

@@ -280,6 +280,17 @@ strong,b {font-weight:600}
 .cc-title {font-weight:500;color:var(--ink);flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .cc-loc {font:400 11px/1.2 ui-monospace,monospace;color:var(--muted);flex-shrink:0;max-width:44%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .cc-body {padding:0 12px 10px;font-size:12.5px;line-height:1.6;color:var(--muted);white-space:pre-wrap}
+#taskDock {margin:0 0 8px}
+.taskdock {border:1px solid var(--line);border-radius:10px;background:var(--surface);overflow:hidden}
+.taskhead {display:flex;align-items:center;gap:8px;padding:8px 12px;cursor:pointer;list-style:none;font-size:12.5px}
+.taskhead::-webkit-details-marker {display:none}
+.tasksum {color:var(--muted);font-size:12px;font-variant-numeric:tabular-nums}
+.tasklist {border-top:1px solid var(--line);padding:8px 12px;display:flex;flex-direction:column;gap:6px;max-height:180px;overflow-y:auto}
+.taskrow {display:flex;align-items:flex-start;gap:8px;font-size:12.5px;line-height:1.45;color:var(--muted)}
+.taskrow.active {color:var(--ink);font-weight:500}
+.taskdot {width:7px;height:7px;border-radius:50%;margin-top:6px;flex-shrink:0;border:1.3px solid var(--muted)}
+.taskrow.done .taskdot {background:#22c55e;border-color:#22c55e}
+.taskrow.active .taskdot {border-color:var(--accent);border-width:1.8px}
 .tablewrap tbody tr:nth-child(even) {background:color-mix(in srgb,var(--surface) 40%,transparent)}
 .tablewrap tbody tr:last-child td {border-bottom:0}
 .tablewrap th.compact,.tablewrap td.compact {width:1%;white-space:nowrap}

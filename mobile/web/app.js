@@ -545,6 +545,33 @@ function timelineItems(events,start) {
     return head
   }), runs)
 }
+function drawTasks(todos) {
+  const dock = byId('taskDock')
+  if (!dock) return
+  if (!Array.isArray(todos) || !todos.length) { dock.hidden = true; dock.replaceChildren(); return }
+  const done = todos.filter(t => t.status === 'completed' || t.status === 'done').length
+  const active = todos.filter(t => t.status === 'in_progress' || t.status === 'inProgress').length
+  const pending = todos.length - done - active
+  const summary = done === todos.length ? `${done} 全部完成`
+    : [done && `${done} 已完成`, active && `${active} 进行中`, pending && `${pending} 待开始`].filter(Boolean).join(' · ')
+  const det = node('details', null, 'taskdock')
+  if (done < todos.length) det.open = true
+  const sum = node('summary', null, 'taskhead')
+  sum.append(node('strong', '任务'), node('span', summary, 'tasksum'))
+  det.append(sum)
+  const list = node('div', null, 'tasklist')
+  for (const t of todos) {
+    const cls = t.status === 'completed' || t.status === 'done' ? 'done'
+      : t.status === 'in_progress' || t.status === 'inProgress' ? 'active' : 'pending'
+    const row = node('div', null, 'taskrow ' + cls)
+    row.append(node('span', '', 'taskdot'), node('span', t.content, 'tasktext'))
+    list.append(row)
+  }
+  det.append(list)
+  dock.replaceChildren(det)
+  dock.hidden = false
+}
+
 function drawMeters() {
   const panels=meters(lastHistory,nativeInfo)
   const meter=byId('meter'), signature=JSON.stringify(panels)
@@ -669,6 +696,7 @@ async function refresh(s = active) {
     lastHistory=data;pageStart=data.start
     byId('older').hidden=!data.start
     byId('latest').hidden=requested===undefined
+    drawTasks(h.todos)
     drawMeters()
     if (requested===undefined && follow) requestAnimationFrame(()=>{timeline.scrollTop=timeline.scrollHeight})
   } catch(e) {if(active===s) notice(e.message)}

@@ -28,7 +28,7 @@
     <header id="chathead" hidden><button class="icon back" id="back" aria-label="返回会话列表">‹</button><div><h2 id="title"></h2><span id="breadcrumb"></span></div><button class="icon" id="findOpen" aria-label="在会话中查找">⌕</button><button class="icon" id="copyChat" aria-label="复制本页对话">⧉</button><button class="icon" id="details" aria-label="会话详情">···</button></header>
     <div id="findbar" hidden><input id="findText" type="search" placeholder="在此会话中查找" aria-label="在此会话中查找" autocomplete="off"><span id="findCount"></span><button type="button" id="findPrev" aria-label="上一个">↑</button><button type="button" id="findNext" aria-label="下一个">↓</button><button type="button" id="findClose">完成</button></div>
     <div id="timeline" tabindex="0"><button id="older" hidden>更早的消息</button><button id="latest" hidden>回到最新消息</button><div id="events"></div></div>
-    <div id="foot" hidden><span id="owner" role="status"></span><form id="composer">
+    <div id="foot" hidden><div id="taskDock" hidden></div><span id="owner" role="status"></span><form id="composer">
       <textarea aria-label="消息" placeholder="写消息…" rows="2" maxlength="20000"></textarea>
       <div class="tools"><label id="photoPick"><span>图片</span><input id="photo" aria-label="添加图片" type="file" accept="image/png,image/jpeg,image/webp,image/gif"></label><button type="button" id="removePhoto" hidden>移除图片</button><button type="button" id="turnOptions">模型设置</button><select id="action" aria-label="发送方式"><option value="send">发送消息</option></select><button type="button" id="stop" aria-label="停止当前轮" hidden>■</button><button id="send" aria-label="发送消息">↑</button></div>
     </form><div id="meter" aria-label="会话统计"></div></div>

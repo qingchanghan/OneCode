@@ -203,6 +203,43 @@ struct SessionMetrics: Decodable {
     let context: Context?
 }
 
-struct History: Decodable { let revision: String?; let items: [Event]; let total, start: Int; let usage: Usage?; let goal: NativeGoal?; let quota: NativeQuota?; var metrics: SessionMetrics? = nil }
+struct TodoTask: Codable, Hashable, Identifiable {
+    let content: String
+    let status: String
+    var id: String { "\(status):\(content)" }
+
+    var isCompleted: Bool { status == "completed" || status == "done" }
+    var isInProgress: Bool { status == "in_progress" || status == "inProgress" }
+
+    /// Fallback extractor from `todo_write` / `update_plan` event subjects when `History.todos` is absent.
+    static func latest(from events: [Event]) -> [TodoTask] {
+        guard let ev = events.last(where: {
+            let n = ($0.toolName ?? "").lowercased()
+            return $0.kind == "tool" && (n.contains("todo") || n.contains("plan")) && !($0.subject ?? "").isEmpty
+        }), let subject = ev.subject else { return [] }
+        return subject.components(separatedBy: "\n").compactMap { raw in
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            guard !line.isEmpty else { return nil }
+            if line.hasPrefix("✓ ") { return TodoTask(content: String(line.dropFirst(2)), status: "completed") }
+            if line.hasPrefix("◌ ") { return TodoTask(content: String(line.dropFirst(2)), status: "in_progress") }
+            if line.hasPrefix("○ ") { return TodoTask(content: String(line.dropFirst(2)), status: "pending") }
+            return TodoTask(content: line, status: "pending")
+        }
+    }
+
+    static func summary(_ tasks: [TodoTask]) -> String {
+        let done = tasks.filter(\.isCompleted).count
+        let active = tasks.filter(\.isInProgress).count
+        let pending = tasks.count - done - active
+        if done == tasks.count { return "\(done) 全部完成" }
+        var parts = [String]()
+        if done > 0 { parts.append("\(done) 已完成") }
+        if active > 0 { parts.append("\(active) 进行中") }
+        if pending > 0 { parts.append("\(pending) 待开始") }
+        return parts.joined(separator: " · ")
+    }
+}
+
+struct History: Decodable { let revision: String?; let items: [Event]; let total, start: Int; let usage: Usage?; let goal: NativeGoal?; let quota: NativeQuota?; var todos: [TodoTask]? = nil; var metrics: SessionMetrics? = nil }
 struct Owner: Decodable { let connected, running: Bool; let detail, turn: String?; var canQueue: Bool? = nil }
 struct Receipt: Decodable { let accepted: Bool }

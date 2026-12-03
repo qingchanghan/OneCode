@@ -1098,6 +1098,86 @@ struct CodeCommentsCard: View {
     }
 }
 
+/// Docked live task panel above the composer (DeepSeek Harness `todo_write`, Claude Code `TodoWrite`,
+/// and Codex `update_plan`). Auto-expands while tasks remain active; folds cleanly once all complete.
+struct TaskDockCard: View {
+    let tasks: [TodoTask]
+    var isRunning: Bool = false
+    var compact: Bool = false
+    @Environment(\.colorScheme) private var scheme
+    @State private var manualExpanded: Bool? = nil
+
+    private var hasIncomplete: Bool { tasks.contains { !$0.isCompleted } }
+    private var expanded: Bool {
+        if let manualExpanded { return manualExpanded }
+        if ProcessInfo.processInfo.environment["ONECODE_TOUR_EXPAND"] != nil { return true }
+        if compact { return isRunning && hasIncomplete && tasks.count <= 4 }
+        return hasIncomplete
+    }
+
+    var body: some View {
+        if !tasks.isEmpty {
+            VStack(alignment: .leading, spacing: 0) {
+                Button {
+                    withAnimation(Theme.spring) { manualExpanded = !expanded }
+                } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: "checklist").font(.system(size: 11.5, weight: .medium)).foregroundStyle(Theme.text2(scheme))
+                        Text("任务").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.text1(scheme))
+                        Text(TodoTask.summary(tasks)).font(.system(size: 11.5)).foregroundStyle(Theme.text3(scheme)).monospacedDigit()
+                        Spacer(minLength: 8)
+                        Image(systemName: "chevron.down").font(.system(size: 9.5, weight: .semibold)).foregroundStyle(Theme.text3(scheme))
+                            .rotationEffect(.degrees(expanded ? 0 : -90))
+                    }
+                    .padding(.horizontal, 13).padding(.vertical, 8)
+                    .contentShape(Rectangle())
+                }.buttonStyle(.plain)
+
+                if expanded {
+                    Divider().opacity(0.55)
+                    let list = VStack(alignment: .leading, spacing: 6) {
+                        ForEach(Array(tasks.enumerated()), id: \.offset) { _, task in
+                            HStack(alignment: .top, spacing: 9) {
+                                Group {
+                                    if task.isCompleted {
+                                        Circle().fill(Theme.ok(scheme)).frame(width: 6, height: 6).padding(.top, 5.5)
+                                    } else if task.isInProgress {
+                                        #if os(macOS)
+                                        if isRunning {
+                                            AccentSpinner(size: 10, lineWidth: 1.5).padding(.top, 3.5)
+                                        } else {
+                                            Circle().stroke(Theme.accent(scheme), lineWidth: 1.6).frame(width: 8, height: 8).padding(.top, 4.5)
+                                        }
+                                        #else
+                                        Circle().stroke(Theme.accent(scheme), lineWidth: 1.6).frame(width: 8, height: 8).padding(.top, 4.5)
+                                        #endif
+                                    } else {
+                                        Circle().stroke(Theme.text3(scheme).opacity(0.65), lineWidth: 1.2).frame(width: 6.5, height: 6.5).padding(.top, 5)
+                                    }
+                                }.frame(width: 12, alignment: .center)
+                                Text(verbatim: task.content)
+                                    .font(.system(size: compact ? 12 : 12.5, weight: task.isInProgress ? .medium : .regular))
+                                    .foregroundStyle(task.isInProgress ? Theme.text1(scheme) : Theme.text2(scheme))
+                                    .lineLimit(2).truncationMode(.tail)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Spacer(minLength: 0)
+                            }
+                        }
+                    }.padding(.horizontal, 13).padding(.vertical, 9)
+                    if tasks.count > (compact ? 4 : 6) {
+                        ScrollView(.vertical, showsIndicators: true) { list }
+                            .frame(height: compact ? 140 : 196)
+                    } else {
+                        list
+                    }
+                }
+            }
+            .background(Theme.raised(scheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay { RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.border(scheme), lineWidth: 0.8) }
+        }
+    }
+}
+
 struct CodePanel: View {
     let tag: String
     let code: String

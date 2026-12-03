@@ -23,6 +23,7 @@ struct Conversation: View {
             _pageStart = State(initialValue: h.start); _usage = State(initialValue: h.usage)
             _metrics = State(initialValue: h.metrics); _goal = State(initialValue: h.goal)
             _quota = State(initialValue: h.quota); _sourceRevision = State(initialValue: h.revision)
+            _todos = State(initialValue: h.todos ?? TodoTask.latest(from: h.items))
             _owner = State(initialValue: cached.owner); _nativeInfo = State(initialValue: cached.info)
             _loading = State(initialValue: false)
         }
@@ -38,6 +39,7 @@ struct Conversation: View {
     @State private var nativeInfo: NativeInfo?
     @State private var goal: NativeGoal?
     @State private var quota: NativeQuota?
+    @State private var todos: [TodoTask] = []
     @State private var settingsOpen = false
     @State private var effortOpen = false
     @State private var viewportWidth: CGFloat = 760
@@ -567,6 +569,10 @@ struct Conversation: View {
 
     @ViewBuilder private var composer: some View {
         VStack(spacing: 6) {
+            if !todos.isEmpty && before == nil {
+                TaskDockCard(tasks: todos, isRunning: owner?.running == true)
+                    .frame(maxWidth: MacChrome.readingWidth)
+            }
             if session.canControl {
                 if canWrite { composerCard } else { readOnlyBar(connectionStatus, symbol: owner == nil && ownerError.isEmpty ? "ellipsis" : "bolt.horizontal.circle") }
             } else {
@@ -807,6 +813,10 @@ struct Conversation: View {
                 pending.removeAll { recorded.contains($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
             }
             total = h.total; usage = h.usage; metrics = h.metrics; goal = h.goal; quota = h.quota; trouble = ""
+            if cursor == nil {
+                let nextTodos = h.todos ?? TodoTask.latest(from: h.items)
+                if nextTodos != todos { todos = nextTodos }
+            }
         } catch { if request == historyRequest && !Task.isCancelled { trouble = error.localizedDescription } }
     }
     private func loadInfo() async {

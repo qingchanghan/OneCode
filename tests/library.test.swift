@@ -218,6 +218,14 @@ enum LibraryChecks {
             precondition(comments[0].severity == "P0" && comments[0].cleanTitle == "冷启动预算抛异常" && comments[0].body.contains("\"quote\"") && comments[0].shortLocation == "…/b/c/budget.py:152-155")
             precondition(comments[1].severity == "P1" && comments[1].start == 78 && comments[1].end == 92)
         } else { preconditionFailure("expected .codeComments block") }
+
+        // TodoTask dock extraction & summary formatting
+        let todoEvent = Event(kind: "tool", text: "todo_write", truncated: false, toolName: "todo_write",
+                              subject: "✓ 第一步\n✓ 第二步\n◌ 进行中的步骤\n○ 待开始步骤")
+        let parsedTodos = TodoTask.latest(from: [todoEvent])
+        precondition(parsedTodos.count == 4 && parsedTodos[0].isCompleted && parsedTodos[2].isInProgress && !parsedTodos[3].isCompleted, "todo parse")
+        precondition(TodoTask.summary(parsedTodos) == "2 已完成 · 1 进行中 · 1 待开始", "todo summary: \(TodoTask.summary(parsedTodos))")
+        precondition(TodoTask.summary([TodoTask(content: "a", status: "completed")]) == "1 全部完成")
         // P0 #1: Agent question separates from user bubble
         let qaEvent = Event(kind: "user", text: "<send_user_message_question_reply>\n[{\"question\":\"请确认共享机？\",\"answer\":\"可以用\"}]\n</send_user_message_question_reply>", truncated: false)
         precondition(qaEvent.questionReplies?.count == 1 && qaEvent.questionReplies?[0].question == "请确认共享机？" && qaEvent.displayText == "可以用", "Q&A separation")

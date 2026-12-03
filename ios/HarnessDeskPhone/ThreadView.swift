@@ -210,7 +210,16 @@ struct ThreadView: View {
             }
         } message: { Text("新标题会写回原生会话。") }
         .sheet(isPresented: $details) { detailsSheet }
-        .safeAreaInset(edge: .bottom, spacing: 0) { composer }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            VStack(spacing: 6) {
+                let activeTodos = page?.todos ?? TodoTask.latest(from: page?.items ?? [])
+                if !activeTodos.isEmpty && before == nil {
+                    TaskDockCard(tasks: activeTodos, isRunning: owner?.running == true, compact: true)
+                        .padding(.horizontal, 12)
+                }
+                composer
+            }
+        }
         .task(id: session.identity) {
             info = try? await relay.call(Command(op: "info", agent: session.agent, id: session.id), as: NativeInfo.self)
             let env = ProcessInfo.processInfo.environment
