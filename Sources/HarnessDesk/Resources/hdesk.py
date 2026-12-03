@@ -152,6 +152,8 @@ def main():
     read_file = sub.add_parser("read-file")
     read_file.add_argument("path")
     read_file.add_argument("--root", default="")
+    search_all = sub.add_parser("search-all")
+    search_all.add_argument("query")
     folders = sub.add_parser("folders")
     folders.add_argument("path",nargs="?",default="")
     syncer = sub.add_parser("sync-phone-host")
@@ -186,6 +188,21 @@ def main():
     if args.op == "read-file":
         if len(hosts)!=1: ap.error("请选择一台开发机")
         print(json.dumps(query(hosts[0],dict(op="readFile",path=args.path,root=args.root)),ensure_ascii=False))
+        return
+    if args.op == "search-all":
+        from concurrent.futures import ThreadPoolExecutor
+        def one(h):
+            try:
+                res = query(h, dict(op="searchAll", query=args.query))
+                return [dict(hit, host=h) for hit in res.get("hits", [])], res.get("scanned", 0)
+            except Exception:
+                return [], 0
+        hits, scanned = [], 0
+        with ThreadPoolExecutor(max_workers=max(1, len(hosts))) as pool:
+            for h_hits, n in pool.map(one, hosts):
+                hits.extend(h_hits); scanned += n
+        hits.sort(key=lambda x: x.get("updated", 0), reverse=True)
+        print(json.dumps({"hits": hits[:60], "scanned": scanned}, ensure_ascii=False))
         return
     if args.op == "folders":
         if len(hosts)!=1: ap.error("浏览目录需要一台主机")

@@ -685,7 +685,10 @@ struct MarkdownView: View {
     private static func needsSwiftUI(_ block: Markdown.Block) -> Bool {
         switch block {
         case .image, .codeComments: return true
-        case .code(let language, _): return language.lowercased() == "html"
+        case .code(let language, let code):
+            if language.lowercased() == "html" { return true }
+            // Long multi-line code/command blocks route to CodePanel so wide monitors can expand them cleanly.
+            return code.split(separator: "\n", omittingEmptySubsequences: false).contains { $0.count > 88 }
         case .table(let header, _, let rows): return MessageTable.needsWideLayout(header: header, rows: rows)
         case .quote(let inner): return inner.contains(where: needsSwiftUI)
         case .list(_, _, let items): return items.contains { $0.blocks.contains(where: needsSwiftUI) }
@@ -792,6 +795,7 @@ private struct MessageTable: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.transcriptMainWidth) private var mainWidth
     @Environment(\.readingSize) private var readingSize
+    @State private var fullWidth = false
 
     private static let rxNumeric = try! NSRegularExpression(pattern: #"^[-+−~≈]?[\d.,]+\s*(?:%|ms|s|x|×|GB|MB|KB|K|M|B|tok/s|TFLOPS|GiB|MiB)?(?:\s*(?:→|->)\s*[-+−~≈]?[\d.,]+\s*(?:%|ms|s|x|×|GB|MB|KB|K|M|B|tok/s|TFLOPS|GiB|MiB)?)?(?:\s*\([+-−]?[\d.]+%?\))?$"#)
     private static let rxFast = try! NSRegularExpression(pattern: #"^快\s*[\d.]+\s*%"#)
@@ -934,16 +938,20 @@ private struct MessageTable: View {
         }
         #if os(macOS)
         // Expand beyond the 760 pt reading column toward the main pane width first; scroll only if still wider.
+        // On wide windows (> 900 pt), users can also toggle full-pane expansion for any table.
         let paneLimit = max(704, mainWidth - 56)
         let baseCol = min(760, paneLimit)
-        let breakout = min(paneLimit, max(baseCol, natural))
-        let extra = max(0, breakout - baseCol)
-        let scrolls = natural > breakout + 1
+        let targetWidth = fullWidth ? paneLimit : min(paneLimit, max(baseCol, natural))
+        let extra = max(0, targetWidth - baseCol)
+        let scrolls = natural > targetWidth + 1
+        let canToggleWide = paneLimit > baseCol + 80 && (natural <= paneLimit || fullWidth || scrolls)
         #else
         let extra: CGFloat = 0
         let scrolls = natural > 340
+        let canToggleWide = false
         #endif
 
+        ZStack(alignment: .topTrailing) {
         ScrollView(.horizontal, showsIndicators: scrolls) {
             Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
                 ForEach(rows.indices, id: \.self) { row in
@@ -974,6 +982,16 @@ private struct MessageTable: View {
         .background(Theme.canvas(scheme))
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.border(scheme), lineWidth: 0.8))
+        if canToggleWide {
+            Button { withAnimation(Theme.spring) { fullWidth.toggle() } } label: {
+                Image(systemName: fullWidth ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                    .font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.text3(scheme))
+                    .frame(width: 22, height: 22)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 5))
+                    .overlay { RoundedRectangle(cornerRadius: 5).strokeBorder(Theme.border(scheme), lineWidth: 0.6) }
+            }.buttonStyle(.plain).padding(5).help(fullWidth ? "恢复正文列宽" : "展开至主区域全宽")
+        }
+        }
         .padding(.horizontal, -extra / 2)
         .contextMenu {
             Button("复制表格（Markdown）", systemImage: "doc.on.doc") { Clipboard.copy(markdownSource) }
@@ -1183,6 +1201,7 @@ struct CodePanel: View {
     let code: String
     @Environment(\.readingSize) private var size
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.transcriptMainWidth) private var mainWidth
 
     /// A soft GitHub-style palette: low saturation so long code does not vibrate against the page.
     static let lightCode: [CodeTokens.Kind: Color] = [
@@ -1207,6 +1226,7 @@ struct CodePanel: View {
     }
     @State private var preview = false
     @State private var wrap = false
+    @State private var wide = false
     init(language: String, code: String) { tag = language; self.code = code }
     init(fenced: String) {
         let pieces = fenced.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
@@ -1214,12 +1234,32 @@ struct CodePanel: View {
         code = pieces.count > 1 ? String(pieces[1]).trimmingCharacters(in: .newlines) : fenced
     }
     var body: some View {
+        #if os(macOS)
+        let paneLimit = max(704, mainWidth - 56)
+        let baseCol = min(760, paneLimit)
+        let canExpand = paneLimit > baseCol + 80
+        let extra: CGFloat = (wide && canExpand) ? (paneLimit - baseCol) : 0
+        #else
+        let canExpand = false
+        let extra: CGFloat = 0
+        #endif
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
                 Text(tag.isEmpty ? "代码" : tag).font(.caption.monospaced())
                 Spacer()
                 if ["html","htm"].contains(tag.lowercased()) {
                     Button(preview ? "源码" : "预览") { preview.toggle() }.buttonStyle(.borderless).font(.caption)
+                }
+                if !preview && canExpand {
+                    Button { withAnimation(Theme.spring) { wide.toggle() } } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: wide ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right").font(.system(size: 9.5))
+                            Text(wide ? "标准宽" : "宽屏").font(.system(size: 11))
+                        }
+                        .foregroundStyle(wide ? Theme.accent(scheme) : Theme.text3(scheme))
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        .background(wide ? Theme.accentSoft(scheme) : .clear, in: RoundedRectangle(cornerRadius: 5))
+                    }.buttonStyle(.plain).help(wide ? "恢复正文列宽" : "展开到主区域全宽")
                 }
                 if !preview {
                     Button { wrap.toggle() } label: {
@@ -1251,6 +1291,7 @@ struct CodePanel: View {
             }
         }.background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10))
             .overlay(RoundedRectangle(cornerRadius: 10).stroke(Theme.border(scheme)))
+            .padding(.horizontal, -extra / 2)
     }
 }
 

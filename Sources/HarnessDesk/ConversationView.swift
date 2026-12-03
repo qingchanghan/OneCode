@@ -9,13 +9,15 @@ struct Conversation: View {
     let changesVisible: Bool
     let toggleChanges: () -> Void
     var openFile: ((FilePreviewTarget) -> Void)? = nil
+    var newInProject: (() -> Void)? = nil
 
     init(session: Session, sidebarVisible: Bool, toggleSidebar: @escaping () -> Void,
          changesVisible: Bool = false, toggleChanges: @escaping () -> Void,
-         openFile: ((FilePreviewTarget) -> Void)? = nil) {
+         openFile: ((FilePreviewTarget) -> Void)? = nil,
+         newInProject: (() -> Void)? = nil) {
         self.session = session; self.sidebarVisible = sidebarVisible
         self.toggleSidebar = toggleSidebar; self.changesVisible = changesVisible
-        self.toggleChanges = toggleChanges; self.openFile = openFile
+        self.toggleChanges = toggleChanges; self.openFile = openFile; self.newInProject = newInProject
         _draft = State(initialValue: Drafts.load(session.key))
         if let cached = ConversationCache.shared.entry(session.key) {
             let h = cached.history
@@ -238,6 +240,12 @@ struct Conversation: View {
                                 }
                             }
                         }) {
+            if let newInProject, !session.project.isEmpty {
+                Button(action: newInProject) { Image(systemName: "plus.bubble") }
+                    .buttonStyle(ChromeIconStyle())
+                    .help("在此项目新建会话（继承 \(session.machine) · \(session.folder)）")
+                    .accessibilityLabel("在此项目新建会话")
+            }
             Button(action: toggleChanges) { Image(systemName: "arrow.triangle.branch") }
                 .buttonStyle(ChromeIconStyle(active: changesVisible)).help("Git 变更 (⇧⌘D)").accessibilityLabel("Git 变更")
                 .disabled(session.project.isEmpty)
@@ -250,6 +258,10 @@ struct Conversation: View {
                     if let last = events.last(where: { $0.kind == "assistant" && !$0.isActivity }) { Clipboard.copy(last.text) }
                 }.disabled(!events.contains { $0.kind == "assistant" && !$0.isActivity })
                 Divider()
+                if session.host == "local" && session.agent == "Codex" {
+                    Button("在 Codex 中继续") { ProjectOpener.codex(sessionId: session.id) }
+                    Divider()
+                }
                 if session.canControl && !(session.host == "local" && session.agent == "Codex") {
                     Button("重命名…") {
                         NotificationCenter.default.post(name: .oneCodeTour, object: nil, userInfo: ["command": "renameKey", "argument": session.key])
@@ -576,21 +588,37 @@ struct Conversation: View {
             if session.canControl {
                 if canWrite { composerCard } else { readOnlyBar(connectionStatus, symbol: owner == nil && ownerError.isEmpty ? "ellipsis" : "bolt.horizontal.circle") }
             } else {
-                readOnlyBar(session.host == "local" && session.agent == "Codex"
+                let isLocalCodex = session.host == "local" && session.agent == "Codex"
+                readOnlyBar(isLocalCodex
                             ? "本机 Codex Desktop 的会话在这里只读，请在 Codex 中继续"
-                            : "\(session.agent) 的已有会话只能查看", symbol: "eye")
+                            : "\(session.agent) 的已有会话只能查看",
+                            symbol: "eye",
+                            actionTitle: isLocalCodex ? "在 Codex 中继续" : nil,
+                            action: isLocalCodex ? { ProjectOpener.codex(sessionId: session.id) } : nil)
             }
             ConversationStatusBar(metrics: metrics, loading: loading, agent: session.agent)
                 .frame(maxWidth: MacChrome.readingWidth)
         }.padding(.horizontal, 28).padding(.top, 4).padding(.bottom, 8).frame(maxWidth: .infinity)
     }
 
-    private func readOnlyBar(_ text: String, symbol: String) -> some View {
+    private func readOnlyBar(_ text: String, symbol: String, actionTitle: String? = nil, action: (() -> Void)? = nil) -> some View {
         HStack(spacing: 8) {
             Image(systemName: symbol).foregroundStyle(.secondary)
             Text(text).foregroundStyle(.secondary).lineLimit(2)
-            Spacer(minLength: 0)
-        }.font(.system(size: 12.5)).padding(.horizontal, 14).frame(minHeight: 40)
+            Spacer(minLength: 8)
+            if let actionTitle, let action {
+                Button(action: action) {
+                    HStack(spacing: 4) {
+                        Text(actionTitle)
+                        Image(systemName: "arrow.up.forward").font(.system(size: 10, weight: .semibold))
+                    }
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Theme.accent(scheme))
+                    .padding(.horizontal, 10).frame(height: 26)
+                    .background(Theme.accentSoft(scheme), in: Capsule(style: .circular))
+                }.buttonStyle(.plain)
+            }
+        }.font(.system(size: 12.5)).padding(.horizontal, 14).frame(minHeight: 42)
             .frame(maxWidth: MacChrome.readingWidth)
             .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 12))
     }
@@ -1041,6 +1069,24 @@ enum ProjectOpener {
     static func terminal(_ path: String) {
         guard let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Terminal") else { return }
         open(path, with: app)
+    }
+    /// Opens a local Codex Desktop conversation via `codex://threads/<id>`, falling back to launching Codex / ChatGPT.
+    static func codex(sessionId: String) {
+        if !sessionId.isEmpty, let deep = URL(string: "codex://threads/\(sessionId)"),
+           NSWorkspace.shared.urlForApplication(toOpen: deep) != nil {
+            NSWorkspace.shared.open(deep)
+            return
+        }
+        for id in ["com.openai.codex", "com.openai.chat"] {
+            if let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) {
+                NSWorkspace.shared.openApplication(at: app, configuration: NSWorkspace.OpenConfiguration())
+                return
+            }
+        }
+        for path in ["/Applications/Codex.app", "/Applications/ChatGPT.app"] where FileManager.default.fileExists(atPath: path) {
+            NSWorkspace.shared.open(URL(fileURLWithPath: path))
+            return
+        }
     }
     /// A .command file runs in Terminal without needing automation permission.
     static func ssh(_ host: String, _ path: String) {

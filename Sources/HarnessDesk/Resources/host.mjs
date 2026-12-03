@@ -871,7 +871,12 @@ async function sourceRevision(file, agent, after) {
 
 function gitChanges(request) {
   const dir=request.path
-  if (typeof dir!=='string' || !path.isAbsolute(dir)) throw new Error('会话未记录项目路径')
+  if (typeof dir!=='string' || !path.isAbsolute(dir)) {
+    return {branch:'',bases:[],files:[],errorKind:'missing',checkedPath:String(dir||''),note:'会话未记录项目路径'}
+  }
+  if (!fs.existsSync(dir)) {
+    return {branch:'',bases:[],files:[],errorKind:'missing',checkedPath:dir,note:'项目目录不存在或已移动'}
+  }
   const env={...process.env,GIT_OPTIONAL_LOCKS:'0',GIT_TERMINAL_PROMPT:'0',LC_ALL:'C'}
   function git(cwd,args,{optional=false,patch=false,noIndex=false,input}={}) {
     const r=spawnSync('git',['--literal-pathspecs','-c','core.fsmonitor=false','-c','color.ui=false','-C',cwd,...args],
@@ -884,7 +889,9 @@ function gitChanges(request) {
     return patch?{text:r.stdout,truncated:false}:r.stdout
   }
   const root=git(dir,['rev-parse','--show-toplevel'],{optional:true}).trimEnd()
-  if (!root) throw new Error('项目目录不可访问，或不属于 Git 工作区')
+  if (!root) {
+    return {branch:'',bases:[],files:[],errorKind:'not_git',checkedPath:dir,note:'该目录可访问，但不属于 Git 仓库'}
+  }
   const branch=git(root,['symbolic-ref','-q','--short','HEAD'],{optional:true}).trim()
   const head=git(root,['rev-parse','--verify','HEAD'],{optional:true}).trim()
   const upstream=git(root,['rev-parse','--symbolic-full-name','@{upstream}'],{optional:true}).trim()
@@ -958,7 +965,7 @@ function gitChanges(request) {
   }
 
   const {others,base}=pickBase()
-  const response={branch:branch || head.slice(0,9) || '尚无提交',bases:others,base,files:[]}
+  const response={branch:branch || head.slice(0,9) || '尚无提交',bases:others,base,checkedPath:dir,files:[]}
   switch (request.scope) {
     case 'working': flags.push(head || git(root,['hash-object','-t','tree','--stdin'],{input:''}).trim()); break
     case 'staged': flags.push('--cached'); break
@@ -1057,10 +1064,65 @@ function readFilePreview(request) {
   } finally { fs.closeSync(fd) }
 }
 
+async function searchAllSessions(query) {
+  const needle = String(query || '').trim().toLowerCase()
+  if (!needle) return {hits:[], scanned:0}
+  for (const scan of Object.values(scanners)) { try { await scan() } catch {} }
+  const sessions = catalog.sort((a,b) => (b.updated || 0) - (a.updated || 0)).slice(0, 120)
+  const hits = []
+  let scanned = 0
+  const deadline = Date.now() + 5500
+  for (const s of sessions) {
+    if (hits.length >= 40 || Date.now() > deadline) break
+    scanned++
+    const file = locations.get(s.agent + '/' + s.id)
+    if (!file || !fs.existsSync(file)) {
+      if (s.agent === 'Codex') {
+        const res = codexStoredSearch(s.id, needle)
+        if (res?.hits?.length) {
+          const first = res.hits[res.hits.length - 1]
+          hits.push({agent:s.agent, id:s.id, title:s.title, project:s.project || '', updated:s.updated || 0,
+            snippet:first.snippet, count:res.hits.length})
+        }
+      }
+      continue
+    }
+    try {
+      // Fast raw text prefilter on uncompressed files so non-matching JSONLs skip JSON parsing completely.
+      if (!file.endsWith('.zstd')) {
+        const st = fs.statSync(file)
+        if (st.size <= 16 * 1024 * 1024) {
+          const raw = fs.readFileSync(file, 'utf8')
+          if (!raw.toLowerCase().includes(needle)) continue
+        }
+      }
+      let matchCount = 0, bestSnippet = ''
+      for await (const r of records(file, file.endsWith('.zstd'))) {
+        if (Date.now() > deadline) break
+        for (const item of publicItems(s.agent, r)) {
+          if ((item.kind !== 'user' && item.kind !== 'assistant') || item.activityType) continue
+          const low = item.text.toLowerCase()
+          const at = low.indexOf(needle)
+          if (at >= 0) {
+            matchCount++
+            bestSnippet = item.text.slice(Math.max(0, at - 28), at + needle.length + 52).replace(/\s+/g, ' ').trim()
+          }
+        }
+      }
+      if (matchCount > 0) {
+        hits.push({agent:s.agent, id:s.id, title:s.title, project:s.project || '', updated:s.updated || 0,
+          snippet:bestSnippet, count:matchCount})
+      }
+    } catch {}
+  }
+  return {hits, scanned, truncated: hits.length >= 40 || Date.now() > deadline}
+}
+
 async function main() {
   const request = JSON.parse(Buffer.from(process.argv.at(-1),'base64').toString())
   if (request.op==='changes') return gitChanges(request)
   if (request.op==='readFile') return readFilePreview(request)
+  if (request.op==='searchAll') return await searchAllSessions(request.query)
   if (request.op==='quota') return quotaSnapshot(request.agent)
   if (request.op==='priceRead' || request.op==='priceSave') {
     const file=priceFile(request.provider,request.model)

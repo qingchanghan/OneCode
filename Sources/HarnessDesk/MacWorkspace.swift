@@ -26,6 +26,7 @@ struct WorkspaceView: View {
     @Environment(\.colorScheme) private var scheme
     @FocusState private var searching: Bool
     @State private var creating = false
+    @State private var inheritedFrom: String? = nil
     @State private var adding = false
     @State private var pairing = false
     @AppStorage("layout.sidebar") private var sidebar = true
@@ -45,8 +46,15 @@ struct WorkspaceView: View {
             if sidebar {
                 MacSidebar(store: store, mode: $mode, order: $order, hostFilter: $hostFilter, agentFilter: $agentFilter,
                            searching: $searching, pins: pins, creating: creating,
-                           newChat: { creating = true },
-                           open: { creating = false; store.selected = $0 },
+                           newChat: { openGlobalNewChat() },
+                           open: { creating = false; inheritedFrom = nil; store.selected = $0 },
+                           openAndFind: { session, query in
+                               creating = false; inheritedFrom = nil; store.selected = session
+                               Task { @MainActor in
+                                   try? await Task.sleep(nanoseconds: 250_000_000)
+                                   NotificationCenter.default.post(name: .oneCodeTour, object: nil, userInfo: ["command": "find", "argument": query])
+                               }
+                           },
                            togglePin: togglePin, addHost: { adding = true }, pair: { pairing = true },
                            hide: { sidebar = false }, back: { navigate(-1) }, forward: { navigate(1) },
                            canBack: cursor > 0, canForward: cursor >= 0 && cursor + 1 < trail.count)
@@ -59,7 +67,8 @@ struct WorkspaceView: View {
                     VStack(spacing: 0) {
                         if creating {
                             NewConversationPage(store: store, sidebarVisible: sidebar, toggleSidebar: { sidebar.toggle() },
-                                                close: { creating = false })
+                                                inheritedFrom: inheritedFrom,
+                                                close: { creating = false; inheritedFrom = nil })
                         } else if let session = store.selected {
                             Conversation(session: session, sidebarVisible: sidebar, toggleSidebar: { sidebar.toggle() },
                                          changesVisible: showChanges,
@@ -70,6 +79,9 @@ struct WorkspaceView: View {
                                          openFile: { target in
                                              showChanges = false; expandedChanges = false
                                              previewFile = target; expandedPreview = false
+                                         },
+                                         newInProject: {
+                                             openNewInProject(session)
                                          }).id(session.key)
                         } else {
                             WorkspaceHeader(sidebarVisible: sidebar, toggleSidebar: { sidebar.toggle() }) { EmptyView() }
@@ -155,7 +167,8 @@ struct WorkspaceView: View {
             case "mode":
                 let chosen = SidebarMode(rawValue: argument) ?? .recent
                 if chosen == .projects { mode = .tree; order = BrowseOrder(.project) } else { mode = chosen }
-            case "new": creating = true
+            case "new": openGlobalNewChat()
+            case "newInProject": if let s = store.selected { openNewInProject(s) }
             case "pair": pairing = true
             case "addHost": adding = true
             case "changes": if store.selected != nil { previewFile = nil; expandedPreview = false; showChanges.toggle(); expandedChanges = false }
@@ -209,6 +222,28 @@ struct WorkspaceView: View {
         } message: { Text(store.creationNotice ?? "") }
         .sheet(isPresented: $pairing) { MacPairingView() }
         .sheet(isPresented: $adding) { AddHostSheet(store: store) }
+    }
+
+    private func openGlobalNewChat() {
+        // Keep an unfinished draft untouched; only inherit the active session's target when starting fresh.
+        let draftMsg = (UserDefaults.standard.string(forKey: "new.message") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if draftMsg.isEmpty, let sel = store.selected {
+            UserDefaults.standard.set(sel.host, forKey: "new.host")
+            UserDefaults.standard.set(sel.agent, forKey: "new.agent")
+            if !sel.project.isEmpty { UserDefaults.standard.set(sel.project, forKey: "new.project") }
+            inheritedFrom = sel.shortTitle
+        } else {
+            inheritedFrom = nil
+        }
+        creating = true
+    }
+
+    private func openNewInProject(_ session: Session) {
+        UserDefaults.standard.set(session.host, forKey: "new.host")
+        UserDefaults.standard.set(session.agent, forKey: "new.agent")
+        UserDefaults.standard.set(session.project, forKey: "new.project")
+        inheritedFrom = session.shortTitle
+        creating = true
     }
 
     private func navigate(_ direction: Int) {
@@ -288,6 +323,7 @@ struct MacSidebar: View {
     let creating: Bool
     let newChat: () -> Void
     let open: (Session) -> Void
+    let openAndFind: (Session, String) -> Void
     let togglePin: (Session) -> Void
     let addHost: () -> Void
     let pair: () -> Void
@@ -313,6 +349,24 @@ struct MacSidebar: View {
     @State private var drafted = Drafts.keys
     @State private var newTitle = ""
     @State private var renameIssue = ""
+    @State private var runningOnly = false
+    @AppStorage("new.message") private var newChatDraft = ""
+
+    private struct GlobalSearchHit: Decodable, Identifiable {
+        let host, agent, id, title, project, snippet: String
+        let updated: Double
+        let count: Int
+        var sessionKey: String { "\(host)\u{1f}\(agent)\u{1f}\(id)" }
+    }
+    private struct GlobalSearchResult: Decodable {
+        let hits: [GlobalSearchHit]
+        let scanned: Int
+    }
+    @State private var bodyHits: [GlobalSearchHit] = []
+    @State private var bodySearching = false
+    @State private var bodySearchedQuery = ""
+    @State private var bodyScanned = 0
+    @State private var bodySearchTask: Task<Void, Never>? = nil
 
     @AppStorage("sidebar.showEmpty") private var showEmpty = false
     @AppStorage("sidebar.showHidden") private var showHidden = false
@@ -331,6 +385,7 @@ struct MacSidebar: View {
         return store.sessions.filter {
             (showHidden || searching || !hidden.contains($0.key) || $0.key == store.selected?.key)
             && (showEmpty || !$0.isEmpty || $0.updated > hour || $0.key == store.selected?.key)
+            && (!runningOnly || runs.running.contains($0.key))
             && (hostFilter.isEmpty || $0.host == hostFilter) && (agentFilter.isEmpty || $0.agent == agentFilter)
                 && $0.matches(store.search.trimmingCharacters(in: .whitespaces), host: $0.machine)
         }
@@ -344,6 +399,12 @@ struct MacSidebar: View {
                     HStack(spacing: 8) {
                         Image(systemName: "square.and.pencil").font(.system(size: 13, weight: .medium))
                         Text("新会话").font(.system(size: 13, weight: .medium))
+                        if !newChatDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Text("草稿").font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(Theme.accent(scheme))
+                                .padding(.horizontal, 5).frame(height: 17)
+                                .background(Theme.accentSoft(scheme), in: RoundedRectangle(cornerRadius: 4))
+                        }
                         Spacer()
                         Text("⌘N").font(.system(size: 11)).foregroundStyle(.tertiary)
                     }.padding(.horizontal, 10).frame(height: 32)
@@ -371,6 +432,25 @@ struct MacSidebar: View {
             }.padding(.horizontal, 10).padding(.top, 10).padding(.bottom, 4)
             if mode != .recent {
                 BrowseTabs(order: $order).controlSize(.small).padding(.horizontal, 10).padding(.bottom, 4)
+            }
+            if !runs.running.isEmpty || runningOnly {
+                HStack(spacing: 6) {
+                    Button { withAnimation(Theme.spring) { runningOnly.toggle() } } label: {
+                        HStack(spacing: 5) {
+                            if !runs.running.isEmpty { AccentSpinner(size: 9.5, lineWidth: 1.5) }
+                            else { Circle().fill(Theme.text3(scheme)).frame(width: 6, height: 6) }
+                            Text("回复中").font(.system(size: 11.5, weight: .medium))
+                            Text("\(runs.running.count)").font(.system(size: 11, weight: .semibold)).monospacedDigit()
+                        }
+                        .foregroundStyle(runningOnly ? Theme.accent(scheme) : Theme.text2(scheme))
+                        .padding(.horizontal, 9).frame(height: 24)
+                        .background(runningOnly ? Theme.accentSoft(scheme) : Theme.subtle(scheme), in: Capsule(style: .circular))
+                        .overlay {
+                            Capsule(style: .circular).strokeBorder(runningOnly ? Theme.accent(scheme).opacity(0.45) : .clear, lineWidth: 0.8)
+                        }
+                    }.buttonStyle(.plain).help(runningOnly ? "显示全部会话" : "只看正在回复的会话")
+                    Spacer(minLength: 0)
+                }.padding(.horizontal, 10).padding(.bottom, 4)
             }
             if !store.warnings.isEmpty {
                 Button { hostsOpen = true } label: {
@@ -400,10 +480,64 @@ struct MacSidebar: View {
                                       pinTitle: { pins.contains($0.key) ? "取消置顶" : "置顶" }, togglePin: togglePin)
                     }
                     if filtered.isEmpty && !store.loading {
-                        VStack(spacing: 6) {
+                        VStack(spacing: 8) {
                             Image(systemName: store.search.isEmpty ? "tray" : "magnifyingglass").font(.system(size: 20)).foregroundStyle(.tertiary)
-                            Text(store.search.isEmpty ? "没有会话" : "没有匹配「\(store.search)」的会话").font(.callout).foregroundStyle(.secondary)
-                        }.frame(maxWidth: .infinity).padding(.top, 40)
+                            Text(runningOnly ? "当前没有正在回复的会话" : (store.search.isEmpty ? "没有会话" : "标题和项目中没有匹配「\(store.search)」"))
+                                .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                            if runningOnly {
+                                Button("显示全部会话") { runningOnly = false }.controlSize(.small)
+                            }
+                        }.frame(maxWidth: .infinity).padding(.top, 32).padding(.horizontal, 12)
+                    }
+                    let trimmedQuery = store.search.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmedQuery.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            if bodySearching {
+                                HStack(spacing: 6) {
+                                    ProgressView().controlSize(.mini)
+                                    Text("正在搜索会话正文…").font(.system(size: 11.5)).foregroundStyle(.secondary)
+                                }.padding(.horizontal, 10).padding(.vertical, 8)
+                            } else if bodySearchedQuery != trimmedQuery {
+                                Button { runBodySearch(trimmedQuery) } label: {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: "doc.text.magnifyingglass").font(.system(size: 11.5))
+                                        Text("在所有会话正文中搜索「\(trimmedQuery)」").font(.system(size: 12, weight: .medium)).lineLimit(1).truncationMode(.middle)
+                                        Spacer(minLength: 0)
+                                    }
+                                    .foregroundStyle(Theme.accent(scheme))
+                                    .padding(.horizontal, 10).padding(.vertical, 8)
+                                    .background(Theme.accentSoft(scheme), in: RoundedRectangle(cornerRadius: 8))
+                                }.buttonStyle(.plain).padding(.top, 8)
+                            } else if bodyHits.isEmpty {
+                                Text("已扫描近期 \(bodyScanned) 条会话正文，未找到「\(trimmedQuery)」")
+                                    .font(.system(size: 11.5)).foregroundStyle(.tertiary).padding(.horizontal, 10).padding(.top, 6)
+                            } else {
+                                heading("正文命中（\(bodyHits.count)）", symbol: "doc.text.magnifyingglass")
+                                ForEach(bodyHits) { hit in
+                                    Button {
+                                        if let match = store.sessions.first(where: { $0.key == hit.sessionKey }) {
+                                            openAndFind(match, trimmedQuery)
+                                        }
+                                    } label: {
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            HStack(spacing: 6) {
+                                                AgentTile(agent: hit.agent, running: runs.running.contains(hit.sessionKey))
+                                                Text(verbatim: TitleSpacing.apply(hit.title)).font(.system(size: 12.5, weight: .medium))
+                                                    .foregroundStyle(Theme.text1(scheme)).lineLimit(1)
+                                                Spacer(minLength: 4)
+                                                Text("\(hit.count) 处").font(.system(size: 10.5)).foregroundStyle(Theme.accent(scheme)).monospacedDigit()
+                                            }
+                                            Text(verbatim: (hit.host == "local" ? "本机" : hit.host) + (hit.project.isEmpty ? "" : " · " + URL(fileURLWithPath: hit.project).lastPathComponent))
+                                                .font(.system(size: 10.5)).foregroundStyle(Theme.text3(scheme)).lineLimit(1)
+                                            Text(verbatim: hit.snippet).font(.system(size: 11)).foregroundStyle(Theme.text2(scheme))
+                                                .lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                                        }
+                                        .padding(.horizontal, 9).padding(.vertical, 7).frame(maxWidth: .infinity, alignment: .leading)
+                                        .contentShape(Rectangle())
+                                    }.buttonStyle(SidebarRowStyle())
+                                }
+                            }
+                        }.padding(.top, 4)
                     }
                 }.padding(.horizontal, 8).padding(.bottom, 12)
                     .overlayScrollbars()
@@ -421,6 +555,9 @@ struct MacSidebar: View {
             footer
         }.sidebarBackdrop(scheme)
             .onReceive(NotificationCenter.default.publisher(for: Drafts.changed)) { _ in drafted = Drafts.keys }
+            .onChange(of: store.search) { _, _ in
+                bodySearchTask?.cancel(); bodySearching = false; bodyHits = []; bodySearchedQuery = ""
+            }
             .onReceive(NotificationCenter.default.publisher(for: .oneCodeTour)) { note in
                 guard note.userInfo?["command"] as? String == "renameKey",
                       let session = store.sessions.first(where: { $0.key == note.userInfo?["argument"] as? String }) else { return }
@@ -457,8 +594,27 @@ struct MacSidebar: View {
         }
     }
 
+    private func runBodySearch(_ query: String) {
+        bodySearchTask?.cancel()
+        bodySearching = true; bodyHits = []
+        let hosts = store.hosts.flatMap { ["--host", $0] }
+        bodySearchTask = Task {
+            do {
+                let res: GlobalSearchResult = try await Worker.call(hosts + ["search-all", query])
+                if !Task.isCancelled {
+                    bodyHits = res.hits; bodyScanned = res.scanned; bodySearchedQuery = query
+                }
+            } catch {
+                if !Task.isCancelled { bodyHits = []; bodyScanned = 0; bodySearchedQuery = query }
+            }
+            if !Task.isCancelled { bodySearching = false }
+        }
+    }
+
     private var filterMenu: some View {
         Menu {
+            Toggle("只看回复中" + (runs.running.isEmpty ? "" : "（\(runs.running.count)）"), isOn: $runningOnly)
+            Divider()
             Section("机器") {
                 Picker("机器", selection: $hostFilter) {
                     Text("全部机器").tag("")
@@ -474,8 +630,8 @@ struct MacSidebar: View {
                 }.pickerStyle(.inline).labelsHidden()
             }
         } label: {
-            Image(systemName: hostFilter.isEmpty && agentFilter.isEmpty ? "line.3.horizontal.decrease" : "line.3.horizontal.decrease.circle.fill")
-                .foregroundStyle(hostFilter.isEmpty && agentFilter.isEmpty ? Color.secondary : Theme.ink)
+            Image(systemName: hostFilter.isEmpty && agentFilter.isEmpty && !runningOnly ? "line.3.horizontal.decrease" : "line.3.horizontal.decrease.circle.fill")
+                .foregroundStyle(hostFilter.isEmpty && agentFilter.isEmpty && !runningOnly ? Color.secondary : Theme.ink)
         }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().frame(width: 26)
             .help("按机器或 Agent 筛选")
     }

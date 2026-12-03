@@ -20,6 +20,7 @@ private struct ChangeIndex: Decodable {
     let branch: String
     let bases: [String]
     let base, note: String?
+    let errorKind, checkedPath: String?
     let files: [ChangeFile]
 }
 
@@ -70,7 +71,11 @@ struct ChangesPane: View {
     @State private var context = 3
     @State private var issue = ""
     @State private var loading = true
+    @State private var relocatedPath: String? = nil
+    @State private var pickingRemoteFolder = false
     @Environment(\.colorScheme) private var scheme
+
+    private var activeProject: String { relocatedPath ?? session.project }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -120,21 +125,9 @@ struct ChangesPane: View {
                     Text("正在读取变更…").font(.system(size: 12)).foregroundStyle(.secondary)
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if !issue.isEmpty {
-                VStack(spacing: 10) {
-                    Image(systemName: "folder.badge.questionmark").font(.system(size: 24)).foregroundStyle(.secondary)
-                    Text(verbatim: issue).font(.system(size: 12.5)).foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center).padding(.horizontal, 20)
-                    if !session.project.isEmpty {
-                        Text(verbatim: session.project).font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(.tertiary).lineLimit(2).truncationMode(.middle).padding(.horizontal, 20)
-                    }
-                    HStack(spacing: 10) {
-                        Button("重试") { sequence += 1 }.controlSize(.small)
-                        if session.host == "local", !session.project.isEmpty {
-                            Button("在访达中打开") { NSWorkspace.shared.open(URL(fileURLWithPath: session.project)) }.controlSize(.small)
-                        }
-                    }
-                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                errorState(kind: "git_error", message: issue, path: activeProject)
+            } else if let index, let errKind = index.errorKind {
+                errorState(kind: errKind, message: index.note ?? "无法读取此工作区", path: index.checkedPath ?? activeProject)
             } else if let index {
                 if index.files.isEmpty {
                     VStack(spacing: 9) {
@@ -206,7 +199,12 @@ struct ChangesPane: View {
         }
         .background(DeskInk.paper(scheme))
         .onChange(of: session.key) { _, _ in
-            userPickedScope = false; autoSwitchedBranch = false; scope = .working; base = ""; selected = nil
+            userPickedScope = false; autoSwitchedBranch = false; scope = .working; base = ""; selected = nil; relocatedPath = nil
+        }
+        .sheet(isPresented: $pickingRemoteFolder) {
+            RemoteFolderPicker(host: session.host, initial: activeProject) { picked in
+                relocatedPath = picked; pickingRemoteFolder = false; userPickedScope = false; scope = .working; sequence += 1
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: .oneCodeTour)) { note in
             if note.userInfo?["command"] as? String == "selectChange",
@@ -215,11 +213,51 @@ struct ChangesPane: View {
                 selected = match.path
             }
         }
-        .task(id: [session.key, scope.argument, base, String(sequence)]) { await reload() }
+        .task(id: [session.key, activeProject, scope.argument, base, String(sequence)]) { await reload() }
+    }
+
+    @ViewBuilder private func errorState(kind: String, message: String, path: String) -> some View {
+        let symbol = kind == "missing" ? "folder.badge.minus" : kind == "not_git" ? "folder" : "exclamationmark.triangle"
+        VStack(spacing: 10) {
+            Image(systemName: symbol).font(.system(size: 24)).foregroundStyle(.secondary)
+            Text(verbatim: message).font(.system(size: 13, weight: .medium)).foregroundStyle(Theme.text1(scheme))
+                .multilineTextAlignment(.center).padding(.horizontal, 20)
+            if !path.isEmpty {
+                Text(verbatim: path).font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(Theme.text3(scheme)).textSelection(.enabled)
+                    .multilineTextAlignment(.center).padding(.horizontal, 20)
+            }
+            HStack(spacing: 10) {
+                if kind == "missing" {
+                    Button("重新定位目录…") { relocateDirectory() }.controlSize(.small)
+                    if !path.isEmpty { Button("复制路径") { Clipboard.copy(path) }.controlSize(.small) }
+                } else if kind == "not_git" {
+                    if session.host == "local", !path.isEmpty {
+                        Button("在访达中打开") { NSWorkspace.shared.open(URL(fileURLWithPath: path)) }.controlSize(.small)
+                    }
+                    Button("选择其他目录…") { relocateDirectory() }.controlSize(.small)
+                } else {
+                    Button("重试") { sequence += 1 }.controlSize(.small)
+                    Button("重新定位目录…") { relocateDirectory() }.controlSize(.small)
+                }
+            }
+        }.frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func relocateDirectory() {
+        if session.host == "local" {
+            let panel = NSOpenPanel()
+            panel.canChooseFiles = false; panel.canChooseDirectories = true; panel.allowsMultipleSelection = false
+            if panel.runModal() == .OK, let url = panel.url {
+                relocatedPath = url.path; userPickedScope = false; scope = .working; sequence += 1
+            }
+        } else {
+            pickingRemoteFolder = true
+        }
     }
 
     private func args(for target: ChangeScope) -> [String] {
-        ["--host", session.host, "changes", session.project, target.argument] + (target == .branch && !base.isEmpty ? ["--base", base] : [])
+        ["--host", session.host, "changes", activeProject, target.argument] + (target == .branch && !base.isEmpty ? ["--base", base] : [])
     }
 
     static func split(_ path: String) -> (name: String, folder: String) {
@@ -250,7 +288,7 @@ struct ChangesPane: View {
             guard !Task.isCancelled else { return }
             // Feature branches often have clean working trees (or only untracked worktree/cache dirs);
             // auto-check branch diff once on initial open so the pane shows the branch's real changes.
-            let noRealWorking = value.files.isEmpty || value.files.allSatisfy { $0.path.hasSuffix("/") }
+            let noRealWorking = value.errorKind == nil && (value.files.isEmpty || value.files.allSatisfy { $0.path.hasSuffix("/") })
             if scope == .working && noRealWorking && !userPickedScope && !value.bases.isEmpty {
                 if let branchVal: ChangeIndex = try? await Worker.call(args(for: .branch)),
                    !Task.isCancelled, !branchVal.files.isEmpty {

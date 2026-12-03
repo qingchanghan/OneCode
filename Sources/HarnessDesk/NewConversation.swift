@@ -7,13 +7,15 @@ struct NewConversationPage: View {
     @ObservedObject var store: Desk
     let sidebarVisible: Bool
     let toggleSidebar: () -> Void
+    /// Optional label when opened via「在此项目新建」so the user sees which session it inherited from.
+    var inheritedFrom: String? = nil
     let close: () -> Void
     @Environment(\.colorScheme) private var scheme
     @AppStorage("new.host") private var host = "local"
     @AppStorage("new.agent") private var agent = "Codex"
+    @AppStorage("new.project") private var project = ""
+    @AppStorage("new.message") private var message = ""
     @AppStorage("reading.size") private var readingSize = 13.0
-    @State private var project = ""
-    @State private var message = ""
     @State private var browsing = false
     @State private var busy = false
     @State private var error: String?
@@ -21,27 +23,54 @@ struct NewConversationPage: View {
 
     private var needsMessage: Bool { agent == "Claude Code" || agent == "Antigravity" }
     private var readOnlyLocalCodex: Bool { host == "local" && agent == "Codex" }
+    private var hasMessageDraft: Bool { !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     private var recentProjects: [String] {
         var seen = Set<String>()
-        let mine = store.sessions.filter { $0.host == host && !$0.project.isEmpty }
+        var mine = store.sessions.filter { $0.host == host && !$0.project.isEmpty }
+        // Put the currently viewed session's project first if it lives on this host so switching hosts never picks the wrong worktree.
+        if let sel = store.selected, sel.host == host, !sel.project.isEmpty {
+            mine = [sel] + mine.filter { $0.project != sel.project }
+        }
         let preferred = mine.filter { $0.agent == agent } + mine
         return preferred.compactMap { seen.insert($0.project).inserted ? $0.project : nil }.prefix(6).map { $0 }
     }
     private var canCreate: Bool {
         !busy && !project.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && (!needsMessage || !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            && (readOnlyLocalCodex || !needsMessage || hasMessageDraft)
+    }
+    private var shortTargetProject: String {
+        let p = project.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !p.isEmpty else { return "未选择目录" }
+        let parts = p.split(separator: "/")
+        return parts.count > 2 ? parts.suffix(2).joined(separator: "/") : p
+    }
+    private var targetSummary: String {
+        "\(agent) · \(host == "local" ? "本机" : host) · \(shortTargetProject)"
+    }
+    private var primaryButtonTitle: String {
+        if readOnlyLocalCodex { return "创建空会话" }
+        return hasMessageDraft ? "创建并发送" : "创建会话"
     }
 
     var body: some View {
         VStack(spacing: 0) {
             WorkspaceHeader(sidebarVisible: sidebarVisible, title: "新会话", toggleSidebar: toggleSidebar) {
-                Button(action: close) { Image(systemName: "xmark") }.buttonStyle(ChromeIconStyle()).help("取消 (Esc)")
+                Button(action: close) { Image(systemName: "xmark") }.buttonStyle(ChromeIconStyle()).help("返回对话（草稿会自动保留）(Esc)")
                     .keyboardShortcut(.cancelAction)
             }
             ScrollView {
                 VStack(alignment: .leading, spacing: 26) {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("开始新会话").font(.system(size: 26, weight: .semibold))
+                        HStack(spacing: 10) {
+                            Text("开始新会话").font(.system(size: 26, weight: .semibold))
+                            if let inheritedFrom, !inheritedFrom.isEmpty {
+                                Label("继承自：\(inheritedFrom)", systemImage: "arrow.turn.down.right")
+                                    .font(.system(size: 11.5, weight: .medium)).foregroundStyle(Theme.accent(scheme))
+                                    .padding(.horizontal, 8).padding(.vertical, 3)
+                                    .background(Theme.accentSoft(scheme), in: Capsule(style: .circular))
+                                    .lineLimit(1)
+                            }
+                        }
                         Text("会话由所选机器上的原生 Agent 创建，之后可在 OneCode、手机和原生客户端之间继续。")
                             .font(.system(size: 13)).foregroundStyle(.secondary)
                     }
@@ -76,21 +105,33 @@ struct NewConversationPage: View {
                             }
                         }
                     }
-                    section(needsMessage ? "首条消息" : "首条消息（可选）") {
-                        VStack(alignment: .leading, spacing: 8) {
-                            ZStack(alignment: .topLeading) {
-                                if message.isEmpty {
-                                    Text(needsMessage ? "\(agent) 会在创建时执行这条消息" : "创建后立即发送给 \(agent)；留空则只创建会话")
-                                        .foregroundStyle(.tertiary).padding(.top, 1).padding(.leading, 5)
+                    if readOnlyLocalCodex {
+                        section("首条消息") {
+                            HStack(alignment: .top, spacing: 10) {
+                                Image(systemName: "info.circle.fill").font(.system(size: 14)).foregroundStyle(Theme.accent(scheme)).padding(.top, 1)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("本机 Codex Desktop 会话在 OneCode 中只读").font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Theme.text1(scheme))
+                                    Text("这里会为你创建空会话并打开，之后可点「在 Codex 中继续」发送首条消息；如需在 OneCode 里直接发送，请选择远程机器或 DeepSeek Harness / Claude Code。")
+                                        .font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                                 }
-                                TextEditor(text: $message).scrollContentBackground(.hidden).focused($focused)
-                                    .frame(minHeight: 70, maxHeight: 160)
-                            }.font(.system(size: readingSize)).padding(10)
-                                .background(DeskInk.raised(scheme), in: RoundedRectangle(cornerRadius: 12))
-                                .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(focused ? Theme.ink.opacity(0.6) : MacChrome.outline.opacity(0.7)) }
-                            if readOnlyLocalCodex {
-                                Label("本机 Codex Desktop 的会话在 OneCode 中只读：创建后请在 Codex 里发送。", systemImage: "info.circle")
-                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Theme.accentSoft(scheme).opacity(0.75), in: RoundedRectangle(cornerRadius: 11))
+                            .overlay { RoundedRectangle(cornerRadius: 11).strokeBorder(Theme.accent(scheme).opacity(0.25), lineWidth: 0.8) }
+                        }
+                    } else {
+                        section(needsMessage ? "首条消息" : "首条消息（可选）") {
+                            VStack(alignment: .leading, spacing: 8) {
+                                ZStack(alignment: .topLeading) {
+                                    if message.isEmpty {
+                                        Text(needsMessage ? "\(agent) 会在创建时执行这条消息" : "创建后立即发送给 \(agent)；留空则只创建会话（切换历史会话时草稿会自动保留）")
+                                            .foregroundStyle(.tertiary).padding(.top, 1).padding(.leading, 5)
+                                    }
+                                    TextEditor(text: $message).scrollContentBackground(.hidden).focused($focused)
+                                        .frame(minHeight: 70, maxHeight: 160)
+                                }.font(.system(size: readingSize)).padding(10)
+                                    .background(DeskInk.raised(scheme), in: RoundedRectangle(cornerRadius: 12))
+                                    .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(focused ? Theme.ink.opacity(0.6) : MacChrome.outline.opacity(0.7)) }
                             }
                         }
                     }
@@ -98,17 +139,31 @@ struct NewConversationPage: View {
                         Label(error, systemImage: "exclamationmark.triangle.fill").font(.callout).foregroundStyle(.red)
                             .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                     }
-                    HStack(spacing: 10) {
-                        if busy {
-                            ProgressView().controlSize(.small)
-                            Text(needsMessage ? "等待原生首轮完成…" : "正在创建…").font(.callout).foregroundStyle(.secondary)
+                    VStack(alignment: .trailing, spacing: 10) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "target").font(.system(size: 11)).foregroundStyle(Theme.text3(scheme))
+                            Text("执行目标：").font(.system(size: 11.5)).foregroundStyle(Theme.text3(scheme))
+                            Text(verbatim: targetSummary).font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                                .foregroundStyle(Theme.text2(scheme)).lineLimit(1).truncationMode(.middle)
+                                .help(project)
+                            Spacer(minLength: 0)
                         }
-                        Spacer()
-                        Button("取消", action: close).controlSize(.large)
-                        Button { Task { await create() } } label: {
-                            Text(message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "创建会话" : "创建并发送").frame(minWidth: 90)
-                        }.buttonStyle(.borderedProminent).controlSize(.large)
-                            .keyboardShortcut(.return, modifiers: .command).disabled(!canCreate)
+                        HStack(spacing: 10) {
+                            if busy {
+                                ProgressView().controlSize(.small)
+                                Text(needsMessage ? "等待原生首轮完成…" : "正在创建…").font(.callout).foregroundStyle(.secondary)
+                            } else if hasMessageDraft && !readOnlyLocalCodex {
+                                Button("丢弃草稿", role: .destructive) { message = "" }
+                                    .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(Theme.error(scheme))
+                                    .help("清空当前已输入的首条消息草稿")
+                            }
+                            Spacer()
+                            Button("返回", action: close).controlSize(.large).help("保留草稿并返回对话")
+                            Button { Task { await create() } } label: {
+                                Text(primaryButtonTitle).frame(minWidth: 96)
+                            }.buttonStyle(.borderedProminent).controlSize(.large)
+                                .keyboardShortcut(.return, modifiers: .command).disabled(!canCreate)
+                        }
                     }
                 }.padding(.horizontal, 32).padding(.vertical, 36).frame(maxWidth: 680).frame(maxWidth: .infinity)
                     .disabled(busy)
@@ -116,10 +171,20 @@ struct NewConversationPage: View {
         }.background(DeskInk.paper(scheme))
             .onAppear {
                 if !store.hosts.contains(host) { host = store.hosts.first ?? "local" }
-                if let selected = store.selected, selected.host == host, !selected.project.isEmpty { project = selected.project }
-                else { project = recentProjects.first ?? "" }
+                if project.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    if let selected = store.selected, selected.host == host, !selected.project.isEmpty { project = selected.project }
+                    else { project = recentProjects.first ?? "" }
+                }
             }
-            .onChange(of: host) { _, _ in project = recentProjects.first ?? ""; error = nil }
+            .onChange(of: host) { _, newHost in
+                // Prefer the currently viewed session's directory on the chosen host before falling back to recentProjects.
+                if let sel = store.selected, sel.host == newHost, !sel.project.isEmpty {
+                    project = sel.project
+                } else {
+                    project = recentProjects.first ?? ""
+                }
+                error = nil
+            }
             .sheet(isPresented: $browsing) {
                 RemoteFolderPicker(host: host, initial: project) { path in project = path; browsing = false }
             }
@@ -173,9 +238,9 @@ struct NewConversationPage: View {
                 let _: Receipt = try await Worker.call(["--host", host, "send", agent, created.id, "--structured"], input: input)
             }
             await store.openCreated(host: host, agent: agent, id: created.id, project: created.project,
-                                    title: text.isEmpty ? "新会话" : String(text.prefix(80)))
+                                    title: (readOnlyLocalCodex || text.isEmpty) ? "新会话" : String(text.prefix(80)))
             store.creationNotice = created.notice
-            message = ""
+            if !readOnlyLocalCodex { message = "" }
             close()
         } catch { self.error = error.localizedDescription }
     }
