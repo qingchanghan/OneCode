@@ -81,7 +81,7 @@ struct WorkspaceView: View {
                     }.frame(minWidth: 380, maxWidth: .infinity, maxHeight: .infinity).clipped()
                         .ignoresSafeArea(.container, edges: .top)
                     if let target = previewFile, !overlayPreview && !creating, let session = store.selected {
-                        filePane(session, target: target).frame(minWidth: 340, idealWidth: geometry.size.width * 0.46)
+                        filePane(session, target: target).frame(minWidth: 380, idealWidth: geometry.size.width * 0.48)
                     } else if showChanges && !overlayChanges && !creating, let session = store.selected {
                         changes(session).frame(minWidth: 320, idealWidth: geometry.size.width * 0.46)
                     }
@@ -228,8 +228,11 @@ struct WorkspaceView: View {
     }
 
     private func filePane(_ session: Session, target: FilePreviewTarget, reserveControls: Bool = false) -> some View {
-        FilePreviewPane(host: session.host, root: session.project, target: target, maximized: $expandedPreview,
-                        reserveControls: reserveControls, close: { previewFile = nil; expandedPreview = false })
+        FilePreviewPane(host: session.host, root: session.project, agent: session.agent, target: target,
+                        maximized: $expandedPreview, reserveControls: reserveControls,
+                        openChanges: { previewFile = nil; expandedPreview = false; showChanges = true; expandedChanges = false },
+                        selectTarget: { next in previewFile = next },
+                        close: { previewFile = nil; expandedPreview = false })
             .ignoresSafeArea(.container, edges: .top)
     }
 

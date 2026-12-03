@@ -482,6 +482,11 @@ extension Markdown {
                 case .quote(let inner): return render(inner, depth).map { "  " + $0 }
                 case .rule: return []
                 case .image(let alt, let source): return ["[" + (alt.isEmpty ? "图片" : alt) + "] " + source]
+                case .codeComments(let comments):
+                    return comments.map { c in
+                        let tag = c.severity.map { "[\($0)] " } ?? ""
+                        return "\(tag)\(c.cleanTitle) (\(c.shortLocation))\n\(c.body)"
+                    }
                 case .table(let header, _, let rows):
                     return ([header] + rows).map { $0.map { String(inline($0).characters) }.joined(separator: "\t") }
                 case .list(let ordered, let start, let items):
@@ -520,6 +525,7 @@ extension EnvironmentValues {
 private struct LocalFilesKey: EnvironmentKey { static let defaultValue = false }
 private struct ProjectRootKey: EnvironmentKey { static let defaultValue = "" }
 private struct OpenLinkKey: EnvironmentKey { static let defaultValue: ((String) -> Void)? = nil }
+private struct OpenCodeCommentKey: EnvironmentKey { static let defaultValue: (([Markdown.CodeComment], Int) -> Void)? = nil }
 extension EnvironmentValues {
     /// True when the conversation lives on this device, so absolute file paths in
     /// replies (screenshots, generated images) can be shown directly.
@@ -536,6 +542,11 @@ extension EnvironmentValues {
     var openLink: ((String) -> Void)? {
         get { self[OpenLinkKey.self] }
         set { self[OpenLinkKey.self] = newValue }
+    }
+    /// Opens a Codex `::code-comment` group in the right split code sidebar at the selected comment index.
+    var openCodeComment: (([Markdown.CodeComment], Int) -> Void)? {
+        get { self[OpenCodeCommentKey.self] }
+        set { self[OpenCodeCommentKey.self] = newValue }
     }
 }
 
@@ -673,7 +684,7 @@ struct MarkdownView: View {
     /// (inline images, HTML live previews, or wide tables).
     private static func needsSwiftUI(_ block: Markdown.Block) -> Bool {
         switch block {
-        case .image: return true
+        case .image, .codeComments: return true
         case .code(let language, _): return language.lowercased() == "html"
         case .table(let header, _, let rows): return MessageTable.needsWideLayout(header: header, rows: rows)
         case .quote(let inner): return inner.contains(where: needsSwiftUI)
@@ -729,6 +740,8 @@ private struct MarkdownBlock: View {
             }.fixedSize(horizontal: false, vertical: true)
         case .image(let alt, let source):
             MarkdownImage(alt: alt, source: source)
+        case .codeComments(let comments):
+            CodeCommentsCard(comments: comments)
         case .rule:
             Divider().padding(.vertical, 4)
         case .table(let header, let alignments, let rows):
@@ -966,6 +979,122 @@ private struct MessageTable: View {
             Button("复制表格（Markdown）", systemImage: "doc.on.doc") { Clipboard.copy(markdownSource) }
             Button("复制表格（TSV / 电子表格）", systemImage: "tablecells") { Clipboard.copy(tsvSource) }
         }
+    }
+}
+
+/// Codex `::code-comment{...}` review card: shows severity pills (`P0`/`P1`/`P2`), concise titles and
+/// file:line ranges. On macOS clicking any row opens that exact file & line range in the right split
+/// code sidebar with the full review callout; users can also expand comment bodies inline (especially on iOS).
+struct CodeCommentsCard: View {
+    let comments: [Markdown.CodeComment]
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.openCodeComment) private var openCodeComment
+    @State private var collapsed = false
+    @State private var expandedBodies = Set<String>()
+
+    private func badgeColors(_ sev: String) -> (fg: Color, bg: Color) {
+        switch sev {
+        case "P0": return (Theme.error(scheme), Theme.error(scheme).opacity(scheme == .dark ? 0.18 : 0.12))
+        case "P1": return (Theme.warn(scheme), Theme.warn(scheme).opacity(scheme == .dark ? 0.18 : 0.12))
+        case "P2": return (Theme.accent(scheme), Theme.accentSoft(scheme))
+        default:   return (Theme.text2(scheme), Theme.subtle(scheme))
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            // Card header
+            HStack(spacing: 7) {
+                Image(systemName: "text.bubble").font(.system(size: 12)).foregroundStyle(Theme.text2(scheme))
+                Text("\(comments.count) 条代码评论").font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Theme.text1(scheme))
+                Spacer()
+                Button {
+                    withAnimation(Theme.spring) { collapsed.toggle() }
+                } label: {
+                    HStack(spacing: 3) {
+                        Text(collapsed ? "展开评论" : "收起评论").font(.system(size: 11.5))
+                        Image(systemName: "chevron.up").font(.system(size: 9, weight: .semibold))
+                            .rotationEffect(.degrees(collapsed ? 180 : 0))
+                    }.foregroundStyle(Theme.text3(scheme))
+                }.buttonStyle(.plain)
+            }
+            .padding(.horizontal, 14).padding(.vertical, 10)
+
+            if !collapsed {
+                Divider().opacity(0.6)
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(comments.enumerated()), id: \.element.id) { idx, c in
+                        VStack(alignment: .leading, spacing: 0) {
+                            HStack(spacing: 9) {
+                                if let sev = c.severity {
+                                    let colors = badgeColors(sev)
+                                    Text(sev)
+                                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                        .foregroundStyle(colors.fg)
+                                        .padding(.horizontal, 5.5).frame(height: 18)
+                                        .background(colors.bg, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                                        .fixedSize()
+                                }
+                                Text(verbatim: c.cleanTitle)
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .foregroundStyle(Theme.text1(scheme))
+                                    .lineLimit(1).truncationMode(.tail)
+                                    .layoutPriority(1)
+                                Spacer(minLength: 8)
+                                Text(verbatim: c.shortLocation)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(Theme.text3(scheme))
+                                    .lineLimit(1).truncationMode(.head)
+                                #if os(macOS)
+                                Button {
+                                    withAnimation(Theme.spring) {
+                                        if !expandedBodies.insert(c.id).inserted { expandedBodies.remove(c.id) }
+                                    }
+                                } label: {
+                                    Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
+                                        .foregroundStyle(Theme.text3(scheme))
+                                        .rotationEffect(.degrees(expandedBodies.contains(c.id) ? 180 : 0))
+                                        .frame(width: 20, height: 20).contentShape(Rectangle())
+                                }.buttonStyle(.plain).help(expandedBodies.contains(c.id) ? "收起详情" : "展开详情")
+                                #endif
+                            }
+                            .padding(.horizontal, 14).padding(.vertical, 9)
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                #if os(macOS)
+                                if let openCodeComment {
+                                    openCodeComment(comments, idx)
+                                } else {
+                                    withAnimation(Theme.spring) {
+                                        if !expandedBodies.insert(c.id).inserted { expandedBodies.remove(c.id) }
+                                    }
+                                }
+                                #else
+                                withAnimation(Theme.spring) {
+                                    if !expandedBodies.insert(c.id).inserted { expandedBodies.remove(c.id) }
+                                }
+                                #endif
+                            }
+                            .help("点击在右侧边栏打开 \(c.shortLocation)")
+
+                            if expandedBodies.contains(c.id) && !c.body.isEmpty {
+                                Text(verbatim: c.body)
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(Theme.text2(scheme))
+                                    .lineSpacing(5)
+                                    .textSelection(.enabled)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .padding(.horizontal, 14).padding(.bottom, 10)
+                            }
+                        }
+                        if idx < comments.count - 1 { Divider().opacity(0.45).padding(.leading, 14) }
+                    }
+                }
+            }
+        }
+        .background(Theme.raised(scheme), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .overlay { RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(Theme.border(scheme), lineWidth: 0.8) }
+        .padding(.vertical, 4)
     }
 }
 

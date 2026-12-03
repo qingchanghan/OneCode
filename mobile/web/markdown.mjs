@@ -24,6 +24,22 @@ function heading(line) {
   return {level: m[1].length, text: (m[3] || '').replace(/\s*#+\s*$/, '').trim()}
 }
 const isRule = line => INDENT(line) < 4 && /^([-*_])\s*(?:\1\s*){2,}$/.test(line.trim())
+function parseCodeComment(line) {
+  const t = line.trim()
+  if (!t.startsWith('::code-comment{') || !t.endsWith('}')) return null
+  const inner = t.slice('::code-comment{'.length, -1)
+  const f = {}
+  const rx = /(\w+)\s*=\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|(\S+))/g
+  for (const m of inner.matchAll(rx)) f[m[1]] = (m[2] ?? m[3] ?? m[4] ?? '').replace(/\\"/g, '"').replace(/\\n/g, '\n')
+  if (!f.title || !f.file) return null
+  const start = Number(f.start) || 0, end = Math.max(start, Number(f.end) || start)
+  const p = f.priority != null && f.priority !== '' ? Number(f.priority) : null
+  const sev = p != null && p >= 0 && p <= 3 ? 'P' + p : (/^\[(P[0-3])\]/.exec(f.title)?.[1] || null)
+  const cleanTitle = sev && f.title.startsWith('[' + sev + ']') ? f.title.slice(sev.length + 2).trim() : f.title
+  const parts = f.file.split('/').filter(Boolean)
+  const loc = (parts.length > 3 ? '…/' + parts.slice(-3).join('/') : f.file) + (start ? (end > start ? `:${start}-${end}` : `:${start}`) : '')
+  return {title: f.title, cleanTitle, body: f.body || '', file: f.file, start, end, sev, loc}
+}
 function listMarker(line) {
   const lead = INDENT(line), t = dropIndent(line, lead)
   let m = /^([-*+])(\s+)(.*)$/.exec(t)
@@ -136,6 +152,19 @@ export function parse(text) {
         while (i < lines.length && !BLANK(lines[i]) && lines[i].includes('|')) { rows.push(pad(cells(lines[i]))); i++ }
         out.push({type: 'table', header: pad(header), alignments: pad(aligns).map(a => a || 'left'), rows})
         continue
+      }
+    }
+    if (line.trim().startsWith('::code-comment{')) {
+      const first = parseCodeComment(line)
+      if (first) {
+        const group = [first]; i++
+        while (i < lines.length) {
+          let j = i
+          while (j < lines.length && BLANK(lines[j])) j++
+          const next = j < lines.length ? parseCodeComment(lines[j]) : null
+          if (next) { group.push(next); i = j + 1 } else break
+        }
+        out.push({type: 'codeComments', comments: group}); continue
       }
     }
     const images = [...line.trim().matchAll(/!\[([^\]]*)\]\(<?([^)\s>]+)>?\)/g)]
@@ -300,6 +329,20 @@ export function render(parent, text, options = {}) {
           body.append(tr)
         }
         table.append(thead, body); wrap.append(table); target.append(wrap)
+      } else if (block.type === 'codeComments') {
+        const card = el('div', null, 'cc-card')
+        card.append(el('div', `${block.comments.length} 条代码评论`, 'cc-head'))
+        for (const c of block.comments) {
+          const det = el('details', null, 'cc-item')
+          const sum = el('summary', null, 'cc-row')
+          if (c.sev) sum.append(el('span', c.sev, 'cc-sev cc-' + c.sev.toLowerCase()))
+          sum.append(el('span', c.cleanTitle, 'cc-title'))
+          sum.append(el('span', c.loc, 'cc-loc'))
+          det.append(sum)
+          if (c.body) det.append(el('div', c.body, 'cc-body'))
+          card.append(det)
+        }
+        target.append(card)
       } else if (block.type === 'list') {
         const list = el(block.ordered ? 'ol' : 'ul')
         if (block.ordered && block.start !== 1) list.start = block.start

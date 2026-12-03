@@ -919,6 +919,43 @@ struct ActivityPhase: Identifiable {
 /// nested ordered/unordered/task lists, block quotes, fenced code, tables and rules.
 /// Inline syntax is delegated to Foundation's markdown parser.
 enum Markdown {
+    struct CodeComment: Equatable, Hashable, Identifiable {
+        let title: String
+        let body: String
+        let file: String
+        let start: Int
+        let end: Int
+        let priority: Int?
+        var id: String { "\(file):\(start)-\(end):\(title)" }
+
+        var severity: String? {
+            if let p = priority, (0...3).contains(p) { return "P\(p)" }
+            let trimmed = title.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("[P"), trimmed.count >= 4,
+               let digit = trimmed.dropFirst(2).first, ("0"..."3").contains(digit),
+               trimmed.dropFirst(3).first == "]" {
+                return "P\(digit)"
+            }
+            return nil
+        }
+
+        var cleanTitle: String {
+            let trimmed = title.trimmingCharacters(in: .whitespaces)
+            if let sev = severity, trimmed.hasPrefix("[\(sev)]") {
+                return trimmed.dropFirst(sev.count + 2).trimmingCharacters(in: .whitespaces)
+            }
+            return trimmed
+        }
+
+        var shortLocation: String {
+            let parts = file.split(separator: "/")
+            let tail = parts.count > 3 ? "…/" + parts.suffix(3).joined(separator: "/") : file
+            if start > 0 {
+                return end > start ? "\(tail):\(start)-\(end)" : "\(tail):\(start)"
+            }
+            return tail
+        }
+    }
     indirect enum Block: Hashable {
         case heading(Int, String)
         case paragraph(String)
@@ -928,6 +965,7 @@ enum Markdown {
         case table(header: [String], alignments: [Int], rows: [[String]])
         case rule
         case image(alt: String, source: String)
+        case codeComments([CodeComment])
     }
     struct Item: Hashable { let checked: Bool?; let blocks: [Block] }
 
@@ -1022,7 +1060,61 @@ enum Markdown {
         return parts.map { $0.hasPrefix(":") && $0.hasSuffix(":") ? 1 : $0.hasSuffix(":") ? 2 : 0 }
     }
     private static func startsBlock(_ line: String) -> Bool {
-        fence(line) != nil || heading(line) != nil || dropIndent(line, 3).hasPrefix(">") || listMarker(line) != nil || isRule(line)
+        let t = line.trimmingCharacters(in: .whitespaces)
+        return fence(line) != nil || heading(line) != nil || dropIndent(line, 3).hasPrefix(">")
+            || listMarker(line) != nil || isRule(line) || t.hasPrefix("::code-comment{")
+    }
+
+    /// Parses a Codex review directive `::code-comment{title="..." body="..." file="..." start=152 end=155 priority=0}`.
+    static func parseCodeComment(_ line: String) -> CodeComment? {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        guard trimmed.hasPrefix("::code-comment{"), trimmed.hasSuffix("}") else { return nil }
+        let inner = trimmed.dropFirst("::code-comment{".count).dropLast()
+        var fields = [String: String]()
+        var idx = inner.startIndex
+        while idx < inner.endIndex {
+            while idx < inner.endIndex && inner[idx].isWhitespace { idx = inner.index(after: idx) }
+            guard idx < inner.endIndex else { break }
+            let keyStart = idx
+            while idx < inner.endIndex && inner[idx] != "=" && !inner[idx].isWhitespace { idx = inner.index(after: idx) }
+            let key = String(inner[keyStart..<idx])
+            while idx < inner.endIndex && inner[idx].isWhitespace { idx = inner.index(after: idx) }
+            guard idx < inner.endIndex, inner[idx] == "=" else { break }
+            idx = inner.index(after: idx)
+            while idx < inner.endIndex && inner[idx].isWhitespace { idx = inner.index(after: idx) }
+            guard idx < inner.endIndex else { break }
+            let value: String
+            if inner[idx] == "\"" || inner[idx] == "'" {
+                let quote = inner[idx]
+                idx = inner.index(after: idx)
+                var buf = ""
+                while idx < inner.endIndex && inner[idx] != quote {
+                    if inner[idx] == "\\", inner.index(after: idx) < inner.endIndex {
+                        idx = inner.index(after: idx)
+                        switch inner[idx] {
+                        case "n": buf.append("\n")
+                        case "t": buf.append("\t")
+                        default: buf.append(inner[idx])
+                        }
+                    } else {
+                        buf.append(inner[idx])
+                    }
+                    idx = inner.index(after: idx)
+                }
+                if idx < inner.endIndex { idx = inner.index(after: idx) }
+                value = buf
+            } else {
+                let valStart = idx
+                while idx < inner.endIndex && !inner[idx].isWhitespace { idx = inner.index(after: idx) }
+                value = String(inner[valStart..<idx])
+            }
+            if !key.isEmpty { fields[key] = value }
+        }
+        guard let title = fields["title"], !title.isEmpty, let file = fields["file"], !file.isEmpty else { return nil }
+        let start = Int(fields["start"] ?? "") ?? 0
+        let end = Int(fields["end"] ?? "") ?? start
+        let priority = fields["priority"].flatMap(Int.init)
+        return CodeComment(title: title, body: fields["body"] ?? "", file: file, start: start, end: max(start, end), priority: priority)
     }
 
     private static let rxImageToken = try! NSRegularExpression(pattern: #"!\[([^\]]*)\]\((?:<([^>\n]+)>|([^)\s]+)(?:\s+"[^"]*")?)\)"#)
@@ -1119,6 +1211,19 @@ enum Markdown {
             }
             // A line that is only an image becomes an image block.
             let trimmed = line.trimmingCharacters(in: .whitespaces)
+            // Group consecutive Codex `::code-comment{...}` directives (even across blank lines) into one review card.
+            if trimmed.hasPrefix("::code-comment{"), let firstComment = Self.parseCodeComment(trimmed) {
+                var group = [firstComment]
+                i += 1
+                while i < lines.count {
+                    var j = i
+                    while j < lines.count && blank(lines[j]) { j += 1 }
+                    if j < lines.count, let nextComment = Self.parseCodeComment(lines[j].trimmingCharacters(in: .whitespaces)) {
+                        group.append(nextComment); i = j + 1
+                    } else { break }
+                }
+                out.append(.codeComments(group)); continue
+            }
             if trimmed.hasPrefix("!["), let images = Self.imagesOnly(trimmed) {
                 out.append(contentsOf: images); i += 1; continue
             }

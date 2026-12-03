@@ -117,6 +117,13 @@ struct Conversation: View {
         .environment(\.localFiles, session.host == "local")
         .environment(\.projectRoot, session.project)
         .environment(\.openLink) { handleLink($0) }
+        .environment(\.openCodeComment) { comments, index in
+            guard comments.indices.contains(index) else { return }
+            let c = comments[index]
+            openFile?(FilePreviewTarget(path: c.file, line: c.start > 0 ? c.start : nil,
+                                        endLine: c.end > c.start ? c.end : nil,
+                                        reviewComments: comments, reviewIndex: index))
+        }
         .environment(\.readingSize, CGFloat(readingSize))
         .environment(\.compose, canWrite ? { text in
             draft = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? text : draft + "\n" + text
@@ -194,6 +201,17 @@ struct Conversation: View {
                 events.append(Event(kind: "assistant", text: md, truncated: false)); revision += 1; scrollRequest += 1
             case "close": settingsOpen = false; effortOpen = false; inspector = false; finding = false; findText = ""
             case "openLink": if let arg = note.userInfo?["argument"] as? String { handleLink(arg) }
+            case "openFirstComment":
+                for ev in events.reversed() where ev.kind == "assistant" {
+                    for b in Markdown.blocks(ev.text) {
+                        if case .codeComments(let list) = b, let first = list.first {
+                            openFile?(FilePreviewTarget(path: first.file, line: first.start > 0 ? first.start : nil,
+                                                        endLine: first.end > first.start ? first.end : nil,
+                                                        reviewComments: list, reviewIndex: 0))
+                            break
+                        }
+                    }
+                }
             default: break
             }
         }
@@ -1061,13 +1079,17 @@ struct FilePreviewTarget: Identifiable, Equatable {
     let id = UUID()
     let path: String
     let line: Int?
+    var endLine: Int? = nil
+    var reviewComments: [Markdown.CodeComment]? = nil
+    var reviewIndex: Int = 0
 
     static func parse(_ raw: String) -> Self {
         var s = raw.trimmingCharacters(in: CharacterSet(charactersIn: "<> \t\n"))
         var line: Int? = nil
+        var endLine: Int? = nil
         if s.lowercased().hasPrefix("file://") {
             if let u = URL(string: s), u.isFileURL {
-                if let frag = u.fragment { line = parseLine(frag) }
+                if let frag = u.fragment { let r = parseRange(frag); line = r.0; endLine = r.1 }
                 s = u.path
             } else {
                 s = String(s.dropFirst(7))
@@ -1075,28 +1097,38 @@ struct FilePreviewTarget: Identifiable, Equatable {
         }
         if let hash = s.lastIndex(of: "#") {
             let frag = String(s[s.index(after: hash)...])
-            if let n = parseLine(frag) {
+            let r = parseRange(frag)
+            if let n = r.0 {
                 line = line ?? n
+                endLine = endLine ?? r.1
                 s = String(s[..<hash])
             }
         }
         let tail = s.split(separator: "/").last.map(String.init) ?? s
-        if let rx = try? NSRegularExpression(pattern: #":(\d+)(?::\d+)?(?:-\d+)?$"#),
+        if let rx = try? NSRegularExpression(pattern: #":(\d+)(?::\d+)?(?:-(\d+))?$"#),
            let m = rx.firstMatch(in: tail, range: NSRange(tail.startIndex..., in: tail)),
            let r = Range(m.range(at: 1), in: tail), let n = Int(tail[r]),
            let fullRange = Range(m.range, in: tail) {
             line = line ?? n
+            if m.range(at: 2).location != NSNotFound, let er = Range(m.range(at: 2), in: tail) {
+                endLine = endLine ?? Int(tail[er])
+            }
             s = String(s.dropLast(tail.distance(from: fullRange.lowerBound, to: tail.endIndex)))
         }
         let decoded = s.removingPercentEncoding ?? s
-        return Self(path: decoded, line: line)
+        return Self(path: decoded, line: line, endLine: endLine)
     }
 
-    private static func parseLine(_ frag: String) -> Int? {
-        let clean = frag.trimmingCharacters(in: .whitespaces)
-        let body = clean.hasPrefix("L") || clean.hasPrefix("l") ? String(clean.dropFirst()) : clean
-        let digits = body.prefix { $0.isNumber }
-        return digits.isEmpty ? nil : Int(digits)
+    private static func parseRange(_ frag: String) -> (Int?, Int?) {
+        let parts = frag.trimmingCharacters(in: .whitespaces).split(separator: "-")
+        func num(_ sub: Substring) -> Int? {
+            let body = sub.hasPrefix("L") || sub.hasPrefix("l") ? sub.dropFirst() : sub
+            let digits = body.prefix { $0.isNumber }
+            return digits.isEmpty ? nil : Int(digits)
+        }
+        guard let first = parts.first.flatMap(num) else { return (nil, nil) }
+        let second = parts.count > 1 ? num(parts[1]) : nil
+        return (first, second)
     }
 }
 
@@ -1114,35 +1146,61 @@ private struct RemoteFilePayload: Decodable {
 struct FilePreviewPane: View {
     let host: String
     let root: String
+    let agent: String
     let target: FilePreviewTarget
     @Binding var maximized: Bool
     let reserveControls: Bool
+    var openChanges: (() -> Void)? = nil
+    var selectTarget: ((FilePreviewTarget) -> Void)? = nil
     let close: () -> Void
     @Environment(\.colorScheme) private var scheme
     @State private var payload: RemoteFilePayload?
     @State private var error: String?
     @State private var loading = true
+    @State private var hideCommentCard = false
 
     private var displayName: String {
         URL(fileURLWithPath: payload?.path ?? target.path).lastPathComponent
     }
     private var resolvedPath: String { payload?.path ?? target.path }
+    private var activeComment: Markdown.CodeComment? {
+        guard let list = target.reviewComments, list.indices.contains(target.reviewIndex) else { return nil }
+        return list[target.reviewIndex]
+    }
+    private var lineBadge: String? {
+        guard let start = target.line else { return nil }
+        if let end = target.endLine, end > start { return "L\(start)–\(end)" }
+        return "L\(start)"
+    }
+    private func stepComment(_ delta: Int) {
+        guard let list = target.reviewComments, !list.isEmpty else { return }
+        let next = (target.reviewIndex + delta + list.count) % list.count
+        let c = list[next]
+        hideCommentCard = false
+        selectTarget?(FilePreviewTarget(path: c.file, line: c.start > 0 ? c.start : nil,
+                                        endLine: c.end > c.start ? c.end : nil,
+                                        reviewComments: list, reviewIndex: next))
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            // Top bar matches ChangesPane height & controls cleanly; filename gets layoutPriority(1).
+            // Top bar: quick `变更` tab pill + active file tab + line range badge + actions (Codex-style).
             HStack(spacing: 7) {
+                if let openChanges {
+                    Button(action: openChanges) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "square.split.2x1").font(.system(size: 10.5))
+                            Text("变更").font(.system(size: 11.5))
+                        }
+                        .foregroundStyle(Theme.text2(scheme))
+                        .padding(.horizontal, 7).frame(height: 24)
+                        .background(Theme.subtle(scheme), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }.buttonStyle(.plain).help("切换到 Git 变更").fixedSize()
+                }
                 Image(systemName: payload?.kind == "image" ? "photo" : payload?.kind == "dir" ? "folder" : "doc.text")
                     .font(.system(size: 12.5)).foregroundStyle(Theme.accent(scheme))
                 Text(verbatim: displayName).font(.system(size: 13, weight: .semibold)).lineLimit(1).truncationMode(.middle)
                     .layoutPriority(1)
-                if let line = target.line {
-                    Text("L\(line)").font(.system(size: 11, weight: .medium)).monospacedDigit()
-                        .foregroundStyle(Theme.accent(scheme))
-                        .padding(.horizontal, 6).padding(.vertical, 1)
-                        .background(Theme.accentSoft(scheme), in: RoundedRectangle(cornerRadius: 4))
-                        .fixedSize().help("第 \(line) 行")
-                }
                 Spacer(minLength: 4)
                 Button { Clipboard.copy(resolvedPath) } label: { Image(systemName: "doc.on.doc") }
                     .help("复制路径").accessibilityLabel("复制路径")
@@ -1171,6 +1229,13 @@ struct FilePreviewPane: View {
                     .foregroundStyle(Theme.text3(scheme)).lineLimit(1).truncationMode(.middle)
                     .help(resolvedPath)
                 Spacer(minLength: 4)
+                if let lineBadge {
+                    Text(lineBadge).font(.system(size: 10.5, weight: .medium)).monospacedDigit()
+                        .foregroundStyle(Theme.accent(scheme))
+                        .padding(.horizontal, 5).padding(.vertical, 1)
+                        .background(Theme.accentSoft(scheme), in: RoundedRectangle(cornerRadius: 4))
+                        .fixedSize()
+                }
                 if host != "local" {
                     Text(verbatim: host).font(.system(size: 10)).foregroundStyle(Theme.text3(scheme))
                         .padding(.horizontal, 5).padding(.vertical, 1)
@@ -1181,6 +1246,10 @@ struct FilePreviewPane: View {
             .padding(.horizontal, 12).frame(height: 28)
             .background(Theme.subtle(scheme).opacity(0.5))
             Divider()
+            if let comment = activeComment, let list = target.reviewComments, !hideCommentCard {
+                reviewCallout(comment, index: target.reviewIndex, total: list.count)
+                Divider()
+            }
             Group {
                 if loading {
                     VStack(spacing: 10) {
@@ -1213,7 +1282,8 @@ struct FilePreviewPane: View {
                                     "swift": "swift", "rs": "rust", "go": "go", "sh": "bash", "json": "json",
                                     "md": "markdown", "yml": "yaml", "yaml": "yaml", "css": "css", "html": "html"][ext] ?? ext
                         VStack(spacing: 0) {
-                            NativeCodePreview(text: payload.text ?? "", language: lang, targetLine: target.line, dark: scheme == .dark)
+                            NativeCodePreview(text: payload.text ?? "", language: lang,
+                                              targetLine: target.line, endLine: target.endLine, dark: scheme == .dark)
                                 .id(target.id)
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                             if payload.truncated == true {
@@ -1240,7 +1310,46 @@ struct FilePreviewPane: View {
             }
         }
         .background(DeskInk.paper(scheme))
-        .task(id: target.id) { await load() }
+        .task(id: target.id) { hideCommentCard = false; await load() }
+    }
+
+    private func reviewCallout(_ comment: Markdown.CodeComment, index: Int, total: Int) -> some View {
+        let rangeLabel = comment.end > comment.start ? "第 L\(comment.start) 至 L\(comment.end) 行的评论" : "第 L\(comment.start) 行的评论"
+        let sevColor: Color = comment.severity == "P0" ? Theme.error(scheme)
+            : comment.severity == "P1" ? Theme.warn(scheme) : Theme.accent(scheme)
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 7) {
+                AgentMark(agent: agent, size: 14)
+                Text(agent).font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.text2(scheme))
+                Spacer(minLength: 6)
+                Text(rangeLabel).font(.system(size: 11)).foregroundStyle(Theme.text3(scheme)).monospacedDigit()
+                if total > 1 {
+                    Text("\(index + 1)/\(total)").font(.system(size: 11)).foregroundStyle(Theme.text3(scheme)).monospacedDigit()
+                    Button { stepComment(-1) } label: { Image(systemName: "chevron.up").font(.system(size: 10, weight: .semibold)) }
+                        .buttonStyle(.plain).foregroundStyle(Theme.text2(scheme)).help("上一条评论")
+                    Button { stepComment(1) } label: { Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold)) }
+                        .buttonStyle(.plain).foregroundStyle(Theme.text2(scheme)).help("下一条评论")
+                }
+                Button { hideCommentCard = true } label: { Image(systemName: "xmark").font(.system(size: 10, weight: .semibold)) }
+                    .buttonStyle(.plain).foregroundStyle(Theme.text3(scheme)).help("隐藏评论卡片")
+            }
+            HStack(spacing: 6) {
+                if let sev = comment.severity {
+                    Text(sev).font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(sevColor)
+                        .padding(.horizontal, 5).frame(height: 17)
+                        .background(sevColor.opacity(scheme == .dark ? 0.18 : 0.12), in: RoundedRectangle(cornerRadius: 4))
+                }
+                Text(verbatim: comment.cleanTitle).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Theme.text1(scheme))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if !comment.body.isEmpty {
+                Text(verbatim: comment.body).font(.system(size: 12.5)).foregroundStyle(Theme.text2(scheme))
+                    .lineSpacing(5).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(12)
+        .background(Theme.raised(scheme))
     }
 
     @MainActor private func load() async {
@@ -1269,11 +1378,12 @@ struct FilePreviewPane: View {
     }
 }
 
-/// Fast native AppKit code viewer with line numbers and jump-to-line highlight.
+/// Fast native AppKit code viewer with line numbers and multi-line range highlight (e.g. L152–155).
 private struct NativeCodePreview: NSViewRepresentable {
     let text: String
     let language: String
     let targetLine: Int?
+    var endLine: Int? = nil
     let dark: Bool
 
     final class TextView: NSTextView {
@@ -1284,10 +1394,14 @@ private struct NativeCodePreview: NSViewRepresentable {
             guard let hr = highlightRange, let layout = layoutManager, let container = textContainer,
                   hr.location < (textStorage?.length ?? 0) else { return }
             let glyphs = layout.glyphRange(forCharacterRange: hr, actualCharacterRange: nil)
-            let lineRect = layout.lineFragmentRect(forGlyphAt: glyphs.location, effectiveRange: nil)
+            guard glyphs.location != NSNotFound, glyphs.length > 0 else { return }
+            let box = layout.boundingRect(forGlyphRange: glyphs, in: container)
                 .offsetBy(dx: textContainerOrigin.x, dy: textContainerOrigin.y)
             Theme.inkNS.withAlphaComponent(isDark ? 0.22 : 0.12).setFill()
-            NSRect(x: 0, y: lineRect.minY, width: bounds.width, height: lineRect.height).fill()
+            NSRect(x: 0, y: box.minY, width: max(bounds.width, visibleRect.maxX), height: box.height).fill()
+            // Subtle 2.5 pt left accent bar along the commented line range.
+            Theme.inkNS.withAlphaComponent(isDark ? 0.75 : 0.55).setFill()
+            NSRect(x: 0, y: box.minY, width: 3, height: box.height).fill()
         }
     }
 
@@ -1327,7 +1441,10 @@ private struct NativeCodePreview: NSViewRepresentable {
         let bodyColor = NSColor.labelColor
         let para = NSMutableParagraphStyle(); para.lineSpacing = 3
         let out = NSMutableAttributedString()
-        var targetRange: NSRange?
+        var targetStartOffset: Int?
+        var targetEndOffset: Int?
+        let hiStart = targetLine
+        let hiEnd = max(targetLine ?? 0, endLine ?? targetLine ?? 0)
         let useHighlight = text.utf8.count <= 120_000 && !language.isEmpty
         for (i, line) in lines.enumerated() {
             let num = i + 1
@@ -1347,7 +1464,13 @@ private struct NativeCodePreview: NSViewRepresentable {
                 }
             }
             out.append(piece)
-            if num == targetLine { targetRange = NSRange(location: start, length: max(1, out.length - start)) }
+            if let hiStart, num >= hiStart && num <= hiEnd {
+                if targetStartOffset == nil { targetStartOffset = start }
+                targetEndOffset = out.length
+            }
+        }
+        let targetRange: NSRange? = targetStartOffset.flatMap { lo in
+            targetEndOffset.map { hi in NSRange(location: lo, length: max(1, hi - lo)) }
         }
         tv.textStorage?.setAttributedString(out)
         if let layout = tv.layoutManager, let container = tv.textContainer {

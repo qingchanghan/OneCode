@@ -970,6 +970,13 @@ enum MarkdownAttributed {
                     line.addAttribute(.paragraphStyle, value: style(indent: indent, blocks: wrap), range: NSRange(location: 0, length: line.length))
                     line.addAttribute(.mdRaw, value: lead + "![" + alt + "](" + source + ")", range: NSRange(location: 0, length: line.length))
                     out.append(line)
+                case .codeComments(let comments):
+                    for c in comments {
+                        let head = (c.severity.map { "[\($0)] " } ?? "") + c.cleanTitle + " (" + c.shortLocation + ")\n"
+                        let line = NSMutableAttributedString(string: head, attributes: [.font: body, .foregroundColor: color])
+                        line.addAttribute(.paragraphStyle, value: style(indent: indent, after: 4, blocks: wrap), range: NSRange(location: 0, length: line.length))
+                        out.append(line)
+                    }
                 case .list(let ordered, let start, let items):
                     let digits = String(start + items.count - 1).count
                     let marker: CGFloat = ordered ? CGFloat(digits) * size * 0.62 + size * 0.9 : size * 1.2

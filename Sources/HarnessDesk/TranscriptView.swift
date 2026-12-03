@@ -690,6 +690,8 @@ private struct ReasoningBlocks: View {
                 case .quote(let inner):
                     ReasoningBlocks(blocks: inner, depth: depth + 1).padding(.leading, 10)
                         .overlay(alignment: .leading) { Capsule(style: .circular).fill(Theme.border(scheme)).frame(width: 2) }
+                case .codeComments(let list):
+                    CodeCommentsCard(comments: list)
                 case .code(_, let code):
                     ScrollView(.horizontal, showsIndicators: false) {
                         Text(verbatim: code).font(.system(size: 12, design: .monospaced)).foregroundStyle(Theme.text2(scheme))

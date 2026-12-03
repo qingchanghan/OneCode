@@ -201,6 +201,23 @@ enum LibraryChecks {
         precondition(f1Again === f1, "revision==0 reuses when events are identical")
         let f2 = fallbackMemo.plan(events: sessionAUpdated, start: 0, revision: 0, isRunning: false)
         precondition(f2 !== f1 && f2.replies[2]?.text == "Session-A UPDATED middle message\n\n" + sharedLast, "revision==0 rebuilds when middle event changes")
+
+        // Codex ::code-comment{...} parsing & grouping across blank lines
+        let ccBlocks = Markdown.parse([
+            "建议暂缓合入。",
+            "",
+            "::code-comment{title=\"[P0] 冷启动预算抛异常\" body=\"每卡 32 个新请求 \\\"quote\\\" 细节\" file=\"/a/b/c/budget.py\" start=152 end=155 priority=0}",
+            "",
+            "::code-comment{title=\"[P1] 历史提交冲突\" body=\"第二条说明\" file=\"/a/b/c/dspark_target.py\" start=78 end=92 priority=1}",
+            "",
+            "验证范围完成。"
+        ])
+        precondition(ccBlocks.count == 3, "expected paragraph + grouped codeComments + paragraph, got \(ccBlocks.count)")
+        if case .codeComments(let comments) = ccBlocks[1] {
+            precondition(comments.count == 2, "two comments grouped")
+            precondition(comments[0].severity == "P0" && comments[0].cleanTitle == "冷启动预算抛异常" && comments[0].body.contains("\"quote\"") && comments[0].shortLocation == "…/b/c/budget.py:152-155")
+            precondition(comments[1].severity == "P1" && comments[1].start == 78 && comments[1].end == 92)
+        } else { preconditionFailure("expected .codeComments block") }
         // P0 #1: Agent question separates from user bubble
         let qaEvent = Event(kind: "user", text: "<send_user_message_question_reply>\n[{\"question\":\"请确认共享机？\",\"answer\":\"可以用\"}]\n</send_user_message_question_reply>", truncated: false)
         precondition(qaEvent.questionReplies?.count == 1 && qaEvent.questionReplies?[0].question == "请确认共享机？" && qaEvent.displayText == "可以用", "Q&A separation")
