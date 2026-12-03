@@ -208,6 +208,13 @@ struct ChangesPane: View {
         .onChange(of: session.key) { _, _ in
             userPickedScope = false; autoSwitchedBranch = false; scope = .working; base = ""; selected = nil
         }
+        .onReceive(NotificationCenter.default.publisher(for: .oneCodeTour)) { note in
+            if note.userInfo?["command"] as? String == "selectChange",
+               let q = note.userInfo?["argument"] as? String,
+               let match = index?.files.first(where: { $0.path.localizedCaseInsensitiveContains(q) }) {
+                selected = match.path
+            }
+        }
         .task(id: [session.key, scope.argument, base, String(sequence)]) { await reload() }
     }
 
@@ -329,6 +336,23 @@ private struct DiffTextView: NSViewRepresentable {
 
     private static let lineTintKey = NSAttributedString.Key("OneCodeDiffLineTint")
 
+    final class ScrollContainer: NSScrollView {
+        var contentWidth: CGFloat = 600
+        var contentHeight: CGFloat = 100
+        override func layout() {
+            super.layout()
+            syncDocumentFrame()
+        }
+        func syncDocumentFrame() {
+            guard let tv = documentView else { return }
+            let w = max(contentWidth, contentSize.width)
+            let h = max(contentHeight, contentSize.height)
+            if abs(tv.frame.width - w) > 0.5 || abs(tv.frame.height - h) > 0.5 {
+                tv.setFrameSize(NSSize(width: w, height: h))
+            }
+        }
+    }
+
     final class TextView: NSTextView {
         override func drawBackground(in rect: NSRect) {
             super.drawBackground(in: rect)
@@ -336,52 +360,59 @@ private struct DiffTextView: NSViewRepresentable {
             let visibleGlyphs = layout.glyphRange(forBoundingRect: rect, in: container)
             let visibleChars = layout.characterRange(forGlyphRange: visibleGlyphs, actualGlyphRange: nil)
             guard visibleChars.length > 0 else { return }
+            let fullWidth = max(bounds.width, visibleRect.maxX)
             storage.enumerateAttribute(DiffTextView.lineTintKey, in: visibleChars) { val, range, _ in
                 guard let color = val as? NSColor else { return }
                 let glyphs = layout.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+                guard glyphs.location != NSNotFound, glyphs.length > 0 else { return }
                 let box = layout.boundingRect(forGlyphRange: glyphs, in: container)
                     .offsetBy(dx: textContainerOrigin.x, dy: textContainerOrigin.y)
                 color.setFill()
-                NSRect(x: 0, y: box.minY, width: max(bounds.width, visibleRect.maxX), height: box.height).fill()
+                NSRect(x: 0, y: box.minY, width: fullWidth, height: box.height).fill()
             }
         }
     }
 
-    func makeNSView(context: Context) -> NSScrollView {
-        let scroll = NSScrollView()
+    func makeNSView(context: Context) -> ScrollContainer {
+        let scroll = ScrollContainer(frame: NSRect(x: 0, y: 0, width: 600, height: 240))
         scroll.hasVerticalScroller = true
         scroll.hasHorizontalScroller = true
         scroll.autohidesScrollers = true
         scroll.drawsBackground = false
         scroll.borderType = .noBorder
-        let tv = TextView()
+        let tv = TextView(frame: NSRect(x: 0, y: 0, width: 600, height: 240))
         tv.isEditable = false
         tv.isSelectable = true
         tv.drawsBackground = false
         tv.isVerticallyResizable = true
         tv.isHorizontallyResizable = true
+        tv.minSize = NSSize(width: 400, height: 0)
         tv.textContainerInset = NSSize(width: 8, height: 6)
         tv.textContainer?.widthTracksTextView = false
         tv.textContainer?.containerSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         tv.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         scroll.documentView = tv
-        populate(tv)
+        context.coordinator.lastCount = rows.count
+        context.coordinator.lastDark = dark
+        populate(tv, in: scroll)
         return scroll
     }
 
-    func updateNSView(_ scroll: NSScrollView, context: Context) {
+    func updateNSView(_ scroll: ScrollContainer, context: Context) {
         guard let tv = scroll.documentView as? TextView else { return }
         if context.coordinator.lastCount != rows.count || context.coordinator.lastDark != dark {
             context.coordinator.lastCount = rows.count
             context.coordinator.lastDark = dark
-            populate(tv)
+            populate(tv, in: scroll)
+        } else {
+            scroll.syncDocumentFrame()
         }
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
     final class Coordinator { var lastCount = -1; var lastDark = false }
 
-    private func populate(_ tv: TextView) {
+    private func populate(_ tv: TextView, in scroll: ScrollContainer) {
         let font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
         let hunkFont = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .medium)
         let para = NSMutableParagraphStyle(); para.lineSpacing = 3
@@ -421,5 +452,14 @@ private struct DiffTextView: NSViewRepresentable {
             }
         }
         tv.textStorage?.setAttributedString(out)
+        // Explicitly measure and size the horizontally-resizable documentView so glyphs are never clipped to width 0.
+        if let layout = tv.layoutManager, let container = tv.textContainer {
+            layout.ensureLayout(for: container)
+            let used = layout.usedRect(for: container)
+            scroll.contentWidth = ceil(used.width) + tv.textContainerInset.width * 2 + 24
+            scroll.contentHeight = ceil(used.height) + tv.textContainerInset.height * 2 + 8
+            scroll.syncDocumentFrame()
+        }
+        tv.needsDisplay = true
     }
 }

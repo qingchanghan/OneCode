@@ -713,9 +713,21 @@ enum MarkdownAttributed {
             let total = widths.reduce(0.0) { $0 + Double(max($1, 4)) }
             shares = widths.map { Double(max($0, 4)) / max(total, 1) * 100.0 }
         }
-        if shares[0] > 28 {
-            let spare = shares[0] - 28
-            shares[0] = 28
+        // Guarantee every column has enough share for its longest unbreakable Latin token (so e.g. "Draft decode 1" never splits "decode").
+        let maxWords = (0..<columns).map { c in
+            rows.flatMap { r -> [Int] in
+                guard c < r.count else { return [] }
+                let clean = r[c].replacingOccurrences(of: "**", with: "").replacingOccurrences(of: "`", with: "")
+                return clean.split(whereSeparator: { $0 == " " || $0 == "/" || $0 == "，" || $0 == "," }).map { displayWidth(String($0)) }
+            }.max() ?? 0
+        }
+        for c in 0..<columns {
+            let floorPct = min(24.0, max(10.0, Double(maxWords[c]) * 1.9 + 8.0))
+            if shares[c] < floorPct { shares[c] = floorPct }
+        }
+        if shares[0] > 30 {
+            let spare = shares[0] - 30
+            shares[0] = 30
             let rest = shares.dropFirst().reduce(0, +)
             for i in 1..<columns { shares[i] += spare * shares[i] / max(rest, 1) }
         }

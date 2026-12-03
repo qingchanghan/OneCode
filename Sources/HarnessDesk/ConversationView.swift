@@ -1269,32 +1269,33 @@ private struct NativeCodePreview: NSViewRepresentable {
     }
 
     func makeNSView(context: Context) -> NSScrollView {
-        let scroll = NSScrollView()
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 880, height: 600))
         scroll.hasVerticalScroller = true
         scroll.hasHorizontalScroller = true
         scroll.autohidesScrollers = true
         scroll.drawsBackground = false
-        let tv = TextView()
+        let tv = TextView(frame: NSRect(x: 0, y: 0, width: 880, height: 600))
         tv.isEditable = false
         tv.isSelectable = true
         tv.drawsBackground = false
         tv.isVerticallyResizable = true
         tv.isHorizontallyResizable = true
+        tv.minSize = NSSize(width: 600, height: 0)
         tv.textContainerInset = NSSize(width: 14, height: 12)
         tv.textContainer?.widthTracksTextView = false
         tv.textContainer?.containerSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         tv.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         scroll.documentView = tv
-        populate(tv)
+        populate(tv, in: scroll)
         return scroll
     }
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         guard let tv = scroll.documentView as? TextView, tv.isDark != dark else { return }
-        populate(tv)
+        populate(tv, in: scroll)
     }
 
-    private func populate(_ tv: TextView) {
+    private func populate(_ tv: TextView, in scroll: NSScrollView) {
         tv.isDark = dark
         let lines = text.components(separatedBy: "\n")
         let gutterWidth = max(3, String(lines.count).count)
@@ -1326,6 +1327,13 @@ private struct NativeCodePreview: NSViewRepresentable {
             if num == targetLine { targetRange = NSRange(location: start, length: max(1, out.length - start)) }
         }
         tv.textStorage?.setAttributedString(out)
+        if let layout = tv.layoutManager, let container = tv.textContainer {
+            layout.ensureLayout(for: container)
+            let used = layout.usedRect(for: container)
+            let w = max(ceil(used.width) + 40, max(scroll.contentSize.width, 720))
+            let h = max(ceil(used.height) + 32, scroll.contentSize.height)
+            tv.setFrameSize(NSSize(width: w, height: h))
+        }
         tv.highlightRange = targetRange
         if let targetRange {
             DispatchQueue.main.async {
