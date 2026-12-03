@@ -531,7 +531,10 @@ function firstToken(stream) {
 
 // Latest-page reads of large append-only transcripts resume from a checkpoint saved at the
 // end of the previous read, instead of parsing the whole file again.
-const HISTORY_CACHE_VERSION = 5
+const HISTORY_CACHE_VERSION = 6
+// Primary user/assistant messages allow long reports (up to 120K chars); raw tool logs stay capped at 12K.
+const messageTextLimit = (kind, activityType) =>
+  ((kind === 'assistant' || kind === 'user') && (!activityType || activityType === 'commentary')) ? 120000 : 12000
 let historyCacheDir
 /// First writable of $XDG_CACHE_HOME, ~/.cache and a private folder in the temp directory
 /// (some shared machines give users a home they cannot write to).
@@ -838,7 +841,8 @@ function codexStoredItem(item) {
   if (typeof text!=='string' || !text.trim()) text = item.type
   const meta=item.type==='commandExecution'?{toolName:'Shell',command:typeof item.command==='string'?item.command.slice(0,12000):undefined,
     toolStatus:Number.isInteger(item.exitCode)?(item.exitCode===0?'completed':'failed'):item.status}:undefined
-  return {kind,...meta,text:text.slice(0,12000),truncated:text.length>12000,images,...(activityType ? {activityType} : {})}
+  const cap=messageTextLimit(kind,activityType)
+  return {kind,...meta,text:text.slice(0,cap),truncated:text.length>cap,images,...(activityType ? {activityType} : {})}
 }
 
 async function sourceRevision(file, agent, after) {
@@ -1395,7 +1399,8 @@ async function main() {
       if (index>=before) continue
       if (items.length===keep) items.shift()
       if (activeTurn!=null) item.turnId=String(activeTurn)
-      items.push({...imagePage(item,index,request),text:item.text.slice(0,12000),truncated:item.text.length>12000})
+      const cap=messageTextLimit(item.kind,item.activityType)
+      items.push({...imagePage(item,index,request),text:item.text.slice(0,cap),truncated:item.text.length>cap})
     }
   }
   if (request.op==='search') return {hits,total,truncated:hits.length>=500}
