@@ -9,27 +9,66 @@ struct DraftImage: Identifiable, Encodable {
     enum CodingKeys: String, CodingKey { case name, mediaType, data }
     static func read(_ url: URL) throws -> DraftImage {
         let maxBytes = 6 * 1024 * 1024
-        guard let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= maxBytes else {
-            throw ClientError.message("单张图片超过 6 MiB")
-        }
         let bytes = try Data(contentsOf: url)
-        guard bytes.count <= maxBytes, let source = CGImageSourceCreateWithData(bytes as CFData,nil),
-              let uti = CGImageSourceGetType(source), let mime = UTType(uti as String)?.preferredMIMEType,
-              ["image/png","image/jpeg","image/webp","image/gif"].contains(mime) else { throw ClientError.message("请选择 PNG、JPEG、WebP 或 GIF 图片") }
-        return DraftImage(name: url.lastPathComponent,mediaType: mime,data: bytes.base64EncodedString())
+        guard let source = CGImageSourceCreateWithData(bytes as CFData, nil),
+              let uti = CGImageSourceGetType(source) else {
+            throw ClientError.message("无法读取图片：\(url.lastPathComponent)")
+        }
+        let mime = UTType(uti as String)?.preferredMIMEType ?? ""
+        if bytes.count <= maxBytes && ["image/png", "image/jpeg", "image/webp", "image/gif"].contains(mime) {
+            return DraftImage(name: url.lastPathComponent, mediaType: mime, data: bytes.base64EncodedString())
+        }
+        // Automatically downscale oversized images or transcode HEIC / TIFF / BMP to PNG/JPEG.
+        if let encoded = encodeSource(source, name: url.lastPathComponent) { return encoded }
+        throw ClientError.message("图片过大或格式不支持（支持 PNG、JPEG、WebP、GIF、HEIC、TIFF）")
+    }
+
+    static func fromData(_ bytes: Data, name: String) -> DraftImage? {
+        guard let source = CGImageSourceCreateWithData(bytes as CFData, nil) else { return nil }
+        let uti = CGImageSourceGetType(source).map { $0 as String } ?? ""
+        let mime = UTType(uti)?.preferredMIMEType ?? ""
+        if bytes.count <= 4_500_000 && ["image/png", "image/jpeg", "image/webp", "image/gif"].contains(mime) {
+            return DraftImage(name: name, mediaType: mime, data: bytes.base64EncodedString())
+        }
+        return encodeSource(source, name: name)
+    }
+
+    private static func encodeSource(_ source: CGImageSource, name: String) -> DraftImage? {
+        let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        let w = (props?[kCGImagePropertyPixelWidth] as? Int) ?? 0
+        let h = (props?[kCGImagePropertyPixelHeight] as? Int) ?? 0
+        let cg: CGImage?
+        if max(w, h) > 2400 {
+            cg = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: 2400
+            ] as CFDictionary)
+        } else {
+            cg = CGImageSourceCreateImageAtIndex(source, 0, nil)
+        }
+        guard let cg else { return nil }
+        let rep = NSBitmapImageRep(cgImage: cg)
+        if let png = rep.representation(using: .png, properties: [:]), png.count <= 4_500_000 {
+            let finalName = name.lowercased().hasSuffix(".png") ? name : ((name as NSString).deletingPathExtension + ".png")
+            return DraftImage(name: finalName, mediaType: "image/png", data: png.base64EncodedString())
+        }
+        if let jpg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.88]), jpg.count <= 6 * 1024 * 1024 {
+            let finalName = ((name as NSString).deletingPathExtension.isEmpty ? "粘贴的图片" : (name as NSString).deletingPathExtension) + ".jpg"
+            return DraftImage(name: finalName, mediaType: "image/jpeg", data: jpg.base64EncodedString())
+        }
+        return nil
     }
 }
 
 extension DraftImage {
-    /// Encodes pasted or dropped pixels as PNG, downscaling very large images.
+    /// Encodes pasted or dropped pixels as PNG (or JPEG if huge), downscaling very large retina images.
     static func png(_ image: NSImage, name: String) -> DraftImage? {
-        guard var cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
-        let longest = max(cg.width, cg.height)
-        if longest > 2400, let source = CGImageSourceCreateWithData(NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:])! as CFData, nil),
-           let thumb = CGImageSourceCreateThumbnailAtIndex(source, 0, [kCGImageSourceCreateThumbnailFromImageAlways: true,
-                                                                      kCGImageSourceThumbnailMaxPixelSize: 2400] as CFDictionary) { cg = thumb }
-        guard let data = NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:]), data.count <= 6 * 1024 * 1024 else { return nil }
-        return DraftImage(name: name, mediaType: "image/png", data: data.base64EncodedString())
+        if let tiff = image.tiffRepresentation, let encoded = fromData(tiff, name: name) { return encoded }
+        guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
+        let rep = NSBitmapImageRep(cgImage: cg)
+        if let png = rep.representation(using: .png, properties: [:]), let encoded = fromData(png, name: name) { return encoded }
+        return nil
     }
 }
 

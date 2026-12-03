@@ -1,8 +1,10 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Multi-line message editor: Return sends, Shift/Option-Return inserts a line
-/// break, and Return while an input method is composing (pinyin) is left alone.
+/// break, Return while an input method is composing (pinyin) is left alone, and
+/// Cmd+V pastes screenshots, copied web images, or copied Finder image files.
 struct ComposerEditor: NSViewRepresentable {
     @Binding var text: String
     var placeholder: String
@@ -13,17 +15,48 @@ struct ComposerEditor: NSViewRepresentable {
     var focused: Binding<Bool>? = nil
     var onSubmit: () -> Void
     var onPasteImage: ((NSImage) -> Void)? = nil
+    var onPasteImageData: ((Data, String) -> Void)? = nil
+    var onPasteImageFiles: (([URL]) -> Void)? = nil
 
     final class TextView: NSTextView {
         var placeholder = ""
         var submit: (() -> Void)?
         var pasteImage: ((NSImage) -> Void)?
+        var pasteImageData: ((Data, String) -> Void)?
+        var pasteImageFiles: (([URL]) -> Void)?
         var focusChanged: ((Bool) -> Void)?
+
+        private static let imageTypes: [NSPasteboard.PasteboardType] = [
+            .png,
+            NSPasteboard.PasteboardType("public.jpeg"),
+            NSPasteboard.PasteboardType("org.webmproject.webp"),
+            NSPasteboard.PasteboardType("com.compuserve.gif"),
+            .tiff
+        ]
+
         override func resignFirstResponder() -> Bool {
             let done = super.resignFirstResponder()
             if done { focusChanged?(false) }
             return done
         }
+
+        /// Plain-text NSTextView (`isRichText == false`) normally disables Edit → Paste (⌘V) when the
+        /// pasteboard contains only an image (e.g. macOS ⌃⇧⌘4 screenshots). Keep Paste enabled for images!
+        override func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
+            if item.action == #selector(paste(_:)) || item.action == #selector(pasteAsPlainText(_:)) {
+                if pasteboardHasImage(NSPasteboard.general) { return true }
+            }
+            return super.validateUserInterfaceItem(item)
+        }
+
+        override func performKeyEquivalent(with event: NSEvent) -> Bool {
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            if flags == .command && event.charactersIgnoringModifiers?.lowercased() == "v" {
+                if window?.firstResponder === self && handleImagePaste(NSPasteboard.general) { return true }
+            }
+            return super.performKeyEquivalent(with: event)
+        }
+
         override func keyDown(with event: NSEvent) {
             let isReturn = event.keyCode == 36 || event.keyCode == 76
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
@@ -35,11 +68,67 @@ struct ComposerEditor: NSViewRepresentable {
             }
             super.keyDown(with: event)
         }
+
         override func paste(_ sender: Any?) {
-            let board = NSPasteboard.general
-            if let pasteImage, board.string(forType: .string) == nil,
-               let image = NSImage(pasteboard: board) { pasteImage(image); return }
+            if handleImagePaste(NSPasteboard.general) { return }
             super.paste(sender)
+        }
+
+        override func pasteAsPlainText(_ sender: Any?) {
+            if handleImagePaste(NSPasteboard.general) { return }
+            super.pasteAsPlainText(sender)
+        }
+
+        private func imageFileURLs(in board: NSPasteboard) -> [URL] {
+            let options: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
+            guard let urls = board.readObjects(forClasses: [NSURL.self], options: options) as? [URL], !urls.isEmpty else { return [] }
+            let imgs = urls.filter { url in
+                if let type = UTType(filenameExtension: url.pathExtension) { return type.conforms(to: .image) }
+                return false
+            }
+            return imgs.count == urls.count ? imgs : []
+        }
+
+        /// True when the pasteboard carries real image files or direct screenshot/copied-image pixels
+        /// (even if macOS / Chrome / WeChat also placed a filename or URL string on `.string`).
+        private func pasteboardHasImage(_ board: NSPasteboard) -> Bool {
+            guard pasteImage != nil || pasteImageData != nil || pasteImageFiles != nil else { return false }
+            if !imageFileURLs(in: board).isEmpty { return true }
+            let hasDirectPixels = Self.imageTypes.contains { board.data(forType: $0) != nil }
+            guard hasDirectPixels else { return false }
+            guard let text = board.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else {
+                return true
+            }
+            // If `.string` is just an image filename (e.g. "image.png" / "截屏.png") or single URL (Chrome Copy Image),
+            // treat the paste as an image; multi-word copied prose stays text.
+            let singleLine = !text.contains("\n")
+            let looksLikeFilename = singleLine && ["png", "jpg", "jpeg", "webp", "gif", "heic", "tiff", "bmp"].contains((text as NSString).pathExtension.lowercased())
+            let looksLikeSingleURL = singleLine && (text.hasPrefix("http://") || text.hasPrefix("https://") || text.hasPrefix("file://")) && !text.contains(" ")
+            return looksLikeFilename || looksLikeSingleURL
+        }
+
+        private func handleImagePaste(_ board: NSPasteboard) -> Bool {
+            guard pasteboardHasImage(board) else { return false }
+            // 1. Copied image file(s) from Finder.
+            let files = imageFileURLs(in: board)
+            if !files.isEmpty, let pasteImageFiles {
+                pasteImageFiles(files)
+                return true
+            }
+            // 2. Direct encoded image data (PNG / JPEG / WebP / GIF / TIFF from screenshots, Preview, Chrome, WeChat).
+            let rawName = board.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let fallbackName = (!rawName.isEmpty && !rawName.contains("/") && !rawName.contains("\n") && rawName.count <= 80) ? rawName : "粘贴的图片.png"
+            for type in Self.imageTypes {
+                if let data = board.data(forType: type), !data.isEmpty {
+                    if let pasteImageData { pasteImageData(data, fallbackName); return true }
+                    if let pasteImage, let img = NSImage(data: data) { pasteImage(img); return true }
+                }
+            }
+            if let pasteImage, let img = NSImage(pasteboard: board) {
+                pasteImage(img)
+                return true
+            }
+            return false
         }
         override func draw(_ dirtyRect: NSRect) {
             super.draw(dirtyRect)
@@ -100,6 +189,8 @@ struct ComposerEditor: NSViewRepresentable {
         view.placeholder = placeholder
         view.submit = onSubmit
         view.pasteImage = onPasteImage
+        view.pasteImageData = onPasteImageData
+        view.pasteImageFiles = onPasteImageFiles
         view.focusChanged = { [focused] value in DispatchQueue.main.async { if focused?.wrappedValue != value { focused?.wrappedValue = value } } }
         view.string = text
         scroll.documentView = view
@@ -113,6 +204,8 @@ struct ComposerEditor: NSViewRepresentable {
         guard let view = scroll.documentView as? TextView else { return }
         view.submit = onSubmit
         view.pasteImage = onPasteImage
+        view.pasteImageData = onPasteImageData
+        view.pasteImageFiles = onPasteImageFiles
         view.focusChanged = { [focused] value in DispatchQueue.main.async { if focused?.wrappedValue != value { focused?.wrappedValue = value } } }
         if view.font?.pointSize != fontSize {
             let newFont = NSFont.systemFont(ofSize: fontSize)

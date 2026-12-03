@@ -154,6 +154,11 @@ struct Conversation: View {
                 do { try await Task.sleep(nanoseconds: delay) } catch { return }
             }
         }
+        .onPasteCommand(of: [.png, .jpeg, .tiff, .image, .fileURL]) { providers in
+            guard canWrite else { return }
+            _ = accept(providers)
+            focusToken += 1
+        }
         .onChange(of: draft) { _, text in Drafts.save(text, for: session.key) }
         .onReceive(NotificationCenter.default.publisher(for: .oneCodeTour)) { note in
             switch note.userInfo?["command"] as? String {
@@ -205,6 +210,10 @@ struct Conversation: View {
                 events.append(Event(kind: "assistant", text: md, truncated: false)); revision += 1; scrollRequest += 1
             case "close": settingsOpen = false; effortOpen = false; inspector = false; finding = false; findText = ""
             case "openLink": if let arg = note.userInfo?["argument"] as? String { handleLink(arg) }
+            case "pasteImageTest":
+                if let arg = note.userInfo?["argument"] as? String, let data = try? Data(contentsOf: URL(fileURLWithPath: arg)) {
+                    addPastedData(data, name: URL(fileURLWithPath: arg).lastPathComponent)
+                }
             case "openFirstComment":
                 for ev in events.reversed() where ev.kind == "assistant" {
                     for b in Markdown.blocks(ev.text) {
@@ -649,7 +658,9 @@ struct Conversation: View {
             }
             ComposerEditor(text: $draft, placeholder: placeholder, height: $editorHeight, fontSize: CGFloat(readingSize), focus: focusToken, focused: $composerFocused,
                            onSubmit: { if canSend { Task { await send(operation, turn: operation == "steer" ? owner?.turn : nil) } } },
-                           onPasteImage: { image in addPasted(image) })
+                           onPasteImage: { image in addPasted(image) },
+                           onPasteImageData: { data, name in addPastedData(data, name: name) },
+                           onPasteImageFiles: { urls in addPastedFiles(urls) })
                 .frame(height: editorHeight)
             HStack(spacing: 6) {
                 // CLI-backed agents continue with text only and keep their own model settings.
@@ -867,27 +878,50 @@ struct Conversation: View {
         do { add(try panel.urls.map(DraftImage.read)) } catch { feedback = Feedback(text: error.localizedDescription, error: true) }
     }
     private func addPasted(_ image: NSImage) {
-        guard owner?.connected == true else { return }
         if let draft = DraftImage.png(image, name: "粘贴的图片.png") { add([draft]) }
+        else { feedback = Feedback(text: "无法读取剪贴板中的图片", error: true) }
+    }
+    private func addPastedData(_ data: Data, name: String) {
+        if let draft = DraftImage.fromData(data, name: name) { add([draft]) }
+        else { feedback = Feedback(text: "剪贴板图片过大或格式不受支持", error: true) }
+    }
+    private func addPastedFiles(_ urls: [URL]) {
+        do { add(try urls.map(DraftImage.read)) }
+        catch { feedback = Feedback(text: error.localizedDescription, error: true) }
     }
     private func accept(_ providers: [NSItemProvider]) -> Bool {
-        guard owner?.connected == true else { return false }
+        guard canWrite else { return false }
+        var handled = false
         for provider in providers {
             if provider.canLoadObject(ofClass: URL.self) {
+                handled = true
                 _ = provider.loadObject(ofClass: URL.self) { url, _ in
                     guard let url else { return }
                     Task { @MainActor in
                         do { add([try DraftImage.read(url)]) } catch { feedback = Feedback(text: error.localizedDescription, error: true) }
                     }
                 }
+            } else if provider.hasItemConformingToTypeIdentifier(UTType.png.identifier) {
+                handled = true
+                provider.loadDataRepresentation(forTypeIdentifier: UTType.png.identifier) { data, _ in
+                    guard let data else { return }
+                    Task { @MainActor in addPastedData(data, name: "粘贴的图片.png") }
+                }
+            } else if provider.hasItemConformingToTypeIdentifier(UTType.tiff.identifier) {
+                handled = true
+                provider.loadDataRepresentation(forTypeIdentifier: UTType.tiff.identifier) { data, _ in
+                    guard let data else { return }
+                    Task { @MainActor in addPastedData(data, name: "粘贴的图片.png") }
+                }
             } else if provider.canLoadObject(ofClass: NSImage.self) {
+                handled = true
                 _ = provider.loadObject(ofClass: NSImage.self) { image, _ in
                     guard let image = image as? NSImage else { return }
                     Task { @MainActor in addPasted(image) }
                 }
             }
         }
-        return true
+        return handled
     }
     func interrupt() async {
         guard !stopping else { return }
@@ -978,19 +1012,59 @@ private struct LiveStatusRow: View {
 private struct DraftThumbnail: View {
     let image: DraftImage
     let remove: () -> Void
+    @Environment(\.colorScheme) private var scheme
+    @State private var zoomed = false
+
+    private var decodedImage: NSImage? {
+        Data(base64Encoded: image.data).flatMap(NSImage.init(data:))
+    }
+
     var body: some View {
+        let ns = decodedImage
         ZStack(alignment: .topTrailing) {
-            Group {
-                if let data = Data(base64Encoded: image.data), let ns = NSImage(data: data) {
-                    Image(nsImage: ns).resizable().scaledToFill()
-                } else { Image(systemName: "photo").foregroundStyle(.secondary) }
-            }.frame(width: 56, height: 56).clipShape(RoundedRectangle(cornerRadius: 8))
-                .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(MacChrome.outline) }
+            Button { if ns != nil { zoomed = true } } label: {
+                Group {
+                    if let ns {
+                        Image(nsImage: ns).resizable().scaledToFill()
+                    } else { Image(systemName: "photo").foregroundStyle(.secondary) }
+                }
+                .frame(width: 60, height: 60)
+                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .overlay { RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Theme.border(scheme), lineWidth: 1) }
+            }
+            .buttonStyle(.plain)
+            .help("点按放大查看 \(image.name)")
+            .accessibilityLabel("预览待发送图片 \(image.name)")
+
             Button(action: remove) {
                 Image(systemName: "xmark.circle.fill").font(.system(size: 15)).symbolRenderingMode(.palette)
-                    .foregroundStyle(.white, .black.opacity(0.65))
+                    .foregroundStyle(.white, .black.opacity(0.68))
             }.buttonStyle(.plain).offset(x: 5, y: -5).help("移除 " + image.name)
-        }.padding(.top, 5).padding(.trailing, 5)
+        }
+        .padding(.top, 5).padding(.trailing, 5)
+        .sheet(isPresented: $zoomed) {
+            VStack(spacing: 0) {
+                HStack(spacing: 10) {
+                    Text(verbatim: image.name).font(.system(size: 13, weight: .medium)).lineLimit(1).truncationMode(.middle)
+                    if let rep = ns?.representations.first, rep.pixelsWide > 0 {
+                        Text("\(rep.pixelsWide) × \(rep.pixelsHigh)").font(.system(size: 11.5)).foregroundStyle(.secondary).monospacedDigit()
+                    }
+                    Spacer()
+                    Button("移除", role: .destructive) { zoomed = false; remove() }.controlSize(.small)
+                    Button("关闭") { zoomed = false }.keyboardShortcut(.cancelAction).controlSize(.small)
+                }.padding(.horizontal, 16).padding(.vertical, 10)
+                Divider()
+                ScrollView([.horizontal, .vertical]) {
+                    if let ns {
+                        Image(nsImage: ns).resizable().scaledToFit()
+                            .frame(maxWidth: 960, maxHeight: 680)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                            .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.border(scheme), lineWidth: 1) }
+                            .padding(20)
+                    }
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            }.frame(minWidth: 640, idealWidth: 900, maxWidth: 1040, minHeight: 460, idealHeight: 660, maxHeight: 780)
+        }
     }
 }
 

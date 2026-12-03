@@ -1027,6 +1027,19 @@ function readFilePreview(request) {
       }
     }
     if (!fs.existsSync(target)) {
+      // Also check sibling workspace folders when a session moved repos (e.g. harnessdesk -> OneCode).
+      const parentDir=path.dirname(request.root)
+      if (parentDir && parentDir!==request.root && fs.existsSync(parentDir)) {
+        try {
+          for (const sib of fs.readdirSync(parentDir,{withFileTypes:true})) {
+            if (!sib.isDirectory() || sib.name.startsWith('.')) continue
+            const candidate=path.join(parentDir,sib.name,raw)
+            if (fs.existsSync(candidate)) { target=candidate; break }
+          }
+        } catch {}
+      }
+    }
+    if (!fs.existsSync(target)) {
       const stack=[[request.root,0]]
       while (stack.length) {
         const [dir,depth]=stack.pop()

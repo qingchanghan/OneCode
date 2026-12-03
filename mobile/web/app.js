@@ -748,6 +748,15 @@ byId('photo').onchange=e=>{
   attachments.set(draftKey(active),file);controls()
 }
 byId('removePhoto').onclick=()=>{if(active) attachments.delete(draftKey(active));byId('photo').value='';controls()}
+textarea.addEventListener('paste', e => {
+  const item = [...(e.clipboardData?.items || [])].find(i => i.kind === 'file' && i.type.startsWith('image/'))
+  if (!item || !active) return
+  const file = item.getAsFile()
+  if (!file) return
+  e.preventDefault()
+  attachments.set(draftKey(active), file)
+  controls()
+})
 const withDefault=(el,items,defaultLabel)=>{
   el.replaceChildren(new Option(defaultLabel,''),...items.map(([label,id])=>new Option(label,id)))
 }
