@@ -1,6 +1,13 @@
 import AppKit
 import Foundation
 
+/// Live token-by-token streaming update pushed over `live.py --daemon` (DSH /api/remote.mux WebSocket).
+struct LiveDelta: Sendable, Equatable {
+    let text: String
+    let reasoning: String
+    let active: Bool
+}
+
 /// Persistent, multiplexed NDJSON connection to a single host daemon (`host.mjs --daemon` or `live.py --daemon`),
 /// locally or over a single long-lived SSH pipe. Eliminates per-request Python/Node/SSH fork overhead,
 /// supports real-time push events (`history`), reconnects transparently on drop, and exits cleanly on EOF.
@@ -20,6 +27,8 @@ actor HostChannel {
     private var stderrTail = ""
     private var pushHandlers = [String: [UUID: @Sendable (Data) -> Void]]() // "agent/id" -> token -> callback
     private var activeSubs = [String: (agent: String, id: String, limit: Int)]()
+    private var deltaHandlers = [String: [UUID: @Sendable (LiveDelta) -> Void]]()
+    private var activeDeltaSubs = [String: (agent: String, id: String)]()
     private let readQueue: DispatchQueue
 
     init(host: String, kind: Kind) {
@@ -91,6 +100,36 @@ actor HostChannel {
             }
         } else {
             pushHandlers[key] = map
+        }
+    }
+
+    /// Registers a live token-by-token delta listener on this `live` channel.
+    func addDeltaListener(agent: String, id: String, handler: @escaping @Sendable (LiveDelta) -> Void) async -> UUID {
+        let key = agent + "/" + id
+        let token = UUID()
+        var map = deltaHandlers[key] ?? [:]
+        let isFirst = map.isEmpty
+        map[token] = handler
+        deltaHandlers[key] = map
+        activeDeltaSubs[key] = (agent, id)
+        if isFirst {
+            _ = try? await call(["op": "subscribeStream", "agent": agent, "id": id], timeout: 15)
+        }
+        return token
+    }
+
+    func removeDeltaListener(agent: String, id: String, token: UUID) async {
+        let key = agent + "/" + id
+        guard var map = deltaHandlers[key] else { return }
+        map.removeValue(forKey: token)
+        if map.isEmpty {
+            deltaHandlers.removeValue(forKey: key)
+            activeDeltaSubs.removeValue(forKey: key)
+            if isReady {
+                _ = try? await call(["op": "unsubscribeStream", "agent": agent, "id": id], timeout: 5)
+            }
+        } else {
+            deltaHandlers[key] = map
         }
     }
 
@@ -272,6 +311,14 @@ actor HostChannel {
                     }
                 }
             }
+            if !activeDeltaSubs.isEmpty {
+                let dsubs = activeDeltaSubs
+                Task {
+                    for (_, sub) in dsubs {
+                        _ = try? await self.call(["op": "subscribeStream", "agent": sub.agent, "id": sub.id], timeout: 15)
+                    }
+                }
+            }
             return
         }
 
@@ -282,6 +329,20 @@ actor HostChannel {
             let key = agent + "/" + id
             if let handlers = pushHandlers[key] {
                 for cb in handlers.values { cb(payloadData) }
+            }
+            return
+        }
+
+        if let event = obj["event"] as? String, event == "delta",
+           let agent = obj["agent"] as? String, let id = obj["id"] as? String {
+            let delta = LiveDelta(
+                text: (obj["text"] as? String) ?? "",
+                reasoning: (obj["reasoning"] as? String) ?? "",
+                active: (obj["active"] as? Bool) ?? false
+            )
+            let key = agent + "/" + id
+            if let handlers = deltaHandlers[key] {
+                for cb in handlers.values { cb(delta) }
             }
             return
         }
@@ -407,6 +468,28 @@ final class HostConnectionPool: @unchecked Sendable {
                 Task {
                     if let tok = tokenBox.get() {
                         await ch.removeHistoryListener(agent: agent, id: id, token: tok)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Real-time token-by-token stream from native agent WebSocket (`live.py --daemon`).
+    func subscribeStream(host: String, agent: String, id: String) -> AsyncStream<LiveDelta> {
+        let ch = liveChannel(for: host)
+        return AsyncStream { continuation in
+            let tokenBox = TokenBox()
+            let subTask = Task {
+                let token = await ch.addDeltaListener(agent: agent, id: id) { delta in
+                    continuation.yield(delta)
+                }
+                tokenBox.set(token)
+            }
+            continuation.onTermination = { _ in
+                subTask.cancel()
+                Task {
+                    if let tok = tokenBox.get() {
+                        await ch.removeDeltaListener(agent: agent, id: id, token: tok)
                     }
                 }
             }

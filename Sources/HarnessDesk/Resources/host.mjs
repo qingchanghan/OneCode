@@ -993,7 +993,9 @@ function gitChanges(request) {
     // --directory collapses untracked build/worktree directories into 1 entry instead of thousands of files.
     const newFiles=git(root,['ls-files','--others','--exclude-standard','--directory','-z']).split('\0').filter(Boolean)
     let counted=0
+    const cacheNoise = new Set(['.ruff_cache/','__pycache__/','.pytest_cache/','.mypy_cache/','.DS_Store'])
     for (const name of newFiles) {
+      if (cacheNoise.has(name)) continue
       if (response.files.length>=400) { response.note='变更文件过多，已显示前 400 个'; break }
       const entry={path:name,untracked:true}
       if (!name.endsWith('/') && counted<80) {

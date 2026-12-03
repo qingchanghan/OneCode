@@ -601,6 +601,129 @@ async def dispatch(req, reuse_http=False):
     if req["agent"] in ("Claude Code","Antigravity") and req["op"] in ("status","send","steer","interrupt"): return await cli_session(req)
     return {"connected":False,"running":False,"detail":"当前只支持历史阅读"}
 
+def _extract_stream_snapshot(stream_val):
+    """Extract accumulated text and reasoning from a DSH AssistantStreamAccumulator snapshot."""
+    text_parts, reason_parts = [], []
+    if not isinstance(stream_val, dict):
+        return "", ""
+    attempt = stream_val.get("activeAttempt")
+    if not isinstance(attempt, dict):
+        return "", ""
+    stream = attempt.get("stream")
+    records = stream.get("records") if isinstance(stream, dict) else (stream if isinstance(stream, list) else [])
+    for rec in (records or []):
+        if not isinstance(rec, dict):
+            continue
+        rtype = rec.get("type")
+        if rtype == "text-chunks":
+            for c in (rec.get("chunks") or []):
+                if isinstance(c, str): text_parts.append(c)
+                elif isinstance(c, dict) and isinstance(c.get("text"), str): text_parts.append(c["text"])
+        elif rtype == "reasoning-chunks":
+            for c in (rec.get("chunks") or []):
+                if isinstance(c, str): reason_parts.append(c)
+                elif isinstance(c, dict) and isinstance(c.get("text"), str): reason_parts.append(c["text"])
+        elif rtype == "text-delta" and isinstance(rec.get("text"), str):
+            text_parts.append(rec["text"])
+        elif rtype == "reasoning-delta" and isinstance(rec.get("text"), str):
+            reason_parts.append(rec["text"])
+    return "".join(text_parts), "".join(reason_parts)
+
+async def follow_dsh_stream(sid, emit):
+    """Subscribe directly to DSH /api/remote.mux `session/follow` for real-time token-by-token streaming."""
+    session = await get_dsh_http()
+    for origin, launch_token in dsh_servers():
+        cookies = _DSH_COOKIES.get(origin)
+        if not cookies:
+            async with session.get(origin + "/connect", params={"token": launch_token}, allow_redirects=False) as r:
+                if r.status != 302 or not r.cookies: continue
+                cookies = {name: m.value for name, m in r.cookies.items()}
+                _DSH_COOKIES[origin] = cookies
+        cookie_hdr = "; ".join(f"{k}={v}" for k, v in cookies.items())
+        ws_url = origin.replace("http://", "ws://", 1) + "/api/remote.mux"
+        try:
+            async with session.ws_connect(ws_url, headers={"Cookie": cookie_hdr}, heartbeat=20) as ws:
+                stream_id = str(uuid.uuid4())
+                await ws.send_json({
+                    "type": "open", "streamId": stream_id, "endpoint": "session/follow",
+                    "payload": {"args": {"request": {
+                        "address": {"kind": "session", "sessionId": sid},
+                        "assistantStream": True,
+                        "maxMessages": 1
+                    }}}
+                })
+                text, reasoning, active = "", "", False
+                last_sent = 0.0
+                dirty = False
+
+                def flush(force=False):
+                    nonlocal last_sent, dirty
+                    now = time.monotonic()
+                    if not force and (not dirty or now - last_sent < 0.065):
+                        return
+                    dirty = False
+                    last_sent = now
+                    emit({"event": "delta", "agent": "DeepSeek Harness", "id": sid,
+                          "text": text, "reasoning": reasoning, "active": active})
+
+                try:
+                    async for msg in ws:
+                        if msg.type != aiohttp.WSMsgType.TEXT:
+                            if msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+                                break
+                            continue
+                        try: data = json.loads(msg.data)
+                        except Exception: continue
+                        if data.get("streamId") != stream_id: continue
+                        mtype = data.get("type")
+                        if mtype in ("error", "end"):
+                            break
+                        if mtype != "item": continue
+                        val = data.get("value")
+                        if not isinstance(val, dict): continue
+                        vtype = val.get("type")
+                        if vtype == "snapshot":
+                            t, r = _extract_stream_snapshot(val.get("assistantStream"))
+                            has_attempt = isinstance((val.get("assistantStream") or {}).get("activeAttempt"), dict)
+                            text, reasoning, active = t, r, has_attempt
+                            if active or text or reasoning:
+                                dirty = True
+                                flush(force=True)
+                        elif vtype == "assistant-stream":
+                            frame = val.get("frame") or {}
+                            ftype = frame.get("type")
+                            if ftype == "start":
+                                text, reasoning, active = "", "", True
+                                dirty = True
+                                flush(force=True)
+                            elif ftype == "chunk":
+                                chunk = frame.get("chunk") or {}
+                                ctype = chunk.get("type")
+                                piece = chunk.get("text")
+                                if isinstance(piece, str):
+                                    if ctype == "text-delta":
+                                        text += piece; active = True; dirty = True
+                                    elif ctype == "reasoning-delta":
+                                        reasoning += piece; active = True; dirty = True
+                                flush(force=False)
+                            elif ftype == "end":
+                                active = False; text = ""; reasoning = ""
+                                dirty = True
+                                flush(force=True)
+                        elif vtype == "event":
+                            entry = val.get("entry") or val
+                            if isinstance(entry, dict) and entry.get("type") in ("message/assistant", "turn/end"):
+                                if active or text or reasoning:
+                                    active = False; text = ""; reasoning = ""; dirty = True; flush(force=True)
+                finally:
+                    try: await ws.send_json({"type": "cancel", "streamId": stream_id})
+                    except Exception: pass
+                return
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            continue
+
 async def daemon_loop():
     """Persistent NDJSON multiplexer: keeps aiohttp & DSH cookies warm, runs RPCs concurrently, exits cleanly on stdin EOF."""
     import sys
@@ -609,10 +732,35 @@ async def daemon_loop():
         sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
         sys.stdout.flush()
 
+    stream_tasks = {} # "agent/id" -> Task
+
+    def stop_stream(key):
+        t = stream_tasks.pop(key, None)
+        if t and not t.done(): t.cancel()
+
     async def handle_msg(msg):
         rid = msg.get("id")
         req = msg.get("req") or {}
-        limit = 180 if req.get("op") == "create" else 30
+        op = req.get("op")
+        if op == "subscribeStream":
+            agent, sid = req.get("agent", ""), req.get("id", "")
+            key = agent + "/" + sid
+            stop_stream(key)
+            if agent == "DeepSeek Harness" and sid:
+                async def runner():
+                    try:
+                        await follow_dsh_stream(sid, send)
+                    except asyncio.CancelledError:
+                        pass
+                stream_tasks[key] = asyncio.create_task(runner())
+            send({"id": rid, "ok": True, "value": {"subscribed": True}})
+            return
+        if op == "unsubscribeStream":
+            key = req.get("agent", "") + "/" + req.get("id", "")
+            stop_stream(key)
+            send({"id": rid, "ok": True, "value": {"unsubscribed": True}})
+            return
+        limit = 180 if op == "create" else 30
         try:
             val = await asyncio.wait_for(dispatch(req, reuse_http=True), limit)
             send({"id": rid, "ok": True, "value": val})
@@ -641,6 +789,7 @@ async def daemon_loop():
             tasks.add(t)
             t.add_done_callback(tasks.discard)
     finally:
+        for k in list(stream_tasks): stop_stream(k)
         for t in list(tasks): t.cancel()
         if _DSH_SESSION is not None and not _DSH_SESSION.closed:
             await _DSH_SESSION.close()

@@ -130,6 +130,7 @@ enum Worker {
                 try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
                 try? data.write(to: url, options: .atomic)
             }
+            RunWatcher.shared.probeRecent(sessions)
             warm(result.sessions)
         } catch { warnings = [error.localizedDescription] }
         if currentHosts != hosts { Task { await Task.yield(); await refresh() } }

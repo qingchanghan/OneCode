@@ -434,11 +434,41 @@ extension Markdown {
     private final class InlineBox { let value: AttributedString; init(_ v: AttributedString) { value = v } }
     private static let inlineCache: NSCache<NSString, InlineBox> = { let c = NSCache<NSString, InlineBox>(); c.countLimit = 3000; return c }()
 
+    /// Escapes intra-word underscores (`use_psum_layout`, `m_indices`) outside inline code and link destinations
+    /// so Foundation's Markdown parser never turns snake_case code identifiers into stray italics.
+    private static func escapeSnakeCaseUnderscores(_ text: String) -> String {
+        guard text.contains("_") else { return text }
+        let chars = Array(text)
+        var out = String(); out.reserveCapacity(text.count + 8)
+        var i = 0, inCode = false, inLinkURL = false, linkBracket = false
+        while i < chars.count {
+            let c = chars[i]
+            if c == "`" { inCode.toggle(); out.append(c); i += 1; continue }
+            if !inCode {
+                if c == "]" && i + 1 < chars.count && chars[i + 1] == "(" { linkBracket = true; out.append(c); i += 1; continue }
+                if linkBracket && c == "(" { linkBracket = false; inLinkURL = true; out.append(c); i += 1; continue }
+                if inLinkURL && c == ")" { inLinkURL = false; out.append(c); i += 1; continue }
+                if !inLinkURL && c == "_" && i > 0 && i + 1 < chars.count {
+                    let prev = chars[i - 1], next = chars[i + 1]
+                    if prev.isASCII && (prev.isLetter || prev.isNumber) && next.isASCII && (next.isLetter || next.isNumber) {
+                        out.append("\\_")
+                        i += 1
+                        continue
+                    }
+                }
+            }
+            out.append(c)
+            i += 1
+        }
+        return out
+    }
+
     static func inline(_ text: String) -> AttributedString {
         if let hit = inlineCache.object(forKey: text as NSString) { return hit.value }
+        let safeText = escapeSnakeCaseUnderscores(text)
         let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace,
                                                               failurePolicy: .returnPartiallyParsedIfPossible)
-        var value = (try? AttributedString(markdown: text, options: options)) ?? AttributedString(text)
+        var value = (try? AttributedString(markdown: safeText, options: options)) ?? AttributedString(text)
         for run in value.runs {
             guard let intent = run.inlinePresentationIntent else { continue }
             if intent.contains(.code) { value[run.range].swiftUI.backgroundColor = Color.primary.opacity(0.075) }
@@ -975,7 +1005,7 @@ private struct MessageTable: View {
         #if os(macOS)
         // Expand beyond the 760 pt reading column toward the main pane width first; scroll only if still wider.
         // On wide windows (> 900 pt), users can also toggle full-pane expansion for any table.
-        let paneLimit = max(704, mainWidth - 56)
+        let paneLimit = max(240, mainWidth - 56)
         let baseCol = min(760, paneLimit)
         let targetWidth = fullWidth ? paneLimit : min(paneLimit, max(baseCol, natural))
         let extra = max(0, targetWidth - baseCol)
@@ -1018,6 +1048,9 @@ private struct MessageTable: View {
             .frame(width: colWidths.reduce(0, +))
         }
         .coordinateSpace(name: "wideTable")
+        #if os(macOS)
+        .frame(maxWidth: targetWidth)
+        #endif
         .background(Theme.canvas(scheme))
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.border(scheme), lineWidth: 0.8))
@@ -1178,7 +1211,7 @@ struct VisualizeCard: View {
 
     var body: some View {
         #if os(macOS)
-        let paneLimit = max(704, mainWidth - 56)
+        let paneLimit = max(240, mainWidth - 56)
         let baseCol = min(760, paneLimit)
         let extra: CGFloat = (mode == "wide" && !collapsed && localHTML != nil && paneLimit > baseCol + 60)
             ? min(paneLimit - baseCol, 360) : 0
@@ -1371,7 +1404,7 @@ struct CodePanel: View {
     }
     var body: some View {
         #if os(macOS)
-        let paneLimit = max(704, mainWidth - 56)
+        let paneLimit = max(240, mainWidth - 56)
         let baseCol = min(760, paneLimit)
         let canExpand = paneLimit > baseCol + 80
         let extra: CGFloat = (wide && canExpand) ? (paneLimit - baseCol) : 0

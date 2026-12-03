@@ -294,23 +294,37 @@ struct SessionDetails: View {
     var contextReading: SessionMetrics.Context? = nil
     var sessionID: String? = nil
     var metrics: SessionMetrics? = nil
+    var copyText: ((String) -> Void)? = nil
 
-    @ViewBuilder private func row(_ label: String, _ value: String, mono: Bool = false) -> some View {
+    @ViewBuilder private func row(_ label: String, _ value: String, mono: Bool = false, copyable: Bool = false) -> some View {
         if value.count > 26 {
             // Long values (paths, IDs) read better on their own line than squeezed to the right.
             VStack(alignment: .leading, spacing: 2) {
-                Text(label).foregroundStyle(.secondary)
+                HStack(spacing: 6) {
+                    Text(label).foregroundStyle(.secondary)
+                    Spacer(minLength: 4)
+                    if copyable, let copyText {
+                        Button { copyText(value) } label: {
+                            Image(systemName: "doc.on.doc").font(.system(size: 10.5)).foregroundStyle(.tertiary)
+                        }.buttonStyle(.plain).help("复制\(label)")
+                    }
+                }
                 Text(verbatim: value).textSelection(.enabled)
                     .font(mono ? .system(.footnote, design: .monospaced) : .callout)
                     .fixedSize(horizontal: false, vertical: true)
             }.font(.callout).padding(.vertical, 2).frame(maxWidth: .infinity, alignment: .leading)
         } else {
-            HStack(alignment: .firstTextBaseline, spacing: 12) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(label).foregroundStyle(.secondary)
                 Spacer(minLength: 6)
                 Text(verbatim: value).multilineTextAlignment(.trailing).textSelection(.enabled)
                     .font(mono ? .system(.callout, design: .monospaced) : .callout)
                     .lineLimit(2)
+                if copyable, let copyText {
+                    Button { copyText(value) } label: {
+                        Image(systemName: "doc.on.doc").font(.system(size: 10.5)).foregroundStyle(.tertiary)
+                    }.buttonStyle(.plain).help("复制\(label)")
+                }
             }.font(.callout).padding(.vertical, 2)
         }
     }
@@ -347,8 +361,8 @@ struct SessionDetails: View {
             }
             section("会话") {
                 row("机器", machine)
-                row("项目", project.isEmpty ? "无项目" : project, mono: !project.isEmpty)
-                if let sessionID { row("会话 ID", sessionID, mono: true) }
+                row("项目", project.isEmpty ? "无项目" : project, mono: !project.isEmpty, copyable: !project.isEmpty)
+                if let sessionID { row("会话 ID", sessionID, mono: true, copyable: true) }
             }
             if info?.model != nil || info?.effort != nil || info?.context?.contextWindow != nil {
                 section("模型") {

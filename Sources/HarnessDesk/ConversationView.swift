@@ -64,6 +64,7 @@ struct Conversation: View {
     @State private var planMemo = TranscriptPlanMemo()
     @State private var following = true
     @State private var pending = [String]()
+    @State private var liveStream: LiveDelta? = nil
     @AppStorage("reading.size") private var readingSize = 13.0
     @AppStorage("reading.wide") private var wideReading = false
     @State private var finding = false
@@ -110,10 +111,21 @@ struct Conversation: View {
                 }
                 if inspector {
                     Divider()
-                    ScrollView {
-                        SessionDetails(machine: session.machine, project: session.project, agent: session.agent,
-                                       status: connectionStatus, usage: usage, info: nativeInfo, goal: goal, quota: quota,
-                                       issue: infoIssue, contextReading: metrics?.context, sessionID: session.id, metrics: metrics)
+                    VStack(spacing: 0) {
+                        HStack {
+                            Text("会话详情").font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Theme.text2(scheme))
+                            Spacer()
+                            Button { withAnimation(Theme.spring) { inspector = false } } label: {
+                                Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.text3(scheme))
+                            }.buttonStyle(.plain).help("关闭详情面板")
+                        }.padding(.horizontal, 16).padding(.vertical, 10)
+                        Divider().opacity(0.6)
+                        ScrollView {
+                            SessionDetails(machine: session.machine, project: session.project, agent: session.agent,
+                                           status: connectionStatus, usage: usage, info: nativeInfo, goal: goal, quota: quota,
+                                           issue: infoIssue, contextReading: metrics?.context, sessionID: session.id, metrics: metrics,
+                                           copyText: { Clipboard.copy($0) })
+                        }
                     }.frame(width: 300).background(DeskInk.shelf(scheme))
                         .task { await loadInfo() }
                         .transition(.move(edge: .trailing))
@@ -166,7 +178,21 @@ struct Conversation: View {
                     }
                 }
             }
-            defer { pushTask.cancel() }
+            // Real-time token-by-token live stream over live.py --daemon (DSH /api/remote.mux WebSocket).
+            let deltaTask = Task {
+                guard session.agent == "DeepSeek Harness" && session.canControl else { return }
+                let stream = HostConnectionPool.shared.subscribeStream(host: session.host, agent: session.agent, id: session.id)
+                for await delta in stream {
+                    guard !Task.isCancelled else { return }
+                    if delta.active || !delta.text.isEmpty || !delta.reasoning.isEmpty {
+                        liveStream = delta
+                        if following && before == nil { scrollRequest += 1 }
+                    } else {
+                        liveStream = nil
+                    }
+                }
+            }
+            defer { pushTask.cancel(); deltaTask.cancel() }
 
             // Lightweight live status heartbeat over persistent live.py --daemon (~15 ms local / ~48 ms H20).
             while !Task.isCancelled {
@@ -459,6 +485,9 @@ struct Conversation: View {
                             }.help("已送达原生服务，等待写入记录")
                         }
                     }
+                    if before == nil, let live = liveStream, live.active && (!live.text.isEmpty || !live.reasoning.isEmpty) {
+                        StreamingReplyView(agent: session.agent, delta: live, readingSize: CGFloat(readingSize))
+                    }
                     if owner?.running == true && before == nil {
                         LiveStatusRow(agent: session.agent, events: events, start: pageStart).transition(.opacity)
                     }
@@ -468,9 +497,13 @@ struct Conversation: View {
                                 Color.clear.preference(key: BottomEdge.self, value: marker.frame(in: .named("transcript")).minY)
                             }
                         }
-                }.padding(.top, 28).padding(.bottom, 56)
-                    .frame(maxWidth: wideReading ? 1160 : MacChrome.readingWidth, alignment: .leading)
-                    .padding(.horizontal, 28)
+                }.padding(.top, 28).padding(.bottom, owner?.running == true ? 92 : 56)
+                    .frame(minWidth: 0,
+                           maxWidth: viewportWidth > 0
+                               ? min(wideReading ? 1160 : MacChrome.readingWidth, max(200, viewportWidth - (viewportWidth < 480 ? 28 : 56)))
+                               : (wideReading ? 1160 : MacChrome.readingWidth),
+                           alignment: .leading)
+                    .padding(.horizontal, viewportWidth > 0 && viewportWidth < 480 ? 14 : 28)
                     .frame(minWidth: 0, maxWidth: .infinity)
                     .environment(\.transcriptMainWidth, viewportWidth)
             }
@@ -848,7 +881,11 @@ struct Conversation: View {
                 RunWatcher.shared.observe(session, running: value.running,
                                           lastReply: events.last { $0.kind == "assistant" && !$0.isActivity }?.text)
                 ConversationCache.shared.store(session.key, owner: value)
-            } catch { owner = nil; ownerError = error.localizedDescription }
+            } catch {
+                // Keep composerCard stably mounted if already connected so transient status hiccups never interrupt typing.
+                if owner?.connected != true { owner = nil }
+                ownerError = error.localizedDescription
+            }
         }
         await history
     }
@@ -858,11 +895,15 @@ struct Conversation: View {
             let value: Owner = try await Worker.call(args + ["status", session.agent, session.id])
             guard !Task.isCancelled else { return }
             owner = value; ownerError = ""
+            if !value.running { liveStream = nil }
             RunWatcher.shared.observe(session, running: value.running,
                                       lastReply: events.last { $0.kind == "assistant" && !$0.isActivity }?.text)
             ConversationCache.shared.store(session.key, owner: value)
         } catch {
-            if !Task.isCancelled { owner = nil; ownerError = error.localizedDescription }
+            if !Task.isCancelled {
+                if owner?.connected != true { owner = nil }
+                ownerError = error.localizedDescription
+            }
         }
     }
 
@@ -874,10 +915,15 @@ struct Conversation: View {
         if !unchanged && events != h.items {
             // Decide before the new rows change the layout, which would make us look scrolled up.
             let stick = following && cursor == nil
-            // New messages at the end fade in; a page swap (switching, paging) is instant.
-            let appending = cursor == nil && !events.isEmpty && h.items.count >= events.count && h.start == pageStart
-            if appending, let animation = Theme.quick { withAnimation(animation) { events = h.items } } else { events = h.items }
+            // Update without animating the whole VStack so background pushes never bounce layout or interrupt typing.
+            events = h.items
             revision += 1
+            // If the final assistant text just landed durably, drop any duplicate live preview buffer.
+            if let live = liveStream, !live.text.isEmpty,
+               let lastAsst = h.items.last(where: { $0.kind == "assistant" && !$0.isActivity }),
+               lastAsst.text.hasPrefix(String(live.text.prefix(40))) {
+                liveStream = nil
+            }
             if stick { scrollRequest += 1 }
         }
         if !pending.isEmpty {
@@ -1021,6 +1067,50 @@ struct Conversation: View {
                 scrollRequest += 1
             } else { feedback = Feedback(text: "原生服务没有确认这条消息，请先核对记录再决定是否重发", error: true) }
         } catch { feedback = Feedback(text: error.localizedDescription + "。请先核对聊天记录，再决定是否重发。", error: true) }
+    }
+}
+
+/// Renders live token-by-token streaming reasoning and assistant text arriving from DSH WebSocket,
+/// isolated from the historic transcript VStack so 15 fps token chunks never re-layout earlier turns.
+private struct StreamingReplyView: View {
+    let agent: String
+    let delta: LiveDelta
+    let readingSize: CGFloat
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 7) {
+                AgentMark(agent: agent, size: 16)
+                Text(agent).font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.text1(scheme))
+                AccentSpinner(size: 10, lineWidth: 1.5)
+            }
+            if !delta.reasoning.isEmpty && delta.text.isEmpty {
+                let tail = String(delta.reasoning.suffix(360)).trimmingCharacters(in: .whitespacesAndNewlines)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("思考中…").font(.system(size: 11.5, weight: .medium)).foregroundStyle(Theme.text3(scheme))
+                    Text(verbatim: tail)
+                        .font(.system(size: max(12, readingSize - 1)))
+                        .foregroundStyle(Theme.text2(scheme))
+                        .lineSpacing(4)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.leading, 10)
+                .overlay(alignment: .leading) {
+                    Capsule(style: .circular).fill(Theme.accent(scheme).opacity(0.45)).frame(width: 2)
+                }
+            }
+            if !delta.text.isEmpty {
+                Text(Markdown.inline(delta.text))
+                    .font(.system(size: readingSize))
+                    .foregroundStyle(Theme.text1(scheme))
+                    .lineSpacing(6)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+        }
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

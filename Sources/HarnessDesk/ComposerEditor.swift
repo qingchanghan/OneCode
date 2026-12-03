@@ -149,11 +149,23 @@ struct ComposerEditor: NSViewRepresentable {
     final class Coordinator: NSObject, NSTextViewDelegate {
         var parent: ComposerEditor
         var lastFocus = 0
-        init(_ parent: ComposerEditor) { self.parent = parent }
+        /// Tracks the last committed text synced between NSTextView and SwiftUI so background refreshes
+        /// never bounce a stale binding back onto an active typing session or Chinese Pinyin IME composition.
+        var lastSyncedText: String
+        init(_ parent: ComposerEditor) {
+            self.parent = parent
+            self.lastSyncedText = parent.text
+        }
         func textDidChange(_ notification: Notification) {
             guard let view = notification.object as? TextView else { return }
-            parent.text = view.string
             measure(view)
+            // Never bounce uncommitted Chinese/Japanese IME marked text through SwiftUI state.
+            guard !view.hasMarkedText() else { return }
+            let next = view.string
+            lastSyncedText = next
+            if parent.text != next {
+                parent.text = next
+            }
         }
         func measure(_ view: NSTextView) {
             guard let manager = view.layoutManager, let container = view.textContainer else { return }
@@ -218,14 +230,21 @@ struct ComposerEditor: NSViewRepresentable {
             context.coordinator.measure(view)
         }
         if view.placeholder != placeholder { view.placeholder = placeholder; view.needsDisplay = true }
-        if view.string != text {
-            view.string = text
-            view.needsDisplay = true
-            context.coordinator.measure(view)
+        // Only apply programmatic text changes (send clear, quote insert, session switch).
+        // Never overwrite while the user has active IME marked text or when the binding matches lastSyncedText.
+        if !view.hasMarkedText() && text != context.coordinator.lastSyncedText {
+            context.coordinator.lastSyncedText = text
+            if view.string != text {
+                view.string = text
+                view.needsDisplay = true
+                context.coordinator.measure(view)
+            }
         }
         if focus != context.coordinator.lastFocus {
             context.coordinator.lastFocus = focus
-            DispatchQueue.main.async { view.window?.makeFirstResponder(view) }
+            DispatchQueue.main.async {
+                if view.window?.firstResponder !== view { view.window?.makeFirstResponder(view) }
+            }
         }
     }
 }

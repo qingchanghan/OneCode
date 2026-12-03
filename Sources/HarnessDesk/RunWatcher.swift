@@ -37,6 +37,33 @@ import UserNotifications
 
     func setVisible(_ key: String?) { visible = key }
 
+    /// Probes recently active sessions across hosts in one batched ~50 ms RPC per host so the sidebar
+    /// "回复中 (N)" count and spinners light up immediately on launch without clicking into each session.
+    func probeRecent(_ allSessions: [Session]) {
+        let cutoff = Date().timeIntervalSince1970 * 1000 - 25 * 60 * 1000
+        let candidates = allSessions.filter { $0.canControl && $0.updated >= cutoff }
+        guard !candidates.isEmpty else { return }
+        let byHost = Dictionary(grouping: candidates, by: \.host)
+        Task { [weak self] in
+            for (host, group) in byHost {
+                let sample = Array(group.prefix(12))
+                guard let map = await HostConnectionPool.shared.batchStatus(
+                    host: host, sessions: sample.map { ($0.agent, $0.id) }
+                ) else { continue }
+                guard let self else { return }
+                for s in sample {
+                    let isRunning = map[s.key] == true
+                    if isRunning {
+                        if self.running.insert(s.key).inserted { self.sessions[s.key] = s; self.askPermission() }
+                        self.startLoop()
+                    } else if self.running.remove(s.key) != nil {
+                        self.sessions[s.key] = nil
+                    }
+                }
+            }
+        }
+    }
+
     private func startLoop() {
         guard loop == nil else { return }
         loop = Task { [weak self] in
