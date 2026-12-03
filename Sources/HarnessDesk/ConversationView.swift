@@ -451,6 +451,7 @@ struct Conversation: View {
                 // Non-lazy VStack for the 300-event page (~25-50 collapsed blocks): LazyVStack +
                 // defaultScrollAnchor(.bottom) on macOS overestimates collapsed process rows' heights when
                 // opened from ConversationCache, landing the viewport below the real content (blank black screen).
+                VStack(spacing: 0) {
                 VStack(alignment: .leading, spacing: 10) {
                     if pageStart > 0 || before != nil {
                         HStack(spacing: 10) {
@@ -492,13 +493,7 @@ struct Conversation: View {
                     if owner?.running == true && before == nil && !streamingNow {
                         LiveStatusRow(agent: session.agent, events: events, start: pageStart).transition(.opacity)
                     }
-                    Color.clear.frame(height: 1).id("bottom")
-                        .background {
-                            GeometryReader { marker in
-                                Color.clear.preference(key: BottomEdge.self, value: marker.frame(in: .named("transcript")).minY)
-                            }
-                        }
-                }.padding(.top, 28).padding(.bottom, 20)
+                }.padding(.top, 28).padding(.bottom, 12)
                     .frame(minWidth: 0,
                            maxWidth: viewportWidth > 0
                                ? min(wideReading ? 1160 : MacChrome.readingWidth, max(200, viewportWidth - (viewportWidth < 480 ? 28 : 56)))
@@ -507,6 +502,16 @@ struct Conversation: View {
                     .padding(.horizontal, viewportWidth > 0 && viewportWidth < 480 ? 14 : 28)
                     .frame(minWidth: 0, maxWidth: .infinity)
                     .environment(\.transcriptMainWidth, viewportWidth)
+
+                // Anchor AFTER `.padding(.bottom)` so `scroll.scrollTo("bottom", anchor: .bottom)` lands at the
+                // exact last pixel of the ScrollView with 0 pt extra scroll slack below the active status row.
+                Color.clear.frame(height: 1).id("bottom")
+                    .background {
+                        GeometryReader { marker in
+                            Color.clear.preference(key: BottomEdge.self, value: marker.frame(in: .named("transcript")).minY)
+                        }
+                    }
+                }
             }
             .overlayScrollbars()
             .defaultScrollAnchor(.bottom)
