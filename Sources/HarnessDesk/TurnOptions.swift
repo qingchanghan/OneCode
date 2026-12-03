@@ -3,7 +3,7 @@ import AppKit
 import UniformTypeIdentifiers
 import ImageIO
 
-struct DraftImage: Identifiable, Encodable {
+struct DraftImage: Identifiable, Encodable, Equatable {
     var id = UUID()
     let name, mediaType, data: String
     enum CodingKeys: String, CodingKey { case name, mediaType, data }

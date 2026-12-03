@@ -173,7 +173,7 @@ private struct StaticHTMLPage: NativeHTMLView {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
         config.defaultWebpagePreferences.allowsContentJavaScript = allowInlineScripts
-        let web = WKWebView(frame: NSRect(x: 0, y: 0, width: 760, height: 440), configuration: config)
+        let web = WKWebView(frame: CGRect(x: 0, y: 0, width: 760, height: 440), configuration: config)
         web.navigationDelegate = policy
         let scriptSrc = allowInlineScripts ? " script-src 'unsafe-inline';" : ""
         let csp = "default-src 'none'; img-src data:; style-src 'unsafe-inline';\(scriptSrc) font-src data:; form-action 'none'; base-uri 'none'"
@@ -894,14 +894,18 @@ private struct MessageTable: View {
 
     @ViewBuilder
     private func cellView(row: Int, column: Int, shown: String, isNum: Bool, align: Alignment, textAlign: TextAlignment,
-                          minW: CGFloat, scrolls: Bool) -> some View {
+                          colW: CGFloat, scrolls: Bool) -> some View {
         let sticky = column == 0 && scrolls
         let base = readingSize ?? 13
+        let innerW = max(36, colW - 24)
+        // Always constrain wrapped Text to its exact concrete column width BEFORE `.fixedSize(vertical: true)`,
+        // so ScrollView(.horizontal) never lets Text measure as 1 line at infinite width and overflow into the next row.
         Group {
             if row == 0 {
                 Text(verbatim: Self.plainText(shown))
                     .font(.system(size: max(11, base - 1), weight: .medium))
                     .foregroundStyle(Theme.text2(scheme))
+                    .frame(width: innerW, alignment: align)
                     .fixedSize(horizontal: false, vertical: true)
             } else if let level = levelColor(shown) {
                 Text(Self.plainText(shown))
@@ -909,26 +913,31 @@ private struct MessageTable: View {
                     .padding(.horizontal, 7).padding(.vertical, 2)
                     .background(level.opacity(scheme == .dark ? 0.16 : 0.11), in: RoundedRectangle(cornerRadius: 5))
                     .fixedSize()
+                    .frame(width: innerW, alignment: align)
             } else if let delta = deltaColor(shown) {
                 Text(verbatim: Self.plainText(shown))
                     .font(.system(size: max(11, base - 0.5), weight: .medium)).monospacedDigit()
                     .foregroundStyle(delta).fixedSize()
+                    .frame(width: innerW, alignment: align)
             } else if isNum {
                 // Numeric cells never wrap (white-space: nowrap, tabular digits).
                 Text(verbatim: Self.plainText(shown))
                     .font(.system(size: max(11, base - 0.5))).monospacedDigit()
                     .foregroundStyle(Theme.text1(scheme))
                     .lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                    .frame(minWidth: innerW, alignment: align)
             } else {
                 Text(Markdown.inline(shown))
                     .font(.system(size: max(11, base - 0.5), weight: column == 0 ? .medium : .regular))
                     .foregroundStyle(Theme.text1(scheme))
+                    .frame(width: innerW, alignment: align)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
         .multilineTextAlignment(textAlign)
-        .frame(minWidth: minW, maxWidth: isNum ? .infinity : (column == 0 ? 220 : 280), maxHeight: .infinity, alignment: align)
         .padding(.horizontal, 12).padding(.vertical, 8)
+        .frame(width: colW, alignment: align)
+        .frame(maxHeight: .infinity, alignment: align)
         .background(sticky ? stickySurface(row: row) : .clear)
         .overlay(alignment: .trailing) { if sticky { Theme.border(scheme).frame(width: 1) } }
         .visualEffect { content, proxy in
@@ -937,6 +946,22 @@ private struct MessageTable: View {
         }
         .zIndex(sticky ? 2 : 0)
         .gridColumnAlignment(align.horizontal)
+    }
+
+    /// Resolves exact concrete widths for every column so the Grid matches `targetWidth` cleanly without
+    /// bloating middle columns or clipping the trailing column.
+    private static func resolvedColumnWidths(natural: [CGFloat], numeric: [Bool], target: CGFloat) -> [CGFloat] {
+        let sum = natural.reduce(0, +)
+        guard sum > 0, target > sum + 1 else { return natural }
+        let spare = target - sum
+        let flexIndices = natural.indices.filter { !numeric[$0] }
+        let targets = flexIndices.isEmpty ? Array(natural.indices) : flexIndices
+        let flexSum = targets.reduce(0) { $0 + natural[$1] }
+        var out = natural
+        for i in targets {
+            out[i] += spare * (flexSum > 0 ? natural[i] / flexSum : 1 / CGFloat(targets.count))
+        }
+        return out
     }
 
     var body: some View {
@@ -956,10 +981,12 @@ private struct MessageTable: View {
         let extra = max(0, targetWidth - baseCol)
         let scrolls = natural > targetWidth + 1
         let canToggleWide = paneLimit > baseCol + 80 && (natural <= paneLimit || fullWidth || scrolls)
+        let colWidths = Self.resolvedColumnWidths(natural: metrics.widths, numeric: metrics.numeric, target: targetWidth)
         #else
         let extra: CGFloat = 0
         let scrolls = natural > 340
         let canToggleWide = false
+        let colWidths = metrics.widths
         #endif
 
         ZStack(alignment: .topTrailing) {
@@ -978,7 +1005,7 @@ private struct MessageTable: View {
                                 ? rawCell + "（≈）"
                                 : (row > 0 && hoistApprox[column] ? rawCell.replacingOccurrences(of: "≈", with: "") : rawCell)
                             cellView(row: row, column: column, shown: shown, isNum: isNum, align: align,
-                                     textAlign: textAlign, minW: metrics.widths[column], scrolls: scrolls)
+                                     textAlign: textAlign, colW: colWidths[column], scrolls: scrolls)
                         }
                     }
                     .background(row == 0 ? Theme.subtle(scheme) : row.isMultiple(of: 2) ? Color.primary.opacity(scheme == .dark ? 0.024 : 0.014) : .clear)
@@ -988,7 +1015,7 @@ private struct MessageTable: View {
                     }
                 }
             }
-            .frame(minWidth: scrolls ? natural : nil)
+            .frame(width: colWidths.reduce(0, +))
         }
         .coordinateSpace(name: "wideTable")
         .background(Theme.canvas(scheme))

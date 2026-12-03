@@ -19,6 +19,7 @@ struct Conversation: View {
         self.toggleSidebar = toggleSidebar; self.changesVisible = changesVisible
         self.toggleChanges = toggleChanges; self.openFile = openFile; self.newInProject = newInProject
         _draft = State(initialValue: Drafts.load(session.key))
+        _images = State(initialValue: Drafts.loadImages(session.key))
         if let cached = ConversationCache.shared.entry(session.key) {
             let h = cached.history
             _events = State(initialValue: h.items); _total = State(initialValue: h.total)
@@ -161,6 +162,7 @@ struct Conversation: View {
             focusToken += 1
         }
         .onChange(of: draft) { _, text in Drafts.save(text, for: session.key) }
+        .onChange(of: images) { _, list in Drafts.saveImages(list, for: session.key) }
         .onReceive(NotificationCenter.default.publisher(for: .oneCodeTour)) { note in
             switch note.userInfo?["command"] as? String {
             case "settings": settingsOpen = true
@@ -1109,9 +1111,11 @@ private struct StopStyle: ButtonStyle {
     }
 }
 
-/// Unsent text per conversation, kept across switching and relaunch.
+/// Unsent text & pasted images per conversation, kept across switching (text also persists across relaunch).
 enum Drafts {
     private static let key = "composer.drafts"
+    private static var imageStore = [String: [DraftImage]]()
+
     static func load(_ session: String) -> String {
         (UserDefaults.standard.dictionary(forKey: key) as? [String: String])?[session] ?? ""
     }
@@ -1122,11 +1126,28 @@ enum Drafts {
         if all.count > 200 { all = Dictionary(uniqueKeysWithValues: all.prefix(200).map { ($0.key, $0.value) }) }
         let before = keys
         UserDefaults.standard.set(all, forKey: key)
-        if before != Set(all.keys) { NotificationCenter.default.post(name: changed, object: nil) }
+        if before != keys { NotificationCenter.default.post(name: changed, object: nil) }
+    }
+    static func loadImages(_ session: String) -> [DraftImage] {
+        imageStore[session] ?? []
+    }
+    static func saveImages(_ list: [DraftImage], for session: String) {
+        let before = keys
+        if list.isEmpty {
+            imageStore[session] = nil
+        } else {
+            imageStore[session] = list
+            // Cap in-memory image drafts to 24 conversations so RAM stays bounded.
+            if imageStore.count > 24, let drop = imageStore.keys.first(where: { $0 != session }) {
+                imageStore[drop] = nil
+            }
+        }
+        if before != keys { NotificationCenter.default.post(name: changed, object: nil) }
     }
     static let changed = Notification.Name("OneCodeDraftsChanged")
     static var keys: Set<String> {
-        Set(((UserDefaults.standard.dictionary(forKey: key) as? [String: String]) ?? [:]).keys)
+        let textKeys = Set(((UserDefaults.standard.dictionary(forKey: key) as? [String: String]) ?? [:]).keys)
+        return textKeys.union(imageStore.keys)
     }
 }
 
