@@ -845,7 +845,7 @@ function codexStoredItem(item) {
   return {kind,...meta,text:text.slice(0,cap),truncated:text.length>cap,images,...(activityType ? {activityType} : {})}
 }
 
-async function sourceRevision(file, agent, after) {
+async function sourceRevision(file, agent, after, noWait = false) {
   // SQLite may publish a new turn in the WAL before checkpointing the database.
   const files = file && fs.existsSync(file) ? [file] : agent==='Codex'
     ? entries(codex).map(e=>e.name).filter(n=>/^thread_history_\d+\.sqlite$/.test(n))
@@ -856,7 +856,7 @@ async function sourceRevision(file, agent, after) {
     catch {return null}
   }))).digest('hex')
   const initial=revision()
-  if (!files.length || after!==initial) return initial
+  if (noWait || !files.length || after!==initial) return initial
   return await new Promise(resolve=>{
     const watchers=[]
     let done=false
@@ -1084,8 +1084,8 @@ function readFilePreview(request) {
 async function searchAllSessions(query) {
   const needle = String(query || '').trim().toLowerCase()
   if (!needle) return {hits:[], scanned:0}
-  for (const scan of Object.values(scanners)) { try { await scan() } catch {} }
-  const sessions = catalog.sort((a,b) => (b.updated || 0) - (a.updated || 0)).slice(0, 120)
+  await scanAgents(Object.keys(scanners), false)
+  const sessions = [...catalog].sort((a,b) => (b.updated || 0) - (a.updated || 0)).slice(0, 120)
   const hits = []
   let scanned = 0
   const deadline = Date.now() + 5500
@@ -1135,8 +1135,43 @@ async function searchAllSessions(query) {
   return {hits, scanned, truncated: hits.length >= 40 || Date.now() > deadline}
 }
 
-async function main() {
-  const request = JSON.parse(Buffer.from(process.argv.at(-1),'base64').toString())
+// In --daemon mode, cache per-agent location maps briefly so rapid history/image/search calls skip rescanning disk.
+const daemonIndexCache = new Map()
+const INDEX_TTL_MS = 4500
+
+async function scanAgents(agentList, forceRefresh = false) {
+  warnings.length = 0; catalog.length = 0; locations.clear(); storedTokenTotals.clear()
+  const now = Date.now()
+  for (const agent of agentList) {
+    const scan = scanners[agent]
+    if (!scan) continue
+    const hit = !forceRefresh && daemonIndexCache.get(agent)
+    if (hit && now - hit.at < INDEX_TTL_MS) {
+      for (const s of hit.catalog) catalog.push(s)
+      for (const [k, v] of hit.locations) locations.set(k, v)
+      for (const [k, v] of hit.storedTokenTotals) storedTokenTotals.set(k, v)
+      for (const w of hit.warnings) warnings.push(w)
+      continue
+    }
+    const prevCat = catalog.length, prevWarn = warnings.length
+    const beforeLoc = new Set(locations.keys()), beforeTok = new Set(storedTokenTotals.keys())
+    try {
+      await scan()
+    } catch (e) {
+      if (agentList.length === 1 && !forceRefresh) throw e
+      warnings.push(agent + ' · ' + e.message)
+    }
+    const agentCat = catalog.slice(prevCat)
+    const agentWarn = warnings.slice(prevWarn)
+    const agentLoc = new Map()
+    for (const [k, v] of locations) if (!beforeLoc.has(k)) agentLoc.set(k, v)
+    const agentTok = new Map()
+    for (const [k, v] of storedTokenTotals) if (!beforeTok.has(k)) agentTok.set(k, v)
+    daemonIndexCache.set(agent, {at: Date.now(), catalog: agentCat, locations: agentLoc, warnings: agentWarn, storedTokenTotals: agentTok})
+  }
+}
+
+async function handle(request) {
   if (request.op==='changes') return gitChanges(request)
   if (request.op==='readFile') return readFilePreview(request)
   if (request.op==='searchAll') return await searchAllSessions(request.query)
@@ -1175,14 +1210,16 @@ async function main() {
   if (request.op==='image' && (!Number.isSafeInteger(request.index) || request.index<0 || !Number.isSafeInteger(request.part) || request.part<0)) throw new Error('附件序号无效')
   if (!viewing && request.op!=='list') throw new Error('Unknown operation')
   if (viewing && !Object.hasOwn(scanners,request.agent)) throw new Error('Unknown agent')
-  for (const [agent,scan] of Object.entries(scanners)) {
-    if (viewing && agent!==request.agent) continue
-    try { await scan() } catch(e) { if (viewing) throw e; warnings.push(agent+' · '+e.message) }
+  await scanAgents(viewing ? [request.agent] : Object.keys(scanners), request.op==='list')
+  if (!viewing) return {sessions:catalog.sort((a,b)=>b.updated-a.updated),warnings:[...warnings]}
+  let file = locations.get(request.agent+'/'+request.id)
+  if (!locations.has(request.agent+'/'+request.id)) {
+    await scanAgents([request.agent], true)
+    file = locations.get(request.agent+'/'+request.id)
   }
-  if (!viewing) return {sessions:catalog.sort((a,b)=>b.updated-a.updated),warnings}
-  const file = locations.get(request.agent+'/'+request.id)
   if (!locations.has(request.agent+'/'+request.id)) throw new Error('会话不在这台主机的索引中')
-  const revision=request.op==='history'?await sourceRevision(file,request.agent,request.after):undefined
+  const daemonMode = process.argv.includes('--daemon') || process.env.ONECODE_DAEMON === '1'
+  const revision=request.op==='history'?await sourceRevision(file,request.agent,request.after,daemonMode):undefined
   // Keep the newest page; only public display fields leave the host.
   const limit = Number.isInteger(request.limit) ? Math.max(1, Math.min(request.limit, 300)) : 300
   const items = []
@@ -1451,10 +1488,115 @@ async function main() {
       }
     }
   }
-  return {items,total,start:Math.max(0,Math.min(total,before)-items.length),usage,warnings,goal,quota,revision,
+  return {items,total,start:Math.max(0,Math.min(total,before)-items.length),usage,warnings:[...warnings],goal,quota,revision,
     todos:latestTodos,
     metrics:{activity,tokens,context}}
-
 }
-try { console.log(JSON.stringify(await main())) }
-catch(e) { console.error(e.message); process.exitCode=1 }
+
+async function runDaemon() {
+  const send = obj => { try { process.stdout.write(JSON.stringify(obj) + '\n') } catch {} }
+  let chain = Promise.resolve()
+  const serialized = fn => {
+    const next = chain.then(fn, fn)
+    chain = next.then(() => {}, () => {})
+    return next
+  }
+  const subs = new Map() // key -> {close()}
+  const closeSub = key => { const s = subs.get(key); if (s) { s.close(); subs.delete(key) } }
+
+  async function subscribe(req) {
+    const key = req.agent + '/' + req.id
+    closeSub(key)
+    const limit = Number.isInteger(req.limit) ? Math.max(1, Math.min(req.limit, 300)) : 300
+    let lastRev = req.after || null
+    let closed = false, timer = null, pushing = false, pending = false
+    const watchFiles = await serialized(async () => {
+      await scanAgents([req.agent], false)
+      let f = locations.get(key)
+      if (!locations.has(key)) { await scanAgents([req.agent], true); f = locations.get(key) }
+      if (f && fs.existsSync(f)) return [f]
+      if (req.agent === 'Codex') {
+        return entries(codex).map(e => e.name).filter(n => /^thread_history_\d+\.sqlite$/.test(n))
+          .flatMap(n => [path.join(codex, n), path.join(codex, n) + '-wal']).filter(p => fs.existsSync(p))
+      }
+      return []
+    })
+    const pushIfChanged = async () => {
+      if (closed) return
+      if (pushing) { pending = true; return }
+      pushing = true
+      try {
+        const data = await serialized(() => handle({op:'history', agent:req.agent, id:req.id, limit}))
+        if (!closed && data && data.revision !== lastRev) {
+          lastRev = data.revision
+          send({event:'history', agent:req.agent, id:req.id, data})
+        }
+      } catch {}
+      pushing = false
+      if (pending && !closed) { pending = false; schedule() }
+    }
+    const schedule = () => {
+      if (closed || timer) return
+      timer = setTimeout(() => { timer = null; void pushIfChanged() }, 120)
+    }
+    const watchers = []
+    for (const wf of watchFiles) {
+      try { watchers.push(fs.watch(wf, schedule).on('error', () => {})) } catch {}
+    }
+    // Lightweight stat fallback (1.5 s) catches NFS / rotated files / newly created WALs without polling history.
+    const statSig = () => watchFiles.map(wf => { try { const st = fs.statSync(wf); return `${st.size}:${st.mtimeMs}` } catch { return '' } }).join('|')
+    let lastSig = statSig()
+    const interval = setInterval(() => {
+      if (closed) return
+      const sig = statSig()
+      if (sig !== lastSig) { lastSig = sig; schedule() }
+    }, 1500)
+    subs.set(key, {
+      close() {
+        closed = true
+        if (timer) clearTimeout(timer)
+        clearInterval(interval)
+        for (const w of watchers) try { w.close() } catch {}
+      }
+    })
+    // Push an immediate snapshot if the file is already ahead of `after`.
+    void pushIfChanged()
+    return {subscribed: true}
+  }
+
+  const rl = createInterface({ input: process.stdin, crlfDelay: Infinity })
+  send({ready: true})
+  rl.on('line', line => {
+    const trimmed = line.trim()
+    if (!trimmed) return
+    let msg
+    try { msg = JSON.parse(trimmed) } catch { return }
+    const id = msg.id, req = msg.req || {}
+    if (req.op === 'ping') { send({id, ok:true, value:{pong:true}}); return }
+    if (req.op === 'subscribe') {
+      subscribe(req).then(v => send({id, ok:true, value:v}), e => send({id, ok:false, error:e?.message || String(e)}))
+      return
+    }
+    if (req.op === 'unsubscribe') {
+      closeSub(req.agent + '/' + req.id)
+      send({id, ok:true, value:{unsubscribed:true}})
+      return
+    }
+    const run = ['changes','readFile','quota','priceRead','priceSave','folders'].includes(req.op)
+      ? Promise.resolve().then(() => handle(req))
+      : serialized(() => handle(req))
+    run.then(value => send({id, ok:true, value}), e => send({id, ok:false, error:e?.message || String(e)}))
+  })
+  rl.on('close', () => {
+    for (const k of [...subs.keys()]) closeSub(k)
+    process.exit(0)
+  })
+}
+
+if (process.argv.includes('--daemon') || process.env.ONECODE_DAEMON === '1') {
+  runDaemon()
+} else {
+  const request = JSON.parse(Buffer.from(process.argv.at(-1),'base64').toString())
+  try { console.log(JSON.stringify(await handle(request))) }
+  catch(e) { console.error(e.message); process.exitCode=1 }
+}

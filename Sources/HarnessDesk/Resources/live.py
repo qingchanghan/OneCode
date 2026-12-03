@@ -308,20 +308,43 @@ def dsh_servers():
             if len(token)==1:yield "http://127.0.0.1:"+str(d["port"]),token[0]
         except (OSError,KeyError,ValueError):continue
 
-async def deepseek(req):
+_DSH_SESSION = None
+_DSH_COOKIES = {} # origin -> cookies
+
+async def get_dsh_http():
+    global _DSH_SESSION
+    if _DSH_SESSION is None or _DSH_SESSION.closed:
+        _DSH_SESSION = aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar())
+    return _DSH_SESSION
+
+async def deepseek(req, reuse_http=False):
     sid=req.get("id")
-    async with aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar()) as session:
+    session = await get_dsh_http() if reuse_http else aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar())
+    try:
         for origin,launch_token in dsh_servers():
-            # Use the published per-process connect flow; credentials stay on this host.
-            async with session.get(origin+"/connect",params={"token":launch_token},allow_redirects=False) as r:
-                if r.status!=302 or not r.cookies:continue
-                cookies={name:m.value for name,m in r.cookies.items()}
+            cookies = _DSH_COOKIES.get(origin) if reuse_http else None
+            if not cookies:
+                # Use the published per-process connect flow; credentials stay on this host.
+                async with session.get(origin+"/connect",params={"token":launch_token},allow_redirects=False) as r:
+                    if r.status!=302 or not r.cookies:continue
+                    cookies={name:m.value for name,m in r.cookies.items()}
+                if reuse_http: _DSH_COOKIES[origin] = cookies
             async def rpc(method,args):
+                nonlocal cookies
                 rid=str(uuid.uuid4())
-                async with session.post(origin+"/api/"+method,cookies=cookies,allow_redirects=False,
-                    json={"type":"client-request","rpcId":rid,"method":method,"payload":{"args":args}}) as r:
-                    if r.status!=200:raise NativeError("DeepSeek 请求失败（HTTP %d）"%r.status)
-                    d=await r.json()
+                for attempt in range(2):
+                    async with session.post(origin+"/api/"+method,cookies=cookies,allow_redirects=False,
+                        json={"type":"client-request","rpcId":rid,"method":method,"payload":{"args":args}}) as r:
+                        if r.status in (302, 401, 403) and reuse_http and attempt == 0:
+                            # Refresh expired DSH cookie once transparently.
+                            async with session.get(origin+"/connect",params={"token":launch_token},allow_redirects=False) as cr:
+                                if cr.status!=302 or not cr.cookies: raise NativeError("DeepSeek 认证失败")
+                                cookies={name:m.value for name,m in cr.cookies.items()}
+                                _DSH_COOKIES[origin] = cookies
+                            continue
+                        if r.status!=200:raise NativeError("DeepSeek 请求失败（HTTP %d）"%r.status)
+                        d=await r.json()
+                        break
                 result=d.get("result",{})
                 if d.get("rpcId")!=rid or not result.get("ok"):
                     raise NativeError("原生 DeepSeek 服务未接受 "+method)
@@ -382,6 +405,9 @@ async def deepseek(req):
             await rpc("session/prompt",{"request":{"sessionId":sid,"requestId":str(uuid.uuid4()),
                 "mode":mode,"content":parts}})
             return {"accepted":True,"mode":mode}
+    finally:
+        if not reuse_http:
+            await session.close()
     if req["op"] == "create":
         raise NativeError("这台主机没有可用的 DeepSeek Web Host，请先启动原生 DeepSeek Harness")
     if req["op"]=="status":return {"connected":False,"running":False,"detail":"未连接到拥有此会话的原生 DeepSeek 服务"}
@@ -536,12 +562,25 @@ def cli_failed(agent, log_path):
         return agent + " 在这台机器上未登录或登录已失效，请先在终端里登录后再发送"
     return ""
 
-async def dispatch(req):
+async def dispatch(req, reuse_http=False):
+    if req.get("op") == "ping":
+        return {"pong": True}
+    if req.get("op") == "batchStatus":
+        # Fast multi-session status check over one persistent connection (0.3 ms/DSH session, concurrent Codex checks).
+        items = req.get("sessions") or []
+        async def one(item):
+            try:
+                r = await asyncio.wait_for(dispatch({"op": "status", "agent": item["agent"], "id": item["id"]}, reuse_http=reuse_http), 6)
+                return {"agent": item["agent"], "id": item["id"], "connected": bool(r.get("connected")), "running": bool(r.get("running"))}
+            except Exception:
+                return {"agent": item["agent"], "id": item["id"], "connected": False, "running": False}
+        results = await asyncio.gather(*(one(x) for x in items[:30]))
+        return {"statuses": list(results)}
     if req.get("op") == "create":
         req["project"] = project_directory(req.get("project"))
         if req["agent"] == "Codex":
             result = await stdio_codex(req) if req.get("localDesktop") else await codex(req)
-        elif req["agent"] == "DeepSeek Harness": result = await deepseek(req)
+        elif req["agent"] == "DeepSeek Harness": result = await deepseek(req, reuse_http=reuse_http)
         elif req["agent"] in ("Claude Code","Antigravity"): result = await new_cli_session(req)
         else: raise NativeError("未知 Agent")
         return dict(result, project=req["project"])
@@ -558,19 +597,66 @@ async def dispatch(req):
         if req["agent"]!="Codex":raise NativeError("仅 Codex 支持此队列")
         return await stdio_codex(req)
     if req["agent"]=="Codex":return await codex(req)
-    if req["agent"]=="DeepSeek Harness":return await deepseek(req)
+    if req["agent"]=="DeepSeek Harness":return await deepseek(req, reuse_http=reuse_http)
     if req["agent"] in ("Claude Code","Antigravity") and req["op"] in ("status","send","steer","interrupt"): return await cli_session(req)
     return {"connected":False,"running":False,"detail":"当前只支持历史阅读"}
 
+async def daemon_loop():
+    """Persistent NDJSON multiplexer: keeps aiohttp & DSH cookies warm, runs RPCs concurrently, exits cleanly on stdin EOF."""
+    import sys
+    loop = asyncio.get_running_loop()
+    def send(obj):
+        sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+
+    async def handle_msg(msg):
+        rid = msg.get("id")
+        req = msg.get("req") or {}
+        limit = 180 if req.get("op") == "create" else 30
+        try:
+            val = await asyncio.wait_for(dispatch(req, reuse_http=True), limit)
+            send({"id": rid, "ok": True, "value": val})
+        except NativeError as exc:
+            send({"id": rid, "ok": False, "error": str(exc)})
+        except asyncio.TimeoutError:
+            send({"id": rid, "ok": False, "error": "未在时限内收到原生确认，请先查看最近会话再决定是否重试"})
+        except (UnicodeError, PermissionError, FileNotFoundError) as exc:
+            send({"id": rid, "ok": False, "error": "原生服务出错（%s：%s）" % (type(exc).__name__, str(exc)[:160])})
+        except (OSError, aiohttp.ClientError, ValueError, KeyError) as exc:
+            send({"id": rid, "ok": False, "error": "原生服务连接失败（%s）；请核对主机与运行版本。" % type(exc).__name__})
+        except Exception as exc:
+            send({"id": rid, "ok": False, "error": str(exc)[:240]})
+
+    tasks = set()
+    send({"ready": True})
+    try:
+        while True:
+            raw = await loop.run_in_executor(None, sys.stdin.buffer.readline)
+            if not raw: break
+            line = raw.decode("utf-8", errors="replace").strip()
+            if not line: continue
+            try: msg = json.loads(line)
+            except Exception: continue
+            t = asyncio.create_task(handle_msg(msg))
+            tasks.add(t)
+            t.add_done_callback(tasks.discard)
+    finally:
+        for t in list(tasks): t.cancel()
+        if _DSH_SESSION is not None and not _DSH_SESSION.closed:
+            await _DSH_SESSION.close()
+
 if __name__=="__main__":
     import sys
-    try:
-        request=json.loads(sys.stdin.buffer.read())
-        print(json.dumps(asyncio.run(asyncio.wait_for(dispatch(request), 180 if request.get("op")=="create" else 25))))
-    except NativeError as exc:sys.exit(str(exc))
-    except asyncio.TimeoutError:sys.exit("未在时限内收到原生确认，请先查看最近会话再决定是否重试")
-    except (UnicodeError,PermissionError,FileNotFoundError) as exc:
-        sys.exit("原生服务出错（%s：%s）"%(type(exc).__name__,str(exc)[:160]))
-    except (OSError,aiohttp.ClientError,ValueError,KeyError) as exc:
-        # aiohttp exceptions can contain a URL issued for pairing.
-        sys.exit("原生服务连接失败（%s）；请核对主机与运行版本。"%type(exc).__name__)
+    if "--daemon" in sys.argv or os.environ.get("ONECODE_DAEMON") == "1":
+        asyncio.run(daemon_loop())
+    else:
+        try:
+            request=json.loads(sys.stdin.buffer.read())
+            print(json.dumps(asyncio.run(asyncio.wait_for(dispatch(request), 180 if request.get("op")=="create" else 25))))
+        except NativeError as exc:sys.exit(str(exc))
+        except asyncio.TimeoutError:sys.exit("未在时限内收到原生确认，请先查看最近会话再决定是否重试")
+        except (UnicodeError,PermissionError,FileNotFoundError) as exc:
+            sys.exit("原生服务出错（%s：%s）"%(type(exc).__name__,str(exc)[:160]))
+        except (OSError,aiohttp.ClientError,ValueError,KeyError) as exc:
+            # aiohttp exceptions can contain a URL issued for pairing.
+            sys.exit("原生服务连接失败（%s）；请核对主机与运行版本。"%type(exc).__name__)

@@ -45,11 +45,16 @@ import UserNotifications
                 guard let self else { return }
                 let pending = self.sessions.values.filter { $0.key != self.visible }
                 if self.running.isEmpty { self.loop = nil; return }
-                for session in pending {
-                    guard let owner: Owner = try? await Worker.call(["--host", session.host, "status", session.agent, session.id]) else { continue }
-                    if !owner.running && self.running.contains(session.key) {
-                        self.running.remove(session.key); self.sessions[session.key] = nil
-                        self.finished(session, reply: nil)
+                let byHost = Dictionary(grouping: pending, by: \.host)
+                for (host, group) in byHost {
+                    guard let map = await HostConnectionPool.shared.batchStatus(
+                        host: host, sessions: group.map { ($0.agent, $0.id) }
+                    ) else { continue }
+                    for session in group {
+                        if map[session.key] == false && self.running.contains(session.key) {
+                            self.running.remove(session.key); self.sessions[session.key] = nil
+                            self.finished(session, reply: nil)
+                        }
                     }
                 }
             }

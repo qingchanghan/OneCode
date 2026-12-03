@@ -144,16 +144,39 @@ struct Conversation: View {
         }
         .task {
             // If a freshly cached page is already painted, let the UI finish its switch frame cleanly
-            // before spawning background refresh subprocesses.
+            // before sending the initial RPC over the persistent channel.
             if !events.isEmpty && owner?.running != true,
                let cached = ConversationCache.shared.entry(session.key),
                Date().timeIntervalSince(cached.stamp) < 8 {
-                try? await Task.sleep(nanoseconds: 250_000_000)
+                try? await Task.sleep(nanoseconds: 120_000_000)
             }
+            await refresh(waitForChange: false)
+            guard !Task.isCancelled else { return }
+
+            // Real-time push stream over the persistent host.mjs --daemon pipe (instant fs.watch updates, zero polling!).
+            let pushTask = Task {
+                let stream = HostConnectionPool.shared.subscribeHistory(
+                    host: session.host, agent: session.agent, id: session.id, limit: 300, after: sourceRevision
+                )
+                for await h in stream {
+                    guard !Task.isCancelled else { return }
+                    if before == nil {
+                        applyHistory(h, cursor: nil)
+                        if session.canControl { await refreshStatus() }
+                    }
+                }
+            }
+            defer { pushTask.cancel() }
+
+            // Lightweight live status heartbeat over persistent live.py --daemon (~15 ms local / ~48 ms H20).
             while !Task.isCancelled {
-                await refresh(waitForChange: true)
-                let delay: UInt64 = sourceRevision != nil && before == nil && trouble.isEmpty ? 100_000_000 : 3_000_000_000
-                do { try await Task.sleep(nanoseconds: delay) } catch { return }
+                let interval: UInt64 = (owner?.running == true || !pending.isEmpty) ? 3_000_000_000 : 10_000_000_000
+                do { try await Task.sleep(nanoseconds: interval) } catch { return }
+                if !trouble.isEmpty {
+                    await refresh(waitForChange: false)
+                } else if session.canControl {
+                    await refreshStatus()
+                }
             }
         }
         .onPasteCommand(of: [.png, .jpeg, .tiff, .image, .fileURL]) { providers in
@@ -829,6 +852,46 @@ struct Conversation: View {
         }
         await history
     }
+    private func refreshStatus() async {
+        guard session.canControl else { return }
+        do {
+            let value: Owner = try await Worker.call(args + ["status", session.agent, session.id])
+            guard !Task.isCancelled else { return }
+            owner = value; ownerError = ""
+            RunWatcher.shared.observe(session, running: value.running,
+                                      lastReply: events.last { $0.kind == "assistant" && !$0.isActivity }?.text)
+            ConversationCache.shared.store(session.key, owner: value)
+        } catch {
+            if !Task.isCancelled { owner = nil; ownerError = error.localizedDescription }
+        }
+    }
+
+    private func applyHistory(_ h: History, cursor: Int?) {
+        let unchanged = sourceRevision != nil && sourceRevision == h.revision && !events.isEmpty && pageStart == h.start
+        sourceRevision = h.revision
+        if cursor == nil { ConversationCache.shared.store(session.key, history: h) }
+        pageStart = h.start
+        if !unchanged && events != h.items {
+            // Decide before the new rows change the layout, which would make us look scrolled up.
+            let stick = following && cursor == nil
+            // New messages at the end fade in; a page swap (switching, paging) is instant.
+            let appending = cursor == nil && !events.isEmpty && h.items.count >= events.count && h.start == pageStart
+            if appending, let animation = Theme.quick { withAnimation(animation) { events = h.items } } else { events = h.items }
+            revision += 1
+            if stick { scrollRequest += 1 }
+        }
+        if !pending.isEmpty {
+            let recorded = Set(h.items.filter { $0.kind == "user" }.suffix(6).map { $0.displayText.trimmingCharacters(in: .whitespacesAndNewlines) })
+            pending.removeAll { recorded.contains($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        }
+        total = h.total; usage = h.usage; metrics = h.metrics; goal = h.goal; quota = h.quota; trouble = ""
+        if cursor == nil {
+            let nextTodos = h.todos ?? []
+            if nextTodos != todos { todos = nextTodos }
+        }
+        loading = false
+    }
+
     func loadHistory(waitForChange: Bool = false) async {
         historyRequest += 1
         let request = historyRequest
@@ -839,28 +902,7 @@ struct Conversation: View {
             let watch = waitForChange && cursor == nil ? (sourceRevision.map { ["--after", $0] } ?? []) : []
             let h: History = try await Worker.call(args + ["history", session.agent, session.id] + paging + watch)
             guard request == historyRequest, cursor == before, !Task.isCancelled else { return }
-            let unchanged = sourceRevision != nil && sourceRevision == h.revision && !events.isEmpty && pageStart == h.start
-            sourceRevision = h.revision
-            if cursor == nil { ConversationCache.shared.store(session.key, history: h) }
-            pageStart = h.start
-            if !unchanged && events != h.items {
-                // Decide before the new rows change the layout, which would make us look scrolled up.
-                let stick = following && cursor == nil
-                // New messages at the end fade in; a page swap (switching, paging) is instant.
-                let appending = cursor == nil && !events.isEmpty && h.items.count >= events.count && h.start == pageStart
-                if appending, let animation = Theme.quick { withAnimation(animation) { events = h.items } } else { events = h.items }
-                revision += 1
-                if stick { scrollRequest += 1 }
-            }
-            if !pending.isEmpty {
-                let recorded = Set(h.items.filter { $0.kind == "user" }.suffix(6).map { $0.displayText.trimmingCharacters(in: .whitespacesAndNewlines) })
-                pending.removeAll { recorded.contains($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
-            }
-            total = h.total; usage = h.usage; metrics = h.metrics; goal = h.goal; quota = h.quota; trouble = ""
-            if cursor == nil {
-                let nextTodos = h.todos ?? []
-                if nextTodos != todos { todos = nextTodos }
-            }
+            applyHistory(h, cursor: cursor)
         } catch { if request == historyRequest && !Task.isCancelled { trouble = error.localizedDescription } }
     }
     private func loadInfo() async {

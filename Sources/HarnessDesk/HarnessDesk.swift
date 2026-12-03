@@ -23,6 +23,10 @@ enum ClientError: LocalizedError {
 
 enum Worker {
     static func call<T: Decodable>(_ args: [String], input: String = "") async throws -> T {
+        if ProcessInfo.processInfo.environment["ONECODE_NO_DAEMON"] != "1",
+           let data = try await HostConnectionPool.shared.call(args: args, input: input) {
+            return try JSONDecoder().decode(T.self, from: data)
+        }
         let folder = Bundle.main.resourceURL?.appendingPathComponent("Engine")
         let packaged = folder?.appendingPathComponent("hdesk.py")
         let script: URL
