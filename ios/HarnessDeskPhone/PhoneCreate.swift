@@ -8,13 +8,21 @@ struct PhoneCreate: View {
     let complete: (PhoneSession, String?) -> Void
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var scheme
-    @State private var target = ""
+    @AppStorage("phone.new.target") private var target = ""
     @AppStorage("phone.new.agent") private var agent = "Codex"
-    @State private var project = ""
-    @State private var message = ""
+    @AppStorage("phone.new.project") private var project = ""
+    @AppStorage("phone.new.message") private var message = ""
     @State private var error = ""
     @State private var busy = false
     @FocusState private var editing: Bool
+
+    private var targetSummary: String {
+        let m = machines.first { $0.id == destination }?.name ?? "开发机"
+        let p = project.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parts = p.split(separator: "/")
+        let shortP = p.isEmpty ? "未选择目录" : (parts.count > 2 ? parts.suffix(2).joined(separator: "/") : p)
+        return "\(agent) · \(m) · \(shortP)"
+    }
 
     private var destination: String {
         target.isEmpty ? (machines.first { $0.id == relay.target && $0.online }?.id ?? machines.first { $0.online }?.id ?? relay.target) : target
@@ -61,7 +69,7 @@ struct PhoneCreate: View {
                                 Button { project = path } label: {
                                     HStack(spacing: 8) {
                                         Image(systemName: project == path ? "checkmark.circle.fill" : "clock.arrow.circlepath")
-                                            .foregroundStyle(project == path ? DeskInk.jade : .secondary)
+                                            .foregroundStyle(project == path ? Theme.accent(scheme) : .secondary)
                                         VStack(alignment: .leading, spacing: 1) {
                                             Text(URL(fileURLWithPath: path).lastPathComponent).font(.footnote.weight(.medium))
                                             Text(path).font(.caption2).foregroundStyle(.secondary).lineLimit(1).truncationMode(.head)
@@ -83,6 +91,15 @@ struct PhoneCreate: View {
                                 Label("Mac 本机的 Codex 会话创建后只读，请在 Codex 中发送。", systemImage: "info.circle")
                                     .font(.caption).foregroundStyle(.secondary)
                             }
+                        }
+                    }
+                    HStack(spacing: 6) {
+                        Image(systemName: "target").font(.caption).foregroundStyle(.secondary)
+                        Text(verbatim: "执行目标：\(targetSummary)").font(.caption.monospaced()).foregroundStyle(.secondary)
+                            .lineLimit(1).truncationMode(.middle)
+                        Spacer(minLength: 4)
+                        if !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Button("丢弃草稿", role: .destructive) { message = "" }.font(.caption)
                         }
                     }
                     if !error.isEmpty {

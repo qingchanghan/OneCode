@@ -1288,11 +1288,17 @@ struct FilePreviewPane: View {
     @State private var error: String?
     @State private var loading = true
     @State private var hideCommentCard = false
+    @State private var renderMarkdown = true
+    @State private var wrapCode = false
 
     private var displayName: String {
         URL(fileURLWithPath: payload?.path ?? target.path).lastPathComponent
     }
     private var resolvedPath: String { payload?.path ?? target.path }
+    private var isMarkdownFile: Bool {
+        let ext = URL(fileURLWithPath: resolvedPath).pathExtension.lowercased()
+        return ext == "md" || ext == "markdown"
+    }
     private var activeComment: Markdown.CodeComment? {
         guard let list = target.reviewComments, list.indices.contains(target.reviewIndex) else { return nil }
         return list[target.reviewIndex]
@@ -1332,6 +1338,22 @@ struct FilePreviewPane: View {
                 Text(verbatim: displayName).font(.system(size: 13, weight: .semibold)).lineLimit(1).truncationMode(.middle)
                     .layoutPriority(1)
                 Spacer(minLength: 4)
+                if payload?.kind == "text" {
+                    if isMarkdownFile {
+                        Button { renderMarkdown.toggle() } label: {
+                            Text(renderMarkdown ? "源码" : "预览").font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(Theme.accent(scheme))
+                                .padding(.horizontal, 6).frame(height: 22)
+                                .background(Theme.accentSoft(scheme), in: RoundedRectangle(cornerRadius: 5))
+                        }.buttonStyle(.plain).help(renderMarkdown ? "查看 Markdown 源码" : "渲染 Markdown 预览").fixedSize()
+                    }
+                    if !isMarkdownFile || !renderMarkdown {
+                        Button { wrapCode.toggle() } label: {
+                            Image(systemName: "text.word.spacing")
+                                .foregroundStyle(wrapCode ? Theme.accent(scheme) : Theme.text2(scheme))
+                        }.help(wrapCode ? "取消自动换行" : "自动换行").accessibilityLabel("自动换行")
+                    }
+                }
                 Button { Clipboard.copy(resolvedPath) } label: { Image(systemName: "doc.on.doc") }
                     .help("复制路径").accessibilityLabel("复制路径")
                 if host == "local", let p = payload?.path {
@@ -1412,10 +1434,20 @@ struct FilePreviewPane: View {
                                     "swift": "swift", "rs": "rust", "go": "go", "sh": "bash", "json": "json",
                                     "md": "markdown", "yml": "yaml", "yaml": "yaml", "css": "css", "html": "html"][ext] ?? ext
                         VStack(spacing: 0) {
-                            NativeCodePreview(text: payload.text ?? "", language: lang,
-                                              targetLine: target.line, endLine: target.endLine, dark: scheme == .dark)
-                                .id(target.id)
+                            if isMarkdownFile && renderMarkdown {
+                                ScrollView {
+                                    MarkdownView(text: payload.text ?? "")
+                                        .padding(18)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            } else {
+                                NativeCodePreview(text: payload.text ?? "", language: lang,
+                                                  targetLine: target.line, endLine: target.endLine,
+                                                  wrap: wrapCode, dark: scheme == .dark)
+                                    .id("\(target.id)-\(wrapCode)")
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            }
                             if payload.truncated == true {
                                 Divider()
                                 HStack {
@@ -1440,7 +1472,7 @@ struct FilePreviewPane: View {
             }
         }
         .background(DeskInk.paper(scheme))
-        .task(id: target.id) { hideCommentCard = false; await load() }
+        .task(id: target.id) { hideCommentCard = false; renderMarkdown = target.line == nil; await load() }
     }
 
     private func reviewCallout(_ comment: Markdown.CodeComment, index: Int, total: Int) -> some View {
@@ -1514,6 +1546,7 @@ private struct NativeCodePreview: NSViewRepresentable {
     let language: String
     let targetLine: Int?
     var endLine: Int? = nil
+    var wrap: Bool = false
     let dark: Bool
 
     final class TextView: NSTextView {
@@ -1538,7 +1571,7 @@ private struct NativeCodePreview: NSViewRepresentable {
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 880, height: 600))
         scroll.hasVerticalScroller = true
-        scroll.hasHorizontalScroller = true
+        scroll.hasHorizontalScroller = !wrap
         scroll.autohidesScrollers = true
         scroll.drawsBackground = false
         let tv = TextView(frame: NSRect(x: 0, y: 0, width: 880, height: 600))
@@ -1546,11 +1579,12 @@ private struct NativeCodePreview: NSViewRepresentable {
         tv.isSelectable = true
         tv.drawsBackground = false
         tv.isVerticallyResizable = true
-        tv.isHorizontallyResizable = true
-        tv.minSize = NSSize(width: 600, height: 0)
+        tv.isHorizontallyResizable = !wrap
+        tv.autoresizingMask = wrap ? [.width] : []
+        tv.minSize = NSSize(width: wrap ? 200 : 600, height: 0)
         tv.textContainerInset = NSSize(width: 14, height: 12)
-        tv.textContainer?.widthTracksTextView = false
-        tv.textContainer?.containerSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        tv.textContainer?.widthTracksTextView = wrap
+        tv.textContainer?.containerSize = NSSize(width: wrap ? 420 : CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         tv.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         scroll.documentView = tv
         populate(tv, in: scroll)
@@ -1603,7 +1637,7 @@ private struct NativeCodePreview: NSViewRepresentable {
             targetEndOffset.map { hi in NSRange(location: lo, length: max(1, hi - lo)) }
         }
         tv.textStorage?.setAttributedString(out)
-        if let layout = tv.layoutManager, let container = tv.textContainer {
+        if !wrap, let layout = tv.layoutManager, let container = tv.textContainer {
             layout.ensureLayout(for: container)
             let used = layout.usedRect(for: container)
             let w = max(ceil(used.width) + 40, max(scroll.contentSize.width, 720))

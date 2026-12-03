@@ -977,6 +977,11 @@ enum MarkdownAttributed {
                         line.addAttribute(.paragraphStyle, value: style(indent: indent, after: 4, blocks: wrap), range: NSRange(location: 0, length: line.length))
                         out.append(line)
                     }
+                case .visualize(let title, let path, _):
+                    let line = NSMutableAttributedString(string: "✦ " + title + "\n", attributes: [.font: body, .foregroundColor: Theme.inkNS])
+                    line.addAttribute(.paragraphStyle, value: style(indent: indent, after: 6, blocks: wrap), range: NSRange(location: 0, length: line.length))
+                    line.addAttribute(.mdRaw, value: "[\(title)](\(path))", range: NSRange(location: 0, length: line.length))
+                    out.append(line)
                 case .list(let ordered, let start, let items):
                     let digits = String(start + items.count - 1).count
                     let marker: CGFloat = ordered ? CGFloat(digits) * size * 0.62 + size * 0.9 : size * 1.2
@@ -1069,6 +1074,9 @@ enum MarkdownAttributed {
                             let font = r == 0 ? NSFont.systemFont(ofSize: size - 1, weight: .medium)
                                 : number ? NSFont.monospacedDigitSystemFont(ofSize: size - 0.5, weight: .regular) : NSFont.systemFont(ofSize: size - 0.5)
                             var raw = column < cells.count ? cells[column].trimmingCharacters(in: .whitespaces) : ""
+                            if raw.contains("<br") || raw.contains("<BR") {
+                                raw = raw.replacingOccurrences(of: #"<br\s*/?>"#, with: "\u{2028}", options: [.regularExpression, .caseInsensitive])
+                            }
                             if r == 0 && hoistApprox[column] && !raw.contains("≈") { raw += "（≈）" }
                             else if r > 0 && hoistApprox[column] { raw = raw.replacingOccurrences(of: "≈", with: "") }
 

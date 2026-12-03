@@ -167,19 +167,28 @@ private typealias NativeHTMLView = UIViewRepresentable
 #endif
 private struct StaticHTMLPage: NativeHTMLView {
     let html: String
+    var allowInlineScripts = false
     func makeCoordinator() -> PreviewPolicy { PreviewPolicy() }
     private func make(_ policy: PreviewPolicy) -> WKWebView {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
-        config.defaultWebpagePreferences.allowsContentJavaScript = false
-        let web = WKWebView(frame: .zero, configuration: config)
+        config.defaultWebpagePreferences.allowsContentJavaScript = allowInlineScripts
+        let web = WKWebView(frame: NSRect(x: 0, y: 0, width: 760, height: 440), configuration: config)
         web.navigationDelegate = policy
-        let escaped = html.replacingOccurrences(of: "&", with: "&amp;")
-            .replacingOccurrences(of: "\"", with: "&quot;").replacingOccurrences(of: "<", with: "&lt;")
-        let page = """
-        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; frame-src about:; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
-        <style>body{margin:0}iframe{display:block;width:100vw;height:100vh;border:0}</style>
-        <iframe sandbox="" referrerpolicy="no-referrer" srcdoc="\(escaped)"></iframe>
+        let scriptSrc = allowInlineScripts ? " script-src 'unsafe-inline';" : ""
+        let csp = "default-src 'none'; img-src data:; style-src 'unsafe-inline';\(scriptSrc) font-src data:; form-action 'none'; base-uri 'none'"
+        let hasDoc = html.lowercased().contains("<html")
+        let page = hasDoc ? html : """
+        <!doctype html>
+        <html style="color-scheme:light dark">
+        <head>
+        <meta charset="utf-8">
+        <meta name="color-scheme" content="light dark">
+        <meta http-equiv="Content-Security-Policy" content="\(csp)">
+        <style>html,body{margin:0;padding:12px;background:Canvas;color:CanvasText;font-family:-apple-system,BlinkMacSystemFont,sans-serif}</style>
+        </head>
+        <body>\(html)</body>
+        </html>
         """
         web.loadHTMLString(page, baseURL: nil)
         return web
@@ -487,6 +496,8 @@ extension Markdown {
                         let tag = c.severity.map { "[\($0)] " } ?? ""
                         return "\(tag)\(c.cleanTitle) (\(c.shortLocation))\n\(c.body)"
                     }
+                case .visualize(let title, let path, _):
+                    return ["[可视化] \(title) (\(path))"]
                 case .table(let header, _, let rows):
                     return ([header] + rows).map { $0.map { String(inline($0).characters) }.joined(separator: "\t") }
                 case .list(let ordered, let start, let items):
@@ -684,11 +695,12 @@ struct MarkdownView: View {
     /// (inline images, HTML live previews, or wide tables).
     private static func needsSwiftUI(_ block: Markdown.Block) -> Bool {
         switch block {
-        case .image, .codeComments: return true
+        case .image, .codeComments, .visualize: return true
         case .code(let language, let code):
             if language.lowercased() == "html" { return true }
-            // Long multi-line code/command blocks route to CodePanel so wide monitors can expand them cleanly.
-            return code.split(separator: "\n", omittingEmptySubsequences: false).contains { $0.count > 88 }
+            // Only route genuinely long multi-line code/command blocks (3+ lines with >105 char lines) to CodePanel for wide expansion.
+            let lines = code.split(separator: "\n", omittingEmptySubsequences: false)
+            return lines.count >= 3 && lines.contains { $0.count > 105 }
         case .table(let header, _, let rows): return MessageTable.needsWideLayout(header: header, rows: rows)
         case .quote(let inner): return inner.contains(where: needsSwiftUI)
         case .list(_, _, let items): return items.contains { $0.blocks.contains(where: needsSwiftUI) }
@@ -745,6 +757,8 @@ private struct MarkdownBlock: View {
             MarkdownImage(alt: alt, source: source)
         case .codeComments(let comments):
             CodeCommentsCard(comments: comments)
+        case .visualize(let title, let path, let mode):
+            VisualizeCard(title: title, path: path, mode: mode)
         case .rule:
             Divider().padding(.vertical, 4)
         case .table(let header, let alignments, let rows):
@@ -961,7 +975,8 @@ private struct MessageTable: View {
                             let explicit = column < alignments.count ? alignments[column] : 0
                             let align: Alignment = explicit == 1 ? .center : (explicit == 2 || isNum) ? .trailing : .leading
                             let textAlign: TextAlignment = explicit == 1 ? .center : (explicit == 2 || isNum) ? .trailing : .leading
-                            let rawCell = column < rows[row].count ? rows[row][column].trimmingCharacters(in: .whitespaces) : ""
+                            let rawCell = (column < rows[row].count ? rows[row][column].trimmingCharacters(in: .whitespaces) : "")
+                                .replacingOccurrences(of: #"<br\s*/?>"#, with: "\n", options: [.regularExpression, .caseInsensitive])
                             let shown: String = row == 0 && hoistApprox[column] && !rawCell.contains("≈")
                                 ? rawCell + "（≈）"
                                 : (row > 0 && hoistApprox[column] ? rawCell.replacingOccurrences(of: "≈", with: "") : rawCell)
@@ -987,7 +1002,7 @@ private struct MessageTable: View {
                 Image(systemName: fullWidth ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
                     .font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.text3(scheme))
                     .frame(width: 22, height: 22)
-                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 5))
+                    .background(Theme.raised(scheme), in: RoundedRectangle(cornerRadius: 5))
                     .overlay { RoundedRectangle(cornerRadius: 5).strokeBorder(Theme.border(scheme), lineWidth: 0.6) }
             }.buttonStyle(.plain).padding(5).help(fullWidth ? "恢复正文列宽" : "展开至主区域全宽")
         }
@@ -1116,6 +1131,95 @@ struct CodeCommentsCard: View {
     }
 }
 
+/// Interactive Codex HTML visualization card (`\u{E200}visualize\u{E202}{...}\u{E201}`).
+/// Embeds a live WKWebView preview on local Mac when the HTML file exists, widening cleanly on `mode == "wide"`.
+struct VisualizeCard: View {
+    let title: String
+    let path: String
+    let mode: String
+    @Environment(\.localFiles) private var localFiles
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.transcriptMainWidth) private var mainWidth
+    @Environment(\.openLink) private var openLink
+    @State private var collapsed = false
+
+    private var localHTML: String? {
+        #if os(macOS)
+        guard localFiles, FileManager.default.fileExists(atPath: path) else { return nil }
+        return try? String(contentsOfFile: path, encoding: .utf8)
+        #else
+        return nil
+        #endif
+    }
+
+    var body: some View {
+        #if os(macOS)
+        let paneLimit = max(704, mainWidth - 56)
+        let baseCol = min(760, paneLimit)
+        let extra: CGFloat = (mode == "wide" && !collapsed && localHTML != nil && paneLimit > baseCol + 60)
+            ? min(paneLimit - baseCol, 360) : 0
+        #else
+        let extra: CGFloat = 0
+        #endif
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: "sparkles.rectangle.stack").font(.system(size: 12.5)).foregroundStyle(Theme.accent(scheme))
+                Text(verbatim: title).font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.text1(scheme))
+                    .lineLimit(1).truncationMode(.middle)
+                Spacer(minLength: 6)
+                #if os(macOS)
+                if localFiles && FileManager.default.fileExists(atPath: path) {
+                    Button { NSWorkspace.shared.open(URL(fileURLWithPath: path)) } label: {
+                        HStack(spacing: 3) {
+                            Text("浏览器打开").font(.system(size: 11))
+                            Image(systemName: "arrow.up.forward").font(.system(size: 9.5))
+                        }
+                        .foregroundStyle(Theme.accent(scheme))
+                        .padding(.horizontal, 7).frame(height: 22)
+                        .background(Theme.accentSoft(scheme), in: RoundedRectangle(cornerRadius: 5))
+                    }.buttonStyle(.plain)
+                }
+                if let openLink {
+                    Button("源码") { openLink(path) }
+                        .buttonStyle(.plain).font(.system(size: 11.5)).foregroundStyle(Theme.text2(scheme))
+                }
+                if localHTML != nil {
+                    Button { withAnimation(Theme.spring) { collapsed.toggle() } } label: {
+                        Image(systemName: "chevron.up").font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.text3(scheme))
+                            .rotationEffect(.degrees(collapsed ? 180 : 0))
+                    }.buttonStyle(.plain).help(collapsed ? "展开可视化" : "收起可视化")
+                }
+                #endif
+            }
+            .padding(.horizontal, 13).padding(.vertical, 9)
+
+            #if os(macOS)
+            if !collapsed, let html = localHTML {
+                Divider().opacity(0.6)
+                StaticHTMLPage(html: html, allowInlineScripts: true).id(path).frame(height: 460)
+            } else if localHTML == nil {
+                Divider().opacity(0.5)
+                HStack(spacing: 6) {
+                    Text(verbatim: path).font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(Theme.text3(scheme)).lineLimit(1).truncationMode(.middle)
+                    Spacer()
+                }.padding(.horizontal, 13).padding(.vertical, 7)
+            }
+            #else
+            Divider().opacity(0.5)
+            Text(verbatim: path).font(.system(size: 11, design: .monospaced))
+                .foregroundStyle(Theme.text3(scheme)).lineLimit(1).truncationMode(.middle)
+                .padding(.horizontal, 13).padding(.vertical, 7)
+            #endif
+        }
+        .background(Theme.raised(scheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay { RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.border(scheme), lineWidth: 0.8) }
+        .padding(.horizontal, -extra / 2)
+        .padding(.vertical, 4)
+    }
+}
+
 /// Docked live task panel above the composer (DeepSeek Harness `todo_write`, Claude Code `TodoWrite`,
 /// and Codex `update_plan`). Auto-expands while tasks remain active; folds cleanly once all complete.
 struct TaskDockCard: View {
@@ -1213,7 +1317,14 @@ struct CodePanel: View {
         .comment: Color(red: 0.53, green: 0.57, blue: 0.62), .number: Color(red: 0.62, green: 0.74, blue: 0.95),
         .type: Color(red: 0.78, green: 0.66, blue: 0.90)]
 
+    private final class HighlightBox { let value: AttributedString; init(_ v: AttributedString) { value = v } }
+    private static let highlightCache: NSCache<NSString, HighlightBox> = {
+        let c = NSCache<NSString, HighlightBox>(); c.countLimit = 400; return c
+    }()
+
     static func highlighted(_ code: String, language: String, dark: Bool) -> AttributedString {
+        let key = "\(dark ? 1 : 0):\(language):\(code.utf8.count):\(code.hashValue):\(code.prefix(32))" as NSString
+        if let hit = highlightCache.object(forKey: key) { return hit.value }
         var value = AttributedString(code)
         let palette: [CodeTokens.Kind: Color] = dark ? Self.darkCode : Self.lightCode
         for token in CodeTokens.tokens(code, language: language) {
@@ -1222,6 +1333,7 @@ struct CodePanel: View {
             value[lower..<upper].foregroundColor = palette[token.kind]
             if token.kind == .comment { value[lower..<upper].font = .system(.callout, design: .monospaced).italic() }
         }
+        highlightCache.setObject(HighlightBox(value), forKey: key)
         return value
     }
     @State private var preview = false

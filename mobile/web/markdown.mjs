@@ -323,7 +323,13 @@ export function render(parent, text, options = {}) {
             const grade = gradeOf(cell), delta = !grade ? deltaOf(cell) : null
             if (grade) td.append(el('span', String(cell).replace(/\*\*/g, '').trim(), 'grade grade-' + grade))
             else if (delta) td.append(el('span', String(cell).replace(/\*\*/g, '').trim(), 'delta-' + delta))
-            else td.append(...spans(cell))
+            else {
+              const parts = String(cell || '').split(/<br\s*\/?>/i)
+              parts.forEach((part, idx) => {
+                if (idx > 0 && doc) td.append(doc.createElement('br'))
+                td.append(...spans(part))
+              })
+            }
             tr.append(td)
           })
           body.append(tr)

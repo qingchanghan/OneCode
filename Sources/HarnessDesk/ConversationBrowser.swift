@@ -966,6 +966,7 @@ enum Markdown {
         case rule
         case image(alt: String, source: String)
         case codeComments([CodeComment])
+        case visualize(title: String, path: String, mode: String)
     }
     struct Item: Hashable { let checked: Bool?; let blocks: [Block] }
 
@@ -1063,6 +1064,20 @@ enum Markdown {
         let t = line.trimmingCharacters(in: .whitespaces)
         return fence(line) != nil || heading(line) != nil || dropIndent(line, 3).hasPrefix(">")
             || listMarker(line) != nil || isRule(line) || t.hasPrefix("::code-comment{")
+            || t.hasPrefix("\u{E200}visualize\u{E202}")
+    }
+
+    /// Parses a Codex interactive HTML visualization directive `\u{E200}visualize\u{E202}{"path":...,"title":...,"mode":...}\u{E201}`.
+    static func parseVisualize(_ line: String) -> (title: String, path: String, mode: String)? {
+        let t = line.trimmingCharacters(in: .whitespaces)
+        guard t.hasPrefix("\u{E200}visualize\u{E202}"), t.hasSuffix("\u{E201}") else { return nil }
+        let jsonStr = String(t.dropFirst("\u{E200}visualize\u{E202}".count).dropLast())
+        guard let data = jsonStr.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let path = obj["path"] as? String, !path.isEmpty else { return nil }
+        let title = (obj["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let mode = (obj["mode"] as? String) ?? "standard"
+        return (title?.isEmpty == false ? title! : URL(fileURLWithPath: path).lastPathComponent, path, mode)
     }
 
     /// Parses a Codex review directive `::code-comment{title="..." body="..." file="..." start=152 end=155 priority=0}`.
@@ -1211,6 +1226,10 @@ enum Markdown {
             }
             // A line that is only an image becomes an image block.
             let trimmed = line.trimmingCharacters(in: .whitespaces)
+            // Codex interactive HTML visualization directive (`\u{E200}visualize\u{E202}{...}\u{E201}`).
+            if trimmed.hasPrefix("\u{E200}visualize\u{E202}"), let viz = Self.parseVisualize(trimmed) {
+                out.append(.visualize(title: viz.title, path: viz.path, mode: viz.mode)); i += 1; continue
+            }
             // Group consecutive Codex `::code-comment{...}` directives (even across blank lines) into one review card.
             if trimmed.hasPrefix("::code-comment{"), let firstComment = Self.parseCodeComment(trimmed) {
                 var group = [firstComment]

@@ -226,6 +226,16 @@ enum LibraryChecks {
         precondition(parsedTodos.count == 4 && parsedTodos[0].isCompleted && parsedTodos[2].isInProgress && !parsedTodos[3].isCompleted, "todo parse")
         precondition(TodoTask.summary(parsedTodos) == "2 已完成 · 1 进行中 · 1 待开始", "todo summary: \(TodoTask.summary(parsedTodos))")
         precondition(TodoTask.summary([TodoTask(content: "a", status: "completed")]) == "1 全部完成")
+
+        // Codex interactive HTML visualization directive parsing
+        let vizBlocks = Markdown.parse([
+            "正文说明",
+            "\u{E200}visualize\u{E202}{\"path\":\"/tmp/demo.html\",\"mode\":\"wide\",\"title\":\"界面改版示意\"}\u{E201}"
+        ])
+        precondition(vizBlocks.count == 2, "expected paragraph + visualize")
+        if case .visualize(let vt, let vp, let vm) = vizBlocks[1] {
+            precondition(vt == "界面改版示意" && vp == "/tmp/demo.html" && vm == "wide", "visualize fields")
+        } else { preconditionFailure("expected .visualize block") }
         // P0 #1: Agent question separates from user bubble
         let qaEvent = Event(kind: "user", text: "<send_user_message_question_reply>\n[{\"question\":\"请确认共享机？\",\"answer\":\"可以用\"}]\n</send_user_message_question_reply>", truncated: false)
         precondition(qaEvent.questionReplies?.count == 1 && qaEvent.questionReplies?[0].question == "请确认共享机？" && qaEvent.displayText == "可以用", "Q&A separation")
