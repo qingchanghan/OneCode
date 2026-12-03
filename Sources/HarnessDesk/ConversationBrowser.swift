@@ -825,11 +825,17 @@ struct ActivityStep: Identifiable {
         let startedAt = tail.compactMap(\.at).filter { $0 > 0 }.min()
         if let active = allSteps.last(where: { $0.status == "进行中" }) ?? allSteps.last {
             let short = String(active.title.prefix(36))
-            let verb = active.isWaitStep || active.title.hasPrefix("等待") || active.title.hasPrefix("写入") || active.title.hasPrefix("运行")
-                ? "正在\(short)" : "正在运行 \(short)"
+            let verb: String
+            if active.event.kind == "summary" {
+                verb = "执行中 · \(short)"
+            } else if active.isWaitStep || active.title.hasPrefix("等待") || active.title.hasPrefix("写入") || active.title.hasPrefix("运行") {
+                verb = "正在\(short)"
+            } else {
+                verb = "正在运行 \(short)"
+            }
             return LiveState(label: verb, stepCount: allSteps.count, startedAt: startedAt)
         }
-        return LiveState(label: "正在思考", stepCount: 0, startedAt: startedAt)
+        return LiveState(label: "执行中", stepCount: 0, startedAt: startedAt)
     }
 }
 

@@ -485,10 +485,11 @@ struct Conversation: View {
                             }.help("已送达原生服务，等待写入记录")
                         }
                     }
-                    if before == nil, let live = liveStream, live.active && (!live.text.isEmpty || !live.reasoning.isEmpty) {
+                    let streamingNow = before == nil && (liveStream.map { $0.active && (!$0.text.isEmpty || !$0.reasoning.isEmpty) } ?? false)
+                    if streamingNow, let live = liveStream {
                         StreamingReplyView(agent: session.agent, delta: live, readingSize: CGFloat(readingSize))
                     }
-                    if owner?.running == true && before == nil {
+                    if owner?.running == true && before == nil && !streamingNow {
                         LiveStatusRow(agent: session.agent, events: events, start: pageStart).transition(.opacity)
                     }
                     Color.clear.frame(height: 1).id("bottom")
@@ -497,7 +498,7 @@ struct Conversation: View {
                                 Color.clear.preference(key: BottomEdge.self, value: marker.frame(in: .named("transcript")).minY)
                             }
                         }
-                }.padding(.top, 28).padding(.bottom, owner?.running == true ? 92 : 56)
+                }.padding(.top, 28).padding(.bottom, 20)
                     .frame(minWidth: 0,
                            maxWidth: viewportWidth > 0
                                ? min(wideReading ? 1160 : MacChrome.readingWidth, max(200, viewportWidth - (viewportWidth < 480 ? 28 : 56)))
@@ -1084,21 +1085,21 @@ private struct StreamingReplyView: View {
                 AgentMark(agent: agent, size: 16)
                 Text(agent).font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.text1(scheme))
                 AccentSpinner(size: 10, lineWidth: 1.5)
+                if delta.text.isEmpty && !delta.reasoning.isEmpty {
+                    Text("执行中…").font(.system(size: 12)).foregroundStyle(Theme.text3(scheme))
+                }
             }
             if !delta.reasoning.isEmpty && delta.text.isEmpty {
-                let tail = String(delta.reasoning.suffix(360)).trimmingCharacters(in: .whitespacesAndNewlines)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("思考中…").font(.system(size: 11.5, weight: .medium)).foregroundStyle(Theme.text3(scheme))
-                    Text(verbatim: tail)
-                        .font(.system(size: max(12, readingSize - 1)))
-                        .foregroundStyle(Theme.text2(scheme))
-                        .lineSpacing(4)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(.leading, 10)
-                .overlay(alignment: .leading) {
-                    Capsule(style: .circular).fill(Theme.accent(scheme).opacity(0.45)).frame(width: 2)
-                }
+                let tail = String(delta.reasoning.suffix(380)).trimmingCharacters(in: .whitespacesAndNewlines)
+                Text(Markdown.inline(tail))
+                    .font(.system(size: max(12, readingSize - 1)))
+                    .foregroundStyle(Theme.text2(scheme))
+                    .lineSpacing(4)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.leading, 10)
+                    .overlay(alignment: .leading) {
+                        Capsule(style: .circular).fill(Theme.accent(scheme).opacity(0.45)).frame(width: 2)
+                    }
             }
             if !delta.text.isEmpty {
                 Text(Markdown.inline(delta.text))

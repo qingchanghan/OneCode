@@ -16,6 +16,7 @@ struct TranscriptView: View {
     var highlight: Int? = nil
     @State private var fallbackMemo = TranscriptPlanMemo()
     @State private var expanded = Set<Int>()
+    @State private var collapsedLive = Set<Int>()
     @State private var details = Set<Int>()
     @State private var rangeAnchor: Int?
     @Environment(\.colorScheme) private var scheme
@@ -45,17 +46,22 @@ struct TranscriptView: View {
         let contextAttach = plan.contextAttach
         let skipped = contextAttach.consumed.union(userImages.consumed)
         let range = self.range
+        let lastUserBlockIndex = isRunning ? blocks.lastIndex(where: {
+            guard let e = $0.events.first else { return false }
+            return e.kind == "user" && !e.isContextWrapper && e.backgroundNotice == nil
+        }) : nil
         ForEach(Array(blocks.enumerated()), id: \.element.id) { index, block in
             if skipped.contains(block.id) {
                 EmptyView()
             } else {
                 let prev = index > 0 ? blocks[index - 1] : nil
                 let isTurnStart = Self.startsNewTurn(block, after: prev, consumed: skipped, all: blocks, index: index, replies: replies)
+                let isActiveProcess = isRunning && block.isProcess && (lastUserBlockIndex.map { index > $0 } ?? (index == blocks.count - 1))
                 Group {
                     if block.isProcess {
                         VStack(alignment: .leading, spacing: 10) {
                             if headed.contains(block.id) { byline(shownModels[block.id]) }
-                            processCard(block)
+                            processCard(block, isActive: isActiveProcess)
                         }
                     } else if let event = block.events.first, let notice = event.backgroundNotice {
                         NoticeRow(notice: notice, at: event.at).id("block-\(block.id)")
@@ -283,17 +289,22 @@ struct TranscriptView: View {
         }
     }
 
-    private func processCard(_ block: ActivityBlock) -> some View {
+    private func processCard(_ block: ActivityBlock, isActive: Bool = false) -> some View {
         let steps = block.steps
         let phases = ActivityPhase.group(steps)
         let positions = block.id..<(block.id + block.events.count)
-        let open = expandAll || !expanded.isDisjoint(with: positions)
+        let open = expandAll || (isActive && !collapsedLive.contains(block.id)) || !expanded.isDisjoint(with: positions)
         let failed = steps.contains(where: \.failed)
-        let running = steps.contains(where: { $0.status == "进行中" })
+        let running = isActive || steps.contains(where: { $0.status == "进行中" })
         return VStack(alignment: .leading, spacing: 4) {
             Button {
                 withAnimation(Theme.spring) {
-                    if open { expanded.subtract(positions) } else { expanded.formUnion(positions) }
+                    if isActive {
+                        if open { collapsedLive.insert(block.id); expanded.subtract(positions) }
+                        else { collapsedLive.remove(block.id); expanded.formUnion(positions) }
+                    } else {
+                        if open { expanded.subtract(positions) } else { expanded.formUnion(positions) }
+                    }
                 }
             } label: {
                 HStack(spacing: 6) {
@@ -308,7 +319,7 @@ struct TranscriptView: View {
                         Image(systemName: "checkmark.circle").foregroundStyle(Theme.ok(scheme).opacity(0.85)).font(.system(size: 11))
                     }
                     Text(ActivityStep.summary(steps)).lineLimit(1)
-                    if let duration = block.durationText {
+                    if !isActive, let duration = block.durationText {
                         Text("·").foregroundStyle(Theme.text3(scheme))
                         Text(duration).foregroundStyle(Theme.text3(scheme)).monospacedDigit()
                     }
