@@ -8,11 +8,14 @@ struct Conversation: View {
     let toggleSidebar: () -> Void
     let changesVisible: Bool
     let toggleChanges: () -> Void
+    var openFile: ((FilePreviewTarget) -> Void)? = nil
 
     init(session: Session, sidebarVisible: Bool, toggleSidebar: @escaping () -> Void,
-         changesVisible: Bool = false, toggleChanges: @escaping () -> Void) {
+         changesVisible: Bool = false, toggleChanges: @escaping () -> Void,
+         openFile: ((FilePreviewTarget) -> Void)? = nil) {
         self.session = session; self.sidebarVisible = sidebarVisible
-        self.toggleSidebar = toggleSidebar; self.changesVisible = changesVisible; self.toggleChanges = toggleChanges
+        self.toggleSidebar = toggleSidebar; self.changesVisible = changesVisible
+        self.toggleChanges = toggleChanges; self.openFile = openFile
         _draft = State(initialValue: Drafts.load(session.key))
         if let cached = ConversationCache.shared.entry(session.key) {
             let h = cached.history
@@ -37,7 +40,6 @@ struct Conversation: View {
     @State private var quota: NativeQuota?
     @State private var settingsOpen = false
     @State private var effortOpen = false
-    @State private var previewTarget: FilePreviewTarget? = nil
     @State private var viewportWidth: CGFloat = 760
     @State private var infoIssue = ""
     @State private var options = TurnOptions()
@@ -115,9 +117,6 @@ struct Conversation: View {
         .environment(\.localFiles, session.host == "local")
         .environment(\.projectRoot, session.project)
         .environment(\.openLink) { handleLink($0) }
-        .sheet(item: $previewTarget) { target in
-            FilePreviewSheet(host: session.host, root: session.project, target: target)
-        }
         .environment(\.readingSize, CGFloat(readingSize))
         .environment(\.compose, canWrite ? { text in
             draft = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? text : draft + "\n" + text
@@ -193,7 +192,7 @@ struct Conversation: View {
                 | BS512，MTP 892 满批 | 3.82 | 540.1 | 15.20 | 58.28 | 33,685 | ≈97.13% | 99.1% | 2.04 | 快 1.48% |
                 """
                 events.append(Event(kind: "assistant", text: md, truncated: false)); revision += 1; scrollRequest += 1
-            case "close": settingsOpen = false; effortOpen = false; inspector = false; finding = false; findText = ""; previewTarget = nil
+            case "close": settingsOpen = false; effortOpen = false; inspector = false; finding = false; findText = ""
             case "openLink": if let arg = note.userInfo?["argument"] as? String { handleLink(arg) }
             default: break
             }
@@ -853,9 +852,9 @@ struct Conversation: View {
             NSWorkspace.shared.open(web)
             return
         }
-        // 2. Local or remote file / code / image path with optional #L24-L30 or :24 line anchor.
+        // 2. Local or remote file / code / image path → open in right split sidebar (never a modal popup).
         let parsed = FilePreviewTarget.parse(trimmed)
-        previewTarget = parsed
+        openFile?(parsed)
     }
 
     private func send(_ op: String, turn: String? = nil) async {
@@ -1112,11 +1111,13 @@ private struct RemoteFilePayload: Decodable {
     let entries: [String]?
 }
 
-private struct FilePreviewSheet: View {
+struct FilePreviewPane: View {
     let host: String
     let root: String
     let target: FilePreviewTarget
-    @Environment(\.dismiss) private var dismiss
+    @Binding var maximized: Bool
+    let reserveControls: Bool
+    let close: () -> Void
     @Environment(\.colorScheme) private var scheme
     @State private var payload: RemoteFilePayload?
     @State private var error: String?
@@ -1128,39 +1129,57 @@ private struct FilePreviewSheet: View {
     private var resolvedPath: String { payload?.path ?? target.path }
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 10) {
+        VStack(alignment: .leading, spacing: 0) {
+            // Top bar matches ChangesPane height & controls cleanly; filename gets layoutPriority(1).
+            HStack(spacing: 7) {
                 Image(systemName: payload?.kind == "image" ? "photo" : payload?.kind == "dir" ? "folder" : "doc.text")
-                    .foregroundStyle(Theme.accent(scheme))
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text(verbatim: displayName).font(.system(size: 13.5, weight: .semibold)).lineLimit(1)
-                        if let line = target.line {
-                            Text("第 \(line) 行").font(.system(size: 11, weight: .medium)).monospacedDigit()
-                                .foregroundStyle(Theme.accent(scheme))
-                                .padding(.horizontal, 6).padding(.vertical, 1)
-                                .background(Theme.accentSoft(scheme), in: RoundedRectangle(cornerRadius: 4))
-                        }
-                        if host != "local" {
-                            Text(verbatim: host).font(.system(size: 10.5)).foregroundStyle(Theme.text3(scheme))
-                                .padding(.horizontal, 5).padding(.vertical, 1)
-                                .background(Theme.subtle(scheme), in: RoundedRectangle(cornerRadius: 4))
-                        }
-                    }
-                    Text(verbatim: resolvedPath).font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(Theme.text3(scheme)).lineLimit(1).truncationMode(.middle)
+                    .font(.system(size: 12.5)).foregroundStyle(Theme.accent(scheme))
+                Text(verbatim: displayName).font(.system(size: 13, weight: .semibold)).lineLimit(1).truncationMode(.middle)
+                    .layoutPriority(1)
+                if let line = target.line {
+                    Text("L\(line)").font(.system(size: 11, weight: .medium)).monospacedDigit()
+                        .foregroundStyle(Theme.accent(scheme))
+                        .padding(.horizontal, 6).padding(.vertical, 1)
+                        .background(Theme.accentSoft(scheme), in: RoundedRectangle(cornerRadius: 4))
+                        .fixedSize().help("第 \(line) 行")
                 }
-                Spacer(minLength: 8)
-                Button("复制路径") { Clipboard.copy(resolvedPath) }.controlSize(.small)
+                Spacer(minLength: 4)
+                Button { Clipboard.copy(resolvedPath) } label: { Image(systemName: "doc.on.doc") }
+                    .help("复制路径").accessibilityLabel("复制路径")
                 if host == "local", let p = payload?.path {
-                    Button("在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: p)]) }.controlSize(.small)
-                    Button("外部打开") { NSWorkspace.shared.open(URL(fileURLWithPath: p)) }.controlSize(.small)
+                    Button { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: p)]) } label: { Image(systemName: "folder") }
+                        .help("在访达中显示").accessibilityLabel("在访达中显示")
+                    Button { NSWorkspace.shared.open(URL(fileURLWithPath: p)) } label: { Image(systemName: "arrow.up.forward.app") }
+                        .help("用默认应用打开").accessibilityLabel("用默认应用打开")
                 } else if payload?.kind == "image" || payload?.kind == "text" {
-                    Button("用本机应用打开") { openRemoteInTemp() }.controlSize(.small)
+                    Button { openRemoteInTemp() } label: { Image(systemName: "arrow.up.forward.app") }
+                        .help("用本机应用打开").accessibilityLabel("用本机应用打开")
                 }
-                Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction).controlSize(.small)
+                Button { maximized.toggle() } label: {
+                    Image(systemName: maximized ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                }
+                .accessibilityLabel(maximized ? "还原代码侧栏" : "展开代码侧栏")
+                .help(maximized ? "恢复分栏" : "展开查看")
+                Button(action: close) { Image(systemName: "xmark") }.help("关闭侧栏")
             }
-            .padding(.horizontal, 16).padding(.vertical, 10)
+            .buttonStyle(ChromeIconStyle())
+            .padding(.leading, reserveControls ? MacChrome.windowControlsInset : 12)
+            .padding(.trailing, 12).frame(height: MacChrome.barHeight)
+            Divider()
+            HStack(spacing: 6) {
+                Text(verbatim: resolvedPath).font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(Theme.text3(scheme)).lineLimit(1).truncationMode(.middle)
+                    .help(resolvedPath)
+                Spacer(minLength: 4)
+                if host != "local" {
+                    Text(verbatim: host).font(.system(size: 10)).foregroundStyle(Theme.text3(scheme))
+                        .padding(.horizontal, 5).padding(.vertical, 1)
+                        .background(Theme.subtle(scheme), in: RoundedRectangle(cornerRadius: 4))
+                        .fixedSize()
+                }
+            }
+            .padding(.horizontal, 12).frame(height: 28)
+            .background(Theme.subtle(scheme).opacity(0.5))
             Divider()
             Group {
                 if loading {
@@ -1171,18 +1190,19 @@ private struct FilePreviewSheet: View {
                 } else if let error {
                     VStack(spacing: 10) {
                         Image(systemName: "doc.questionmark").font(.system(size: 26)).foregroundStyle(.secondary)
-                        Text(verbatim: error).font(.system(size: 13)).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                            .textSelection(.enabled).padding(.horizontal, 28)
+                        Text(verbatim: error).font(.system(size: 12.5)).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                            .textSelection(.enabled).padding(.horizontal, 24)
+                        Button("复制路径") { Clipboard.copy(target.path) }.controlSize(.small)
                     }.frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if let payload {
                     switch payload.kind {
                     case "image":
                         if let b64 = payload.data, let data = Data(base64Encoded: b64), let ns = NSImage(data: data) {
                             ScrollView([.horizontal, .vertical]) {
-                                Image(nsImage: ns).resizable().scaledToFit().frame(maxWidth: 980, maxHeight: 680)
+                                Image(nsImage: ns).resizable().scaledToFit().frame(maxWidth: 960, maxHeight: 720)
                                     .clipShape(RoundedRectangle(cornerRadius: 8))
                                     .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.border(scheme), lineWidth: 1) }
-                                    .padding(20)
+                                    .padding(16)
                             }.frame(maxWidth: .infinity, maxHeight: .infinity)
                         } else {
                             Text("图片解码失败").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1194,6 +1214,7 @@ private struct FilePreviewSheet: View {
                                     "md": "markdown", "yml": "yaml", "yaml": "yaml", "css": "css", "html": "html"][ext] ?? ext
                         VStack(spacing: 0) {
                             NativeCodePreview(text: payload.text ?? "", language: lang, targetLine: target.line, dark: scheme == .dark)
+                                .id(target.id)
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                             if payload.truncated == true {
                                 Divider()
@@ -1206,19 +1227,19 @@ private struct FilePreviewSheet: View {
                     case "dir":
                         List(payload.entries ?? [], id: \.self) { entry in
                             Label(entry, systemImage: entry.hasSuffix("/") ? "folder" : "doc")
-                                .font(.system(size: 12.5, design: .monospaced))
+                                .font(.system(size: 12, design: .monospaced))
                         }
                     default:
                         VStack(spacing: 8) {
                             Image(systemName: "doc.zipper").font(.system(size: 26)).foregroundStyle(.secondary)
                             Text("二进制文件（\(payload.size.map { ByteCountFormatter.string(fromByteCount: Int64($0), countStyle: .file) } ?? "未知大小")）")
-                                .font(.system(size: 13)).foregroundStyle(.secondary)
+                                .font(.system(size: 12.5)).foregroundStyle(.secondary)
                         }.frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
                 }
             }
         }
-        .frame(minWidth: 720, idealWidth: 940, maxWidth: 1120, minHeight: 500, idealHeight: 680, maxHeight: 820)
+        .background(DeskInk.paper(scheme))
         .task(id: target.id) { await load() }
     }
 

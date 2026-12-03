@@ -31,6 +31,8 @@ struct WorkspaceView: View {
     @AppStorage("layout.sidebar") private var sidebar = true
     @AppStorage("layout.changes") private var showChanges = false
     @State private var expandedChanges = false
+    @State private var previewFile: FilePreviewTarget? = nil
+    @State private var expandedPreview = false
     @State private var trail = [String]()
     @State private var switching = false
     @Environment(\.openSettings) private var openSettings
@@ -51,7 +53,8 @@ struct WorkspaceView: View {
                     .frame(minWidth: 240, idealWidth: 288, maxWidth: 380).ignoresSafeArea(.container, edges: .top)
             }
             GeometryReader { geometry in
-                let overlay = geometry.size.width < 770 || expandedChanges
+                let overlayChanges = geometry.size.width < 770 || expandedChanges
+                let overlayPreview = geometry.size.width < 770 || expandedPreview
                 HSplitView {
                     VStack(spacing: 0) {
                         if creating {
@@ -60,7 +63,14 @@ struct WorkspaceView: View {
                         } else if let session = store.selected {
                             Conversation(session: session, sidebarVisible: sidebar, toggleSidebar: { sidebar.toggle() },
                                          changesVisible: showChanges,
-                                         toggleChanges: { showChanges.toggle(); expandedChanges = false }).id(session.key)
+                                         toggleChanges: {
+                                             previewFile = nil; expandedPreview = false
+                                             showChanges.toggle(); expandedChanges = false
+                                         },
+                                         openFile: { target in
+                                             showChanges = false; expandedChanges = false
+                                             previewFile = target; expandedPreview = false
+                                         }).id(session.key)
                         } else {
                             WorkspaceHeader(sidebarVisible: sidebar, toggleSidebar: { sidebar.toggle() }) { EmptyView() }
                             Spacer()
@@ -70,11 +80,17 @@ struct WorkspaceView: View {
                         }
                     }.frame(minWidth: 380, maxWidth: .infinity, maxHeight: .infinity).clipped()
                         .ignoresSafeArea(.container, edges: .top)
-                    if showChanges && !overlay && !creating, let session = store.selected {
+                    if let target = previewFile, !overlayPreview && !creating, let session = store.selected {
+                        filePane(session, target: target).frame(minWidth: 340, idealWidth: geometry.size.width * 0.46)
+                    } else if showChanges && !overlayChanges && !creating, let session = store.selected {
                         changes(session).frame(minWidth: 320, idealWidth: geometry.size.width * 0.46)
                     }
                 }.overlay {
-                    if showChanges && overlay && !creating, let session = store.selected { changes(session, reserveControls: !sidebar) }
+                    if let target = previewFile, overlayPreview && !creating, let session = store.selected {
+                        filePane(session, target: target, reserveControls: !sidebar)
+                    } else if showChanges && overlayChanges && !creating, let session = store.selected {
+                        changes(session, reserveControls: !sidebar)
+                    }
                 }
             }.frame(minWidth: 440, maxWidth: .infinity, maxHeight: .infinity)
                 .background(DeskInk.paper(scheme)).ignoresSafeArea(.container, edges: .top)
@@ -122,6 +138,7 @@ struct WorkspaceView: View {
         }
         .onChange(of: creating) { _, now in RunWatcher.shared.setVisible(now ? nil : store.selected?.key) }
         .onChange(of: store.selected?.key) { _, key in
+            previewFile = nil; expandedPreview = false
             RunWatcher.shared.setVisible(creating ? nil : key)
             guard let key else { return }
             lastConversation = key
@@ -141,10 +158,10 @@ struct WorkspaceView: View {
             case "new": creating = true
             case "pair": pairing = true
             case "addHost": adding = true
-            case "changes": if store.selected != nil { showChanges.toggle(); expandedChanges = false }
+            case "changes": if store.selected != nil { previewFile = nil; expandedPreview = false; showChanges.toggle(); expandedChanges = false }
             case "sidebar": sidebar = argument != "off"
             case "search": store.search = argument
-            case "dismiss": creating = false; pairing = false; adding = false
+            case "dismiss": creating = false; pairing = false; adding = false; previewFile = nil; expandedPreview = false
             case "focusSearch": sidebar = true; searching = true
             case "deselect": creating = false; store.selected = nil
             case "preferences": openSettings()
@@ -208,6 +225,12 @@ struct WorkspaceView: View {
         ChangesPane(session: session, maximized: $expandedChanges, reserveControls: reserveControls,
                     close: { showChanges = false; expandedChanges = false })
             .id(session.key).ignoresSafeArea(.container, edges: .top)
+    }
+
+    private func filePane(_ session: Session, target: FilePreviewTarget, reserveControls: Bool = false) -> some View {
+        FilePreviewPane(host: session.host, root: session.project, target: target, maximized: $expandedPreview,
+                        reserveControls: reserveControls, close: { previewFile = nil; expandedPreview = false })
+            .ignoresSafeArea(.container, edges: .top)
     }
 
     private func togglePin(_ session: Session) {
