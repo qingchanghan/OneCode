@@ -281,6 +281,18 @@ def dsh_recently_written(sid, seconds=120):
         except OSError: continue
     return False
 
+def dsh_open_turn(sid):
+    """Authoritative open-turn signal from DSH's own per-session projection cache (0.3 ms, no session/list)."""
+    home=Path(os.getenv("DSH_HOME") or Path.home()/".dsh")/"storages"/"session_projcache"/"sessions"/(sid+".json")
+    try:
+        rows=json.loads(home.read_text()).get("record",{}).get("rows",{})
+        tb=(rows.get("turnBoundary") or {}).get("val")
+        if isinstance(tb, dict) and "openTurnStartSeq" in tb:
+            return tb["openTurnStartSeq"] is not None
+    except (OSError, ValueError, TypeError):
+        pass
+    return None
+
 def dsh_servers():
     directory=Path(os.getenv("DSH_HOME") or Path.home()/".dsh")/"web-instances"
     for file in directory.glob("*.json"):
@@ -326,21 +338,16 @@ async def deepseek(req):
             if req["op"]=="attachment":
                 result=await rpc("session/attachment",{"request":{"sessionId":sid,"attachmentId":req["attachmentId"]}})
                 return {"data":result["data"],"mediaType":result["attachment"]["mediaType"]}
-            # One Session's own projections answer in milliseconds; session/list can take 30 s when the
-            # service waits on an attached host, which timed out every status check and image load.
+            # One Session's own projections answer in ~10 ms. NEVER call session/list here:
+            # session/list scans every session on the host (~30 s under load), and timing out on the
+            # client leaves abandoned session/list calls piling up inside the single-threaded dsh daemon!
             snapshot=await rpc("session/projections",{"request":{"sessionId":sid}})
             if not snapshot:continue
             values=snapshot.get("values") or {}
-            running=None
-            try:
-                page=await asyncio.wait_for(rpc("session/list",{"_request":{}}),1.5)
-                row=next((s for s in page.get("items",[]) if s.get("sessionId")==sid),None)
-                if row is not None: running=bool(row.get("running"))
-            except asyncio.TimeoutError:
-                pass
+            running=dsh_open_turn(sid)
             if running is None:
-                # The newest turn has no response yet and the record moved recently: still running.
-                outline=values.get("turnOutline") or []
+                raw_outline=values.get("turnOutline")
+                outline=raw_outline.get("turns") if isinstance(raw_outline, dict) else (raw_outline if isinstance(raw_outline, list) else [])
                 last=outline[-1] if outline else {}
                 running=bool(outline) and not last.get("response") and dsh_recently_written(sid)
             if req["op"]=="info":
