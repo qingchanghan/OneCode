@@ -422,6 +422,14 @@ function billingTotals(entries) {
 
 // Native projection rows carry their own event cursors; a lagging cache
 // must never replace a newer reading obtained directly from the transcript.
+function normalizeTodos(list) {
+  if (!Array.isArray(list)) return []
+  const normStatus = s => s==='completed' || s==='done' ? 'completed' : s==='in_progress' || s==='inProgress' ? 'in_progress' : 'pending'
+  return list.map(x => ({
+    content: String(x?.content || x?.step || '').trim(),
+    status: normStatus(x?.status)
+  })).filter(x => x.content).slice(0, 60)
+}
 function deepseekProjection(id,seq,lastPrompt,emptyAttempt) {
   const rows=readJSON(path.join(dsh,'storages','session_projcache','sessions',id+'.json'))?.record?.rows
   const atHead=k=>seq>=0 && rows?.[k]?.seq===seq ? rows[k].val:undefined
@@ -452,7 +460,9 @@ function deepseekProjection(id,seq,lastPrompt,emptyAttempt) {
       context.projected=false
     }
   }
-  return {activity,context,usage:atHead('tokenUsage')?.totals}
+  const hasTodos=seq>=0 && rows?.todos && rows.todos.seq===seq
+  const todos=hasTodos ? normalizeTodos(rows.todos.val) : undefined
+  return {activity,context,usage:atHead('tokenUsage')?.totals,hasTodos,todos}
 }
 function quotaSnapshot(agent) {
   const provider = {'Claude Code':'claude',Antigravity:'antigravity'}[agent]
@@ -521,7 +531,7 @@ function firstToken(stream) {
 
 // Latest-page reads of large append-only transcripts resume from a checkpoint saved at the
 // end of the previous read, instead of parsing the whole file again.
-const HISTORY_CACHE_VERSION = 4
+const HISTORY_CACHE_VERSION = 5
 let historyCacheDir
 /// First writable of $XDG_CACHE_HOME, ~/.cache and a private folder in the temp directory
 /// (some shared machines give users a home they cannot write to).
@@ -1111,7 +1121,7 @@ async function main() {
     }
     throw new Error('原生索引中有此会话，当前找不到可读取的正文文件')
   }
-  let total=0, usage, timing, route, lastStep, quota, goal, dshWindow, ownedFrom=0, latestTodos=null
+  let total=0, usage, timing, route, lastStep, quota, goal, dshWindow, ownedFrom=0, latestTodos=[], todosTurn=0, latestTurn=0
   let replyModel
   const hits=[], needle=request.op==='search'?request.query.trim().toLowerCase():''
   let activeTurn, turnStart, lastPrompt, emptyAttempt=false
@@ -1125,11 +1135,11 @@ async function main() {
   // its output tokens arrive in the following per-response usage record. The
   // resulting speed includes time-to-first-token, so it is labelled an estimate.
   const cx={boundary:undefined,start:undefined,end:undefined,calls:new Map()}
-  const snapshot=()=>({replyModel,total,usage,timing,route,lastStep,quota,goal,dshWindow,ownedFrom,latestTodos,activeTurn,turnStart,lastPrompt,emptyAttempt,
+  const snapshot=()=>({replyModel,total,usage,timing,route,lastStep,quota,goal,dshWindow,ownedFrom,latestTodos,todosTurn,latestTurn,activeTurn,turnStart,lastPrompt,emptyAttempt,
     tokens,maxSeq,activity,items,durations:[...durations],costs:[...costs],turns:[...turns],calls:[...calls],claudeUsage:[...claudeUsage],
     cx:{boundary:cx.boundary,start:cx.start,end:cx.end,calls:[...cx.calls]}})
   const restore=st=>{
-    ({replyModel,total,usage,timing,route,lastStep,quota,goal,dshWindow,ownedFrom,latestTodos,activeTurn,turnStart,lastPrompt,emptyAttempt,tokens,maxSeq}=st)
+    ({replyModel,total,usage,timing,route,lastStep,quota,goal,dshWindow,ownedFrom,latestTodos,todosTurn,latestTurn,activeTurn,turnStart,lastPrompt,emptyAttempt,tokens,maxSeq}=st)
     Object.assign(activity,st.activity); items.splice(0,items.length,...st.items)
     for (const [k,v] of st.durations) durations.set(k,v)
     for (const [k,v] of st.costs) costs.set(k,v)
@@ -1264,6 +1274,16 @@ async function main() {
       }
     }
     if (r.type==='goal/change') goal=r.data?.goal ? {objective:r.data.goal.objective,status:r.data.goal.phase} : null
+    if (r.type==='todo/write') { latestTodos=normalizeTodos(r.data?.todos); todosTurn=latestTurn }
+    if (r.type==='compaction/end' || r.type==='compaction/summary' || r.type==='compacted') { latestTodos=[] }
+    if (r.type==='turn/start' || r.type==='step/start') {
+      if (Number.isFinite(r.data?.turn)) latestTurn=Math.max(latestTurn, r.data.turn)
+    }
+    if (r.type==='user/message' && (!r.data?.source?.kind || r.data.source.kind==='user')) {
+      latestTurn++
+      // Once the user moves on to a new turn after all previous tasks completed, clear the old checklist.
+      if (latestTodos.length && latestTodos.every(t => t.status==='completed') && latestTurn>todosTurn) latestTodos=[]
+    }
     if (r.type==='event_msg' && r.payload?.type==='token_count' && r.payload.rate_limits) {
       const rl=r.payload.rate_limits
       quota={plan:rl.plan_type,detail:r.timestamp?'历史快照 · '+r.timestamp:undefined,limits:[rl.primary,rl.secondary].filter(x=>Number.isFinite(x?.used_percent))
@@ -1274,7 +1294,11 @@ async function main() {
       quota={plan:'Claude Code',detail:[x.rateLimitType,x.status].filter(Boolean).join(' · ')}
     }
     for (const item of publicItems(request.agent,r)) {
-      if (Array.isArray(item.todos)) { latestTodos=item.todos; delete item.todos }
+      if (Array.isArray(item.todos)) { latestTodos=item.todos; todosTurn=latestTurn; delete item.todos }
+      if (item.kind==='user' && !item.activityType && request.agent!=='DeepSeek Harness') {
+        latestTurn++
+        if (latestTodos.length && latestTodos.every(t => t.status==='completed') && latestTurn>todosTurn) latestTodos=[]
+      }
       if (item.kind==='assistant' && replyModel) item.model=String(replyModel).slice(0,80)
       const index=total++
       if (request.op==='search') {
@@ -1325,6 +1349,8 @@ async function main() {
   if (request.agent==='DeepSeek Harness') {
     const native=deepseekProjection(request.id,maxSeq,lastPrompt,emptyAttempt)
     Object.assign(activity,native.activity)
+    // DSH's own session projection is authoritative for todos (e.g. null after compaction).
+    if (native.hasTodos) latestTodos=native.todos
     if (native.context) context=native.context
     else if (emptyAttempt && (!context || !context.used)) {
       context={used:lastPrompt,window:dshWindow,source:lastPrompt!=null?'previous':'unavailable'}
@@ -1346,7 +1372,7 @@ async function main() {
     }
   }
   return {items,total,start:Math.max(0,Math.min(total,before)-items.length),usage,warnings,goal,quota,revision,
-    ...(latestTodos?.length ? {todos:latestTodos} : {}),
+    todos:latestTodos,
     metrics:{activity,tokens,context}}
 
 }

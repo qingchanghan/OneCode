@@ -23,7 +23,7 @@ struct Conversation: View {
             _pageStart = State(initialValue: h.start); _usage = State(initialValue: h.usage)
             _metrics = State(initialValue: h.metrics); _goal = State(initialValue: h.goal)
             _quota = State(initialValue: h.quota); _sourceRevision = State(initialValue: h.revision)
-            _todos = State(initialValue: h.todos ?? TodoTask.latest(from: h.items))
+            _todos = State(initialValue: h.todos ?? [])
             _owner = State(initialValue: cached.owner); _nativeInfo = State(initialValue: cached.info)
             _loading = State(initialValue: false)
         }
@@ -814,7 +814,7 @@ struct Conversation: View {
             }
             total = h.total; usage = h.usage; metrics = h.metrics; goal = h.goal; quota = h.quota; trouble = ""
             if cursor == nil {
-                let nextTodos = h.todos ?? TodoTask.latest(from: h.items)
+                let nextTodos = h.todos ?? []
                 if nextTodos != todos { todos = nextTodos }
             }
         } catch { if request == historyRequest && !Task.isCancelled { trouble = error.localizedDescription } }

@@ -212,7 +212,7 @@ struct ThreadView: View {
         .sheet(isPresented: $details) { detailsSheet }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 6) {
-                let activeTodos = page?.todos ?? TodoTask.latest(from: page?.items ?? [])
+                let activeTodos = page?.todos ?? []
                 if !activeTodos.isEmpty && before == nil {
                     TaskDockCard(tasks: activeTodos, isRunning: owner?.running == true, compact: true)
                         .padding(.horizontal, 12)
