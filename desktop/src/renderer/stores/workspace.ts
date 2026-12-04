@@ -35,6 +35,7 @@ interface WorkspaceState {
   hostFilter: string
   agentFilter: string
   runningOnly: boolean
+  unreadOnly: boolean
   showEmpty: boolean
   showHidden: boolean
 
@@ -75,6 +76,7 @@ interface WorkspaceState {
   setHostFilter: (h: string) => void
   setAgentFilter: (a: string) => void
   setRunningOnly: (v: boolean) => void
+  setUnreadOnly: (v: boolean) => void
   setShowEmpty: (v: boolean) => void
   setShowHidden: (v: boolean) => void
   setRightPane: (pane: RightPaneState) => void
@@ -83,6 +85,9 @@ interface WorkspaceState {
   openFilePreview: (target: FilePreviewTarget) => void
   togglePin: (key: string) => void
   toggleHidden: (key: string) => void
+  markUnread: (key: string) => void
+  markRead: (key: string) => void
+  markAllRead: () => void
   addHost: (host: string) => Promise<void>
   removeHost: (host: string) => Promise<void>
   renameSession: (session: Session, title: string) => Promise<void>
@@ -111,6 +116,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   dockBadge: true,
   pins: [],
   hidden: [],
+  unread: [],
   sidebarMode: 'recent',
   browseOrder: '机器|项目',
   newDraft: { host: 'local', agent: 'DeepSeek Harness', project: '', message: '' }
@@ -134,6 +140,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   hostFilter: '',
   agentFilter: '',
   runningOnly: false,
+  unreadOnly: false,
   showEmpty: false,
   showHidden: false,
 
@@ -184,15 +191,35 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   refreshSessions: async () => {
     set({ loadingSessions: true })
     try {
+      const prevSessions = get().sessions
+      const prevUpdated = new Map(prevSessions.map((s) => [sessionKey(s), s.updated]))
       const hosts = get().settings.hosts
       const idx = await window.onecode.listSessions(hosts)
       const currentSelected = get().selectedKey
+      const creating = get().creating
       const nextSelected =
         currentSelected && idx.sessions.some((s) => sessionKey(s) === currentSelected)
           ? currentSelected
           : idx.sessions[0]
             ? sessionKey(idx.sessions[0])
             : null
+      // Independent OneCode-only unread tracking: mark background sessions unread if updated while not currently open.
+      if (prevSessions.length > 0) {
+        const unreadSet = new Set(get().settings.unread || [])
+        let unreadChanged = false
+        for (const s of idx.sessions) {
+          const k = sessionKey(s)
+          if (!creating && k === currentSelected) continue
+          const before = prevUpdated.get(k)
+          if (before !== undefined && s.updated > before + 5_000 && !unreadSet.has(k)) {
+            unreadSet.add(k)
+            unreadChanged = true
+          }
+        }
+        if (unreadChanged) {
+          void get().updateSettings({ unread: [...unreadSet] })
+        }
+      }
       set((st) => ({
         sessions: idx.sessions,
         online: idx.online,
@@ -239,6 +266,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     if (trail[cursor] !== key) {
       trail = [...trail.slice(0, cursor + 1), key].slice(-60)
       cursor = trail.length - 1
+    }
+    if ((st.settings.unread || []).includes(key)) {
+      get().markRead(key)
     }
     set({
       selectedKey: key,
@@ -307,6 +337,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   setHostFilter: (h) => set({ hostFilter: h }),
   setAgentFilter: (a) => set({ agentFilter: a }),
   setRunningOnly: (v) => set({ runningOnly: v }),
+  setUnreadOnly: (v) => set({ unreadOnly: v }),
   setShowEmpty: (v) => set({ showEmpty: v }),
   setShowHidden: (v) => set({ showHidden: v }),
 
@@ -329,6 +360,26 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     const hidden = get().settings.hidden
     const next = hidden.includes(key) ? hidden.filter((k) => k !== key) : [...hidden, key]
     void get().updateSettings({ hidden: next })
+  },
+
+  markUnread: (key) => {
+    const cur = get().settings.unread || []
+    if (!cur.includes(key)) {
+      void get().updateSettings({ unread: [key, ...cur] })
+    }
+  },
+
+  markRead: (key) => {
+    const cur = get().settings.unread || []
+    if (cur.includes(key)) {
+      void get().updateSettings({ unread: cur.filter((k) => k !== key) })
+    }
+  },
+
+  markAllRead: () => {
+    if ((get().settings.unread || []).length > 0) {
+      void get().updateSettings({ unread: [] })
+    }
   },
 
   addHost: async (raw) => {

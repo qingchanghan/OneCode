@@ -116,3 +116,12 @@ body,
   border-top-color: var(--accent);
   animation: onecode-spin 0.85s linear infinite;
 }
+
+/* Codex knot icon is monochrome black PNG: invert cleanly in dark mode just like NSImage template rendering */
+.codex-mark {
+  opacity: 0.88;
+}
+:root.dark .codex-mark {
+  filter: invert(1) brightness(1.05);
+  opacity: 0.92;
+}

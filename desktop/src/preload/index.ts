@@ -74,6 +74,7 @@ export interface OneCodeAPI {
   onHistoryPush: (cb: (ev: { host: string; agent: string; id: string; data: History }) => void) => () => void
   onDeltaPush: (cb: (ev: LiveDelta) => void) => () => void
   onRunningChange: (cb: (keys: string[]) => void) => () => void
+  onSessionFinished: (cb: (key: string) => void) => () => void
   onOpenSession: (cb: (key: string) => void) => () => void
   onMenuCommand: (cb: (cmd: string) => void) => () => void
   onThemeUpdated: (cb: (dark: boolean) => void) => () => void
@@ -128,6 +129,7 @@ const api: OneCodeAPI = {
   onHistoryPush: (cb) => listen('stream:history', cb),
   onDeltaPush: (cb) => listen('stream:delta', cb),
   onRunningChange: (cb) => listen('stream:running', cb),
+  onSessionFinished: (cb) => listen('stream:finished', cb),
   onOpenSession: (cb) => listen('ui:open-session', cb),
   onMenuCommand: (cb) => listen('ui:command', cb),
   onThemeUpdated: (cb) => listen('ui:theme-updated', cb),

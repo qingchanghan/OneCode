@@ -59,6 +59,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef }) => {
     hostFilter,
     agentFilter,
     runningOnly,
+    unreadOnly,
     showEmpty,
     showHidden,
     cursor,
@@ -76,10 +77,14 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef }) => {
     setHostFilter,
     setAgentFilter,
     setRunningOnly,
+    setUnreadOnly,
     setShowEmpty,
     setShowHidden,
     togglePin,
     toggleHidden,
+    markUnread,
+    markRead,
+    markAllRead,
     renameSession,
     removeHost,
     setSettingsOpen,
@@ -125,7 +130,12 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef }) => {
   const hasMultipleHosts = settings.hosts.length > 1
   const hiddenSet = useMemo(() => new Set(settings.hidden), [settings.hidden])
   const pinSet = useMemo(() => new Set(settings.pins), [settings.pins])
-  const activeFilters = Boolean(hostFilter || agentFilter || runningOnly)
+  const unreadSet = useMemo(() => new Set(settings.unread || []), [settings.unread])
+  const unreadCount = useMemo(
+    () => sessions.filter((s) => unreadSet.has(sessionKey(s)) && !hiddenSet.has(sessionKey(s))).length,
+    [sessions, unreadSet, hiddenSet]
+  )
+  const activeFilters = Boolean(hostFilter || agentFilter || runningOnly || unreadOnly)
 
   const filtered = useMemo(() => {
     const hourAgo = Date.now() - 3_600_000
@@ -136,11 +146,12 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef }) => {
       if (!showHidden && !searching && hiddenSet.has(k) && !isSelected) return false
       if (!showEmpty && isEmptySession(s) && s.updated <= hourAgo && !isSelected) return false
       if (runningOnly && !runningKeys.has(k)) return false
+      if (unreadOnly && !unreadSet.has(k)) return false
       if (hostFilter && s.host !== hostFilter) return false
       if (agentFilter && s.agent !== agentFilter) return false
       return matchesSessionQuery(s, search)
     })
-  }, [sessions, search, selectedKey, showHidden, hiddenSet, showEmpty, runningOnly, runningKeys, hostFilter, agentFilter])
+  }, [sessions, search, selectedKey, showHidden, hiddenSet, showEmpty, runningOnly, unreadOnly, unreadSet, runningKeys, hostFilter, agentFilter])
 
   const pinnedRows = useMemo(() => {
     if (search.trim()) return []
@@ -185,6 +196,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef }) => {
     const k = sessionKey(s)
     const active = !creating && k === selectedKey
     const isRunning = runningKeys.has(k)
+    const isUnread = !active && unreadSet.has(k)
     const hasDraft = Boolean(drafts[k]?.trim() || draftImages[k]?.length)
     return (
       <button
@@ -210,13 +222,20 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef }) => {
         <span
           className="flex-1 min-w-0 truncate text-[13px]"
           style={{
-            color: active ? 'var(--text-1)' : 'var(--text-1)',
-            fontWeight: active ? 500 : 400
+            color: 'var(--text-1)',
+            fontWeight: active || isUnread ? 600 : 400
           }}
         >
           {shortTitle(s)}
         </span>
         <span className="flex items-center gap-1.5 shrink-0">
+          {isUnread && !isRunning && (
+            <span
+              title="OneCode 本机未读"
+              className="w-2 h-2 rounded-full shrink-0"
+              style={{ background: 'var(--accent)' }}
+            />
+          )}
           {hasDraft && <Pencil size={10} style={{ color: 'var(--accent)' }} />}
           {hasMultipleHosts && s.host === 'local' && (
             <Laptop size={11} style={{ color: 'var(--accent)', opacity: 0.78 }} />
@@ -437,6 +456,26 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef }) => {
                   <span>只看回复中（{runningKeys.size}）</span>
                   {runningOnly && <span style={{ color: 'var(--accent)' }}>✓</span>}
                 </button>
+                <button
+                  onClick={() => setUnreadOnly(!unreadOnly)}
+                  className="w-full px-2.5 py-1.5 rounded-[6px] flex items-center justify-between hover:bg-[var(--hover)]"
+                >
+                  <span>只看未读（{unreadCount}）</span>
+                  {unreadOnly && <span style={{ color: 'var(--accent)' }}>✓</span>}
+                </button>
+                {unreadCount > 0 && (
+                  <button
+                    onClick={() => {
+                      markAllRead()
+                      setUnreadOnly(false)
+                      setFilterOpen(false)
+                    }}
+                    className="w-full px-2.5 py-1 rounded-[6px] text-left hover:bg-[var(--hover)]"
+                    style={{ color: 'var(--accent)' }}
+                  >
+                    全部标为已读
+                  </button>
+                )}
                 <div className="my-1 border-t" style={{ borderColor: 'var(--border)' }} />
                 <div className="px-2.5 py-1 text-[11px] font-medium" style={{ color: 'var(--text-3)' }}>
                   机器
@@ -508,26 +547,43 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef }) => {
           </div>
         )}
 
-        {/* Quick 1-click "回复中 (N)" filter pill */}
-        {(runningKeys.size > 0 || runningOnly) && (
-          <div className="pt-0.5 pb-0.5">
-            <button
-              onClick={() => setRunningOnly(!runningOnly)}
-              className="inline-flex items-center gap-1.5 px-2.5 h-[24px] rounded-full text-[11.5px] font-medium border transition-colors"
-              style={{
-                background: runningOnly ? 'var(--accent-soft)' : 'var(--subtle)',
-                color: runningOnly ? 'var(--accent)' : 'var(--text-2)',
-                borderColor: runningOnly ? 'color-mix(in srgb, var(--accent) 45%, transparent)' : 'transparent'
-              }}
-            >
-              {runningKeys.size > 0 ? (
-                <AccentSpinner size={9.5} stroke={1.5} />
-              ) : (
-                <span className="w-1.5 h-1.5 rounded-full" style={{ background: 'var(--text-3)' }} />
-              )}
-              <span>回复中</span>
-              <span className="tabular-nums font-semibold">{runningKeys.size}</span>
-            </button>
+        {/* Quick 1-click "回复中 (N)" & independent "未读 (N)" filter pills */}
+        {(runningKeys.size > 0 || runningOnly || unreadCount > 0 || unreadOnly) && (
+          <div className="pt-0.5 pb-0.5 flex items-center gap-1.5 flex-wrap">
+            {(runningKeys.size > 0 || runningOnly) && (
+              <button
+                onClick={() => setRunningOnly(!runningOnly)}
+                className="inline-flex items-center gap-1.5 px-2.5 h-[24px] rounded-full text-[11.5px] font-medium border transition-colors"
+                style={{
+                  background: runningOnly ? 'var(--accent-soft)' : 'var(--subtle)',
+                  color: runningOnly ? 'var(--accent)' : 'var(--text-2)',
+                  borderColor: runningOnly ? 'color-mix(in srgb, var(--accent) 45%, transparent)' : 'transparent'
+                }}
+              >
+                {runningKeys.size > 0 ? (
+                  <AccentSpinner size={9.5} stroke={1.5} />
+                ) : (
+                  <span className="w-1.5 h-1.5 rounded-full" style={{ background: 'var(--text-3)' }} />
+                )}
+                <span>回复中</span>
+                <span className="tabular-nums font-semibold">{runningKeys.size}</span>
+              </button>
+            )}
+            {(unreadCount > 0 || unreadOnly) && (
+              <button
+                onClick={() => setUnreadOnly(!unreadOnly)}
+                className="inline-flex items-center gap-1.5 px-2.5 h-[24px] rounded-full text-[11.5px] font-medium border transition-colors"
+                style={{
+                  background: unreadOnly ? 'var(--accent-soft)' : 'var(--subtle)',
+                  color: unreadOnly ? 'var(--accent)' : 'var(--text-2)',
+                  borderColor: unreadOnly ? 'color-mix(in srgb, var(--accent) 45%, transparent)' : 'transparent'
+                }}
+              >
+                <span className="w-1.5 h-1.5 rounded-full" style={{ background: 'var(--accent)' }} />
+                <span>未读</span>
+                <span className="tabular-nums font-semibold">{unreadCount}</span>
+              </button>
+            )}
           </div>
         )}
       </div>
@@ -771,6 +827,24 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef }) => {
           }}
           onMouseDown={(e) => e.stopPropagation()}
         >
+          <button
+            onClick={() => {
+              const k = sessionKey(ctxMenu.session)
+              if (unreadSet.has(k)) markRead(k)
+              else markUnread(k)
+              setCtxMenu(null)
+            }}
+            className="w-full px-2.5 py-1.5 rounded-[6px] flex items-center gap-2 hover:bg-[var(--hover)]"
+          >
+            <span
+              className="w-2.5 h-2.5 rounded-full border shrink-0"
+              style={{
+                background: unreadSet.has(sessionKey(ctxMenu.session)) ? 'transparent' : 'var(--accent)',
+                borderColor: 'var(--accent)'
+              }}
+            />
+            <span>{unreadSet.has(sessionKey(ctxMenu.session)) ? '标为已读' : '标为未读'}</span>
+          </button>
           <button
             onClick={() => {
               togglePin(sessionKey(ctxMenu.session))

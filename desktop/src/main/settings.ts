@@ -19,6 +19,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   dockBadge: true,
   pins: [],
   hidden: [],
+  unread: [],
   sidebarMode: 'recent',
   browseOrder: '机器|项目',
   newDraft: { host: 'local', agent: 'DeepSeek Harness', project: '', message: '' }

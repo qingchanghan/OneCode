@@ -127,8 +127,12 @@ export class RunWatcher extends EventEmitter {
   }
 
   private notifyFinished(session: Session, reply?: string): void {
+    const key = sessionKey(session)
+    if (this.visibleKey !== key) {
+      this.emit('finished', key)
+    }
     if (!this.settings.getSettings().notifyReplies) return
-    if (this.visibleKey === sessionKey(session)) return
+    if (this.visibleKey === key) return
     if (!Notification.isSupported()) return
     const n = new Notification({
       title: shortTitle(session),

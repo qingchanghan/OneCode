@@ -185,13 +185,16 @@ const ConversationWorkspace: React.FC<{ session: Session }> = ({ session }) => {
       await Promise.all([loadHistory(), refreshStatus(), loadInfo()])
       if (!alive) return
       const rev = useWorkspaceStore.getState().historyCache[key]?.data.revision
+      const curOwner = useWorkspaceStore.getState().ownerCache[key]
+      // Only attach native token delta stream (DSH session/follow / Codex WS) when actively running,
+      // avoiding unnecessary server-side follow/view subscriptions on idle sessions.
       await window.onecode.subscribe({
         host: session.host,
         agent: session.agent,
         id: session.id,
         limit: 300,
         after: rev,
-        canStream: canControlSession(session)
+        canStream: canControlSession(session) && Boolean(curOwner?.running)
       })
     })()
 
@@ -205,6 +208,20 @@ const ConversationWorkspace: React.FC<{ session: Session }> = ({ session }) => {
       void window.onecode.unsubscribe({ host: session.host, agent: session.agent, id: session.id })
     }
   }, [key])
+
+  // Attach live token delta stream as soon as an open session transitions to running
+  useEffect(() => {
+    if (!owner?.running || !canControlSession(session)) return
+    const rev = useWorkspaceStore.getState().historyCache[key]?.data.revision
+    void window.onecode.subscribe({
+      host: session.host,
+      agent: session.agent,
+      id: session.id,
+      limit: 300,
+      after: rev,
+      canStream: true
+    })
+  }, [key, owner?.running])
 
   // Menu commands targeting active conversation
   useEffect(() => {
@@ -545,6 +562,7 @@ export const App: React.FC = () => {
     storeHistory,
     applyDelta,
     setRunningKeys,
+    markUnread,
     setQuickSwitcherOpen,
     setSettingsOpen,
     setSearch
@@ -559,6 +577,7 @@ export const App: React.FC = () => {
       window.onecode.onHistoryPush((ev) => storeHistory(sessionKey(ev), ev.data)),
       window.onecode.onDeltaPush((delta) => applyDelta(delta)),
       window.onecode.onRunningChange((keys) => setRunningKeys(keys)),
+      window.onecode.onSessionFinished((k) => markUnread(k)),
       window.onecode.onOpenSession((k) => selectSessionByKey(k)),
       window.onecode.onThemeUpdated((dark) => setDark(dark)),
       window.onecode.onMenuCommand((cmd) => {

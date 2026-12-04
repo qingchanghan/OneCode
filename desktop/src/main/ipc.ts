@@ -60,6 +60,7 @@ export function registerIpcHandlers(
   pool.on('history', (ev) => sendToRenderer('stream:history', ev))
   pool.on('delta', (ev) => sendToRenderer('stream:delta', ev))
   watcher.on('change', (keys) => sendToRenderer('stream:running', keys))
+  watcher.on('finished', (key) => sendToRenderer('stream:finished', key))
   watcher.on('open', (key) => {
     const win = getWindow()
     if (win && !win.isDestroyed()) {

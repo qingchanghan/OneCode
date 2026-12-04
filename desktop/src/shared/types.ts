@@ -313,6 +313,7 @@ export interface AppSettings {
   dockBadge: boolean
   pins: string[]
   hidden: string[]
+  unread: string[]
   sidebarMode: 'recent' | 'grouped'
   browseOrder: string
   newDraft: {
