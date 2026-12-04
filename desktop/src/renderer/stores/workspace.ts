@@ -90,6 +90,7 @@ interface WorkspaceState {
   setDraftText: (key: string, text: string) => void
   setDraftImages: (key: string, images: DraftImage[]) => void
   storeHistory: (key: string, data: History) => void
+  prependHistory: (key: string, older: History) => void
   storeOwner: (key: string, owner: Owner) => void
   storeInfo: (key: string, info: NativeInfo) => void
   applyDelta: (delta: LiveDelta) => void
@@ -393,9 +394,43 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   },
 
   storeHistory: (key, data) => {
-    set((st) => ({
-      historyCache: { ...st.historyCache, [key]: { data, stamp: Date.now() } }
-    }))
+    set((st) => {
+      const prev = st.historyCache[key]?.data
+      // Preserve any older history prefix the user already scrolled up to load when live pushes arrive.
+      if (
+        prev &&
+        prev.start < data.start &&
+        data.start <= prev.start + prev.items.length &&
+        data.items.length > 0
+      ) {
+        const prefixLen = data.start - prev.start
+        const merged: History = {
+          ...data,
+          start: prev.start,
+          items: [...prev.items.slice(0, prefixLen), ...data.items]
+        }
+        return { historyCache: { ...st.historyCache, [key]: { data: merged, stamp: Date.now() } } }
+      }
+      return { historyCache: { ...st.historyCache, [key]: { data, stamp: Date.now() } } }
+    })
+  },
+
+  prependHistory: (key, older) => {
+    set((st) => {
+      const prev = st.historyCache[key]?.data
+      if (!prev) {
+        return { historyCache: { ...st.historyCache, [key]: { data: older, stamp: Date.now() } } }
+      }
+      if (older.start >= prev.start || older.items.length === 0) return st
+      const keep = Math.min(older.items.length, prev.start - older.start)
+      const merged: History = {
+        ...prev,
+        start: older.start,
+        total: Math.max(prev.total, older.total),
+        items: [...older.items.slice(0, keep), ...prev.items]
+      }
+      return { historyCache: { ...st.historyCache, [key]: { data: merged, stamp: Date.now() } } }
+    })
   },
 
   storeOwner: (key, owner) => {

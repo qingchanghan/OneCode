@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ArrowDown, ArrowUp, Check, CheckCircle2, Copy, Paperclip, Search, X } from 'lucide-react'
 import type { Event, History, ImageReference, LiveDelta, Session } from '@shared/types'
 import { compactDuration, relativeStamp } from '@shared/format'
@@ -230,6 +230,7 @@ export interface TranscriptPanelProps {
   session: Session
   history: History | null
   loading: boolean
+  loadingOlder: boolean
   isRunning: boolean
   liveDelta: LiveDelta | null
   pendingMessages: string[]
@@ -237,15 +238,14 @@ export interface TranscriptPanelProps {
   findQuery: string
   onFindOpenChange: (open: boolean) => void
   onFindQueryChange: (q: string) => void
-  onLoadOlder: (before: number) => void
-  onBackToLatest: () => void
-  pagingBefore: number | null
+  onLoadOlder: () => void
 }
 
 export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
   session,
   history,
   loading,
+  loadingOlder,
   isRunning,
   liveDelta,
   pendingMessages,
@@ -253,9 +253,7 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
   findQuery,
   onFindOpenChange,
   onFindQueryChange,
-  onLoadOlder,
-  onBackToLatest,
-  pagingBefore
+  onLoadOlder
 }) => {
   const readingSize = useWorkspaceStore((s) => s.settings.readingSize)
   const wideReading = useWorkspaceStore((s) => s.settings.wideReading)
@@ -267,15 +265,16 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
   const [lightbox, setLightbox] = useState<{ src: string; alt: string } | null>(null)
   const [hitIdx, setHitIdx] = useState(0)
 
+  // Seamless scroll-up auto-loading with pixel-exact anchor preservation
+  const readyForAutoLoadRef = useRef(false)
+  const lastAutoLoadRef = useRef(0)
+  const prevStartRef = useRef<number | null>(null)
+  const prependAnchorRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null)
+
   const events = history?.items || []
   const start = history?.start || 0
 
-  const blocks = useMemo(() => buildTranscriptBlocks(events, start, isRunning && pagingBefore === null), [
-    events,
-    start,
-    isRunning,
-    pagingBefore
-  ])
+  const blocks = useMemo(() => buildTranscriptBlocks(events, start, isRunning), [events, start, isRunning])
 
   const matchBlockIds = useMemo(() => {
     const q = findQuery.trim().toLowerCase()
@@ -307,19 +306,62 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
     el.scrollTo({ top: el.scrollHeight, behavior: smooth ? 'smooth' : 'auto' })
   }
 
+  const triggerLoadOlder = (): void => {
+    const el = scrollRef.current
+    if (!el || loadingOlder || loading || start <= 0) return
+    const now = Date.now()
+    if (now - lastAutoLoadRef.current < 350) return
+    lastAutoLoadRef.current = now
+    prependAnchorRef.current = { scrollHeight: el.scrollHeight, scrollTop: el.scrollTop }
+    onLoadOlder()
+  }
+
+  // Pixel-exact scroll anchor restoration synchronously after prepending older messages
+  useLayoutEffect(() => {
+    const el = scrollRef.current
+    const anchor = prependAnchorRef.current
+    if (el && anchor && prevStartRef.current !== null && start < prevStartRef.current) {
+      const delta = el.scrollHeight - anchor.scrollHeight
+      if (delta > 0) {
+        el.scrollTop = anchor.scrollTop + delta
+      }
+      prependAnchorRef.current = null
+    }
+    prevStartRef.current = start
+  }, [start, events.length])
+
   // Stick to exact bottom when new content arrives and user is following
   useEffect(() => {
-    if (following && pagingBefore === null) {
+    if (following) {
       scrollToBottom(false)
     }
-  }, [blocks.length, liveDelta?.text.length, liveDelta?.reasoning.length, pendingMessages.length, following, pagingBefore])
+  }, [blocks.length, liveDelta?.text.length, liveDelta?.reasoning.length, pendingMessages.length, following])
 
-  // Initial scroll to bottom when switching sessions
+  // Initial scroll to bottom when switching sessions (arm upward auto-load only after landing at bottom)
   useEffect(() => {
     setFollowing(true)
-    const raf = requestAnimationFrame(() => scrollToBottom(false))
+    readyForAutoLoadRef.current = false
+    prependAnchorRef.current = null
+    prevStartRef.current = null
+    const raf = requestAnimationFrame(() => {
+      scrollToBottom(false)
+      setTimeout(() => {
+        readyForAutoLoadRef.current = true
+      }, 250)
+    })
     return () => cancelAnimationFrame(raf)
   }, [session.host, session.agent, session.id])
+
+  // Tour helper for verifying upward auto-loading
+  useEffect(() => {
+    return window.onecode.onTourCommand(({ cmd }) => {
+      if (cmd === 'scrollTop' && scrollRef.current) {
+        readyForAutoLoadRef.current = true
+        scrollRef.current.scrollTop = 10
+        scrollRef.current.dispatchEvent(new Event('scroll'))
+      }
+    })
+  }, [])
 
   const callbacks: MarkdownCallbacks = useMemo(
     () => ({
@@ -341,9 +383,7 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
     [session.host, session.project, openFilePreview]
   )
 
-  const streamingNow = Boolean(
-    pagingBefore === null && liveDelta && liveDelta.active && (liveDelta.text || liveDelta.reasoning)
-  )
+  const streamingNow = Boolean(liveDelta && liveDelta.active && (liveDelta.text || liveDelta.reasoning))
   const lastBlockWasUser = blocks.length === 0 || blocks[blocks.length - 1].kind === 'user'
   const activeHighlightId = matchBlockIds.length ? matchBlockIds[Math.min(hitIdx, matchBlockIds.length - 1)] : null
 
@@ -413,6 +453,9 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
           const el = e.currentTarget
           const dist = el.scrollHeight - el.scrollTop - el.clientHeight
           setFollowing(dist < 90)
+          if (readyForAutoLoadRef.current && el.scrollTop < 280 && start > 0 && !loadingOlder && !loading) {
+            triggerLoadOlder()
+          }
         }}
         className="flex-1 overflow-y-auto px-7 pt-6 pb-3"
       >
@@ -420,26 +463,29 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
           className="mx-auto space-y-5"
           style={{ maxWidth: wideReading ? 1160 : 780, fontSize: readingSize }}
         >
-          {(start > 0 || pagingBefore !== null) && (
-            <div className="flex items-center justify-center gap-3 text-[12px]" style={{ color: 'var(--text-3)' }}>
-              {start > 0 && (
-                <button
-                  onClick={() => onLoadOlder(start)}
-                  className="inline-flex items-center gap-1 hover:underline"
-                  style={{ color: 'var(--accent)' }}
-                >
-                  <ArrowUp size={12} />
-                  <span>加载更早的消息</span>
-                </button>
-              )}
-              <span className="tabular-nums">
-                第 {start + 1}–{start + events.length} 条，共 {history?.total || events.length} 条
-              </span>
-              {pagingBefore !== null && (
-                <button onClick={onBackToLatest} className="inline-flex items-center gap-1 hover:underline" style={{ color: 'var(--accent)' }}>
-                  <ArrowDown size={12} />
-                  <span>回到最新</span>
-                </button>
+          {(start > 0 || loadingOlder || (history && history.total > 300)) && (
+            <div className="flex items-center justify-center gap-2.5 text-[12px] py-1" style={{ color: 'var(--text-3)' }}>
+              {loadingOlder ? (
+                <span className="inline-flex items-center gap-1.5" style={{ color: 'var(--accent)' }}>
+                  <AccentSpinner size={11} stroke={1.6} />
+                  <span>正在加载更早的消息…</span>
+                </span>
+              ) : start > 0 ? (
+                <>
+                  <button
+                    onClick={triggerLoadOlder}
+                    className="inline-flex items-center gap-1 hover:underline"
+                    style={{ color: 'var(--accent)' }}
+                  >
+                    <ArrowUp size={12} />
+                    <span>上滑自动加载更早消息</span>
+                  </button>
+                  <span className="tabular-nums">
+                    第 {start + 1}–{start + events.length} 条，共 {history?.total || events.length} 条
+                  </span>
+                </>
+              ) : (
+                <span className="tabular-nums">已到会话顶部（共 {history?.total || events.length} 条）</span>
               )}
             </div>
           )}
@@ -525,8 +571,7 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
           )}
 
           {/* Optimistic pending user bubbles */}
-          {pagingBefore === null &&
-            pendingMessages.map((msg, i) => (
+          {pendingMessages.map((msg, i) => (
               <div key={`pending:${i}`} className="flex justify-end items-end gap-2">
                 <AccentSpinner size={11} className="mb-2" />
                 <div
@@ -580,12 +625,12 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
           )}
 
           {/* Running status bar when active without live token delta */}
-          {isRunning && pagingBefore === null && !streamingNow && <LiveStatusBar events={events} start={start} />}
+          {isRunning && !streamingNow && <LiveStatusBar events={events} start={start} />}
         </div>
       </div>
 
       {/* Floating "Back to bottom" pill */}
-      {!following && pagingBefore === null && events.length > 0 && (
+      {!following && events.length > 0 && (
         <button
           onClick={() => {
             setFollowing(true)

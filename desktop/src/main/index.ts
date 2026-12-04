@@ -173,21 +173,33 @@ async function runTourIfRequested(win: BrowserWindow): Promise<void> {
   app.quit()
 }
 
-app.whenReady().then(() => {
-  store = new SettingsStore()
-  pool = new HostConnectionPool()
-  watcher = new RunWatcher(pool, store)
-  buildAppMenu()
-  registerIpcHandlers(() => mainWindow, pool, watcher, store)
-  mainWindow = createWindow()
-  void runTourIfRequested(mainWindow)
-
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      mainWindow = createWindow()
+const isTourRun = process.argv.includes('--tour')
+if (!isTourRun && !app.requestSingleInstanceLock()) {
+  app.quit()
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isMinimized()) mainWindow.restore()
+      mainWindow.focus()
     }
   })
-})
+
+  app.whenReady().then(() => {
+    store = new SettingsStore()
+    pool = new HostConnectionPool()
+    watcher = new RunWatcher(pool, store)
+    buildAppMenu()
+    registerIpcHandlers(() => mainWindow, pool, watcher, store)
+    mainWindow = createWindow()
+    void runTourIfRequested(mainWindow)
+
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) {
+        mainWindow = createWindow()
+      }
+    })
+  })
+}
 
 app.on('before-quit', () => {
   watcher?.stop()

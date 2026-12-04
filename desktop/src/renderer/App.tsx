@@ -53,6 +53,7 @@ const ConversationWorkspace: React.FC<{ session: Session }> = ({ session }) => {
     openFilePreview,
     updateSettings,
     storeHistory,
+    prependHistory,
     storeOwner,
     storeInfo,
     consumePendingFind
@@ -64,13 +65,14 @@ const ConversationWorkspace: React.FC<{ session: Session }> = ({ session }) => {
   const liveDelta = liveDeltas[key] || null
 
   const [loading, setLoading] = useState(!cachedHistory)
+  const [loadingOlder, setLoadingOlder] = useState(false)
   const [ownerError, setOwnerError] = useState('')
-  const [pagingBefore, setPagingBefore] = useState<number | null>(null)
   const [pendingMsgs, setPendingMsgs] = useState<string[]>([])
   const [findOpen, setFindOpen] = useState(false)
   const [findQuery, setFindQuery] = useState('')
   const [menuOpen, setMenuOpen] = useState(false)
   const menuRef = useRef<HTMLDivElement>(null)
+  const loadingOlderRef = useRef(false)
 
   useEffect(() => {
     const close = (e: MouseEvent): void => {
@@ -82,7 +84,8 @@ const ConversationWorkspace: React.FC<{ session: Session }> = ({ session }) => {
 
   // Reset per-session UI state & consume cross-session search find query
   useEffect(() => {
-    setPagingBefore(null)
+    loadingOlderRef.current = false
+    setLoadingOlder(false)
     setPendingMsgs([])
     setOwnerError('')
     setMenuOpen(false)
@@ -96,32 +99,49 @@ const ConversationWorkspace: React.FC<{ session: Session }> = ({ session }) => {
     }
   }, [key])
 
-  const loadHistory = useCallback(
-    async (beforeCursor: number | null = pagingBefore) => {
-      try {
-        const h = await window.onecode.getHistory({
-          host: session.host,
-          agent: session.agent,
-          id: session.id,
-          before: beforeCursor ?? undefined,
-          limit: 300
-        })
-        storeHistory(key, h)
-        if (beforeCursor === null) {
-          const recorded = new Set(
-            h.items
-              .filter((e) => e.kind === 'user')
-              .slice(-8)
-              .map((e) => userDisplayText(e).trim())
-          )
-          setPendingMsgs((prev) => prev.filter((m) => !recorded.has(m.trim())))
-        }
-      } finally {
-        setLoading(false)
-      }
-    },
-    [session.host, session.agent, session.id, key, pagingBefore, storeHistory]
-  )
+  const loadHistory = useCallback(async () => {
+    try {
+      const h = await window.onecode.getHistory({
+        host: session.host,
+        agent: session.agent,
+        id: session.id,
+        limit: 300
+      })
+      storeHistory(key, h)
+      const recorded = new Set(
+        h.items
+          .filter((e) => e.kind === 'user')
+          .slice(-8)
+          .map((e) => userDisplayText(e).trim())
+      )
+      setPendingMsgs((prev) => prev.filter((m) => !recorded.has(m.trim())))
+    } finally {
+      setLoading(false)
+    }
+  }, [session.host, session.agent, session.id, key, storeHistory])
+
+  const loadOlderHistory = useCallback(async () => {
+    if (loadingOlderRef.current) return
+    const cur = useWorkspaceStore.getState().historyCache[key]?.data
+    if (!cur || cur.start <= 0) return
+    loadingOlderRef.current = true
+    setLoadingOlder(true)
+    try {
+      const older = await window.onecode.getHistory({
+        host: session.host,
+        agent: session.agent,
+        id: session.id,
+        before: cur.start,
+        limit: 300
+      })
+      prependHistory(key, older)
+    } catch {
+      // Silently allow retry on next upward scroll
+    } finally {
+      loadingOlderRef.current = false
+      setLoadingOlder(false)
+    }
+  }, [session.host, session.agent, session.id, key, prependHistory])
 
   const refreshStatus = useCallback(async () => {
     if (!canControlSession(session)) return
@@ -151,7 +171,7 @@ const ConversationWorkspace: React.FC<{ session: Session }> = ({ session }) => {
     setLoading(!useWorkspaceStore.getState().historyCache[key])
 
     void (async () => {
-      await Promise.all([loadHistory(null), refreshStatus(), loadInfo()])
+      await Promise.all([loadHistory(), refreshStatus(), loadInfo()])
       if (!alive) return
       const rev = useWorkspaceStore.getState().historyCache[key]?.data.revision
       await window.onecode.subscribe({
@@ -415,6 +435,7 @@ const ConversationWorkspace: React.FC<{ session: Session }> = ({ session }) => {
             session={session}
             history={cachedHistory}
             loading={loading}
+            loadingOlder={loadingOlder}
             isRunning={Boolean(owner?.running)}
             liveDelta={liveDelta}
             pendingMessages={pendingMsgs}
@@ -422,15 +443,7 @@ const ConversationWorkspace: React.FC<{ session: Session }> = ({ session }) => {
             findQuery={findQuery}
             onFindOpenChange={setFindOpen}
             onFindQueryChange={setFindQuery}
-            pagingBefore={pagingBefore}
-            onLoadOlder={(b) => {
-              setPagingBefore(b)
-              void loadHistory(b)
-            }}
-            onBackToLatest={() => {
-              setPagingBefore(null)
-              void loadHistory(null)
-            }}
+            onLoadOlder={() => void loadOlderHistory()}
           />
 
           {/* Isolated zero-lag Markdown Composer */}
@@ -441,14 +454,14 @@ const ConversationWorkspace: React.FC<{ session: Session }> = ({ session }) => {
             info={info}
             todos={cachedHistory?.todos || []}
             metrics={cachedHistory?.metrics}
-            beforePaging={pagingBefore !== null}
+            beforePaging={false}
             onSentOptimistic={(text, queuedToNextTurn) => {
               if (!queuedToNextTurn && text.trim()) {
                 setPendingMsgs((prev) => [...prev, text])
               }
             }}
             onRefreshStatus={refreshStatus}
-            onRefreshHistory={() => loadHistory(null)}
+            onRefreshHistory={() => loadHistory()}
             onRefreshInfo={loadInfo}
           />
         </div>
