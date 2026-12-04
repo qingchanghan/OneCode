@@ -41,6 +41,8 @@ const ConversationWorkspace: React.FC<{ session: Session }> = ({ session }) => {
     sidebarVisible,
     rightPane,
     rightPaneExpanded,
+    rightPaneWidth,
+    inspectorWidth,
     historyCache,
     ownerCache,
     infoCache,
@@ -50,6 +52,8 @@ const ConversationWorkspace: React.FC<{ session: Session }> = ({ session }) => {
     toggleRightPane,
     setRightPane,
     setRightPaneExpanded,
+    setRightPaneWidth,
+    setInspectorWidth,
     openFilePreview,
     updateSettings,
     storeHistory,
@@ -248,6 +252,8 @@ const ConversationWorkspace: React.FC<{ session: Session }> = ({ session }) => {
         setFindQuery(arg)
       } else if (cmd === 'openLink' && arg) {
         openFilePreview({ host: session.host, path: arg, root: session.project })
+      } else if (cmd === 'rightWidth' && Number(arg) > 0) {
+        setRightPaneWidth(Number(arg), false)
       }
     })
   }, [session, toggleRightPane, openFilePreview])
@@ -262,7 +268,34 @@ const ConversationWorkspace: React.FC<{ session: Session }> = ({ session }) => {
   }
 
   const showRight = rightPane !== null
-  const rightWidth = rightPaneExpanded ? '100%' : rightPane?.kind === 'inspector' ? 308 : 460
+  const isInspector = rightPane?.kind === 'inspector'
+  const rightWidth = rightPaneExpanded ? '100%' : isInspector ? inspectorWidth : rightPaneWidth
+  const [resizingRight, setResizingRight] = useState(false)
+
+  const startRightResize = (e: React.MouseEvent): void => {
+    e.preventDefault()
+    setResizingRight(true)
+    const prevCursor = document.body.style.cursor
+    const prevSelect = document.body.style.userSelect
+    document.body.style.cursor = 'col-resize'
+    document.body.style.userSelect = 'none'
+    let latestW = isInspector ? inspectorWidth : rightPaneWidth
+    const onMove = (ev: MouseEvent): void => {
+      latestW = window.innerWidth - ev.clientX
+      if (isInspector) setInspectorWidth(latestW)
+      else setRightPaneWidth(latestW, false)
+    }
+    const onUp = (): void => {
+      setResizingRight(false)
+      document.body.style.cursor = prevCursor
+      document.body.style.userSelect = prevSelect
+      if (!isInspector) setRightPaneWidth(latestW, true)
+      window.removeEventListener('mousemove', onMove)
+      window.removeEventListener('mouseup', onUp)
+    }
+    window.addEventListener('mousemove', onMove)
+    window.addEventListener('mouseup', onUp)
+  }
 
   return (
     <div className="flex-1 min-w-0 h-full flex overflow-hidden">
@@ -285,17 +318,17 @@ const ConversationWorkspace: React.FC<{ session: Session }> = ({ session }) => {
             )}
             <div className="flex-1 min-w-0">
               <div className="text-[15px] font-semibold truncate">{shortTitle(session)}</div>
-              <div className="flex items-center gap-1.5 mt-0.5 text-[11.5px]" style={{ color: 'var(--text-2)' }}>
-                <span className="inline-flex items-center gap-1 px-1.5 py-[1px] rounded-[5px]" style={{ background: 'var(--subtle)' }}>
+              <div className="flex items-center gap-1.5 mt-0.5 text-[11.5px] overflow-hidden whitespace-nowrap" style={{ color: 'var(--text-2)' }}>
+                <span className="inline-flex items-center gap-1 px-1.5 py-[1px] rounded-[5px] shrink-0" style={{ background: 'var(--subtle)' }}>
                   <AgentMark agent={session.agent} size={12} />
                   <span>{session.agent}</span>
                 </span>
-                <span className="inline-flex items-center gap-1 px-1.5 py-[1px] rounded-[5px]" style={{ background: 'var(--subtle)' }}>
+                <span className="inline-flex items-center gap-1 px-1.5 py-[1px] rounded-[5px] shrink-0" style={{ background: 'var(--subtle)' }}>
                   {session.host === 'local' ? <Laptop size={11} /> : <Server size={11} />}
                   <span>{machineLabel(session.host)}</span>
                 </span>
                 <span
-                  className="inline-flex items-center px-1.5 py-[1px] rounded-[5px] truncate max-w-[200px]"
+                  className="inline-flex items-center px-1.5 py-[1px] rounded-[5px] truncate min-w-0"
                   style={{ background: 'var(--subtle)' }}
                   title={session.project}
                 >
@@ -495,9 +528,28 @@ const ConversationWorkspace: React.FC<{ session: Session }> = ({ session }) => {
         </div>
       )}
 
-      {/* Docked Right Pane: Changes / File Preview / Inspector */}
+      {/* Docked Right Pane: Changes / File Preview / Inspector (draggable left edge to resize) */}
       {showRight && (
-        <div style={{ width: rightWidth }} className="h-full shrink-0 min-w-0">
+        <div style={{ width: rightWidth }} className="h-full shrink-0 min-w-0 relative flex">
+          {!rightPaneExpanded && (
+            <div
+              onMouseDown={startRightResize}
+              onDoubleClick={() => {
+                if (isInspector) setInspectorWidth(320)
+                else setRightPaneWidth(500, true)
+              }}
+              title="左右拖动调节宽度（双击恢复默认）"
+              className="absolute left-0 top-0 bottom-0 w-[6px] -ml-[3px] z-30 cursor-col-resize group flex justify-center"
+            >
+              <div
+                className="w-[2px] h-full transition-colors group-hover:bg-[var(--accent)]/50"
+                style={{
+                  background: resizingRight ? 'var(--accent)' : undefined
+                }}
+              />
+            </div>
+          )}
+          <div className="flex-1 min-w-0 h-full">
           {rightPane.kind === 'changes' ? (
             <ChangesPane
               session={session}
@@ -534,6 +586,7 @@ const ConversationWorkspace: React.FC<{ session: Session }> = ({ session }) => {
               onClose={() => setRightPane(null)}
             />
           )}
+          </div>
         </div>
       )}
     </div>

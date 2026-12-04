@@ -22,6 +22,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   unread: [],
   sidebarMode: 'recent',
   browseOrder: '机器|项目',
+  rightPaneWidth: 500,
   newDraft: { host: 'local', agent: 'DeepSeek Harness', project: '', message: '' }
 }
 

@@ -44,6 +44,8 @@ interface WorkspaceState {
 
   rightPane: RightPaneState
   rightPaneExpanded: boolean
+  rightPaneWidth: number
+  inspectorWidth: number
 
   runningKeys: Set<string>
   drafts: Record<string, string>
@@ -82,6 +84,8 @@ interface WorkspaceState {
   setRightPane: (pane: RightPaneState) => void
   toggleRightPane: (kind: 'changes' | 'inspector') => void
   setRightPaneExpanded: (v: boolean) => void
+  setRightPaneWidth: (w: number, commit?: boolean) => void
+  setInspectorWidth: (w: number) => void
   openFilePreview: (target: FilePreviewTarget) => void
   togglePin: (key: string) => void
   toggleHidden: (key: string) => void
@@ -149,6 +153,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
   rightPane: null,
   rightPaneExpanded: false,
+  rightPaneWidth: 500,
+  inspectorWidth: 320,
 
   runningKeys: new Set<string>(),
   drafts: {},
@@ -178,6 +184,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       bootstrapped: true,
       dark: isDark,
       settings: boot.settings,
+      rightPaneWidth: boot.settings.rightPaneWidth || 500,
       drafts: boot.drafts,
       sessions: boot.cachedSessions,
       runningKeys: new Set(boot.running),
@@ -348,6 +355,13 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       rightPaneExpanded: false
     })),
   setRightPaneExpanded: (v) => set({ rightPaneExpanded: v }),
+  setRightPaneWidth: (w, commit) => {
+    const maxW = Math.max(420, window.innerWidth - 400)
+    const clamped = Math.round(Math.max(300, Math.min(maxW, w)))
+    set({ rightPaneWidth: clamped })
+    if (commit) void get().updateSettings({ rightPaneWidth: clamped })
+  },
+  setInspectorWidth: (w) => set({ inspectorWidth: Math.round(Math.max(260, Math.min(520, w))) }),
   openFilePreview: (target) => set({ rightPane: { kind: 'file', target }, rightPaneExpanded: false }),
 
   togglePin: (key) => {
