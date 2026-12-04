@@ -56,6 +56,7 @@ struct Conversation: View {
     @State private var draftBox = DraftController()
     @State private var draftVersion = 0
     @State private var hasDraftText = false
+    @State private var previewingDraft = false
     @State private var editorHeight: CGFloat = 22
     @State private var focusToken = 0
     @State private var sending = false
@@ -188,11 +189,19 @@ struct Conversation: View {
             let deltaTask = Task {
                 guard (session.agent == "DeepSeek Harness" || session.agent == "Codex") && session.canControl else { return }
                 let stream = HostConnectionPool.shared.subscribeStream(host: session.host, agent: session.agent, id: session.id)
+                var lastPaint = Date.distantPast
                 for await delta in stream {
                     guard !Task.isCancelled else { return }
                     if delta.active || !delta.text.isEmpty || !delta.reasoning.isEmpty {
-                        liveStream = delta
-                        if following && before == nil { scrollRequest += 1 }
+                        // Throttle full MarkdownView streaming repaints (120 ms idle, 220 ms while actively typing)
+                        // so macOS IME keystrokes always keep 0 ms main-thread priority.
+                        let minInterval: TimeInterval = composerFocused ? 0.22 : 0.12
+                        let now = Date()
+                        if liveStream == nil || now.timeIntervalSince(lastPaint) >= minInterval {
+                            lastPaint = now
+                            liveStream = delta
+                            if following && before == nil { scrollRequest += 1 }
+                        }
                     } else {
                         liveStream = nil
                     }
@@ -243,7 +252,8 @@ struct Conversation: View {
                 findFocused = true
                 if let text = note.userInfo?["argument"] as? String, !text.isEmpty { findText = text }
             case "toggleDetails": withAnimation(.easeOut(duration: 0.18)) { inspector.toggle() }
-            case "draft": setDraftProgrammatically(note.userInfo?["argument"] as? String ?? "")
+            case "draft": setDraftProgrammatically((note.userInfo?["argument"] as? String ?? "").replacingOccurrences(of: "\\n", with: "\n"))
+            case "previewDraft": previewingDraft.toggle()
             case "stop": Task { await interrupt() }
             case "exportTo": try? exportText.write(toFile: note.userInfo?["argument"] as? String ?? "/tmp/onecode-export.md", atomically: true, encoding: .utf8)
             case "quoteLast":
@@ -759,17 +769,34 @@ struct Conversation: View {
                     }
                 }
             }
-            ComposerEditor(controller: draftBox, version: draftVersion, placeholder: placeholder, height: $editorHeight, fontSize: CGFloat(readingSize), focus: focusToken, focused: $composerFocused,
-                           onTextChanged: { text in
-                               let nonEmpty = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                               if hasDraftText != nonEmpty { hasDraftText = nonEmpty }
-                               Drafts.save(text, for: session.key)
-                           },
-                           onSubmit: { if canSend { Task { await send(operation, turn: operation == "steer" ? owner?.turn : nil) } } },
-                           onPasteImage: { image in addPasted(image) },
-                           onPasteImageData: { data, name in addPastedData(data, name: name) },
-                           onPasteImageFiles: { urls in addPastedFiles(urls) })
-                .frame(height: editorHeight)
+            if previewingDraft {
+                ScrollView(.vertical) {
+                    if draftBox.hasNonEmptyText {
+                        MarkdownView(text: draftBox.text)
+                            .font(.system(size: readingSize))
+                            .environment(\.readingSize, CGFloat(readingSize))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.vertical, 2)
+                    } else {
+                        Text("暂无内容可预览").font(.system(size: 12.5)).foregroundStyle(.tertiary)
+                            .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 4)
+                    }
+                }
+                .frame(minHeight: 36, maxHeight: 240)
+            } else {
+                ComposerEditor(controller: draftBox, version: draftVersion, placeholder: placeholder, height: $editorHeight, fontSize: CGFloat(readingSize), focus: focusToken, focused: $composerFocused,
+                               onTextChanged: { text in
+                                   let nonEmpty = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                   if hasDraftText != nonEmpty { hasDraftText = nonEmpty }
+                                   Drafts.save(text, for: session.key)
+                               },
+                               onTogglePreview: { withAnimation(Theme.quick) { previewingDraft.toggle() } },
+                               onSubmit: { if canSend { Task { await send(operation, turn: operation == "steer" ? owner?.turn : nil) } } },
+                               onPasteImage: { image in addPasted(image) },
+                               onPasteImageData: { data, name in addPastedData(data, name: name) },
+                               onPasteImageFiles: { urls in addPastedFiles(urls) })
+                    .frame(height: editorHeight)
+            }
             HStack(spacing: 6) {
                 // CLI-backed agents continue with text only and keep their own model settings.
                 if owner?.connected == true && session.canSteer {
@@ -777,6 +804,18 @@ struct Conversation: View {
                         .buttonStyle(ChromeIconStyle()).help("添加图片（也可直接粘贴或拖入）").disabled(sending)
                     modelButton
                     effortButton
+                }
+                markdownMenu
+                if hasDraftText || previewingDraft {
+                    Button { withAnimation(Theme.quick) { previewingDraft.toggle() } } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: previewingDraft ? "pencil" : "eye").font(.system(size: 10.5))
+                            Text(previewingDraft ? "编辑" : "预览").font(.system(size: 11.5, weight: .medium))
+                        }
+                        .foregroundStyle(previewingDraft ? Theme.accent(scheme) : Theme.text2(scheme))
+                        .padding(.horizontal, 7).frame(height: 24)
+                        .background(previewingDraft ? Theme.accentSoft(scheme) : .clear, in: RoundedRectangle(cornerRadius: 6))
+                    }.buttonStyle(.plain).help(previewingDraft ? "返回 Markdown 编辑（⇧⌘P）" : "预览渲染后的 Markdown（⇧⌘P）")
                 }
                 Spacer(minLength: 4)
                 if owner?.running == true && owner?.connected == true {
@@ -821,6 +860,32 @@ struct Conversation: View {
             .animation(Theme.quick, value: composerFocused)
             .onDrop(of: [.image, .fileURL], isTargeted: $dropping) { providers in accept(providers) }
             .onTapGesture { focusToken += 1 }
+    }
+
+    private var markdownMenu: some View {
+        Menu {
+            Button("加粗（⌘B）") { previewingDraft = false; draftBox.applyFormat(.bold) }
+            Button("斜体（⌘I）") { previewingDraft = false; draftBox.applyFormat(.italic) }
+            Button("行内代码（⌘E）") { previewingDraft = false; draftBox.applyFormat(.code) }
+            Button("代码块（⇧⌘C）") { previewingDraft = false; draftBox.applyFormat(.codeBlock) }
+            Button("链接（⌘K）") { previewingDraft = false; draftBox.applyFormat(.link) }
+            Divider()
+            Button("无序列表") { previewingDraft = false; draftBox.applyFormat(.bullet) }
+            Button("引用块") { previewingDraft = false; draftBox.applyFormat(.quote) }
+            Button("插入表格") { previewingDraft = false; draftBox.applyFormat(.table) }
+            Divider()
+            Button(previewingDraft ? "返回编辑（⇧⌘P）" : "预览 Markdown（⇧⌘P）") {
+                withAnimation(Theme.quick) { previewingDraft.toggle() }
+            }
+        } label: {
+            Text("M↓").font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                .foregroundStyle(Theme.text2(scheme))
+                .padding(.horizontal, 6).frame(height: 24)
+                .background(Theme.subtle(scheme).opacity(0.6), in: RoundedRectangle(cornerRadius: 6))
+        }
+        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+        .help("Markdown 格式（支持 ⌘B/⌘I/⌘E/⇧⌘C/⌘K 与 ⇧↩ 自动续写列表）")
+        .disabled(sending)
     }
 
     private var placeholder: String {
@@ -1113,6 +1178,7 @@ struct Conversation: View {
                 images.removeAll()
                 if opts != nil { options = TurnOptions(); await loadInfo() }
                 if draftBox.text == text { setDraftProgrammatically("") }
+                previewingDraft = false
                 let queuedToNextTurn = op == "send" && session.agent == "DeepSeek Harness" && owner?.running == true
                 feedback = op == "send" ? nil : Feedback(text: op == "queue" ? "已加入 Codex 原生队列" : "已送达当前轮", error: false)
                 following = true

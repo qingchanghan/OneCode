@@ -409,13 +409,38 @@ private struct UserBubble: View {
         }
         return out.joined(separator: "\n")
     }
+    /// True when the user intentionally wrote Markdown syntax (fenced code, headings, bold, lists, quotes, tables, links)
+    /// rather than plain prose or raw pasted logs.
+    private static func hasMarkdownSyntax(_ s: String) -> Bool {
+        if s.contains("```") || s.contains("**") || s.contains("](") { return true }
+        // Single inline code pair `x`
+        if s.filter({ $0 == "`" }).count >= 2 { return true }
+        for line in s.split(separator: "\n", omittingEmptySubsequences: false) {
+            let t = line.trimmingCharacters(in: .whitespaces)
+            if t.hasPrefix("# ") || t.hasPrefix("## ") || t.hasPrefix("### ")
+                || t.hasPrefix("- ") || t.hasPrefix("* ") || t.hasPrefix("> ")
+                || (t.hasPrefix("|") && t.hasSuffix("|") && t.count >= 5) {
+                return true
+            }
+        }
+        return false
+    }
+
     var body: some View {
         let base = readingSize ?? 13
+        let shown = expanded || !long ? trimmed : preview + " …"
+        let renderMD = !looksLikeCode && Self.hasMarkdownSyntax(shown)
         VStack(alignment: .leading, spacing: 6) {
-            Text(verbatim: expanded || !long ? trimmed : preview + " …")
-                .font(looksLikeCode ? .system(size: max(11, base - 1), design: .monospaced) : .system(size: base))
-                .lineSpacing(looksLikeCode ? 2 : max(4, base * 0.45))
-                .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            if renderMD {
+                MarkdownView(text: shown)
+                    .font(.system(size: base))
+                    .environment(\.readingSize, base)
+            } else {
+                Text(verbatim: shown)
+                    .font(looksLikeCode ? .system(size: max(11, base - 1), design: .monospaced) : .system(size: base))
+                    .lineSpacing(looksLikeCode ? 2 : max(4, base * 0.45))
+                    .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            }
             if long {
                 Button(expanded ? "收起" : "展开剩余约 \(max(1, displayLines - 6)) 行") { withAnimation(Theme.spring) { expanded.toggle() } }
                     .buttonStyle(.plain).font(.system(size: 11.5, weight: .medium)).foregroundStyle(Theme.accent(scheme))
@@ -970,12 +995,22 @@ private struct MessageTable: View {
         .frame(maxHeight: .infinity, alignment: align)
         .background(sticky ? stickySurface(row: row) : .clear)
         .overlay(alignment: .trailing) { if sticky { Theme.border(scheme).frame(width: 1) } }
-        .visualEffect { content, proxy in
-            let shift: CGFloat = sticky ? max(0, -proxy.frame(in: .named("wideTable")).minX) : 0
-            return content.offset(x: shift)
-        }
+        .modifier(StickyColumnModifier(enabled: sticky))
         .zIndex(sticky ? 2 : 0)
         .gridColumnAlignment(align.horizontal)
+    }
+
+    private struct StickyColumnModifier: ViewModifier {
+        let enabled: Bool
+        func body(content: Content) -> some View {
+            if enabled {
+                content.visualEffect { view, proxy in
+                    view.offset(x: max(0, -proxy.frame(in: .named("wideTable")).minX))
+                }
+            } else {
+                content
+            }
+        }
     }
 
     /// Resolves exact concrete widths for every column so the Grid matches `targetWidth` cleanly without
@@ -1046,6 +1081,10 @@ private struct MessageTable: View {
                 }
             }
             .frame(width: colWidths.reduce(0, +))
+            // Collapse hundreds of table-cell accessibility nodes into 1 node so macOS Chinese IME AX queries
+            // never walk 600+ SwiftUI AccessibilityNodes on every keystroke.
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("表格，\(rows.count) 行 \(header.count) 列")
         }
         .coordinateSpace(name: "wideTable")
         #if os(macOS)
