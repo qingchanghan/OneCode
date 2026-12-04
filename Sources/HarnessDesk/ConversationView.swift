@@ -273,6 +273,14 @@ struct Conversation: View {
                 } else {
                     previewQueued = []
                 }
+            case "mockStream":
+                if let arg = note.userInfo?["argument"] as? String, !arg.isEmpty {
+                    let decoded = arg.replacingOccurrences(of: "\\n", with: "\n")
+                    liveStream = LiveDelta(text: decoded, reasoning: "", active: true)
+                    scrollRequest += 1
+                } else {
+                    liveStream = nil
+                }
             case "openFirstComment":
                 for ev in events.reversed() where ev.kind == "assistant" {
                     for b in Markdown.blocks(ev.text) {
@@ -495,7 +503,9 @@ struct Conversation: View {
                     }
                     let streamingNow = before == nil && (liveStream.map { $0.active && (!$0.text.isEmpty || !$0.reasoning.isEmpty) } ?? false)
                     if streamingNow, let live = liveStream {
-                        StreamingReplyView(agent: session.agent, delta: live, readingSize: CGFloat(readingSize))
+                        let lastWasUser = events.last(where: { !$0.isContextWrapper && $0.backgroundNotice == nil })?.kind == "user"
+                        StreamingReplyView(agent: session.agent, delta: live, readingSize: CGFloat(readingSize),
+                                           showByline: events.isEmpty || lastWasUser)
                     }
                     if owner?.running == true && before == nil && !streamingNow {
                         LiveStatusRow(agent: session.agent, events: events, start: pageStart).transition(.opacity)
@@ -1102,27 +1112,66 @@ struct Conversation: View {
     }
 }
 
-/// Renders live token-by-token streaming reasoning and assistant text arriving from DSH WebSocket,
-/// isolated from the historic transcript VStack so 15 fps token chunks never re-layout earlier turns.
+/// Renders live token-by-token streaming reasoning and assistant text arriving from DSH / Codex WebSockets,
+/// isolated from the historic transcript VStack so live Markdown blocks (headings, tables, code fences, rules)
+/// render cleanly without re-layouting earlier turns.
 private struct StreamingReplyView: View {
     let agent: String
     let delta: LiveDelta
     let readingSize: CGFloat
+    var showByline: Bool = true
     @Environment(\.colorScheme) private var scheme
+
+    /// Closes incomplete trailing Markdown tokens (open code fence, unclosed inline backtick or `**`)
+    /// so in-flight streaming tables, code blocks and bold text render cleanly instead of flashing raw syntax.
+    static func stabilizeMarkdown(_ raw: String) -> String {
+        var text = raw
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+        var inFence = false
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
+                inFence.toggle()
+            }
+        }
+        if inFence {
+            return text + "\n```"
+        }
+        // Outside fenced code: check the trailing incomplete line for unclosed inline backtick or `**`.
+        if let last = lines.last {
+            let s = String(last)
+            let backticks = s.filter { $0 == "`" }.count
+            if backticks % 2 == 1 {
+                text += "`"
+            } else {
+                // Count `**` occurrences outside code spans.
+                let withoutCode = s.components(separatedBy: "`").enumerated().filter { $0.offset % 2 == 0 }.map(\.element).joined()
+                let boldCount = withoutCode.components(separatedBy: "**").count - 1
+                if boldCount % 2 == 1 {
+                    text += "**"
+                }
+            }
+        }
+        return text
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 7) {
-                AgentMark(agent: agent, size: 16)
-                Text(agent).font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.text1(scheme))
-                AccentSpinner(size: 10, lineWidth: 1.5)
-                if delta.text.isEmpty && !delta.reasoning.isEmpty {
-                    Text("执行中…").font(.system(size: 12)).foregroundStyle(Theme.text3(scheme))
+            if showByline || (delta.text.isEmpty && !delta.reasoning.isEmpty) {
+                HStack(spacing: 7) {
+                    if showByline {
+                        AgentMark(agent: agent, size: 16)
+                        Text(agent).font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.text1(scheme))
+                    }
+                    AccentSpinner(size: 10, lineWidth: 1.5)
+                    if delta.text.isEmpty && !delta.reasoning.isEmpty {
+                        Text("执行中…").font(.system(size: 12)).foregroundStyle(Theme.text3(scheme))
+                    }
                 }
             }
             if !delta.reasoning.isEmpty && delta.text.isEmpty {
                 let tail = String(delta.reasoning.suffix(380)).trimmingCharacters(in: .whitespacesAndNewlines)
-                Text(Markdown.inline(tail))
+                Text(Markdown.inline(Self.stabilizeMarkdown(tail)))
                     .font(.system(size: max(12, readingSize - 1)))
                     .foregroundStyle(Theme.text2(scheme))
                     .lineSpacing(4)
@@ -1133,15 +1182,18 @@ private struct StreamingReplyView: View {
                     }
             }
             if !delta.text.isEmpty {
-                Text(Markdown.inline(delta.text))
+                MarkdownView(text: Self.stabilizeMarkdown(delta.text))
                     .font(.system(size: readingSize))
-                    .foregroundStyle(Theme.text1(scheme))
-                    .lineSpacing(6)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
+                    .environment(\.readingSize, readingSize)
+                if !showByline {
+                    HStack(spacing: 6) {
+                        AccentSpinner(size: 9.5, lineWidth: 1.4)
+                        Text("输出中…").font(.system(size: 11.5)).foregroundStyle(Theme.text3(scheme))
+                    }.padding(.top, 2)
+                }
             }
         }
-        .padding(.vertical, 6)
+        .padding(.vertical, 4)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
