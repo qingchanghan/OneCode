@@ -288,6 +288,25 @@ const StickyTable: React.FC<{ children?: React.ReactNode }> = ({ children }) => 
   )
 }
 
+/** Converts inline `<br>` / `<br/>` HTML nodes into MDAST `break` nodes AFTER GFM parses table rows cleanly. */
+function remarkBrTag() {
+  return (tree: unknown) => {
+    const walk = (node: Record<string, unknown>): void => {
+      const children = node.children
+      if (!Array.isArray(children)) return
+      for (let i = 0; i < children.length; i++) {
+        const child = children[i] as Record<string, unknown>
+        if (child.type === 'html' && typeof child.value === 'string' && /^<br\s*\/?>$/i.test(child.value.trim())) {
+          children[i] = { type: 'break' }
+        } else {
+          walk(child)
+        }
+      }
+    }
+    walk(tree as Record<string, unknown>)
+  }
+}
+
 export const MarkdownView: React.FC<{
   text: string
   callbacks?: MarkdownCallbacks
@@ -320,11 +339,11 @@ export const MarkdownView: React.FC<{
             />
           )
         }
-        const safeMd = escapeSnakeCase(seg.text).replace(/<br\s*\/?>/gi, '  \n')
+        const safeMd = escapeSnakeCase(seg.text)
         return (
           <ReactMarkdown
             key={idx}
-            remarkPlugins={[remarkGfm]}
+            remarkPlugins={[remarkGfm, remarkBrTag]}
             components={{
               h1: ({ children }) => <h1 className="text-[1.42em] font-semibold mt-5 mb-2 leading-snug">{children}</h1>,
               h2: ({ children }) => <h2 className="text-[1.26em] font-semibold mt-4 mb-1.5 leading-snug">{children}</h2>,
