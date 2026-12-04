@@ -172,6 +172,7 @@ function classifyStep(id: number, event: Event, results: Event[]): ActivityStep 
 
   let tag = '工具'
   if (isReasoning) tag = '思考'
+  else if (tool === 'request_user_input_async' || tool === 'request_user_input' || tool === 'ask_user_question') tag = '提问'
   else if (isTodo) tag = '任务'
   else if (isEdit) tag = tool === 'write' ? '写入' : '编辑'
   else if (isCommand) tag = '命令'

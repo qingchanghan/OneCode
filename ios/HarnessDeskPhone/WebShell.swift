@@ -403,6 +403,20 @@ final class MobileWebBridge: NSObject, ObservableObject, WKScriptMessageHandler,
                 "itemId": p["itemId"] ?? "", "queueAction": p["queueAction"] ?? "", "text": p["text"] ?? ""
             ])
 
+        case "live:answerQuestion":
+            let p = args.first as? [String: Any] ?? [:]
+            let host = p["host"] as? String ?? ""
+            var cmd: [String: Any] = [
+                "op": "answerQuestion",
+                "agent": p["agent"] ?? "",
+                "id": p["id"] ?? "",
+                "callId": p["callId"] ?? "",
+                "toolName": p["toolName"] ?? "",
+                "answers": p["answers"] ?? []
+            ]
+            if let turn = p["expectedTurnId"] as? String { cmd["expectedTurnId"] = turn }
+            return try await relayForHost(host).callRaw(cmd)
+
         case "stream:subscribe":
             let p = args.first as? [String: Any] ?? [:]
             subHost = p["host"] as? String

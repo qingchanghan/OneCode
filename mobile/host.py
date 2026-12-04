@@ -175,6 +175,14 @@ class Host:
             request["queueAction"] = data.get("queueAction")
             request["text"] = data.get("text") or ""
             return await asyncio.wait_for(dispatch(request), 25)
+        if op == "answerQuestion":
+            self.register_write(rid)
+            request["callId"] = data.get("callId") or ""
+            request["toolName"] = data.get("toolName") or ""
+            request["answers"] = data.get("answers") or []
+            if data.get("expectedTurnId"):
+                request["expectedTurnId"] = data.get("expectedTurnId")
+            return await asyncio.wait_for(dispatch(request), 30)
         if op == "rename":
             request["title"]=data.get("text")
             self.index=None

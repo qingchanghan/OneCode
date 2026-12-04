@@ -297,6 +297,36 @@ async def connected_codex(req):
                 if not expected: raise NativeError("没有找到正在运行的轮次")
                 await rpc("turn/interrupt", {"threadId":sid, "turnId":expected})
                 return {"accepted":True}
+            if req["op"]=="answerQuestion":
+                call_id = str(req.get("callId") or "")
+                tool_name = str(req.get("toolName") or "request_user_input_async")
+                raw_answers = req.get("answers") or []
+                replies = []
+                for idx, item in enumerate(raw_answers):
+                    if not isinstance(item, dict): continue
+                    q_text = str(item.get("question") or "").strip()
+                    sel = [str(s).strip() for s in (item.get("selected") or []) if str(s).strip()]
+                    custom = str(item.get("custom") or "").strip()
+                    parts_txt = sel + ([custom] if custom else [])
+                    ans_text = "；".join(parts_txt) if parts_txt else ""
+                    if not ans_text: continue
+                    replies.append({
+                        "questionItemId": json.dumps([tool_name, call_id, idx], ensure_ascii=False, separators=(",", ":")),
+                        "question": q_text,
+                        "answer": ans_text
+                    })
+                if not replies:
+                    raise NativeError("请选择选项或输入回复内容")
+                envelope = "<send_user_message_question_reply>\n" + json.dumps(replies, ensure_ascii=False, separators=(",", ":")) + "\n</send_user_message_question_reply>\n"
+                args = {"threadId": sid, "input": [{"type": "text", "text": envelope}]}
+                if running:
+                    if not expected: expected = await active_turn()
+                    if expected:
+                        args["expectedTurnId"] = expected
+                        result = await rpc("turn/steer", args)
+                        return {"accepted": True, "turn": result.get("turnId", expected), "mode": "steer"}
+                result = await rpc("turn/start", args)
+                return {"accepted": True, "turn": result["turn"]["id"], "mode": "send"}
             args={"threadId":sid,"input":message_parts(req)}
             if req["op"]=="steer":
                 if not running: raise NativeError("这轮已经结束，引导未发送")
@@ -319,6 +349,40 @@ def dsh_recently_written(sid, seconds=120):
             if time.time()-file.stat().st_mtime < seconds: return True
         except OSError: continue
     return False
+
+def _parse_dsh_questions(raw):
+    """Parse DSH's `userQuestions` projection (`active` array) into OneCode's PendingQuestionBatch list."""
+    if not isinstance(raw, dict): return []
+    active = raw.get("active")
+    if not isinstance(active, list): return []
+    out = []
+    for entry in active:
+        if not isinstance(entry, dict): continue
+        call_id = str(entry.get("callId") or "").strip()
+        raw_qs = entry.get("questions")
+        if not call_id or not isinstance(raw_qs, list) or not raw_qs: continue
+        qs = []
+        for idx, q in enumerate(raw_qs):
+            if not isinstance(q, dict): continue
+            prompt = str(q.get("question") or q.get("title") or "").strip()
+            if not prompt: continue
+            opts = []
+            for o in (q.get("options") or []):
+                if isinstance(o, str) and o.strip():
+                    opts.append({"label": o.strip()})
+                elif isinstance(o, dict) and str(o.get("label") or "").strip():
+                    item = {"label": str(o["label"]).strip()}
+                    if o.get("description"): item["description"] = str(o["description"]).strip()
+                    opts.append(item)
+            q_obj = {"id": str(q.get("id") or f"q{idx}"), "question": prompt, "options": opts}
+            if q.get("header"): q_obj["header"] = str(q["header"]).strip()
+            if q.get("multiSelect") or q.get("multi_select"): q_obj["multiSelect"] = True
+            qs.append(q_obj)
+        if qs:
+            out.append({"source": "dsh", "callId": call_id, "toolName": "ask_user_question",
+                        "state": str(entry.get("state") or "open"), "questions": qs})
+    return out
+
 
 def _parse_dsh_inbox(inbox):
     """Extract pending next-turn / next-step queued messages from DSH's `inbox` projection."""
@@ -457,7 +521,42 @@ async def deepseek(req, reuse_http=False):
                                    if type(pressure.get(k)) is int and pressure[k]>=0}}
             if req["op"]=="status":
                 queued=_parse_dsh_inbox(values.get("inbox"))
-                return {"connected":True,"running":running,"queued":queued}
+                pending_qs=_parse_dsh_questions(values.get("userQuestions"))
+                return {"connected":True,"running":running,"queued":queued,"pendingQuestions":pending_qs}
+            if req["op"]=="answerQuestion":
+                call_id = str(req.get("callId") or "").strip()
+                raw_answers = req.get("answers") or []
+                dsh_answers = []
+                human_lines = []
+                for idx, item in enumerate(raw_answers):
+                    if not isinstance(item, dict): continue
+                    qid = str(item.get("id") or f"q{idx}")
+                    sel = [str(s).strip() for s in (item.get("selected") or []) if str(s).strip()]
+                    custom = str(item.get("custom") or "").strip()
+                    if not sel and not custom: continue
+                    ans_obj = {"id": qid, "selected": sel}
+                    if custom: ans_obj["custom"] = custom
+                    dsh_answers.append(ans_obj)
+                    q_label = str(item.get("question") or "").strip()
+                    val_str = "；".join(sel + ([custom] if custom else []))
+                    human_lines.append(f"{q_label}：{val_str}" if q_label and len(raw_answers) > 1 else val_str)
+                if not dsh_answers:
+                    raise NativeError("请选择选项或输入回复内容")
+                accepted = False
+                if call_id:
+                    try:
+                        res = await rpc("userQuestions/answer", {"agentId": sid, "callId": call_id, "answer": {"answers": dsh_answers}})
+                        accepted = bool(res)
+                    except NativeError:
+                        accepted = False
+                if accepted:
+                    return {"accepted": True, "mode": "userQuestions"}
+                # Fallback when the question is still in an open foreground wait or already closed:
+                # steer/queue the structured reply as a direct user prompt so the human answer is never lost.
+                mode = "steer" if running else "queue"
+                await rpc("session/prompt", {"request": {"sessionId": sid, "requestId": str(uuid.uuid4()),
+                    "mode": mode, "content": [{"type": "text", "text": "\n".join(human_lines)}]}})
+                return {"accepted": True, "mode": mode}
             if req["op"]=="updateQueue":
                 item_id = req.get("itemId") or ""
                 kind = req.get("queueAction") or ""

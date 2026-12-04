@@ -250,6 +250,33 @@ export function registerIpcHandlers(
     }
   )
 
+  ipcMain.handle(
+    'live:answerQuestion',
+    async (
+      _e,
+      params: {
+        host: string
+        agent: string
+        id: string
+        callId: string
+        toolName?: string | null
+        answers: Array<{ id: string; question: string; selected: string[]; custom?: string }>
+        expectedTurnId?: string | null
+      }
+    ) => {
+      const req: Record<string, unknown> = {
+        op: 'answerQuestion',
+        agent: params.agent,
+        id: params.id,
+        callId: params.callId,
+        toolName: params.toolName || '',
+        answers: params.answers
+      }
+      if (params.expectedTurnId) req.expectedTurnId = params.expectedTurnId
+      return pool.liveChannel(params.host).call(req, 35_000)
+    }
+  )
+
   // Real-time stream subscriptions
   ipcMain.handle('stream:subscribe', async (_e, params: { host: string; agent: string; id: string; limit?: number; after?: string | null; canStream: boolean }) => {
     watcher.setVisible(`${params.host}\u001f${params.agent}\u001f${params.id}`)

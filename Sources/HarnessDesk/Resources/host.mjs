@@ -430,6 +430,33 @@ function normalizeTodos(list) {
     status: normStatus(x?.status)
   })).filter(x => x.content).slice(0, 60)
 }
+function normalizeQuestionBatch(source, callId, rawQuestions, state, toolName) {
+  if (!callId || !Array.isArray(rawQuestions) || !rawQuestions.length) return null
+  const questions = rawQuestions.map((q, idx) => {
+    const prompt = String(q?.question || q?.title || '').trim()
+    const options = Array.isArray(q?.options)
+      ? q.options.map(o => typeof o === 'string'
+          ? { label: o.trim() }
+          : { label: String(o?.label || o?.title || '').trim(), ...(o?.description ? { description: String(o.description).trim() } : {}) }
+        ).filter(o => o.label)
+      : []
+    return {
+      id: String(q?.id || `q${idx}`),
+      ...(q?.header ? { header: String(q.header).trim() } : {}),
+      question: prompt,
+      ...(q?.multiSelect || q?.multi_select ? { multiSelect: true } : {}),
+      options
+    }
+  }).filter(q => q.question)
+  if (!questions.length) return null
+  return {
+    source,
+    callId: String(callId),
+    ...(toolName ? { toolName: String(toolName) } : {}),
+    ...(state ? { state: String(state) } : {}),
+    questions
+  }
+}
 function deepseekProjection(id,seq,lastPrompt,emptyAttempt) {
   const rows=readJSON(path.join(dsh,'storages','session_projcache','sessions',id+'.json'))?.record?.rows
   const atHead=k=>seq>=0 && rows?.[k]?.seq===seq ? rows[k].val:undefined
@@ -462,7 +489,12 @@ function deepseekProjection(id,seq,lastPrompt,emptyAttempt) {
   }
   const hasTodos=seq>=0 && rows?.todos && rows.todos.seq===seq
   const todos=hasTodos ? normalizeTodos(rows.todos.val) : undefined
-  return {activity,context,usage:atHead('tokenUsage')?.totals,hasTodos,todos}
+  const rawUq=rows?.userQuestions?.val
+  const hasQuestions=Boolean(rawUq && Array.isArray(rawUq.active))
+  const pendingQuestions=hasQuestions
+    ? rawUq.active.map(q => normalizeQuestionBatch('dsh', q?.callId, q?.questions, q?.state, 'ask_user_question')).filter(Boolean)
+    : undefined
+  return {activity,context,usage:atHead('tokenUsage')?.totals,hasTodos,todos,hasQuestions,pendingQuestions}
 }
 function quotaSnapshot(agent) {
   const provider = {'Claude Code':'claude',Antigravity:'antigravity'}[agent]
@@ -531,7 +563,7 @@ function firstToken(stream) {
 
 // Latest-page reads of large append-only transcripts resume from a checkpoint saved at the
 // end of the previous read, instead of parsing the whole file again.
-const HISTORY_CACHE_VERSION = 6
+const HISTORY_CACHE_VERSION = 7
 // Primary user/assistant messages allow long reports (up to 120K chars); raw tool logs stay capped at 12K.
 const messageTextLimit = (kind, activityType) =>
   ((kind === 'assistant' || kind === 'user') && (!activityType || activityType === 'commentary')) ? 120000 : 12000
@@ -638,10 +670,17 @@ function toolMeta(name,args,id) {
   let subject=[args.file_path,args.filePath,args.path,args.pattern,args.query,list(args.queries),args.url,args.uri,
     args.cd,args.skill,args.objective,args.prompt].map(text).find(Boolean) ?? (name==='skill' ? text(args.name) : undefined)
   let summary=text(args.description) ?? text(args.title)
-  let diff, added, removed, todos
+  let diff, added, removed, todos, questionBatch
   // Todo / plan updates: show "更新待办 · x/y 完成" + formatted checklist instead of generic edit.
   const todoItems = Array.isArray(args.todos) ? args.todos : Array.isArray(args.plan) ? args.plan : null
-  if (todoItems && (lower.includes('todo') || lower.includes('plan'))) {
+  if (lower === 'request_user_input_async' || lower === 'request_user_input' || lower === 'ask_user_question') {
+    const src = lower === 'ask_user_question' ? 'dsh' : 'codex'
+    questionBatch = normalizeQuestionBatch(src, id, args.questions, 'open', name)
+    if (questionBatch?.questions[0]?.question) {
+      summary = questionBatch.questions[0].question.slice(0, 180)
+      subject = questionBatch.questions.map(q => q.question).join('\n')
+    }
+  } else if (todoItems && (lower.includes('todo') || lower.includes('plan'))) {
     const normStatus = s => s==='completed' || s==='done' ? 'completed' : s==='in_progress' || s==='inProgress' ? 'in_progress' : 'pending'
     todos = todoItems.map(x => ({
       content: String(x?.content || x?.step || '').trim(),
@@ -678,7 +717,8 @@ function toolMeta(name,args,id) {
   }
   return {callID:typeof id==='string'?id:undefined,toolName:typeof name==='string'?name:undefined,
     command:command?.slice(0,12000),subject:(command?shell:subject)?.slice(0,1200),summary:summary?.slice(0,300),
-    ...(diff != null ? {diff, added, removed} : {}), ...(todos ? {todos} : {})}
+    ...(diff != null ? {diff, added, removed} : {}), ...(todos ? {todos} : {}),
+    ...(questionBatch ? {questionBatch} : {})}
 }
 function publicItems(agent,r) {
   const items = []
@@ -1239,7 +1279,7 @@ async function handle(request) {
     }
     throw new Error('原生索引中有此会话，当前找不到可读取的正文文件')
   }
-  let total=0, usage, timing, route, lastStep, quota, goal, dshWindow, ownedFrom=0, latestTodos=[], todosTurn=0, latestTurn=0
+  let total=0, usage, timing, route, lastStep, quota, goal, dshWindow, ownedFrom=0, latestTodos=[], todosTurn=0, latestTurn=0, pendingQuestions=[]
   let replyModel
   const hits=[], needle=request.op==='search'?request.query.trim().toLowerCase():''
   let activeTurn, turnStart, lastPrompt, emptyAttempt=false
@@ -1253,11 +1293,12 @@ async function handle(request) {
   // its output tokens arrive in the following per-response usage record. The
   // resulting speed includes time-to-first-token, so it is labelled an estimate.
   const cx={boundary:undefined,start:undefined,end:undefined,calls:new Map()}
-  const snapshot=()=>({replyModel,total,usage,timing,route,lastStep,quota,goal,dshWindow,ownedFrom,latestTodos,todosTurn,latestTurn,activeTurn,turnStart,lastPrompt,emptyAttempt,
+  const snapshot=()=>({replyModel,total,usage,timing,route,lastStep,quota,goal,dshWindow,ownedFrom,latestTodos,todosTurn,latestTurn,pendingQuestions,activeTurn,turnStart,lastPrompt,emptyAttempt,
     tokens,maxSeq,activity,items,durations:[...durations],costs:[...costs],turns:[...turns],calls:[...calls],claudeUsage:[...claudeUsage],
     cx:{boundary:cx.boundary,start:cx.start,end:cx.end,calls:[...cx.calls]}})
   const restore=st=>{
     ({replyModel,total,usage,timing,route,lastStep,quota,goal,dshWindow,ownedFrom,latestTodos,todosTurn,latestTurn,activeTurn,turnStart,lastPrompt,emptyAttempt,tokens,maxSeq}=st)
+    pendingQuestions = Array.isArray(st.pendingQuestions) ? st.pendingQuestions : []
     Object.assign(activity,st.activity); items.splice(0,items.length,...st.items)
     for (const [k,v] of st.durations) durations.set(k,v)
     for (const [k,v] of st.costs) costs.set(k,v)
@@ -1413,9 +1454,38 @@ async function handle(request) {
     }
     for (const item of publicItems(request.agent,r)) {
       if (Array.isArray(item.todos)) { latestTodos=item.todos; todosTurn=latestTurn; delete item.todos }
+      if (item.questionBatch) {
+        if (request.agent==='Codex') {
+          pendingQuestions = [...pendingQuestions.filter(q => q.callId !== item.questionBatch.callId), item.questionBatch]
+        }
+        delete item.questionBatch
+      }
       if (item.kind==='user' && !item.activityType && request.agent!=='DeepSeek Harness') {
         latestTurn++
         if (latestTodos.length && latestTodos.every(t => t.status==='completed') && latestTurn>todosTurn) latestTodos=[]
+        if (request.agent==='Codex' && pendingQuestions.length) {
+          const m = item.text.trim().match(/^<send_user_message_question_reply>([\s\S]+?)<\/send_user_message_question_reply>$/)
+          if (m) {
+            try {
+              const replies = JSON.parse(m[1])
+              const answeredIds = new Set()
+              for (const rep of Array.isArray(replies) ? replies : []) {
+                if (typeof rep?.questionItemId === 'string') {
+                  try {
+                    const parsed = JSON.parse(rep.questionItemId)
+                    if (Array.isArray(parsed) && typeof parsed[1] === 'string') answeredIds.add(parsed[1])
+                  } catch {}
+                }
+              }
+              pendingQuestions = answeredIds.size
+                ? pendingQuestions.filter(q => !answeredIds.has(q.callId))
+                : []
+            } catch { pendingQuestions = [] }
+          } else if (!item.text.trim().startsWith('<')) {
+            // A subsequent direct human message supersedes any earlier unanswered async prompt
+            pendingQuestions = []
+          }
+        }
       }
       if (item.kind==='assistant' && replyModel) item.model=String(replyModel).slice(0,80)
       const index=total++
@@ -1470,6 +1540,7 @@ async function handle(request) {
     Object.assign(activity,native.activity)
     // DSH's own session projection is authoritative for todos (e.g. null after compaction).
     if (native.hasTodos) latestTodos=native.todos
+    if (native.hasQuestions) pendingQuestions=native.pendingQuestions
     if (native.context) context=native.context
     else if (emptyAttempt && (!context || !context.used)) {
       context={used:lastPrompt,window:dshWindow,source:lastPrompt!=null?'previous':'unavailable'}
@@ -1492,6 +1563,7 @@ async function handle(request) {
   }
   return {items,total,start:Math.max(0,Math.min(total,before)-items.length),usage,warnings:[...warnings],goal,quota,revision,
     todos:latestTodos,
+    pendingQuestions,
     metrics:{activity,tokens,context}}
 }
 

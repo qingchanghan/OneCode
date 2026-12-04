@@ -115,6 +115,7 @@ if (!window.onecode && window.webkit?.messageHandlers?.onecode) {
     renameSession: (p) => invoke('live:rename', p),
     createSession: (p) => invoke('live:create', p),
     updateQueue: (p) => invoke('live:updateQueue', p),
+    answerQuestion: (p) => invoke('live:answerQuestion', p),
 
     subscribe: (p) => invoke('stream:subscribe', p),
     unsubscribe: (p) => invoke('stream:unsubscribe', p),

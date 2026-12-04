@@ -47,6 +47,34 @@ export interface QueuedMessage {
   target?: 'next-turn' | 'next-step' | string
 }
 
+export interface PendingQuestionOption {
+  label: string
+  description?: string | null
+}
+
+export interface PendingQuestionItem {
+  id: string
+  header?: string | null
+  question: string
+  multiSelect?: boolean
+  options: PendingQuestionOption[]
+}
+
+export interface PendingQuestionBatch {
+  source: 'codex' | 'dsh' | string
+  callId: string
+  toolName?: string | null
+  state?: 'open' | 'continued' | string
+  questions: PendingQuestionItem[]
+}
+
+export interface QuestionAnswerInput {
+  id: string
+  question: string
+  selected: string[]
+  custom?: string
+}
+
 export interface Owner {
   connected: boolean
   running: boolean
@@ -54,6 +82,7 @@ export interface Owner {
   turn?: string | null
   canQueue?: boolean | null
   queued?: QueuedMessage[] | null
+  pendingQuestions?: PendingQuestionBatch[] | null
 }
 
 export interface NativeGoal {
@@ -178,6 +207,7 @@ export interface History {
   goal?: NativeGoal | null
   quota?: NativeQuota | null
   todos?: TodoTask[] | null
+  pendingQuestions?: PendingQuestionBatch[] | null
   metrics?: SessionMetrics | null
 }
 

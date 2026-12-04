@@ -576,6 +576,11 @@ const ConversationWorkspace: React.FC<{ session: Session; mobile?: boolean; onBa
             ownerError={ownerError}
             info={info}
             todos={cachedHistory?.todos || []}
+            pendingQuestions={
+              owner?.pendingQuestions?.length
+                ? owner.pendingQuestions
+                : cachedHistory?.pendingQuestions || []
+            }
             metrics={cachedHistory?.metrics}
             beforePaging={false}
             mobile={mobile}

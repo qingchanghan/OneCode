@@ -17,6 +17,8 @@ import {
   type DraftImage,
   type NativeInfo,
   type Owner,
+  type PendingQuestionBatch,
+  type QuestionAnswerInput,
   type QueuedMessage,
   type Session,
   type SessionMetrics,
@@ -29,6 +31,7 @@ import { triggerHaptic } from '../../mobile-bridge'
 import { AccentSpinner } from '../AgentMark'
 import { MarkdownView } from '../markdown/MarkdownView'
 import { MarkdownInput, type MarkdownFormatOp, type MarkdownInputHandle } from './MarkdownInput'
+import { QuestionDockCard } from './QuestionDockCard'
 import { QueuedMessagesDock } from './QueuedMessagesDock'
 import { StatusBar } from './StatusBar'
 import { TaskDockCard } from './TaskDockCard'
@@ -39,6 +42,7 @@ interface ComposerPanelProps {
   ownerError: string
   info: NativeInfo | null
   todos: TodoTask[]
+  pendingQuestions: PendingQuestionBatch[]
   metrics?: SessionMetrics | null
   beforePaging: boolean
   onSentOptimistic: (text: string, queuedToNextTurn: boolean) => void
@@ -77,6 +81,7 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
   ownerError,
   info,
   todos,
+  pendingQuestions,
   metrics,
   beforePaging,
   onSentOptimistic,
@@ -105,6 +110,9 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
   const [effortOpen, setEffortOpen] = useState(false)
   const [mdMenuOpen, setMdMenuOpen] = useState(false)
   const [zoomedImg, setZoomedImg] = useState<DraftImage | null>(null)
+  const [dismissedQIds, setDismissedQIds] = useState<Set<string>>(new Set())
+  const [answeringQ, setAnsweringQ] = useState(false)
+  const [tourQuestion, setTourQuestion] = useState<PendingQuestionBatch | null>(null)
 
   const popRef = useRef<HTMLDivElement>(null)
 
@@ -129,6 +137,23 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
         setHasText(Boolean(text.trim()))
       } else if (cmd === 'previewDraft') {
         setPreviewing((v) => !v)
+      } else if (cmd === 'demoQuestion') {
+        setTourQuestion({
+          source: 'codex',
+          callId: 'demo_q_1',
+          toolName: 'request_user_input_async',
+          questions: [
+            {
+              id: 'q0',
+              header: '问题',
+              question: '上一轮已释放 shared3。这次需要重新占用它的 8 张卡，反复冷启动 Decode 并采集显存快照。按共享机约定，请确认 shared3 已和同事协调好，可以开始。',
+              options: [
+                { label: 'shared3 已协调，可以开始' },
+                { label: '先查分支和历史日志，等我确认 shared3' }
+              ]
+            }
+          ]
+        })
       }
     })
   }, [key, setDraftText])
@@ -141,6 +166,8 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
     setPreviewing(false)
     setFeedback(null)
     setOptions({})
+    setDismissedQIds(new Set())
+    setTourQuestion(null)
   }, [key])
 
   const canWrite = Boolean(owner && (owner.connected || (owner.canQueue && !session.archived && !session.subagent)))
@@ -266,6 +293,41 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
     }
   }
 
+  const submitQuestionAnswer = async (batch: PendingQuestionBatch, answers: QuestionAnswerInput[]): Promise<void> => {
+    if (answeringQ) return
+    setAnsweringQ(true)
+    setFeedback(null)
+    try {
+      const res = await window.onecode.answerQuestion({
+        host: session.host,
+        agent: session.agent,
+        id: session.id,
+        callId: batch.callId,
+        toolName: batch.toolName,
+        answers,
+        expectedTurnId: owner?.turn
+      })
+      if (res.accepted) {
+        triggerHaptic('success')
+        setDismissedQIds((prev) => new Set([...prev, batch.callId]))
+        setTourQuestion(null)
+        setFeedback({ text: '已提交回答', error: false })
+        await Promise.all([onRefreshStatus(), onRefreshHistory()])
+      } else {
+        setFeedback({ text: '原生服务未确认回答，请检查会话状态', error: true })
+      }
+    } catch (err) {
+      setFeedback({ text: err instanceof Error ? err.message : String(err), error: true })
+    } finally {
+      setAnsweringQ(false)
+    }
+  }
+
+  const activeQuestion =
+    tourQuestion ||
+    pendingQuestions.find((q) => !dismissedQIds.has(q.callId)) ||
+    null
+
   const activeModel =
     info?.models.find((m) => m.model === (options.model || info.model) && (!options.provider || m.provider === options.provider)) ||
     info?.models.find((m) => m.isDefault) ||
@@ -293,6 +355,18 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
     >
       <div className="max-w-[780px] mx-auto space-y-1.5">
         {!beforePaging && todos.length > 0 && <TaskDockCard tasks={todos} isRunning={Boolean(owner?.running)} />}
+
+        {!beforePaging && activeQuestion && (
+          <QuestionDockCard
+            batch={activeQuestion}
+            submitting={answeringQ}
+            onSubmit={(b, ans) => void submitQuestionAnswer(b, ans)}
+            onSkip={(cid) => {
+              setDismissedQIds((prev) => new Set([...prev, cid]))
+              setTourQuestion(null)
+            }}
+          />
+        )}
 
         {!beforePaging && owner?.queued && owner.queued.length > 0 && (
           <QueuedMessagesDock

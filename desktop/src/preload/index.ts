@@ -57,6 +57,15 @@ export interface OneCodeAPI {
   renameSession: (params: { host: string; agent: string; id: string; title: string }) => Promise<{ accepted: boolean; title: string }>
   createSession: (params: { host: string; agent: string; project: string; text: string }) => Promise<{ id: string; project: string; notice?: string }>
   updateQueue: (params: { host: string; agent: string; id: string; itemId: string; queueAction: 'edit' | 'remove' | 'steer'; text?: string }) => Promise<{ accepted: boolean }>
+  answerQuestion: (params: {
+    host: string
+    agent: string
+    id: string
+    callId: string
+    toolName?: string | null
+    answers: Array<{ id: string; question: string; selected: string[]; custom?: string }>
+    expectedTurnId?: string | null
+  }) => Promise<{ accepted: boolean; mode?: string }>
 
   subscribe: (params: { host: string; agent: string; id: string; limit?: number; after?: string | null; canStream: boolean }) => Promise<boolean>
   unsubscribe: (params: { host: string; agent: string; id: string }) => Promise<boolean>
@@ -112,6 +121,7 @@ const api: OneCodeAPI = {
   renameSession: (p) => ipcRenderer.invoke('live:rename', p),
   createSession: (p) => ipcRenderer.invoke('live:create', p),
   updateQueue: (p) => ipcRenderer.invoke('live:updateQueue', p),
+  answerQuestion: (p) => ipcRenderer.invoke('live:answerQuestion', p),
 
   subscribe: (p) => ipcRenderer.invoke('stream:subscribe', p),
   unsubscribe: (p) => ipcRenderer.invoke('stream:unsubscribe', p),
