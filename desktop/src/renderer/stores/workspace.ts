@@ -227,15 +227,19 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           void get().updateSettings({ unread: [...unreadSet] })
         }
       }
-      set((st) => ({
-        sessions: idx.sessions,
-        online: idx.online,
-        warnings: idx.warnings,
-        loadingSessions: false,
-        selectedKey: nextSelected,
-        trail: st.trail.length === 0 && nextSelected ? [nextSelected] : st.trail,
-        cursor: st.trail.length === 0 && nextSelected ? 0 : st.cursor
-      }))
+      set((st) => {
+        const mergedHosts = Array.from(new Set([...st.settings.hosts, ...idx.online]))
+        return {
+          sessions: idx.sessions,
+          online: idx.online,
+          warnings: idx.warnings,
+          loadingSessions: false,
+          selectedKey: nextSelected,
+          settings: mergedHosts.length !== st.settings.hosts.length ? { ...st.settings, hosts: mergedHosts } : st.settings,
+          trail: st.trail.length === 0 && nextSelected ? [nextSelected] : st.trail,
+          cursor: st.trail.length === 0 && nextSelected ? 0 : st.cursor
+        }
+      })
     } catch (err) {
       set({
         warnings: [err instanceof Error ? err.message : String(err)],

@@ -239,6 +239,7 @@ export interface TranscriptPanelProps {
   onFindOpenChange: (open: boolean) => void
   onFindQueryChange: (q: string) => void
   onLoadOlder: () => void
+  mobile?: boolean
 }
 
 export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
@@ -253,7 +254,8 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
   findQuery,
   onFindOpenChange,
   onFindQueryChange,
-  onLoadOlder
+  onLoadOlder,
+  mobile = false
 }) => {
   const readingSize = useWorkspaceStore((s) => s.settings.readingSize)
   const wideReading = useWorkspaceStore((s) => s.settings.wideReading)
@@ -457,7 +459,7 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
             triggerLoadOlder()
           }
         }}
-        className="flex-1 overflow-y-auto px-7 pt-6 pb-3"
+        className={`flex-1 overflow-y-auto pb-3 ${mobile ? 'px-4 pt-3.5' : 'px-7 pt-6'}`}
       >
         <div
           className="mx-auto space-y-5"

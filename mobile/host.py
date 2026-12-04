@@ -118,6 +118,20 @@ class Host:
             return {"host":self.config["name"], "sessions":[dict(s, running=True) if s["agent"]+"/"+s["id"] in self.running else s for s in self.index]}
         if op=="folders":
             return await asyncio.to_thread(query,"local",{"op":"folders","path":data.get("project") or "~"})
+        if op=="searchAll":
+            q = str(data.get("query") or "").strip()
+            if not q: return {"hits": [], "scanned": 0}
+            return await asyncio.to_thread(query, "local", {"op": "searchAll", "query": q})
+        if op=="readFile":
+            req_f = {"op": "readFile", "path": str(data.get("path") or "")}
+            if data.get("root"): req_f["root"] = str(data["root"])
+            return await asyncio.to_thread(query, "local", req_f)
+        if op=="changes":
+            req_c = {"op": "changes", "path": str(data.get("path") or ""), "scope": str(data.get("scope") or "working")}
+            if data.get("base"): req_c["base"] = str(data["base"])
+            if data.get("file"): req_c["file"] = str(data["file"])
+            if isinstance(data.get("context"), int): req_c["context"] = data["context"]
+            return await asyncio.to_thread(query, "local", req_c)
         if op=="create":
             agent=data.get("agent")
             if agent not in AGENTS: raise ValueError("请选择 Agent")
@@ -136,7 +150,7 @@ class Host:
                 request["before"] = before
             after=data.get("after")
             if isinstance(after,str) and re.fullmatch(r"[a-f0-9]{64}",after): request["after"]=after
-            request["limit"] = 60
+            request["limit"] = 120
             return await asyncio.to_thread(query, "local", request)
         if op=="image":
             return await asyncio.to_thread(query,"local",dict(request,index=data.get("index"),part=data.get("part")))

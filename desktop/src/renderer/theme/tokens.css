@@ -125,3 +125,24 @@ body,
   filter: invert(1) brightness(1.05);
   opacity: 0.92;
 }
+
+/* Native iPhone WKWebView touch & Safe Area ergonomics */
+@media (max-width: 767px) {
+  html,
+  body,
+  #root {
+    -webkit-tap-highlight-color: transparent;
+    overscroll-behavior: none;
+  }
+  * {
+    -webkit-overflow-scrolling: touch;
+  }
+  button {
+    touch-action: manipulation;
+  }
+  input,
+  textarea,
+  select {
+    font-size: max(16px, 1em);
+  }
+}

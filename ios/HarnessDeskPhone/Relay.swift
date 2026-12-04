@@ -152,4 +152,49 @@ struct PhoneRelay {
         guard body.ok, let value = body.value else { throw RelayError(body.error ?? "开发机未确认请求") }
         return value
     }
+
+    /// Raw JSON RPC over the exact same AES-256-GCM + raw DEFLATE E2EE relay channel for the shared React/TS WebView shell.
+    func callRaw(_ payload: [String: Any]) async throws -> Any {
+        let id = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        var cmd = payload
+        cmd["target"] = target
+        cmd["ts"] = Int(Date().timeIntervalSince1970)
+        cmd["zip"] = 1
+        let plaintext = try JSONSerialization.data(withJSONObject: cmd)
+        let seal = try AES.GCM.seal(plaintext, using: pairing.key, authenticating: Data(("request." + id).utf8))
+        guard let bytes = seal.combined else { throw RelayError("加密请求失败") }
+        var components = URLComponents(url: pairing.endpoint, resolvingAgainstBaseURL: false)!
+        components.queryItems = [URLQueryItem(name: "target", value: target)]
+        var req = URLRequest(url: components.url!)
+        req.timeoutInterval = (cmd["op"] as? String) == "create" ? 195 : 65
+        req.httpMethod = "POST"
+        req.setValue("Bearer " + pairing.token, forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONEncoder().encode(Envelope(id: id, box: bytes.base64URL))
+        let (data, response) = try await Self.network.data(for: req)
+        switch (response as? HTTPURLResponse)?.statusCode {
+        case 200: break
+        case 401: throw RelayError("配对凭据已失效，请重新配对")
+        case 503: throw RelayError("开发机离线")
+        default: throw RelayError("请求未确认，请刷新会话后核对结果")
+        }
+        let packet = try JSONDecoder().decode(Envelope.self, from: data)
+        guard packet.id == id, let encoded = Data(base64URL: packet.box) else { throw RelayError("中转响应编号或格式无效") }
+        let result = try AES.GCM.open(AES.GCM.SealedBox(combined: encoded), using: pairing.key,
+                                      authenticating: Data(("response." + id).utf8))
+        var plain = result
+        if plain.first == 0 {
+            guard let inflated = try? (plain.dropFirst() as NSData).decompressed(using: .zlib) as Data else {
+                throw RelayError("回复解压失败")
+            }
+            plain = inflated
+        }
+        guard let obj = try JSONSerialization.jsonObject(with: plain) as? [String: Any] else {
+            throw RelayError("中转返回格式无效")
+        }
+        guard (obj["ok"] as? Bool) == true, let value = obj["value"] else {
+            throw RelayError((obj["error"] as? String) ?? "开发机未确认请求")
+        }
+        return value
+    }
 }

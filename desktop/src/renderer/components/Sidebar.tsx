@@ -40,13 +40,16 @@ import {
   type SessionGroupNode
 } from '@shared/format'
 import { useWorkspaceStore } from '../stores/workspace'
+import { openNativePairing, triggerHaptic } from '../mobile-bridge'
 import { AccentSpinner, AgentMark } from './AgentMark'
 
 interface SidebarProps {
   searchInputRef: React.RefObject<HTMLInputElement | null>
+  mobile?: boolean
+  onSelectMobile?: () => void
 }
 
-export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef }) => {
+export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef, mobile = false, onSelectMobile }) => {
   const {
     settings,
     sessions,
@@ -194,19 +197,25 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef }) => {
 
   const renderRow = (s: Session, prefix: string, indent = 0): React.ReactNode => {
     const k = sessionKey(s)
-    const active = !creating && k === selectedKey
+    const active = !mobile && !creating && k === selectedKey
     const isRunning = runningKeys.has(k)
     const isUnread = !active && unreadSet.has(k)
     const hasDraft = Boolean(drafts[k]?.trim() || draftImages[k]?.length)
     return (
       <button
         key={`${prefix}:${k}`}
-        onClick={() => selectSession(s)}
+        onClick={() => {
+          triggerHaptic('light')
+          selectSession(s)
+          onSelectMobile?.()
+        }}
         onContextMenu={(e) => {
           e.preventDefault()
           setCtxMenu({ x: e.clientX, y: e.clientY, session: s })
         }}
-        className="w-full flex items-center gap-2 px-2.5 h-[34px] rounded-[8px] text-left transition-colors cursor-default select-none group"
+        className={`w-full flex items-center gap-2.5 px-2.5 rounded-[10px] text-left transition-colors cursor-default select-none group ${
+          mobile ? 'min-h-[46px] py-1.5' : 'h-[34px]'
+        }`}
         style={{
           paddingLeft: 10 + indent * 12,
           background: active ? 'var(--selected)' : undefined
@@ -318,68 +327,103 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef }) => {
         borderColor: 'var(--border)'
       }}
     >
-      {/* Top macOS traffic-light titlebar */}
-      <div className="h-[46px] flex items-center justify-between pl-[78px] pr-2.5 shrink-0 app-drag">
-        <button
-          onClick={() => setSidebarVisible(false)}
-          title="隐藏侧栏（⌘\）"
-          className="w-7 h-7 flex items-center justify-center rounded-[7px] hover:bg-[var(--hover)] app-no-drag"
-          style={{ color: 'var(--text-2)' }}
+      {/* Top header: iOS Safe Area header on mobile, macOS traffic-light bar on desktop */}
+      {mobile ? (
+        <div
+          className="px-4 pb-2.5 flex items-center justify-between shrink-0"
+          style={{ paddingTop: 'max(14px, env(safe-area-inset-top))' }}
         >
-          <PanelLeft size={15} />
-        </button>
-        <div className="flex items-center gap-0.5 app-no-drag">
-          <button
-            onClick={() => navigate(-1)}
-            disabled={cursor <= 0}
-            title="后退（⌘[）"
-            className="w-6 h-6 flex items-center justify-center rounded-[6px] hover:bg-[var(--hover)] disabled:opacity-30"
-            style={{ color: 'var(--text-2)' }}
-          >
-            <ChevronLeft size={14} />
-          </button>
-          <button
-            onClick={() => navigate(1)}
-            disabled={cursor < 0 || cursor + 1 >= trail.length}
-            title="前进（⌘]）"
-            className="w-6 h-6 flex items-center justify-center rounded-[6px] hover:bg-[var(--hover)] disabled:opacity-30"
-            style={{ color: 'var(--text-2)' }}
-          >
-            <ChevronRight size={14} />
-          </button>
+          <span className="text-[20px] font-bold tracking-tight">OneCode</span>
+          <div className="flex items-center gap-1">
+            <button
+              onClick={() => {
+                triggerHaptic('light')
+                void refreshSessions()
+              }}
+              title="刷新会话"
+              className="w-9 h-9 rounded-[9px] flex items-center justify-center active:bg-[var(--hover)]"
+              style={{ color: 'var(--text-2)' }}
+            >
+              <RefreshCw size={16} className={loadingSessions ? 'animate-spin' : ''} />
+            </button>
+            <button
+              onClick={() => {
+                triggerHaptic('light')
+                openGlobalNewChat()
+              }}
+              title="新会话"
+              className="w-9 h-9 rounded-[9px] flex items-center justify-center active:bg-[var(--hover)]"
+              style={{ color: 'var(--accent)' }}
+            >
+              <SquarePen size={17} />
+            </button>
+          </div>
         </div>
-      </div>
+      ) : (
+        <div className="h-[46px] flex items-center justify-between pl-[78px] pr-2.5 shrink-0 app-drag">
+          <button
+            onClick={() => setSidebarVisible(false)}
+            title="隐藏侧栏（⌘\）"
+            className="w-7 h-7 flex items-center justify-center rounded-[7px] hover:bg-[var(--hover)] app-no-drag"
+            style={{ color: 'var(--text-2)' }}
+          >
+            <PanelLeft size={15} />
+          </button>
+          <div className="flex items-center gap-0.5 app-no-drag">
+            <button
+              onClick={() => navigate(-1)}
+              disabled={cursor <= 0}
+              title="后退（⌘[）"
+              className="w-6 h-6 flex items-center justify-center rounded-[6px] hover:bg-[var(--hover)] disabled:opacity-30"
+              style={{ color: 'var(--text-2)' }}
+            >
+              <ChevronLeft size={14} />
+            </button>
+            <button
+              onClick={() => navigate(1)}
+              disabled={cursor < 0 || cursor + 1 >= trail.length}
+              title="前进（⌘]）"
+              className="w-6 h-6 flex items-center justify-center rounded-[6px] hover:bg-[var(--hover)] disabled:opacity-30"
+              style={{ color: 'var(--text-2)' }}
+            >
+              <ChevronRight size={14} />
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* New Chat & Search */}
-      <div className="px-2.5 flex flex-col gap-1.5 shrink-0">
-        <button
-          onClick={openGlobalNewChat}
-          className="w-full h-[32px] px-2.5 rounded-[8px] flex items-center gap-2 text-[13px] font-medium transition-colors"
-          style={{
-            background: creating ? 'var(--selected)' : 'transparent',
-            color: 'var(--text-1)'
-          }}
-          onMouseEnter={(e) => {
-            if (!creating) e.currentTarget.style.background = 'var(--hover)'
-          }}
-          onMouseLeave={(e) => {
-            if (!creating) e.currentTarget.style.background = 'transparent'
-          }}
-        >
-          <SquarePen size={14} />
-          <span>新会话</span>
-          {hasNewChatDraft && (
-            <span
-              className="text-[10.5px] px-1.5 py-0.5 rounded-[4px] font-medium"
-              style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
-            >
-              草稿
+      <div className={`${mobile ? 'px-3.5' : 'px-2.5'} flex flex-col gap-1.5 shrink-0`}>
+        {!mobile && (
+          <button
+            onClick={openGlobalNewChat}
+            className="w-full h-[32px] px-2.5 rounded-[8px] flex items-center gap-2 text-[13px] font-medium transition-colors"
+            style={{
+              background: creating ? 'var(--selected)' : 'transparent',
+              color: 'var(--text-1)'
+            }}
+            onMouseEnter={(e) => {
+              if (!creating) e.currentTarget.style.background = 'var(--hover)'
+            }}
+            onMouseLeave={(e) => {
+              if (!creating) e.currentTarget.style.background = 'transparent'
+            }}
+          >
+            <SquarePen size={14} />
+            <span>新会话</span>
+            {hasNewChatDraft && (
+              <span
+                className="text-[10.5px] px-1.5 py-0.5 rounded-[4px] font-medium"
+                style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+              >
+                草稿
+              </span>
+            )}
+            <span className="ml-auto text-[11px]" style={{ color: 'var(--text-3)' }}>
+              ⌘N
             </span>
-          )}
-          <span className="ml-auto text-[11px]" style={{ color: 'var(--text-3)' }}>
-            ⌘N
-          </span>
-        </button>
+          </button>
+        )}
 
         {/* Search input */}
         <div
@@ -399,11 +443,11 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef }) => {
             <button onClick={() => setSearch('')} style={{ color: 'var(--text-3)' }}>
               <X size={13} />
             </button>
-          ) : (
+          ) : !mobile ? (
             <span className="text-[11px]" style={{ color: 'var(--text-3)' }}>
               ⇧⌘F
             </span>
-          )}
+          ) : null}
         </div>
 
         {/* Mode toggle + Filter menu */}
@@ -682,7 +726,11 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef }) => {
                       key={`hit:${key}`}
                       onClick={() => {
                         const match = sessions.find((s) => sessionKey(s) === key)
-                        if (match) selectSession(match, trimmedSearch)
+                        if (match) {
+                          triggerHaptic('light')
+                          selectSession(match, trimmedSearch)
+                          onSelectMobile?.()
+                        }
                       }}
                       className="w-full px-2.5 py-2 rounded-[8px] text-left hover:bg-[var(--hover)] space-y-0.5"
                     >
@@ -711,8 +759,13 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef }) => {
 
       {/* Bottom status bar */}
       <div
-        className="h-[42px] px-2.5 border-t flex items-center justify-between shrink-0 relative"
-        style={{ borderColor: 'var(--border)' }}
+        className="px-2.5 border-t flex items-center justify-between shrink-0 relative"
+        style={{
+          borderColor: 'var(--border)',
+          minHeight: mobile ? 48 : 42,
+          paddingBottom: mobile ? 'max(6px, env(safe-area-inset-bottom))' : 0,
+          paddingTop: mobile ? 6 : 0
+        }}
         ref={hostsRef}
       >
         <button
@@ -729,18 +782,20 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef }) => {
             />
           )}
           <span className="tabular-nums">
-            {online.length}/{settings.hosts.length} 在线
+            {online.length}/{Math.max(settings.hosts.length, online.length)} 在线
           </span>
         </button>
 
         <div className="flex items-center gap-0.5">
           <button
-            onClick={() => setPairingOpen(true)}
-            title="手机配对"
-            className="w-7 h-7 rounded-[7px] flex items-center justify-center hover:bg-[var(--hover)]"
+            onClick={() => {
+              if (!openNativePairing()) setPairingOpen(true)
+            }}
+            title="连接与配对"
+            className="w-8 h-8 rounded-[7px] flex items-center justify-center hover:bg-[var(--hover)]"
             style={{ color: 'var(--text-2)' }}
           >
-            <Smartphone size={14} />
+            <Smartphone size={15} />
           </button>
           <button
             onClick={() => setSettingsOpen(true)}
@@ -799,17 +854,31 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef }) => {
                 {warnings[0]}
               </div>
             )}
-            <button
-              onClick={() => {
-                setHostsOpen(false)
-                setAddHostOpen(true)
-              }}
-              className="w-full mt-1 px-2 py-1.5 rounded-[7px] flex items-center gap-1.5 font-medium hover:bg-[var(--hover)]"
-              style={{ color: 'var(--accent)' }}
-            >
-              <Plus size={13} />
-              <span>添加 SSH 远程机器…</span>
-            </button>
+            {mobile ? (
+              <button
+                onClick={() => {
+                  setHostsOpen(false)
+                  if (!openNativePairing()) setPairingOpen(true)
+                }}
+                className="w-full mt-1 px-2 py-1.5 rounded-[7px] flex items-center gap-1.5 font-medium hover:bg-[var(--hover)]"
+                style={{ color: 'var(--accent)' }}
+              >
+                <Smartphone size={13} />
+                <span>管理配对与重新扫码…</span>
+              </button>
+            ) : (
+              <button
+                onClick={() => {
+                  setHostsOpen(false)
+                  setAddHostOpen(true)
+                }}
+                className="w-full mt-1 px-2 py-1.5 rounded-[7px] flex items-center gap-1.5 font-medium hover:bg-[var(--hover)]"
+                style={{ color: 'var(--accent)' }}
+              >
+                <Plus size={13} />
+                <span>添加 SSH 远程机器…</span>
+              </button>
+            )}
           </div>
         )}
       </div>

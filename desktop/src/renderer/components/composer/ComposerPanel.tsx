@@ -25,6 +25,7 @@ import {
 } from '@shared/types'
 import { effortLabel } from '@shared/format'
 import { useWorkspaceStore } from '../../stores/workspace'
+import { triggerHaptic } from '../../mobile-bridge'
 import { AccentSpinner } from '../AgentMark'
 import { MarkdownView } from '../markdown/MarkdownView'
 import { MarkdownInput, type MarkdownFormatOp, type MarkdownInputHandle } from './MarkdownInput'
@@ -44,6 +45,7 @@ interface ComposerPanelProps {
   onRefreshStatus: () => Promise<void>
   onRefreshHistory: () => Promise<void>
   onRefreshInfo: () => Promise<void>
+  mobile?: boolean
 }
 
 async function fileToDraftImage(file: File): Promise<DraftImage | null> {
@@ -80,7 +82,8 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
   onSentOptimistic,
   onRefreshStatus,
   onRefreshHistory,
-  onRefreshInfo
+  onRefreshInfo,
+  mobile = false
 }) => {
   const key = sessionKey(session)
   const readingSize = useWorkspaceStore((s) => s.settings.readingSize)
@@ -197,6 +200,7 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
         expectedTurnId: op === 'steer' ? owner?.turn : undefined
       })
       if (res.accepted) {
+        triggerHaptic('success')
         setDraftImages(key, [])
         editorRef.current?.setText('')
         setDraftText(key, '')
@@ -271,7 +275,9 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
     ? canSteerSession(session)
       ? '补充或纠正当前轮（发送将引导当前轮）'
       : '等待当前轮完成…'
-    : `给 ${session.agent} 发消息（支持 Markdown、⌘V 贴图）`
+    : mobile
+      ? `给 ${session.agent} 发消息（支持 Markdown）`
+      : `给 ${session.agent} 发消息（支持 Markdown、⌘V 贴图）`
 
   const applyFormat = (op: MarkdownFormatOp): void => {
     setPreviewing(false)
@@ -280,7 +286,11 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
   }
 
   return (
-    <div className="px-7 pt-1 pb-2 shrink-0" ref={popRef}>
+    <div
+      className={`${mobile ? 'px-3 pt-1' : 'px-7 pt-1 pb-2'} shrink-0`}
+      style={mobile ? { paddingBottom: 'max(8px, env(safe-area-inset-bottom))' } : undefined}
+      ref={popRef}
+    >
       <div className="max-w-[780px] mx-auto space-y-1.5">
         {!beforePaging && todos.length > 0 && <TaskDockCard tasks={todos} isRunning={Boolean(owner?.running)} />}
 
@@ -365,6 +375,7 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
                 initialValue={initialDraft}
                 placeholder={placeholder}
                 fontSize={readingSize}
+                autoFocus={!mobile}
                 onChange={(txt) => {
                   const nonEmpty = Boolean(txt.trim())
                   if (nonEmpty !== hasText) setHasText(nonEmpty)

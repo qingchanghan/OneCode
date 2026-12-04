@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import {
+  ChevronLeft,
   Copy,
   Download,
   ExternalLink,
@@ -14,6 +15,7 @@ import {
   Server,
   Terminal
 } from 'lucide-react'
+import { isMobileShell, triggerHaptic } from './mobile-bridge'
 import {
   canControlSession,
   folderName,
@@ -34,7 +36,11 @@ import { InspectorPane } from './components/rightpane/InspectorPane'
 import { NewChatPage } from './components/NewChatPage'
 import { AddHostModal, PairingModal, QuickSwitcherModal, SettingsModal } from './components/Modals'
 
-const ConversationWorkspace: React.FC<{ session: Session }> = ({ session }) => {
+const ConversationWorkspace: React.FC<{ session: Session; mobile?: boolean; onBackMobile?: () => void }> = ({
+  session,
+  mobile = false,
+  onBackMobile
+}) => {
   const key = sessionKey(session)
   const {
     settings,
@@ -269,8 +275,9 @@ const ConversationWorkspace: React.FC<{ session: Session }> = ({ session }) => {
 
   const showRight = rightPane !== null
   const isInspector = rightPane?.kind === 'inspector'
-  const rightWidth = rightPaneExpanded ? '100%' : isInspector ? inspectorWidth : rightPaneWidth
+  const rightWidth = mobile || rightPaneExpanded ? '100%' : isInspector ? inspectorWidth : rightPaneWidth
   const [resizingRight, setResizingRight] = useState(false)
+  const swipeStartRef = useRef<{ x: number; y: number } | null>(null)
 
   const startRightResize = (e: React.MouseEvent): void => {
     e.preventDefault()
@@ -298,23 +305,58 @@ const ConversationWorkspace: React.FC<{ session: Session }> = ({ session }) => {
   }
 
   return (
-    <div className="flex-1 min-w-0 h-full flex overflow-hidden">
+    <div
+      className="flex-1 min-w-0 h-full flex overflow-hidden relative"
+      onTouchStart={(e) => {
+        if (!mobile || showRight || e.touches.length !== 1) return
+        const t = e.touches[0]
+        if (t.clientX <= 28) swipeStartRef.current = { x: t.clientX, y: t.clientY }
+        else swipeStartRef.current = null
+      }}
+      onTouchEnd={(e) => {
+        const start = swipeStartRef.current
+        swipeStartRef.current = null
+        if (!start || !e.changedTouches.length) return
+        const t = e.changedTouches[0]
+        if (t.clientX - start.x > 64 && Math.abs(t.clientY - start.y) < 60) {
+          triggerHaptic('light')
+          onBackMobile?.()
+        }
+      }}
+    >
       {/* Main conversation column */}
-      {!(showRight && rightPaneExpanded) && (
+      {!(showRight && (rightPaneExpanded || mobile)) && (
         <div className="flex-1 min-w-0 h-full flex flex-col">
           {/* Conversation header */}
           <header
-            className="h-[62px] px-5 pt-2 border-b flex items-center gap-3 shrink-0 app-drag"
-            style={{ borderColor: 'var(--border)' }}
+            className={`${mobile ? 'px-3 pb-2' : 'h-[62px] px-5 pt-2'} border-b flex items-center gap-2 shrink-0 app-drag`}
+            style={{
+              borderColor: 'var(--border)',
+              paddingTop: mobile ? 'max(10px, env(safe-area-inset-top))' : undefined
+            }}
           >
-            {!sidebarVisible && (
+            {mobile ? (
               <button
-                onClick={() => setSidebarVisible(true)}
-                className="ml-[64px] w-7 h-7 rounded-[7px] flex items-center justify-center hover:bg-[var(--hover)] app-no-drag"
-                style={{ color: 'var(--text-2)' }}
+                onClick={() => {
+                  triggerHaptic('light')
+                  onBackMobile?.()
+                }}
+                aria-label="返回会话列表"
+                className="w-8 h-8 -ml-1 rounded-[8px] flex items-center justify-center active:bg-[var(--hover)] shrink-0"
+                style={{ color: 'var(--accent)' }}
               >
-                <PanelLeft size={15} />
+                <ChevronLeft size={21} />
               </button>
+            ) : (
+              !sidebarVisible && (
+                <button
+                  onClick={() => setSidebarVisible(true)}
+                  className="ml-[64px] w-7 h-7 rounded-[7px] flex items-center justify-center hover:bg-[var(--hover)] app-no-drag"
+                  style={{ color: 'var(--text-2)' }}
+                >
+                  <PanelLeft size={15} />
+                </button>
+              )
             )}
             <div className="flex-1 min-w-0">
               <div className="text-[15px] font-semibold truncate">{shortTitle(session)}</div>
@@ -327,13 +369,15 @@ const ConversationWorkspace: React.FC<{ session: Session }> = ({ session }) => {
                   {session.host === 'local' ? <Laptop size={11} /> : <Server size={11} />}
                   <span>{machineLabel(session.host)}</span>
                 </span>
-                <span
-                  className="inline-flex items-center px-1.5 py-[1px] rounded-[5px] truncate min-w-0"
-                  style={{ background: 'var(--subtle)' }}
-                  title={session.project}
-                >
-                  {folderName(session.project)}
-                </span>
+                {!mobile && (
+                  <span
+                    className="inline-flex items-center px-1.5 py-[1px] rounded-[5px] truncate min-w-0"
+                    style={{ background: 'var(--subtle)' }}
+                    title={session.project}
+                  >
+                    {folderName(session.project)}
+                  </span>
+                )}
                 <span className="inline-flex items-center gap-1 pl-0.5 shrink-0">
                   <span
                     className="w-1.5 h-1.5 rounded-full"
@@ -345,14 +389,16 @@ const ConversationWorkspace: React.FC<{ session: Session }> = ({ session }) => {
             </div>
 
             <div className="flex items-center gap-0.5 app-no-drag" ref={menuRef}>
-              <button
-                onClick={() => openNewInProject(session)}
-                title="在此项目新建会话"
-                className="w-8 h-8 rounded-[8px] flex items-center justify-center hover:bg-[var(--hover)]"
-                style={{ color: 'var(--text-2)' }}
-              >
-                <MessageSquarePlus size={15} />
-              </button>
+              {!mobile && (
+                <button
+                  onClick={() => openNewInProject(session)}
+                  title="在此项目新建会话"
+                  className="w-8 h-8 rounded-[8px] flex items-center justify-center hover:bg-[var(--hover)]"
+                  style={{ color: 'var(--text-2)' }}
+                >
+                  <MessageSquarePlus size={15} />
+                </button>
+              )}
               <button
                 onClick={() => toggleRightPane('changes')}
                 title="Git 变更（⇧⌘G）"
@@ -394,6 +440,21 @@ const ConversationWorkspace: React.FC<{ session: Session }> = ({ session }) => {
                       boxShadow: 'var(--shadow-float)'
                     }}
                   >
+                    {mobile && (
+                      <>
+                        <button
+                          onClick={() => {
+                            openNewInProject(session)
+                            setMenuOpen(false)
+                          }}
+                          className="w-full px-2.5 py-1.5 rounded-[6px] flex items-center gap-2 hover:bg-[var(--hover)]"
+                        >
+                          <MessageSquarePlus size={13} />
+                          <span>在此项目新建会话</span>
+                        </button>
+                        <div className="my-1 border-t" style={{ borderColor: 'var(--border)' }} />
+                      </>
+                    )}
                     {session.host === 'local' && session.agent === 'Codex' && (
                       <>
                         <button
@@ -505,6 +566,7 @@ const ConversationWorkspace: React.FC<{ session: Session }> = ({ session }) => {
             onFindOpenChange={setFindOpen}
             onFindQueryChange={setFindQuery}
             onLoadOlder={() => void loadOlderHistory()}
+            mobile={mobile}
           />
 
           {/* Isolated zero-lag Markdown Composer */}
@@ -516,6 +578,7 @@ const ConversationWorkspace: React.FC<{ session: Session }> = ({ session }) => {
             todos={cachedHistory?.todos || []}
             metrics={cachedHistory?.metrics}
             beforePaging={false}
+            mobile={mobile}
             onSentOptimistic={(text, queuedToNextTurn) => {
               if (!queuedToNextTurn && text.trim()) {
                 setPendingMsgs((prev) => [...prev, text])
@@ -528,10 +591,17 @@ const ConversationWorkspace: React.FC<{ session: Session }> = ({ session }) => {
         </div>
       )}
 
-      {/* Docked Right Pane: Changes / File Preview / Inspector (draggable left edge to resize) */}
+      {/* Docked Right Pane: Changes / File Preview / Inspector (full-screen sheet on mobile, drag-resizable on desktop) */}
       {showRight && (
-        <div style={{ width: rightWidth }} className="h-full shrink-0 min-w-0 relative flex">
-          {!rightPaneExpanded && (
+        <div
+          style={{
+            width: rightWidth,
+            paddingTop: mobile ? 'env(safe-area-inset-top)' : undefined,
+            paddingBottom: mobile ? 'env(safe-area-inset-bottom)' : undefined
+          }}
+          className="h-full shrink-0 min-w-0 relative flex"
+        >
+          {!rightPaneExpanded && !mobile && (
             <div
               onMouseDown={startRightResize}
               onDoubleClick={() => {
@@ -623,6 +693,14 @@ export const App: React.FC = () => {
 
   const searchInputRef = useRef<HTMLInputElement | null>(null)
   const draggingRef = useRef(false)
+  const [isMobile, setIsMobile] = useState(() => isMobileShell() || window.innerWidth < 768)
+  const [mobileScreen, setMobileScreen] = useState<'list' | 'chat'>('list')
+
+  useEffect(() => {
+    const onResize = (): void => setIsMobile(isMobileShell() || window.innerWidth < 768)
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
+  }, [])
 
   useEffect(() => {
     void init()
@@ -631,7 +709,15 @@ export const App: React.FC = () => {
       window.onecode.onDeltaPush((delta) => applyDelta(delta)),
       window.onecode.onRunningChange((keys) => setRunningKeys(keys)),
       window.onecode.onSessionFinished((k) => markUnread(k)),
-      window.onecode.onOpenSession((k) => selectSessionByKey(k)),
+      window.onecode.onOpenSession((k) => {
+        const found = useWorkspaceStore.getState().sessions.find(
+          (s) => sessionKey(s) === k || s.title.toLowerCase().includes(k.toLowerCase())
+        )
+        if (found) {
+          selectSession(found)
+          setMobileScreen('chat')
+        }
+      }),
       window.onecode.onThemeUpdated((dark) => setDark(dark)),
       window.onecode.onMenuCommand((cmd) => {
         switch (cmd) {
@@ -698,6 +784,29 @@ export const App: React.FC = () => {
   }, [])
 
   const activeSession = sessions.find((s) => sessionKey(s) === selectedKey) || null
+
+  if (isMobile) {
+    return (
+      <div className="w-full h-full flex overflow-hidden" style={{ background: 'var(--canvas)', color: 'var(--text-1)' }}>
+        {creating ? (
+          <NewChatPage mobile />
+        ) : mobileScreen === 'chat' && activeSession ? (
+          <ConversationWorkspace
+            key={sessionKey(activeSession)}
+            session={activeSession}
+            mobile
+            onBackMobile={() => setMobileScreen('list')}
+          />
+        ) : (
+          <div className="w-full h-full">
+            <Sidebar searchInputRef={searchInputRef} mobile onSelectMobile={() => setMobileScreen('chat')} />
+          </div>
+        )}
+        <SettingsModal />
+        <PairingModal />
+      </div>
+    )
+  }
 
   return (
     <div className="w-full h-full flex overflow-hidden" style={{ background: 'var(--canvas)', color: 'var(--text-1)' }}>

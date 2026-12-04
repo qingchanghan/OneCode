@@ -6,7 +6,7 @@ import { useWorkspaceStore } from '../stores/workspace'
 import { AccentSpinner, AgentMark } from './AgentMark'
 import { RemoteFolderModal } from './RemoteFolderModal'
 
-export const NewChatPage: React.FC = () => {
+export const NewChatPage: React.FC<{ mobile?: boolean }> = ({ mobile = false }) => {
   const {
     settings,
     sessions,
@@ -116,8 +116,13 @@ export const NewChatPage: React.FC = () => {
   return (
     <div className="flex-1 h-full flex flex-col">
       <header
-        className="h-[52px] px-5 border-b flex items-center justify-between shrink-0 app-drag"
-        style={{ borderColor: 'var(--border)' }}
+        className="px-5 border-b flex items-center justify-between shrink-0 app-drag"
+        style={{
+          borderColor: 'var(--border)',
+          minHeight: 52,
+          paddingTop: mobile ? 'max(10px, env(safe-area-inset-top))' : 0,
+          paddingBottom: mobile ? 8 : 0
+        }}
       >
         <div className="flex items-center gap-2">
           {!sidebarVisible && (
@@ -140,8 +145,8 @@ export const NewChatPage: React.FC = () => {
         </button>
       </header>
 
-      <div className="flex-1 overflow-y-auto px-8 py-5">
-        <div className="max-w-[640px] mx-auto space-y-4">
+      <div className={`flex-1 overflow-y-auto ${mobile ? 'px-4 py-4' : 'px-8 py-5'}`}>
+        <div className="max-w-[640px] mx-auto space-y-4" style={mobile ? { paddingBottom: 'max(18px, env(safe-area-inset-bottom))' } : undefined}>
           <div className="space-y-1.5">
             <div className="flex items-center gap-2.5 flex-wrap">
               <h1 className="text-[22px] font-semibold">开始新会话</h1>
@@ -174,7 +179,7 @@ export const NewChatPage: React.FC = () => {
             <div className="text-[12px] font-semibold" style={{ color: 'var(--text-2)' }}>
               Agent
             </div>
-            <div className="grid grid-cols-4 gap-2.5">
+            <div className={`grid gap-2.5 ${mobile ? 'grid-cols-2' : 'grid-cols-4'}`}>
               {SUPPORTED_AGENTS.map((name) => {
                 const on = draft.agent === name
                 const hint = name === 'Codex' || name === 'DeepSeek Harness' ? '可发送与引导' : '通过 CLI 发送'

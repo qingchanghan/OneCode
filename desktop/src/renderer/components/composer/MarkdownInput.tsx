@@ -19,6 +19,7 @@ interface MarkdownInputProps {
   initialValue: string
   placeholder: string
   fontSize: number
+  autoFocus?: boolean
   onChange: (text: string) => void
   onSubmit: () => void
   onTogglePreview: () => void
@@ -113,7 +114,7 @@ function smartListNewline(view: EditorView): boolean {
 }
 
 export const MarkdownInput = React.forwardRef<MarkdownInputHandle, MarkdownInputProps>(
-  ({ initialValue, placeholder, fontSize, onChange, onSubmit, onTogglePreview, onPasteFiles, onFocusChange }, ref) => {
+  ({ initialValue, placeholder, fontSize, autoFocus = true, onChange, onSubmit, onTogglePreview, onPasteFiles, onFocusChange }, ref) => {
     const hostRef = useRef<HTMLDivElement>(null)
     const viewRef = useRef<EditorView | null>(null)
     const cbRef = useRef({ onChange, onSubmit, onTogglePreview, onPasteFiles, onFocusChange })
@@ -294,7 +295,7 @@ export const MarkdownInput = React.forwardRef<MarkdownInputHandle, MarkdownInput
 
       const view = new EditorView({ state, parent: hostRef.current })
       viewRef.current = view
-      view.focus()
+      if (autoFocus) view.focus()
       return () => {
         view.destroy()
         viewRef.current = null
