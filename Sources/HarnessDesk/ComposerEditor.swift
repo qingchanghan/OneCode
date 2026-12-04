@@ -2,17 +2,34 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// Lightweight reference holder for the active draft text so typing keystrokes never trigger
+/// SwiftUI `Conversation.body` re-evaluations; only programmatic writes bump `version`.
+final class DraftController {
+    var text: String
+    private(set) var version: Int = 0
+    init(_ initial: String = "") { self.text = initial }
+    func setProgrammatically(_ newText: String) {
+        text = newText
+        version &+= 1
+    }
+    var hasNonEmptyText: Bool {
+        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+}
+
 /// Multi-line message editor: Return sends, Shift/Option-Return inserts a line
 /// break, Return while an input method is composing (pinyin) is left alone, and
 /// Cmd+V pastes screenshots, copied web images, or copied Finder image files.
 struct ComposerEditor: NSViewRepresentable {
-    @Binding var text: String
+    var controller: DraftController
+    var version: Int
     var placeholder: String
     @Binding var height: CGFloat
     var fontSize: CGFloat = 14
     var focus: Int = 0
     /// Whether the text view has keyboard focus (for the focus ring around the card).
     var focused: Binding<Bool>? = nil
+    var onTextChanged: ((String) -> Void)? = nil
     var onSubmit: () -> Void
     var onPasteImage: ((NSImage) -> Void)? = nil
     var onPasteImageData: ((Data, String) -> Void)? = nil
@@ -149,22 +166,31 @@ struct ComposerEditor: NSViewRepresentable {
     final class Coordinator: NSObject, NSTextViewDelegate {
         var parent: ComposerEditor
         var lastFocus = 0
-        /// Tracks the last committed text synced between NSTextView and SwiftUI so background refreshes
-        /// never bounce a stale binding back onto an active typing session or Chinese Pinyin IME composition.
-        var lastSyncedText: String
+        var lastVersion: Int
+        private var measurePending = false
+
         init(_ parent: ComposerEditor) {
             self.parent = parent
-            self.lastSyncedText = parent.text
+            self.lastVersion = parent.version
         }
         func textDidChange(_ notification: Notification) {
             guard let view = notification.object as? TextView else { return }
-            measure(view)
-            // Never bounce uncommitted Chinese/Japanese IME marked text through SwiftUI state.
+            scheduleMeasure(view)
+            // Keep IME composition zero-latency: never touch SwiftUI state while Pinyin/Japanese marked text is active.
             guard !view.hasMarkedText() else { return }
             let next = view.string
-            lastSyncedText = next
-            if parent.text != next {
-                parent.text = next
+            if parent.controller.text != next {
+                parent.controller.text = next
+                parent.onTextChanged?(next)
+            }
+        }
+        func scheduleMeasure(_ view: NSTextView) {
+            guard !measurePending else { return }
+            measurePending = true
+            DispatchQueue.main.async { [weak self, weak view] in
+                guard let self else { return }
+                self.measurePending = false
+                if let view { self.measure(view) }
             }
         }
         func measure(_ view: NSTextView) {
@@ -173,7 +199,7 @@ struct ComposerEditor: NSViewRepresentable {
             let minH = max(22, ceil(parent.fontSize * 1.65))
             let used = manager.usedRect(for: container).height + view.textContainerInset.height * 2
             let next = min(max(used, minH), 220)
-            if abs(next - parent.height) > 0.5 { DispatchQueue.main.async { self.parent.height = next } }
+            if abs(next - parent.height) > 0.5 { parent.height = next }
         }
     }
 
@@ -204,9 +230,9 @@ struct ComposerEditor: NSViewRepresentable {
         view.pasteImageData = onPasteImageData
         view.pasteImageFiles = onPasteImageFiles
         view.focusChanged = { [focused] value in DispatchQueue.main.async { if focused?.wrappedValue != value { focused?.wrappedValue = value } } }
-        view.string = text
+        view.string = controller.text
         scroll.documentView = view
-        context.coordinator.measure(view)
+        context.coordinator.scheduleMeasure(view)
         DispatchQueue.main.async { view.window?.makeFirstResponder(view) }
         return scroll
     }
@@ -227,17 +253,17 @@ struct ComposerEditor: NSViewRepresentable {
                 storage.addAttribute(.font, value: newFont, range: NSRange(location: 0, length: storage.length))
             }
             view.needsDisplay = true
-            context.coordinator.measure(view)
+            context.coordinator.scheduleMeasure(view)
         }
         if view.placeholder != placeholder { view.placeholder = placeholder; view.needsDisplay = true }
-        // Only apply programmatic text changes (send clear, quote insert, session switch).
-        // Never overwrite while the user has active IME marked text or when the binding matches lastSyncedText.
-        if !view.hasMarkedText() && text != context.coordinator.lastSyncedText {
-            context.coordinator.lastSyncedText = text
-            if view.string != text {
-                view.string = text
+        // Only overwrite NSTextView when programmatic `version` advanced (clear-after-send, quote, tour).
+        if version != context.coordinator.lastVersion && !view.hasMarkedText() {
+            context.coordinator.lastVersion = version
+            let next = controller.text
+            if view.string != next {
+                view.string = next
                 view.needsDisplay = true
-                context.coordinator.measure(view)
+                context.coordinator.scheduleMeasure(view)
             }
         }
         if focus != context.coordinator.lastFocus {

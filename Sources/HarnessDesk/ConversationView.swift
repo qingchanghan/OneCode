@@ -18,7 +18,9 @@ struct Conversation: View {
         self.session = session; self.sidebarVisible = sidebarVisible
         self.toggleSidebar = toggleSidebar; self.changesVisible = changesVisible
         self.toggleChanges = toggleChanges; self.openFile = openFile; self.newInProject = newInProject
-        _draft = State(initialValue: Drafts.load(session.key))
+        let initialDraft = Drafts.load(session.key)
+        _draftBox = State(initialValue: DraftController(initialDraft))
+        _hasDraftText = State(initialValue: !initialDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         _images = State(initialValue: Drafts.loadImages(session.key))
         if let cached = ConversationCache.shared.entry(session.key) {
             let h = cached.history
@@ -51,7 +53,9 @@ struct Conversation: View {
     @State private var images = [DraftImage]()
     @AppStorage("conversation.inspector") private var inspector = false
     @State private var loading = true
-    @State private var draft = ""
+    @State private var draftBox = DraftController()
+    @State private var draftVersion = 0
+    @State private var hasDraftText = false
     @State private var editorHeight: CGFloat = 22
     @State private var focusToken = 0
     @State private var sending = false
@@ -145,7 +149,8 @@ struct Conversation: View {
         }
         .environment(\.readingSize, CGFloat(readingSize))
         .environment(\.compose, canWrite ? { text in
-            draft = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? text : draft + "\n" + text
+            let next = draftBox.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? text : draftBox.text + "\n" + text
+            setDraftProgrammatically(next)
             focusToken += 1
         } : nil)
         .environment(\.sessionImage) { ref in
@@ -211,8 +216,8 @@ struct Conversation: View {
             _ = accept(providers)
             focusToken += 1
         }
-        .onChange(of: draft) { _, text in Drafts.save(text, for: session.key) }
         .onChange(of: images) { _, list in Drafts.saveImages(list, for: session.key) }
+        .onDisappear { Drafts.flushNow() }
         .onReceive(NotificationCenter.default.publisher(for: .oneCodeTour)) { note in
             switch note.userInfo?["command"] as? String {
             case "settings": settingsOpen = true
@@ -238,12 +243,12 @@ struct Conversation: View {
                 findFocused = true
                 if let text = note.userInfo?["argument"] as? String, !text.isEmpty { findText = text }
             case "toggleDetails": withAnimation(.easeOut(duration: 0.18)) { inspector.toggle() }
-            case "draft": draft = note.userInfo?["argument"] as? String ?? ""
+            case "draft": setDraftProgrammatically(note.userInfo?["argument"] as? String ?? "")
             case "stop": Task { await interrupt() }
             case "exportTo": try? exportText.write(toFile: note.userInfo?["argument"] as? String ?? "/tmp/onecode-export.md", atomically: true, encoding: .utf8)
             case "quoteLast":
                 if canWrite, let last = events.last(where: { $0.kind == "assistant" && !$0.isActivity }) {
-                    draft = last.text.split(separator: "\n", omittingEmptySubsequences: false).prefix(3).map { "> " + $0 }.joined(separator: "\n") + "\n\n"
+                    setDraftProgrammatically(last.text.split(separator: "\n", omittingEmptySubsequences: false).prefix(3).map { "> " + $0 }.joined(separator: "\n") + "\n\n")
                 }
             case "send": if canSend { Task { await send(operation, turn: operation == "steer" ? owner?.turn : nil) } }
             case "wideTableTest":
@@ -487,6 +492,7 @@ struct Conversation: View {
                                    isRunning: owner?.running == true && before == nil,
                                    expandAll: ProcessInfo.processInfo.environment["ONECODE_TOUR_EXPAND"] != nil,
                                    highlight: finding && !hits.isEmpty ? hits[min(hitIndex, hits.count - 1)] : nil)
+                        .equatable()
                         .font(.system(size: readingSize))
                     if before == nil {
                         // Sent messages show at once; the native record replaces them when it lands.
@@ -667,9 +673,17 @@ struct Conversation: View {
         guard let owner, !sending else { return false }
         // CLI-backed agents take one turn at a time: wait for the running one (or stop it).
         if owner.running && !session.canSteer { return false }
-        let hasText = !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasText = hasDraftText
         if operation == "steer" && session.agent == "Codex" && owner.turn == nil { return false }
         return hasText || (owner.connected && !images.isEmpty)
+    }
+
+    private func setDraftProgrammatically(_ text: String) {
+        draftBox.setProgrammatically(text)
+        draftVersion = draftBox.version
+        let nonEmpty = draftBox.hasNonEmptyText
+        if hasDraftText != nonEmpty { hasDraftText = nonEmpty }
+        Drafts.save(text, for: session.key)
     }
 
     @ViewBuilder private var composer: some View {
@@ -745,7 +759,12 @@ struct Conversation: View {
                     }
                 }
             }
-            ComposerEditor(text: $draft, placeholder: placeholder, height: $editorHeight, fontSize: CGFloat(readingSize), focus: focusToken, focused: $composerFocused,
+            ComposerEditor(controller: draftBox, version: draftVersion, placeholder: placeholder, height: $editorHeight, fontSize: CGFloat(readingSize), focus: focusToken, focused: $composerFocused,
+                           onTextChanged: { text in
+                               let nonEmpty = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                               if hasDraftText != nonEmpty { hasDraftText = nonEmpty }
+                               Drafts.save(text, for: session.key)
+                           },
                            onSubmit: { if canSend { Task { await send(operation, turn: operation == "steer" ? owner?.turn : nil) } } },
                            onPasteImage: { image in addPasted(image) },
                            onPasteImageData: { data, name in addPastedData(data, name: name) },
@@ -1081,7 +1100,7 @@ struct Conversation: View {
 
     private func send(_ op: String, turn: String? = nil) async {
         guard !sending else { return }
-        let text = draft
+        let text = draftBox.text
         sending = true; defer { sending = false }
         do {
             let target = turn.map { ["--turn-id", $0] } ?? []
@@ -1093,7 +1112,7 @@ struct Conversation: View {
             if r.accepted {
                 images.removeAll()
                 if opts != nil { options = TurnOptions(); await loadInfo() }
-                if draft == text { draft = "" }
+                if draftBox.text == text { setDraftProgrammatically("") }
                 let queuedToNextTurn = op == "send" && session.agent == "DeepSeek Harness" && owner?.running == true
                 feedback = op == "send" ? nil : Feedback(text: op == "queue" ? "已加入 Codex 原生队列" : "已送达当前轮", error: false)
                 following = true
@@ -1328,21 +1347,50 @@ private struct StopStyle: ButtonStyle {
 }
 
 /// Unsent text & pasted images per conversation, kept across switching (text also persists across relaunch).
+/// Keeps an in-memory cache and debounces UserDefaults writes so typing never hits disk/plist on every keystroke.
 enum Drafts {
     private static let key = "composer.drafts"
+    private static var textCache: [String: String]? = nil
     private static var imageStore = [String: [DraftImage]]()
+    private static var flushWork: DispatchWorkItem? = nil
+    private static var observingTerminate = false
+
+    private static func ensureCache() -> [String: String] {
+        if let textCache { return textCache }
+        let loaded = (UserDefaults.standard.dictionary(forKey: key) as? [String: String]) ?? [:]
+        textCache = loaded
+        if !observingTerminate {
+            observingTerminate = true
+            NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { _ in
+                flushNow()
+            }
+        }
+        return loaded
+    }
 
     static func load(_ session: String) -> String {
-        (UserDefaults.standard.dictionary(forKey: key) as? [String: String])?[session] ?? ""
+        ensureCache()[session] ?? ""
     }
     static func save(_ text: String, for session: String) {
-        var all = (UserDefaults.standard.dictionary(forKey: key) as? [String: String]) ?? [:]
+        var all = ensureCache()
+        let hadKey = all[session] != nil
         let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let willHaveKey = !clean.isEmpty
         if clean.isEmpty { all[session] = nil } else { all[session] = text }
         if all.count > 200 { all = Dictionary(uniqueKeysWithValues: all.prefix(200).map { ($0.key, $0.value) }) }
-        let before = keys
-        UserDefaults.standard.set(all, forKey: key)
-        if before != keys { NotificationCenter.default.post(name: changed, object: nil) }
+        textCache = all
+        if hadKey != willHaveKey {
+            NotificationCenter.default.post(name: changed, object: nil)
+        }
+        flushWork?.cancel()
+        let work = DispatchWorkItem { flushNow() }
+        flushWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: work)
+    }
+    static func flushNow() {
+        flushWork?.cancel()
+        flushWork = nil
+        if let textCache { UserDefaults.standard.set(textCache, forKey: key) }
     }
     static func loadImages(_ session: String) -> [DraftImage] {
         imageStore[session] ?? []
@@ -1362,8 +1410,7 @@ enum Drafts {
     }
     static let changed = Notification.Name("OneCodeDraftsChanged")
     static var keys: Set<String> {
-        let textKeys = Set(((UserDefaults.standard.dictionary(forKey: key) as? [String: String]) ?? [:]).keys)
-        return textKeys.union(imageStore.keys)
+        Set(ensureCache().keys).union(imageStore.keys)
     }
 }
 

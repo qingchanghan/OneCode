@@ -1,6 +1,16 @@
 import SwiftUI
 
-struct TranscriptView: View {
+struct TranscriptView: View, Equatable {
+    static func == (lhs: TranscriptView, rhs: TranscriptView) -> Bool {
+        lhs.revision == rhs.revision
+            && lhs.start == rhs.start
+            && lhs.agent == rhs.agent
+            && lhs.readingSize == rhs.readingSize
+            && lhs.isRunning == rhs.isRunning
+            && lhs.expandAll == rhs.expandAll
+            && lhs.highlight == rhs.highlight
+            && (lhs.revision > 0 || lhs.events == rhs.events)
+    }
     let events: [Event]
     let start: Int
     let agent: String
