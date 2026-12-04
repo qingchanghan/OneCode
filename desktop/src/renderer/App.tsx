@@ -99,6 +99,24 @@ const ConversationWorkspace: React.FC<{ session: Session }> = ({ session }) => {
     }
   }, [key])
 
+  // Reconcile optimistic pending user bubbles whenever history updates (both initial load & live fs.watch pushes)
+  useEffect(() => {
+    if (!cachedHistory || pendingMsgs.length === 0) return
+    const recentUserTexts = cachedHistory.items
+      .filter((e) => e.kind === 'user')
+      .slice(-10)
+      .map((e) => userDisplayText(e).trim())
+      .filter(Boolean)
+    if (!recentUserTexts.length) return
+    setPendingMsgs((prev) =>
+      prev.filter((m) => {
+        const needle = m.trim()
+        if (!needle) return false
+        return !recentUserTexts.some((recorded) => recorded === needle || recorded.includes(needle))
+      })
+    )
+  }, [cachedHistory?.revision, cachedHistory?.items.length])
+
   const loadHistory = useCallback(async () => {
     try {
       const h = await window.onecode.getHistory({
@@ -108,13 +126,6 @@ const ConversationWorkspace: React.FC<{ session: Session }> = ({ session }) => {
         limit: 300
       })
       storeHistory(key, h)
-      const recorded = new Set(
-        h.items
-          .filter((e) => e.kind === 'user')
-          .slice(-8)
-          .map((e) => userDisplayText(e).trim())
-      )
-      setPendingMsgs((prev) => prev.filter((m) => !recorded.has(m.trim())))
     } finally {
       setLoading(false)
     }
