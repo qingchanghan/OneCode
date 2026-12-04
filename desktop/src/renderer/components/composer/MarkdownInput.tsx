@@ -265,11 +265,14 @@ export const MarkdownInput = React.forwardRef<MarkdownInputHandle, MarkdownInput
           keymap.of([...defaultKeymap, ...historyKeymap]),
           theme,
           EditorView.updateListener.of((u) => {
-            if (u.docChanged && !u.view.composing) {
+            if (u.docChanged) {
               cbRef.current.onChange(u.state.doc.toString())
             }
           }),
           EditorView.domEventHandlers({
+            compositionend: (_event, view) => {
+              requestAnimationFrame(() => cbRef.current.onChange(view.state.doc.toString()))
+            },
             focus: () => {
               cbRef.current.onFocusChange?.(true)
             },
