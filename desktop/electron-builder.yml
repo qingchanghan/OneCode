@@ -1,0 +1,27 @@
+appId: dev.harnessdesk.mac
+productName: OneCode
+directories:
+  buildResources: build
+  output: dist
+files:
+  - out/**/*
+  - package.json
+extraResources:
+  - from: ../Sources/HarnessDesk/Resources/host.mjs
+    to: Engine/host.mjs
+  - from: ../Sources/HarnessDesk/Resources/live.py
+    to: Engine/live.py
+  - from: ../Sources/HarnessDesk/Resources/hdesk.py
+    to: Engine/hdesk.py
+  - from: ../Sources/HarnessDesk/Resources/claude_meter.py
+    to: Engine/claude_meter.py
+  - from: ../Sources/HarnessDesk/Resources/rthprice.py
+    to: Engine/rthprice.py
+mac:
+  category: public.app-category.developer-tools
+  icon: build/icon.icns
+  identity: null
+  target:
+    - target: dir
+      arch:
+        - arm64

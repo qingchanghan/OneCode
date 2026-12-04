@@ -1,0 +1,290 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import { execFile } from 'node:child_process'
+import { app, BrowserWindow, clipboard, ipcMain, nativeTheme } from 'electron'
+import type { AppSettings, PriceSpec, Session } from '@shared/types'
+import { HostConnectionPool } from './host-pool'
+import { RunWatcher } from './run-watcher'
+import { SettingsStore } from './settings'
+import {
+  openExternalURL,
+  openInApp,
+  openInFinder,
+  pickLocalDirectory,
+  pickLocalImages,
+  saveMarkdownExport
+} from './native-open'
+
+function resolveHdeskPy(): string {
+  const candidates = [
+    path.join(process.resourcesPath || '', 'Engine', 'hdesk.py'),
+    path.resolve(app.getAppPath(), '..', 'Sources', 'HarnessDesk', 'Resources', 'hdesk.py'),
+    path.resolve(process.cwd(), '..', 'Sources', 'HarnessDesk', 'Resources', 'hdesk.py'),
+    path.resolve(process.cwd(), 'Sources', 'HarnessDesk', 'Resources', 'hdesk.py')
+  ]
+  for (const c of candidates) {
+    if (c && fs.existsSync(c)) return c
+  }
+  throw new Error('找不到 hdesk.py')
+}
+
+function runHdesk(args: string[], timeoutMs = 120_000): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    execFile('/usr/bin/python3', [resolveHdeskPy(), ...args], { timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => {
+      if (err) {
+        reject(new Error((stderr || err.message || '执行失败').trim().slice(-600)))
+        return
+      }
+      try {
+        resolve(JSON.parse(stdout))
+      } catch {
+        reject(new Error('返回格式无效'))
+      }
+    })
+  })
+}
+
+export function registerIpcHandlers(
+  getWindow: () => BrowserWindow | null,
+  pool: HostConnectionPool,
+  watcher: RunWatcher,
+  store: SettingsStore
+): void {
+  const sendToRenderer = (channel: string, payload: unknown): void => {
+    const win = getWindow()
+    if (win && !win.isDestroyed()) {
+      win.webContents.send(channel, payload)
+    }
+  }
+
+  pool.on('history', (ev) => sendToRenderer('stream:history', ev))
+  pool.on('delta', (ev) => sendToRenderer('stream:delta', ev))
+  watcher.on('change', (keys) => sendToRenderer('stream:running', keys))
+  watcher.on('open', (key) => {
+    const win = getWindow()
+    if (win && !win.isDestroyed()) {
+      if (win.isMinimized()) win.restore()
+      win.focus()
+      win.webContents.send('ui:open-session', key)
+    }
+  })
+
+  // Settings & bootstrap state
+  ipcMain.handle('state:bootstrap', () => ({
+    settings: store.getSettings(),
+    drafts: store.getDrafts(),
+    cachedSessions: store.getCachedSessions(),
+    running: watcher.getRunningKeys(),
+    systemDark: nativeTheme.shouldUseDarkColors
+  }))
+
+  ipcMain.handle('settings:update', (_e, patch: Partial<AppSettings>) => {
+    const next = store.updateSettings(patch)
+    if (patch.appearance) {
+      nativeTheme.themeSource = patch.appearance
+    }
+    return next
+  })
+
+  ipcMain.handle('drafts:set', (_e, key: string, text: string) => {
+    store.setDraft(key, text)
+    return true
+  })
+
+  // Host query operations (over persistent host.mjs --daemon)
+  ipcMain.handle('host:list', async (_e, hosts?: string[]) => {
+    const targetHosts = hosts?.length ? hosts : store.getSettings().hosts
+    const index = await pool.listAll(targetHosts)
+    if (index.sessions.length) store.setCachedSessions(index.sessions)
+    void watcher.probeRecent(index.sessions)
+    return index
+  })
+
+  ipcMain.handle('host:searchAll', async (_e, hosts: string[], query: string) => {
+    return pool.searchAll(hosts?.length ? hosts : store.getSettings().hosts, query)
+  })
+
+  ipcMain.handle(
+    'host:history',
+    async (_e, params: { host: string; agent: string; id: string; before?: number; limit?: number }) => {
+      const req: Record<string, unknown> = { op: 'history', agent: params.agent, id: params.id }
+      if (typeof params.before === 'number') req.before = params.before
+      if (typeof params.limit === 'number') req.limit = params.limit
+      return pool.queryChannel(params.host).call(req, 45_000)
+    }
+  )
+
+  ipcMain.handle('host:searchInSession', async (_e, params: { host: string; agent: string; id: string; query: string }) => {
+    return pool.queryChannel(params.host).call({ op: 'search', agent: params.agent, id: params.id, query: params.query }, 30_000)
+  })
+
+  ipcMain.handle('host:image', async (_e, params: { host: string; agent: string; id: string; index: number; part: number; nativeId?: string | null }) => {
+    if (params.nativeId) {
+      return pool.liveChannel(params.host).call({ op: 'attachment', agent: params.agent, id: params.id, attachmentId: params.nativeId }, 30_000)
+    }
+    return pool.queryChannel(params.host).call({ op: 'image', agent: params.agent, id: params.id, index: params.index, part: params.part }, 30_000)
+  })
+
+  ipcMain.handle(
+    'host:changes',
+    async (_e, params: { host: string; path: string; scope: string; base?: string; file?: string; context?: number }) => {
+      const req: Record<string, unknown> = { op: 'changes', path: params.path, scope: params.scope }
+      if (params.base) req.base = params.base
+      if (params.file) req.file = params.file
+      if (typeof params.context === 'number') req.context = params.context
+      return pool.queryChannel(params.host).call(req, 30_000)
+    }
+  )
+
+  ipcMain.handle('host:readFile', async (_e, params: { host: string; path: string; root?: string }) => {
+    const req: Record<string, unknown> = { op: 'readFile', path: params.path }
+    if (params.root) req.root = params.root
+    return pool.queryChannel(params.host).call(req, 25_000)
+  })
+
+  ipcMain.handle('host:readLocalFile', (_e, filePath: string) => {
+    if (!filePath || !fs.existsSync(filePath)) return null
+    const st = fs.statSync(filePath)
+    if (st.size > 4 * 1024 * 1024) return null
+    return fs.readFileSync(filePath, 'utf8')
+  })
+
+  ipcMain.handle('host:folders', async (_e, params: { host: string; path?: string }) => {
+    const req: Record<string, unknown> = { op: 'folders' }
+    if (params.path) req.path = params.path
+    return pool.queryChannel(params.host).call(req, 20_000)
+  })
+
+  ipcMain.handle('host:priceRead', async (_e, params: { host: string; provider: string; model: string }) => {
+    return pool.queryChannel(params.host).call({ op: 'priceRead', provider: params.provider, model: params.model }, 20_000)
+  })
+
+  ipcMain.handle('host:priceSave', async (_e, params: { host: string; provider: string; model: string; price: PriceSpec }) => {
+    return pool.queryChannel(params.host).call({ op: 'priceSave', provider: params.provider, model: params.model, price: params.price }, 20_000)
+  })
+
+  ipcMain.handle('host:priceLookup', async (_e, serviceId: string) => {
+    return runHdesk(['priceLookup', serviceId], 25_000)
+  })
+
+  // Live control operations (over persistent live.py --daemon)
+  ipcMain.handle('live:status', async (_e, params: { session: Session; lastReply?: string }) => {
+    const { session, lastReply } = params
+    const owner = await pool
+      .liveChannel(session.host)
+      .call<{ connected: boolean; running: boolean; detail?: string; turn?: string }>({ op: 'status', agent: session.agent, id: session.id }, 25_000)
+    watcher.observe(session, Boolean(owner.running), lastReply)
+    return owner
+  })
+
+  ipcMain.handle('live:info', async (_e, params: { host: string; agent: string; id: string }) => {
+    if (params.agent === 'Claude Code' || params.agent === 'Antigravity') {
+      return pool.queryChannel(params.host).call({ op: 'quota', agent: params.agent }, 20_000)
+    }
+    return pool
+      .liveChannel(params.host)
+      .call({ op: 'info', agent: params.agent, id: params.id, localDesktop: params.host === 'local' }, 30_000)
+  })
+
+  ipcMain.handle(
+    'live:send',
+    async (
+      _e,
+      params: {
+        host: string
+        agent: string
+        id: string
+        op: 'send' | 'steer' | 'queue'
+        text: string
+        images?: Array<{ name: string; mediaType: string; data: string }>
+        options?: Record<string, string | undefined>
+        expectedTurnId?: string | null
+      }
+    ) => {
+      const req: Record<string, unknown> = {
+        op: params.op,
+        agent: params.agent,
+        id: params.id,
+        text: params.text,
+        images: params.images || []
+      }
+      if (params.options && Object.values(params.options).some(Boolean)) req.options = params.options
+      if (params.expectedTurnId) req.expectedTurnId = params.expectedTurnId
+      return pool.liveChannel(params.host).call(req, 45_000)
+    }
+  )
+
+  ipcMain.handle('live:interrupt', async (_e, params: { host: string; agent: string; id: string; expectedTurnId?: string | null }) => {
+    const req: Record<string, unknown> = { op: 'interrupt', agent: params.agent, id: params.id }
+    if (params.expectedTurnId) req.expectedTurnId = params.expectedTurnId
+    return pool.liveChannel(params.host).call(req, 25_000)
+  })
+
+  ipcMain.handle('live:rename', async (_e, params: { host: string; agent: string; id: string; title: string }) => {
+    return pool.liveChannel(params.host).call({ op: 'rename', agent: params.agent, id: params.id, title: params.title }, 25_000)
+  })
+
+  ipcMain.handle('live:create', async (_e, params: { host: string; agent: string; project: string; text: string }) => {
+    return pool
+      .liveChannel(params.host)
+      .call({ op: 'create', agent: params.agent, project: params.project, text: params.text, localDesktop: false }, 200_000)
+  })
+
+  ipcMain.handle(
+    'live:updateQueue',
+    async (_e, params: { host: string; agent: string; id: string; itemId: string; queueAction: 'edit' | 'remove' | 'steer'; text?: string }) => {
+      return pool
+        .liveChannel(params.host)
+        .call(
+          {
+            op: 'updateQueue',
+            agent: params.agent,
+            id: params.id,
+            itemId: params.itemId,
+            queueAction: params.queueAction,
+            text: params.text || ''
+          },
+          25_000
+        )
+    }
+  )
+
+  // Real-time stream subscriptions
+  ipcMain.handle('stream:subscribe', async (_e, params: { host: string; agent: string; id: string; limit?: number; after?: string | null; canStream: boolean }) => {
+    watcher.setVisible(`${params.host}\u001f${params.agent}\u001f${params.id}`)
+    await pool.queryChannel(params.host).subscribeHistory(params.agent, params.id, params.limit ?? 300, params.after)
+    if (params.canStream && (params.agent === 'DeepSeek Harness' || params.agent === 'Codex')) {
+      await pool.liveChannel(params.host).subscribeStream(params.agent, params.id)
+    }
+    return true
+  })
+
+  ipcMain.handle('stream:unsubscribe', async (_e, params: { host: string; agent: string; id: string }) => {
+    await pool.queryChannel(params.host).unsubscribeHistory(params.agent, params.id)
+    await pool.liveChannel(params.host).unsubscribeStream(params.agent, params.id)
+    return true
+  })
+
+  ipcMain.handle('watcher:setVisible', (_e, key: string | null) => {
+    watcher.setVisible(key)
+    return true
+  })
+
+  // Phone host sync (reuse hdesk.py)
+  ipcMain.handle('phone:syncHost', async (_e, host: string) => {
+    const repoRoot = path.resolve(app.getAppPath(), '..')
+    return runHdesk(['--host', host, 'sync-phone-host', repoRoot], 180_000)
+  })
+
+  // Native macOS OS integration
+  ipcMain.handle('native:openExternal', (_e, url: string) => openExternalURL(url))
+  ipcMain.handle('native:openFinder', (_e, fp: string) => openInFinder(fp))
+  ipcMain.handle('native:openApp', (_e, target: string, appKind: 'terminal' | 'vscode' | 'cursor' | 'codex') => openInApp(target, appKind))
+  ipcMain.handle('native:pickDirectory', (_e, defaultPath?: string) => pickLocalDirectory(getWindow(), defaultPath))
+  ipcMain.handle('native:pickImages', () => pickLocalImages(getWindow()))
+  ipcMain.handle('native:exportMarkdown', (_e, name: string, content: string) => saveMarkdownExport(getWindow(), name, content))
+  ipcMain.handle('native:copyText', (_e, text: string) => {
+    clipboard.writeText(text)
+    return true
+  })
+}

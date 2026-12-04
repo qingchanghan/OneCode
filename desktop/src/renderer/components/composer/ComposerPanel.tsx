@@ -1,0 +1,650 @@
+import React, { useEffect, useRef, useState } from 'react'
+import {
+  ArrowUp,
+  ChevronDown,
+  CornerDownRight,
+  Eye,
+  Gauge,
+  Pencil,
+  Plus,
+  Square,
+  X
+} from 'lucide-react'
+import {
+  canControlSession,
+  canSteerSession,
+  sessionKey,
+  type DraftImage,
+  type NativeInfo,
+  type Owner,
+  type QueuedMessage,
+  type Session,
+  type SessionMetrics,
+  type TodoTask,
+  type TurnOptions
+} from '@shared/types'
+import { effortLabel } from '@shared/format'
+import { useWorkspaceStore } from '../../stores/workspace'
+import { AccentSpinner } from '../AgentMark'
+import { MarkdownView } from '../markdown/MarkdownView'
+import { MarkdownInput, type MarkdownFormatOp, type MarkdownInputHandle } from './MarkdownInput'
+import { QueuedMessagesDock } from './QueuedMessagesDock'
+import { StatusBar } from './StatusBar'
+import { TaskDockCard } from './TaskDockCard'
+
+interface ComposerPanelProps {
+  session: Session
+  owner: Owner | null
+  ownerError: string
+  info: NativeInfo | null
+  todos: TodoTask[]
+  metrics?: SessionMetrics | null
+  beforePaging: boolean
+  onSentOptimistic: (text: string, queuedToNextTurn: boolean) => void
+  onRefreshStatus: () => Promise<void>
+  onRefreshHistory: () => Promise<void>
+  onRefreshInfo: () => Promise<void>
+}
+
+async function fileToDraftImage(file: File): Promise<DraftImage | null> {
+  if (file.size > 8 * 1024 * 1024) return null
+  return new Promise((resolve) => {
+    const reader = new FileReader()
+    reader.onload = () => {
+      const url = String(reader.result || '')
+      const comma = url.indexOf(',')
+      if (comma < 0) return resolve(null)
+      const mime = file.type || 'image/png'
+      resolve({
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        name: file.name || '粘贴的图片.png',
+        mediaType: mime,
+        data: url.slice(comma + 1)
+      })
+    }
+    reader.onerror = () => resolve(null)
+    reader.readAsDataURL(file)
+  })
+}
+
+const EMPTY_IMAGES: DraftImage[] = []
+
+export const ComposerPanel: React.FC<ComposerPanelProps> = ({
+  session,
+  owner,
+  ownerError,
+  info,
+  todos,
+  metrics,
+  beforePaging,
+  onSentOptimistic,
+  onRefreshStatus,
+  onRefreshHistory,
+  onRefreshInfo
+}) => {
+  const key = sessionKey(session)
+  const readingSize = useWorkspaceStore((s) => s.settings.readingSize)
+  const initialDraft = useWorkspaceStore.getState().drafts[key] || ''
+  const images = useWorkspaceStore((s) => s.draftImages[key] ?? EMPTY_IMAGES)
+  const setDraftText = useWorkspaceStore((s) => s.setDraftText)
+  const setDraftImages = useWorkspaceStore((s) => s.setDraftImages)
+
+  const editorRef = useRef<MarkdownInputHandle>(null)
+  const [hasText, setHasText] = useState(Boolean(initialDraft.trim()))
+  const [focused, setFocused] = useState(false)
+  const [previewing, setPreviewing] = useState(false)
+  const [sending, setSending] = useState(false)
+  const [stopping, setStopping] = useState(false)
+  const [dragging, setDragging] = useState(false)
+  const [feedback, setFeedback] = useState<{ text: string; error: boolean } | null>(null)
+  const [options, setOptions] = useState<TurnOptions>({})
+  const [modelOpen, setModelOpen] = useState(false)
+  const [effortOpen, setEffortOpen] = useState(false)
+  const [mdMenuOpen, setMdMenuOpen] = useState(false)
+  const [zoomedImg, setZoomedImg] = useState<DraftImage | null>(null)
+
+  const popRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    const close = (e: MouseEvent): void => {
+      if (popRef.current && !popRef.current.contains(e.target as Node)) {
+        setModelOpen(false)
+        setEffortOpen(false)
+        setMdMenuOpen(false)
+      }
+    }
+    window.addEventListener('mousedown', close)
+    return () => window.removeEventListener('mousedown', close)
+  }, [])
+
+  useEffect(() => {
+    return window.onecode.onTourCommand(({ cmd, arg }) => {
+      if (cmd === 'draft') {
+        const text = arg.replace(/\\n/g, '\n')
+        editorRef.current?.setText(text)
+        setDraftText(key, text)
+        setHasText(Boolean(text.trim()))
+      } else if (cmd === 'previewDraft') {
+        setPreviewing((v) => !v)
+      }
+    })
+  }, [key, setDraftText])
+
+  // Reset local editor when switching sessions
+  useEffect(() => {
+    const saved = useWorkspaceStore.getState().drafts[key] || ''
+    editorRef.current?.setText(saved)
+    setHasText(Boolean(saved.trim()))
+    setPreviewing(false)
+    setFeedback(null)
+    setOptions({})
+  }, [key])
+
+  const canWrite = Boolean(owner && (owner.connected || (owner.canQueue && !session.archived && !session.subagent)))
+  const operation: 'send' | 'steer' | 'queue' = !owner?.connected ? 'queue' : owner.running ? 'steer' : 'send'
+  const canSend = Boolean(
+    owner &&
+      !sending &&
+      !(owner.running && !canSteerSession(session)) &&
+      !(operation === 'steer' && session.agent === 'Codex' && !owner.turn) &&
+      (hasText || (owner.connected && images.length > 0))
+  )
+
+  const addImages = (more: DraftImage[]): void => {
+    const next = [...images, ...more]
+    if (next.length > 4) {
+      setFeedback({ text: '最多附带 4 张图片', error: true })
+      return
+    }
+    setDraftImages(key, next)
+  }
+
+  const handlePasteFiles = async (files: File[]): Promise<void> => {
+    const converted = (await Promise.all(files.map(fileToDraftImage))).filter((x): x is DraftImage => Boolean(x))
+    if (converted.length) addImages(converted)
+  }
+
+  const chooseImages = async (): Promise<void> => {
+    const picked = await window.onecode.pickImages()
+    if (picked.length) {
+      addImages(
+        picked.map((p, i) => ({
+          id: `${Date.now()}-${i}`,
+          name: p.name,
+          mediaType: p.mediaType,
+          data: p.data
+        }))
+      )
+    }
+  }
+
+  const sendMessage = async (op: 'send' | 'steer' | 'queue'): Promise<void> => {
+    if (sending) return
+    const text = editorRef.current?.getText() ?? useWorkspaceStore.getState().drafts[key] ?? ''
+    if (!text.trim() && images.length === 0) return
+    setSending(true)
+    setFeedback(null)
+    try {
+      const opts = op === 'send' && !owner?.running && Object.values(options).some(Boolean) ? options : undefined
+      const res = await window.onecode.sendTurn({
+        host: session.host,
+        agent: session.agent,
+        id: session.id,
+        op,
+        text,
+        images: images.map(({ name, mediaType, data }) => ({ name, mediaType, data })),
+        options: opts ? { ...opts } : undefined,
+        expectedTurnId: op === 'steer' ? owner?.turn : undefined
+      })
+      if (res.accepted) {
+        setDraftImages(key, [])
+        editorRef.current?.setText('')
+        setDraftText(key, '')
+        setHasText(false)
+        setPreviewing(false)
+        if (opts) {
+          setOptions({})
+          await onRefreshInfo()
+        }
+        const queuedToNextTurn = op === 'send' && session.agent === 'DeepSeek Harness' && Boolean(owner?.running)
+        if (op !== 'send') {
+          setFeedback({ text: op === 'queue' ? '已加入 Codex 原生队列' : '已送达当前轮', error: false })
+        }
+        onSentOptimistic(text, queuedToNextTurn)
+        if (queuedToNextTurn) await onRefreshStatus()
+      } else {
+        setFeedback({ text: '原生服务未确认这条消息，请先核对记录', error: true })
+      }
+    } catch (err) {
+      setFeedback({ text: `${err instanceof Error ? err.message : String(err)}`, error: true })
+    } finally {
+      setSending(false)
+    }
+  }
+
+  const interrupt = async (): Promise<void> => {
+    if (stopping) return
+    setStopping(true)
+    try {
+      await window.onecode.interruptTurn({
+        host: session.host,
+        agent: session.agent,
+        id: session.id,
+        expectedTurnId: owner?.turn
+      })
+      setFeedback({ text: '已请求停止当前轮', error: false })
+      await onRefreshStatus()
+    } catch (err) {
+      setFeedback({ text: err instanceof Error ? err.message : String(err), error: true })
+    } finally {
+      setStopping(false)
+    }
+  }
+
+  const mutateQueue = async (item: QueuedMessage, action: 'edit' | 'remove' | 'steer', text = ''): Promise<void> => {
+    try {
+      await window.onecode.updateQueue({
+        host: session.host,
+        agent: session.agent,
+        id: session.id,
+        itemId: item.id,
+        queueAction: action,
+        text
+      })
+      setFeedback({
+        text: action === 'remove' ? '已删除排队消息' : action === 'steer' ? '已转为引导当前轮' : '已更新排队消息',
+        error: false
+      })
+      await onRefreshStatus()
+      if (action === 'steer') await onRefreshHistory()
+    } catch (err) {
+      setFeedback({ text: err instanceof Error ? err.message : String(err), error: true })
+    }
+  }
+
+  const activeModel =
+    info?.models.find((m) => m.model === (options.model || info.model) && (!options.provider || m.provider === options.provider)) ||
+    info?.models.find((m) => m.isDefault) ||
+    info?.models[0]
+  const currentEffort = options.effort || info?.effort || activeModel?.defaultEffort || ''
+  const placeholder = owner?.running
+    ? canSteerSession(session)
+      ? '补充或纠正当前轮（发送将引导当前轮）'
+      : '等待当前轮完成…'
+    : `给 ${session.agent} 发消息（支持 Markdown、⌘V 贴图）`
+
+  const applyFormat = (op: MarkdownFormatOp): void => {
+    setPreviewing(false)
+    setMdMenuOpen(false)
+    setTimeout(() => editorRef.current?.applyFormat(op), 10)
+  }
+
+  return (
+    <div className="px-7 pt-1 pb-2 shrink-0" ref={popRef}>
+      <div className="max-w-[780px] mx-auto space-y-1.5">
+        {!beforePaging && todos.length > 0 && <TaskDockCard tasks={todos} isRunning={Boolean(owner?.running)} />}
+
+        {!beforePaging && owner?.queued && owner.queued.length > 0 && (
+          <QueuedMessagesDock
+            items={owner.queued}
+            running={Boolean(owner.running)}
+            onEdit={(item, t) => void mutateQueue(item, 'edit', t)}
+            onRemove={(item) => void mutateQueue(item, 'remove')}
+            onSteer={(item) => void mutateQueue(item, 'steer')}
+          />
+        )}
+
+        {canControlSession(session) && canWrite ? (
+          <div
+            onDragOver={(e) => {
+              e.preventDefault()
+              setDragging(true)
+            }}
+            onDragLeave={() => setDragging(false)}
+            onDrop={(e) => {
+              e.preventDefault()
+              setDragging(false)
+              const files = Array.from(e.dataTransfer.files).filter((f) => f.type.startsWith('image/'))
+              if (files.length) void handlePasteFiles(files)
+            }}
+            className="rounded-[15px] border px-3.5 pt-2.5 pb-2 space-y-2 transition-all"
+            style={{
+              background: 'var(--raised)',
+              borderColor: dragging || focused ? 'color-mix(in srgb, var(--accent) 55%, transparent)' : 'var(--border)',
+              boxShadow: focused ? '0 0 0 3px var(--accent-soft)' : 'var(--shadow-float)'
+            }}
+          >
+            {feedback && (
+              <div className="flex items-center gap-1.5 text-[11.5px]" style={{ color: feedback.error ? 'var(--warn)' : 'var(--ok)' }}>
+                <span className="flex-1 truncate">{feedback.text}</span>
+                <button onClick={() => setFeedback(null)} style={{ color: 'var(--text-3)' }}>
+                  <X size={12} />
+                </button>
+              </div>
+            )}
+
+            {/* Pasted / attached images thumbnail bar */}
+            {images.length > 0 && (
+              <div className="flex items-center gap-2 overflow-x-auto pt-1 pb-0.5">
+                {images.map((img) => (
+                  <div key={img.id} className="relative shrink-0 group">
+                    <button
+                      onClick={() => setZoomedImg(img)}
+                      title={`点击放大预览 ${img.name}`}
+                      className="w-[58px] h-[58px] rounded-[9px] overflow-hidden border block cursor-zoom-in"
+                      style={{ borderColor: 'var(--border)' }}
+                    >
+                      <img src={`data:${img.mediaType};base64,${img.data}`} alt={img.name} className="w-full h-full object-cover" />
+                    </button>
+                    <button
+                      onClick={() => setDraftImages(key, images.filter((x) => x.id !== img.id))}
+                      title={`移除 ${img.name}`}
+                      className="absolute -top-1.5 -right-1.5 w-4 h-4 rounded-full bg-black/75 text-white flex items-center justify-center hover:bg-black"
+                    >
+                      <X size={10} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {/* Markdown Editor or Live Preview */}
+            {previewing ? (
+              <div className="max-h-[240px] overflow-y-auto py-1 text-[13.5px]">
+                {hasText ? (
+                  <MarkdownView text={useWorkspaceStore.getState().drafts[key] || ''} />
+                ) : (
+                  <div className="text-[12.5px]" style={{ color: 'var(--text-3)' }}>
+                    暂无内容可预览
+                  </div>
+                )}
+              </div>
+            ) : (
+              <MarkdownInput
+                ref={editorRef}
+                initialValue={initialDraft}
+                placeholder={placeholder}
+                fontSize={readingSize}
+                onChange={(txt) => {
+                  const nonEmpty = Boolean(txt.trim())
+                  if (nonEmpty !== hasText) setHasText(nonEmpty)
+                  setDraftText(key, txt)
+                }}
+                onSubmit={() => {
+                  if (canSend) void sendMessage(operation)
+                }}
+                onTogglePreview={() => setPreviewing((v) => !v)}
+                onPasteFiles={(files) => void handlePasteFiles(files)}
+                onFocusChange={setFocused}
+              />
+            )}
+
+            {/* Bottom composer toolbar */}
+            <div className="flex items-center gap-1.5 relative">
+              {owner?.connected && canSteerSession(session) && (
+                <>
+                  <button
+                    onClick={() => void chooseImages()}
+                    disabled={sending}
+                    title="添加图片（也可直接 ⌘V 粘贴或拖入）"
+                    className="w-7 h-7 rounded-[7px] flex items-center justify-center hover:bg-[var(--hover)]"
+                    style={{ color: 'var(--text-2)' }}
+                  >
+                    <Plus size={15} />
+                  </button>
+
+                  {/* Model picker */}
+                  {info && info.models.length > 0 && (
+                    <div className="relative">
+                      <button
+                        disabled={owner.running}
+                        onClick={() => {
+                          setModelOpen((v) => !v)
+                          setEffortOpen(false)
+                        }}
+                        className="h-7 px-2 rounded-[7px] inline-flex items-center gap-1 text-[12px] hover:bg-[var(--hover)] disabled:opacity-50"
+                        style={{ color: 'var(--text-2)' }}
+                      >
+                        <span className="max-w-[140px] truncate">{activeModel?.label || info.model || '模型'}</span>
+                        <ChevronDown size={11} />
+                      </button>
+                      {modelOpen && (
+                        <div
+                          className="absolute left-0 bottom-9 w-[240px] max-h-[300px] overflow-y-auto rounded-[10px] p-1.5 border z-50 text-[12px]"
+                          style={{
+                            background: 'var(--raised)',
+                            borderColor: 'var(--border-strong)',
+                            boxShadow: 'var(--shadow-float)'
+                          }}
+                        >
+                          {info.models.map((m) => {
+                            const selected = m.model === activeModel?.model && m.provider === activeModel?.provider
+                            return (
+                              <button
+                                key={`${m.provider || ''}/${m.model}`}
+                                onClick={() => {
+                                  setOptions({ ...options, provider: m.provider || undefined, model: m.model })
+                                  setModelOpen(false)
+                                }}
+                                className="w-full px-2.5 py-1.5 rounded-[7px] flex items-center justify-between text-left hover:bg-[var(--hover)]"
+                                style={{ background: selected ? 'var(--selected)' : undefined }}
+                              >
+                                <div className="min-w-0">
+                                  <div className="font-medium truncate">{m.label}</div>
+                                  <div className="text-[10.5px] font-mono truncate" style={{ color: 'var(--text-3)' }}>
+                                    {m.model}
+                                  </div>
+                                </div>
+                                {selected && <span style={{ color: 'var(--accent)' }}>✓</span>}
+                              </button>
+                            )
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Effort picker */}
+                  {activeModel && activeModel.efforts.length > 0 && (
+                    <div className="relative">
+                      <button
+                        disabled={owner.running}
+                        onClick={() => {
+                          setEffortOpen((v) => !v)
+                          setModelOpen(false)
+                        }}
+                        className="h-7 px-2 rounded-[7px] inline-flex items-center gap-1 text-[12px] hover:bg-[var(--hover)] disabled:opacity-50"
+                        style={{ color: 'var(--text-2)' }}
+                      >
+                        <Gauge size={12} />
+                        <span>{effortLabel(currentEffort) || '强度'}</span>
+                        <ChevronDown size={11} />
+                      </button>
+                      {effortOpen && (
+                        <div
+                          className="absolute left-0 bottom-9 w-[140px] rounded-[10px] p-1 border z-50 text-[12px]"
+                          style={{
+                            background: 'var(--raised)',
+                            borderColor: 'var(--border-strong)',
+                            boxShadow: 'var(--shadow-float)'
+                          }}
+                        >
+                          {activeModel.efforts.map((eff) => (
+                            <button
+                              key={eff}
+                              onClick={() => {
+                                setOptions({ ...options, effort: eff })
+                                setEffortOpen(false)
+                              }}
+                              className="w-full px-2.5 py-1.5 rounded-[6px] flex items-center justify-between hover:bg-[var(--hover)]"
+                            >
+                              <span>{effortLabel(eff)}</span>
+                              {currentEffort === eff && <span style={{ color: 'var(--accent)' }}>✓</span>}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </>
+              )}
+
+              {/* Markdown format menu */}
+              <div className="relative">
+                <button
+                  onClick={() => setMdMenuOpen((v) => !v)}
+                  title="Markdown 格式（⌘B/⌘I/⌘E/⇧⌘C/⌘K/⇧⌘P）"
+                  className="h-6 px-1.5 rounded-[6px] font-mono text-[10.5px] font-semibold hover:bg-[var(--hover)]"
+                  style={{ background: 'var(--subtle)', color: 'var(--text-2)' }}
+                >
+                  M↓
+                </button>
+                {mdMenuOpen && (
+                  <div
+                    className="absolute left-0 bottom-8 w-[170px] rounded-[10px] p-1 border z-50 text-[12px]"
+                    style={{
+                      background: 'var(--raised)',
+                      borderColor: 'var(--border-strong)',
+                      boxShadow: 'var(--shadow-float)'
+                    }}
+                  >
+                    {(
+                      [
+                        ['bold', '加粗', '⌘B'],
+                        ['italic', '斜体', '⌘I'],
+                        ['code', '行内代码', '⌘E'],
+                        ['codeBlock', '代码块', '⇧⌘C'],
+                        ['link', '链接', '⌘K'],
+                        ['bullet', '无序列表', ''],
+                        ['quote', '引用块', ''],
+                        ['table', '插入表格', '']
+                      ] as Array<[MarkdownFormatOp, string, string]>
+                    ).map(([op, label, shortcut]) => (
+                      <button
+                        key={op}
+                        onClick={() => applyFormat(op)}
+                        className="w-full px-2.5 py-1.5 rounded-[6px] flex items-center justify-between hover:bg-[var(--hover)]"
+                      >
+                        <span>{label}</span>
+                        {shortcut && <span style={{ color: 'var(--text-3)' }}>{shortcut}</span>}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {(hasText || previewing) && (
+                <button
+                  onClick={() => setPreviewing((v) => !v)}
+                  className="h-6 px-2 rounded-[6px] inline-flex items-center gap-1 text-[11.5px] font-medium hover:bg-[var(--hover)]"
+                  style={{
+                    color: previewing ? 'var(--accent)' : 'var(--text-2)',
+                    background: previewing ? 'var(--accent-soft)' : undefined
+                  }}
+                >
+                  {previewing ? <Pencil size={11} /> : <Eye size={11} />}
+                  <span>{previewing ? '编辑' : '预览'}</span>
+                </button>
+              )}
+
+              <div className="flex-1" />
+
+              {owner?.running && owner.connected && (
+                <button
+                  onClick={() => void interrupt()}
+                  disabled={stopping}
+                  title="停止当前轮（⌘.）"
+                  className="w-7 h-7 rounded-full flex items-center justify-center transition-colors"
+                  style={{
+                    background: !canSend ? 'var(--accent)' : 'transparent',
+                    color: !canSend ? 'var(--accent-fg)' : 'var(--text-1)',
+                    border: canSend ? '1px solid var(--border-strong)' : 'none'
+                  }}
+                >
+                  {stopping ? <AccentSpinner size={11} /> : <Square size={10} fill="currentColor" />}
+                </button>
+              )}
+
+              {owner?.running && session.agent === 'DeepSeek Harness' && (
+                <button
+                  disabled={!canSend}
+                  onClick={() => void sendMessage('send')}
+                  title="不打断当前轮，在它结束后发送"
+                  className="px-2 h-7 rounded-[7px] text-[12px] hover:bg-[var(--hover)] disabled:opacity-40"
+                  style={{ color: 'var(--text-2)' }}
+                >
+                  排到下一轮
+                </button>
+              )}
+
+              {!(owner?.running && owner.connected && !canSend) && (
+                <button
+                  disabled={!canSend}
+                  onClick={() => void sendMessage(operation)}
+                  title={operation === 'steer' ? '引导当前轮' : '发送（Return）'}
+                  className="w-7 h-7 rounded-full flex items-center justify-center transition-all disabled:opacity-35"
+                  style={{
+                    background: canSend ? 'var(--accent)' : 'var(--subtle)',
+                    color: canSend ? 'var(--accent-fg)' : 'var(--text-3)'
+                  }}
+                >
+                  {sending ? (
+                    <AccentSpinner size={11} />
+                  ) : operation === 'steer' ? (
+                    <CornerDownRight size={13} />
+                  ) : (
+                    <ArrowUp size={14} />
+                  )}
+                </button>
+              )}
+            </div>
+          </div>
+        ) : (
+          <div
+            className="h-[42px] px-3.5 rounded-[12px] flex items-center gap-2 text-[12.5px]"
+            style={{ background: 'var(--subtle)', color: 'var(--text-2)' }}
+          >
+            {owner === null && !ownerError && <AccentSpinner size={11} />}
+            <span className="truncate flex-1">{ownerError || owner?.detail || '正在检查实时连接…'}</span>
+          </div>
+        )}
+
+        <StatusBar metrics={metrics} agent={session.agent} />
+      </div>
+
+      {/* Pasted draft image full-size lightbox */}
+      {zoomedImg && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 flex flex-col items-center justify-center p-8"
+          onClick={() => setZoomedImg(null)}
+        >
+          <div className="max-w-[90vw] max-h-[84vh] flex flex-col items-center gap-3" onClick={(e) => e.stopPropagation()}>
+            <img
+              src={`data:${zoomedImg.mediaType};base64,${zoomedImg.data}`}
+              alt={zoomedImg.name}
+              className="max-w-full max-h-[76vh] rounded-[10px] object-contain shadow-2xl"
+            />
+            <div className="flex items-center gap-3 text-[12.5px] text-white/85">
+              <span>{zoomedImg.name}</span>
+              <button
+                onClick={() => {
+                  setDraftImages(key, images.filter((x) => x.id !== zoomedImg.id))
+                  setZoomedImg(null)
+                }}
+                className="px-3 py-1 rounded-[6px] bg-red-500/80 hover:bg-red-500 text-white"
+              >
+                移除
+              </button>
+              <button
+                onClick={() => setZoomedImg(null)}
+                className="px-3 py-1 rounded-[6px] bg-white/15 hover:bg-white/25 text-white"
+              >
+                关闭
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}

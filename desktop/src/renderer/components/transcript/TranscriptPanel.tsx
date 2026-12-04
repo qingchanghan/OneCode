@@ -1,0 +1,629 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react'
+import { ArrowDown, ArrowUp, Check, CheckCircle2, Copy, Paperclip, Search, X } from 'lucide-react'
+import type { Event, History, ImageReference, LiveDelta, Session } from '@shared/types'
+import { compactDuration, relativeStamp } from '@shared/format'
+import {
+  activityLabel,
+  buildTranscriptBlocks,
+  extractLiveStatus,
+  stabilizeStreamingMarkdown,
+  type TranscriptBlock
+} from '@shared/transcript'
+import { useWorkspaceStore } from '../../stores/workspace'
+import { AccentSpinner, AgentMark } from '../AgentMark'
+import { MarkdownView, type MarkdownCallbacks } from '../markdown/MarkdownView'
+import { ActivityBlockView } from './ActivityBlock'
+
+function hasMarkdownSyntax(s: string): boolean {
+  if (s.includes('```') || s.includes('**') || s.includes('](')) return true
+  if ((s.match(/`/g) || []).length >= 2) return true
+  return s.split('\n').some((l) => {
+    const t = l.trim()
+    return (
+      t.startsWith('# ') ||
+      t.startsWith('## ') ||
+      t.startsWith('### ') ||
+      t.startsWith('- ') ||
+      t.startsWith('* ') ||
+      t.startsWith('> ') ||
+      (t.startsWith('|') && t.endsWith('|') && t.length >= 5)
+    )
+  })
+}
+
+const SessionThumbnail: React.FC<{
+  session: Session
+  refImg: ImageReference
+  onZoom: (src: string, alt: string) => void
+}> = ({ session, refImg, onZoom }) => {
+  const [src, setSrc] = useState<string | null>(null)
+  useEffect(() => {
+    let alive = true
+    void window.onecode
+      .getImage({
+        host: session.host,
+        agent: session.agent,
+        id: session.id,
+        index: refImg.index,
+        part: refImg.part,
+        nativeId: refImg.nativeId
+      })
+      .then((res) => {
+        if (alive && res?.data) setSrc(`data:${res.mediaType || 'image/png'};base64,${res.data}`)
+      })
+      .catch(() => {})
+    return () => {
+      alive = false
+    }
+  }, [session.host, session.agent, session.id, refImg.index, refImg.part, refImg.nativeId])
+
+  return (
+    <button
+      onClick={() => src && onZoom(src, refImg.name)}
+      className="w-[72px] h-[72px] rounded-[10px] overflow-hidden border shrink-0 cursor-zoom-in flex items-center justify-center"
+      style={{ background: 'var(--raised)', borderColor: 'var(--border)' }}
+      title={refImg.name}
+    >
+      {src ? (
+        <img src={src} alt={refImg.name} className="w-full h-full object-cover" />
+      ) : (
+        <AccentSpinner size={12} />
+      )}
+    </button>
+  )
+}
+
+const UserBubble: React.FC<{
+  block: Extract<TranscriptBlock, { kind: 'user' }>
+  session: Session
+  callbacks: MarkdownCallbacks
+}> = ({ block, session, callbacks }) => {
+  const [expanded, setExpanded] = useState(false)
+  const [ctxOpen, setCtxOpen] = useState(false)
+  const text = block.displayText
+  const lines = text.split('\n')
+  const isLong = lines.length > 10 || text.length > 650
+  const shown = expanded || !isLong ? text : lines.slice(0, 6).join('\n').slice(0, 420) + ' …'
+  const renderMd = hasMarkdownSyntax(shown)
+
+  return (
+    <div className="space-y-2.5">
+      {block.questions && (
+        <div
+          className="max-w-[620px] rounded-[12px] border px-3.5 py-2.5 space-y-1.5"
+          style={{ background: 'var(--raised)', borderColor: 'var(--border)' }}
+        >
+          <div className="flex items-center gap-2 text-[12px] font-medium" style={{ color: 'var(--text-2)' }}>
+            <AgentMark agent={session.agent} size={14} />
+            <span>{session.agent} 提问</span>
+            <span
+              className="ml-auto px-2 py-0.5 rounded-full text-[10.5px]"
+              style={{ background: 'var(--ok-soft)', color: 'var(--ok)' }}
+            >
+              已回答
+            </span>
+          </div>
+          {block.questions.map((q, i) => (
+            <div key={i} className="text-[13px] leading-relaxed">
+              {q.question}
+            </div>
+          ))}
+        </div>
+      )}
+
+      <div className="flex flex-col items-end gap-1.5">
+        {block.images.length > 0 && (
+          <div className="flex flex-wrap justify-end gap-2 max-w-[82%]">
+            {block.images.map((img, i) => (
+              <SessionThumbnail key={i} session={session} refImg={img} onZoom={callbacks.onOpenImage} />
+            ))}
+          </div>
+        )}
+        {shown && (
+          <div
+            className="max-w-[82%] px-4 py-2.5 rounded-[16px] text-[1em] leading-[1.65]"
+            style={{ background: 'var(--user-bubble)', color: 'var(--text-1)' }}
+          >
+            {renderMd ? (
+              <MarkdownView text={shown} callbacks={callbacks} />
+            ) : (
+              <div className="whitespace-pre-wrap break-words">{shown}</div>
+            )}
+            {isLong && (
+              <button
+                onClick={() => setExpanded((v) => !v)}
+                className="mt-1.5 text-[11.5px] font-medium hover:underline"
+                style={{ color: 'var(--accent)' }}
+              >
+                {expanded ? '收起' : `展开全部（共 ${lines.length} 行）`}
+              </button>
+            )}
+          </div>
+        )}
+        {block.attachments.length > 0 && (
+          <div className="flex flex-col items-end gap-1">
+            <button
+              onClick={() => setCtxOpen((v) => !v)}
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[11px] hover:underline"
+              style={{ color: 'var(--text-3)' }}
+            >
+              <Paperclip size={10} />
+              <span>附带：{Array.from(new Set(block.attachments.map(activityLabel))).join(' · ')}</span>
+            </button>
+            {ctxOpen && (
+              <div
+                className="max-w-[540px] w-full p-2.5 rounded-[9px] border text-[11px] font-mono space-y-2 max-h-[200px] overflow-y-auto"
+                style={{ background: 'var(--raised)', borderColor: 'var(--border)', color: 'var(--text-2)' }}
+              >
+                {block.attachments.map((a, i) => (
+                  <div key={i}>
+                    <div className="font-sans font-semibold mb-0.5">{activityLabel(a)}</div>
+                    <pre className="m-0 whitespace-pre-wrap break-all">{a.text.slice(0, 2000)}</pre>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}
+
+const ReplyFooter: React.FC<{ text: string; at?: number | null; durationMs?: number | null }> = ({
+  text,
+  at,
+  durationMs
+}) => {
+  const [copied, setCopied] = useState(false)
+  const copy = (): void => {
+    void window.onecode.copyText(text)
+    setCopied(true)
+    setTimeout(() => setCopied(false), 1400)
+  }
+  return (
+    <div className="mt-2 h-[22px] flex items-center gap-2 text-[11.5px] opacity-0 group-hover/reply:opacity-100 transition-opacity" style={{ color: 'var(--text-3)' }}>
+      <button
+        onClick={copy}
+        className="inline-flex items-center gap-1 px-1.5 h-[22px] rounded-[5px] hover:bg-[var(--hover)]"
+        style={{ color: copied ? 'var(--ok)' : 'var(--text-2)' }}
+      >
+        {copied ? <Check size={11} /> : <Copy size={11} />}
+        <span>{copied ? '已复制' : '复制'}</span>
+      </button>
+      {at && <span>{relativeStamp(at)}</span>}
+      {durationMs && durationMs >= 1000 && <span>· 用时 {compactDuration(durationMs)}</span>}
+    </div>
+  )
+}
+
+const LiveStatusBar: React.FC<{ events: Event[]; start: number }> = ({ events, start }) => {
+  const [now, setNow] = useState(Date.now())
+  useEffect(() => {
+    const id = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(id)
+  }, [])
+  const live = useMemo(() => extractLiveStatus(events, start), [events, start])
+  const elapsed = live.startedAt && now - live.startedAt >= 1000 ? compactDuration(now - live.startedAt) : null
+  return (
+    <div
+      className="px-3 py-2 rounded-[9px] border flex items-center gap-2 text-[12.5px]"
+      style={{ background: 'var(--raised)', borderColor: 'var(--border)' }}
+    >
+      <AccentSpinner size={12} stroke={1.7} />
+      <span className="font-medium truncate">{live.label}</span>
+      {live.stepCount > 0 && (
+        <span className="text-[12px] tabular-nums shrink-0" style={{ color: 'var(--text-3)' }}>
+          · 第 {live.stepCount} 步
+        </span>
+      )}
+      {elapsed && (
+        <span className="text-[12px] font-mono tabular-nums shrink-0" style={{ color: 'var(--text-3)' }}>
+          · {elapsed}
+        </span>
+      )}
+    </div>
+  )
+}
+
+export interface TranscriptPanelProps {
+  session: Session
+  history: History | null
+  loading: boolean
+  isRunning: boolean
+  liveDelta: LiveDelta | null
+  pendingMessages: string[]
+  findOpen: boolean
+  findQuery: string
+  onFindOpenChange: (open: boolean) => void
+  onFindQueryChange: (q: string) => void
+  onLoadOlder: (before: number) => void
+  onBackToLatest: () => void
+  pagingBefore: number | null
+}
+
+export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
+  session,
+  history,
+  loading,
+  isRunning,
+  liveDelta,
+  pendingMessages,
+  findOpen,
+  findQuery,
+  onFindOpenChange,
+  onFindQueryChange,
+  onLoadOlder,
+  onBackToLatest,
+  pagingBefore
+}) => {
+  const readingSize = useWorkspaceStore((s) => s.settings.readingSize)
+  const wideReading = useWorkspaceStore((s) => s.settings.wideReading)
+  const openFilePreview = useWorkspaceStore((s) => s.openFilePreview)
+
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const findInputRef = useRef<HTMLInputElement>(null)
+  const [following, setFollowing] = useState(true)
+  const [lightbox, setLightbox] = useState<{ src: string; alt: string } | null>(null)
+  const [hitIdx, setHitIdx] = useState(0)
+
+  const events = history?.items || []
+  const start = history?.start || 0
+
+  const blocks = useMemo(() => buildTranscriptBlocks(events, start, isRunning && pagingBefore === null), [
+    events,
+    start,
+    isRunning,
+    pagingBefore
+  ])
+
+  const matchBlockIds = useMemo(() => {
+    const q = findQuery.trim().toLowerCase()
+    if (!findOpen || !q) return []
+    return blocks
+      .filter((b) => {
+        if (b.kind === 'user') return b.displayText.toLowerCase().includes(q)
+        if (b.kind === 'assistant') return b.event.text.toLowerCase().includes(q)
+        return false
+      })
+      .map((b) => b.id)
+  }, [blocks, findOpen, findQuery])
+
+  useEffect(() => {
+    if (findOpen) setTimeout(() => findInputRef.current?.focus(), 30)
+  }, [findOpen])
+
+  useEffect(() => {
+    if (!matchBlockIds.length) return
+    const safeIdx = Math.min(hitIdx, matchBlockIds.length - 1)
+    const id = matchBlockIds[safeIdx]
+    const el = scrollRef.current?.querySelector(`[data-block-id="${id}"]`)
+    if (el) el.scrollIntoView({ block: 'center', behavior: 'smooth' })
+  }, [hitIdx, matchBlockIds])
+
+  const scrollToBottom = (smooth = false): void => {
+    const el = scrollRef.current
+    if (!el) return
+    el.scrollTo({ top: el.scrollHeight, behavior: smooth ? 'smooth' : 'auto' })
+  }
+
+  // Stick to exact bottom when new content arrives and user is following
+  useEffect(() => {
+    if (following && pagingBefore === null) {
+      scrollToBottom(false)
+    }
+  }, [blocks.length, liveDelta?.text.length, liveDelta?.reasoning.length, pendingMessages.length, following, pagingBefore])
+
+  // Initial scroll to bottom when switching sessions
+  useEffect(() => {
+    setFollowing(true)
+    const raf = requestAnimationFrame(() => scrollToBottom(false))
+    return () => cancelAnimationFrame(raf)
+  }, [session.host, session.agent, session.id])
+
+  const callbacks: MarkdownCallbacks = useMemo(
+    () => ({
+      host: session.host,
+      projectRoot: session.project,
+      onOpenFile: (filePath, line, endLine, comments, activeIdx) => {
+        openFilePreview({
+          host: session.host,
+          path: filePath,
+          root: session.project,
+          line: line ?? null,
+          endLine: endLine ?? null,
+          comments,
+          activeCommentIndex: activeIdx
+        })
+      },
+      onOpenImage: (src, alt) => setLightbox({ src, alt })
+    }),
+    [session.host, session.project, openFilePreview]
+  )
+
+  const streamingNow = Boolean(
+    pagingBefore === null && liveDelta && liveDelta.active && (liveDelta.text || liveDelta.reasoning)
+  )
+  const lastBlockWasUser = blocks.length === 0 || blocks[blocks.length - 1].kind === 'user'
+  const activeHighlightId = matchBlockIds.length ? matchBlockIds[Math.min(hitIdx, matchBlockIds.length - 1)] : null
+
+  return (
+    <div className="flex-1 min-h-0 relative flex flex-col">
+      {/* In-session Find Bar (⌘F) */}
+      {findOpen && (
+        <div
+          className="px-5 py-2 border-b flex items-center gap-2 text-[12.5px] shrink-0"
+          style={{ background: 'var(--shelf)', borderColor: 'var(--border)' }}
+        >
+          <Search size={13} style={{ color: 'var(--text-3)' }} />
+          <input
+            ref={findInputRef}
+            value={findQuery}
+            onChange={(e) => {
+              onFindQueryChange(e.target.value)
+              setHitIdx(0)
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') {
+                onFindOpenChange(false)
+                onFindQueryChange('')
+              } else if (e.key === 'Enter' && matchBlockIds.length) {
+                setHitIdx((i) => (e.shiftKey ? (i - 1 + matchBlockIds.length) % matchBlockIds.length : (i + 1) % matchBlockIds.length))
+              }
+            }}
+            placeholder="在当前会话中查找…"
+            className="flex-1 bg-transparent outline-none"
+          />
+          {findQuery.trim() && (
+            <span className="text-[11.5px] tabular-nums" style={{ color: 'var(--text-3)' }}>
+              {matchBlockIds.length ? `${Math.min(hitIdx, matchBlockIds.length - 1) + 1} / ${matchBlockIds.length}` : '0 处'}
+            </span>
+          )}
+          <button
+            disabled={!matchBlockIds.length}
+            onClick={() => setHitIdx((i) => (i - 1 + matchBlockIds.length) % matchBlockIds.length)}
+            className="w-6 h-6 rounded hover:bg-[var(--hover)] flex items-center justify-center disabled:opacity-30"
+          >
+            <ArrowUp size={13} />
+          </button>
+          <button
+            disabled={!matchBlockIds.length}
+            onClick={() => setHitIdx((i) => (i + 1) % matchBlockIds.length)}
+            className="w-6 h-6 rounded hover:bg-[var(--hover)] flex items-center justify-center disabled:opacity-30"
+          >
+            <ArrowDown size={13} />
+          </button>
+          <button
+            onClick={() => {
+              onFindOpenChange(false)
+              onFindQueryChange('')
+            }}
+            className="w-6 h-6 rounded hover:bg-[var(--hover)] flex items-center justify-center"
+            style={{ color: 'var(--text-2)' }}
+          >
+            <X size={13} />
+          </button>
+        </div>
+      )}
+
+      {/* Scrollable transcript */}
+      <div
+        ref={scrollRef}
+        onScroll={(e) => {
+          const el = e.currentTarget
+          const dist = el.scrollHeight - el.scrollTop - el.clientHeight
+          setFollowing(dist < 90)
+        }}
+        className="flex-1 overflow-y-auto px-7 pt-6 pb-3"
+      >
+        <div
+          className="mx-auto space-y-5"
+          style={{ maxWidth: wideReading ? 1160 : 780, fontSize: readingSize }}
+        >
+          {(start > 0 || pagingBefore !== null) && (
+            <div className="flex items-center justify-center gap-3 text-[12px]" style={{ color: 'var(--text-3)' }}>
+              {start > 0 && (
+                <button
+                  onClick={() => onLoadOlder(start)}
+                  className="inline-flex items-center gap-1 hover:underline"
+                  style={{ color: 'var(--accent)' }}
+                >
+                  <ArrowUp size={12} />
+                  <span>加载更早的消息</span>
+                </button>
+              )}
+              <span className="tabular-nums">
+                第 {start + 1}–{start + events.length} 条，共 {history?.total || events.length} 条
+              </span>
+              {pagingBefore !== null && (
+                <button onClick={onBackToLatest} className="inline-flex items-center gap-1 hover:underline" style={{ color: 'var(--accent)' }}>
+                  <ArrowDown size={12} />
+                  <span>回到最新</span>
+                </button>
+              )}
+            </div>
+          )}
+
+          {loading && events.length === 0 ? (
+            <div className="py-20 flex items-center justify-center gap-2 text-[13px]" style={{ color: 'var(--text-3)' }}>
+              <AccentSpinner size={14} />
+              <span>正在加载会话…</span>
+            </div>
+          ) : events.length === 0 ? (
+            <div className="py-20 text-center text-[13px]" style={{ color: 'var(--text-3)' }}>
+              还没有消息，在下方输入第一条指令开始吧。
+            </div>
+          ) : (
+            blocks.map((block) => {
+              const highlighted = activeHighlightId === block.id
+              return (
+                <div
+                  key={`${block.kind}:${block.id}`}
+                  data-block-id={block.id}
+                  className={highlighted ? 'rounded-[10px] ring-2 ring-amber-400/70 bg-amber-400/10 p-2 -mx-2' : undefined}
+                >
+                  {block.kind === 'user' ? (
+                    <UserBubble block={block} session={session} callbacks={callbacks} />
+                  ) : block.kind === 'notice' ? (
+                    <div
+                      className="px-3 py-1.5 rounded-[8px] border flex items-center gap-2 text-[12px]"
+                      style={{ background: 'var(--raised)', borderColor: 'var(--border)', color: 'var(--text-2)' }}
+                    >
+                      <CheckCircle2 size={13} style={{ color: block.notice.exitCode ? 'var(--error)' : 'var(--ok)' }} />
+                      <span className="font-medium">后台任务完成</span>
+                      <span className="font-mono text-[11px] truncate flex-1" style={{ color: 'var(--text-3)' }}>
+                        {block.notice.detail}
+                      </span>
+                      {block.notice.exitCode !== undefined && (
+                        <span className="text-[11px] tabular-nums" style={{ color: 'var(--text-3)' }}>
+                          退出码 {block.notice.exitCode}
+                        </span>
+                      )}
+                    </div>
+                  ) : block.kind === 'process' ? (
+                    <div className="space-y-1.5">
+                      {block.showByline && (
+                        <div className="flex items-center gap-2 text-[13px] font-semibold">
+                          <AgentMark agent={session.agent} size={16} />
+                          <span>{session.agent}</span>
+                          {block.model && (
+                            <span className="text-[11.5px] font-normal" style={{ color: 'var(--text-3)' }}>
+                              {block.model}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                      <ActivityBlockView block={block.block} isActive={block.isActive} callbacks={callbacks} />
+                    </div>
+                  ) : (
+                    <div className="group/reply space-y-1.5">
+                      {block.showByline && (
+                        <div className="flex items-center gap-2 text-[13px] font-semibold">
+                          <AgentMark agent={session.agent} size={16} />
+                          <span>{session.agent}</span>
+                          {block.model && (
+                            <span className="text-[11.5px] font-normal" style={{ color: 'var(--text-3)' }}>
+                              {block.model}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                      <MarkdownView text={block.event.text} callbacks={callbacks} />
+                      {block.event.truncated && (
+                        <div className="text-[11.5px]" style={{ color: 'var(--text-3)' }}>
+                          内容已截断
+                        </div>
+                      )}
+                      {block.isReplyEnd && (
+                        <ReplyFooter text={block.event.text} at={block.event.at} durationMs={block.durationMs} />
+                      )}
+                    </div>
+                  )}
+                </div>
+              )
+            })
+          )}
+
+          {/* Optimistic pending user bubbles */}
+          {pagingBefore === null &&
+            pendingMessages.map((msg, i) => (
+              <div key={`pending:${i}`} className="flex justify-end items-end gap-2">
+                <AccentSpinner size={11} className="mb-2" />
+                <div
+                  className="max-w-[82%] px-4 py-2.5 rounded-[16px] text-[1em] whitespace-pre-wrap opacity-75"
+                  style={{ background: 'var(--subtle)', color: 'var(--text-2)' }}
+                >
+                  {msg}
+                </div>
+              </div>
+            ))}
+
+          {/* Real-time token-by-token streaming preview (full MarkdownView + auto-closed trailing syntax) */}
+          {streamingNow && liveDelta && (
+            <div className="space-y-2 py-1">
+              {(lastBlockWasUser || (!liveDelta.text && liveDelta.reasoning)) && (
+                <div className="flex items-center gap-2 text-[13px] font-semibold">
+                  {lastBlockWasUser && (
+                    <>
+                      <AgentMark agent={session.agent} size={16} />
+                      <span>{session.agent}</span>
+                    </>
+                  )}
+                  <AccentSpinner size={10.5} stroke={1.6} />
+                  {!liveDelta.text && liveDelta.reasoning && (
+                    <span className="text-[12px] font-normal" style={{ color: 'var(--text-3)' }}>
+                      执行中…
+                    </span>
+                  )}
+                </div>
+              )}
+              {liveDelta.reasoning && !liveDelta.text && (
+                <div
+                  className="pl-3 border-l-2 text-[12.5px] leading-relaxed"
+                  style={{ borderColor: 'color-mix(in srgb, var(--accent) 45%, transparent)', color: 'var(--text-2)' }}
+                >
+                  <MarkdownView text={stabilizeStreamingMarkdown(liveDelta.reasoning.slice(-420).trim())} callbacks={callbacks} />
+                </div>
+              )}
+              {liveDelta.text && (
+                <>
+                  <MarkdownView text={stabilizeStreamingMarkdown(liveDelta.text)} callbacks={callbacks} />
+                  {!lastBlockWasUser && (
+                    <div className="flex items-center gap-1.5 text-[11.5px]" style={{ color: 'var(--text-3)' }}>
+                      <AccentSpinner size={9.5} stroke={1.5} />
+                      <span>输出中…</span>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          )}
+
+          {/* Running status bar when active without live token delta */}
+          {isRunning && pagingBefore === null && !streamingNow && <LiveStatusBar events={events} start={start} />}
+        </div>
+      </div>
+
+      {/* Floating "Back to bottom" pill */}
+      {!following && pagingBefore === null && events.length > 0 && (
+        <button
+          onClick={() => {
+            setFollowing(true)
+            scrollToBottom(true)
+          }}
+          className="absolute right-6 bottom-3 h-[28px] px-3 rounded-full border inline-flex items-center gap-1.5 text-[12px] font-medium backdrop-blur-md"
+          style={{
+            background: 'color-mix(in srgb, var(--raised) 88%, transparent)',
+            borderColor: 'var(--border-strong)',
+            color: 'var(--text-2)',
+            boxShadow: 'var(--shadow-float)'
+          }}
+        >
+          <ArrowDown size={12} />
+          <span>回到底部</span>
+        </button>
+      )}
+
+      {/* Image Lightbox Modal */}
+      {lightbox && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 flex flex-col items-center justify-center p-8"
+          onClick={() => setLightbox(null)}
+        >
+          <div className="max-w-[92vw] max-h-[86vh] flex flex-col items-center gap-3" onClick={(e) => e.stopPropagation()}>
+            <img src={lightbox.src} alt={lightbox.alt} className="max-w-full max-h-[80vh] rounded-[10px] object-contain shadow-2xl" />
+            <div className="flex items-center gap-3 text-[12.5px] text-white/80">
+              {lightbox.alt && <span>{lightbox.alt}</span>}
+              <button
+                onClick={() => setLightbox(null)}
+                className="px-3 py-1 rounded-[6px] bg-white/15 hover:bg-white/25 text-white"
+              >
+                关闭
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}

@@ -1,0 +1,433 @@
+import { create } from 'zustand'
+import {
+  type AppSettings,
+  type DraftImage,
+  type FilePreviewTarget,
+  type History,
+  type LiveDelta,
+  type NativeInfo,
+  type Owner,
+  type Session,
+  sessionKey
+} from '@shared/types'
+
+export type RightPaneState =
+  | null
+  | { kind: 'changes' }
+  | { kind: 'file'; target: FilePreviewTarget }
+  | { kind: 'inspector' }
+
+interface WorkspaceState {
+  bootstrapped: boolean
+  dark: boolean
+  settings: AppSettings
+  sessions: Session[]
+  online: string[]
+  warnings: string[]
+  loadingSessions: boolean
+
+  selectedKey: string | null
+  creating: boolean
+  inheritedNewFrom: string | null
+  sidebarVisible: boolean
+  sidebarWidth: number
+  search: string
+  hostFilter: string
+  agentFilter: string
+  runningOnly: boolean
+  showEmpty: boolean
+  showHidden: boolean
+
+  trail: string[]
+  cursor: number
+
+  rightPane: RightPaneState
+  rightPaneExpanded: boolean
+
+  runningKeys: Set<string>
+  drafts: Record<string, string>
+  draftImages: Record<string, DraftImage[]>
+  historyCache: Record<string, { data: History; stamp: number }>
+  ownerCache: Record<string, Owner>
+  infoCache: Record<string, NativeInfo>
+  liveDeltas: Record<string, LiveDelta>
+
+  quickSwitcherOpen: boolean
+  settingsOpen: boolean
+  pairingOpen: boolean
+  addHostOpen: boolean
+  pendingFindQuery: string | null
+
+  // Actions
+  init: () => Promise<void>
+  refreshSessions: () => Promise<void>
+  updateSettings: (patch: Partial<AppSettings>) => Promise<void>
+  setDark: (dark: boolean) => void
+  selectSession: (session: Session, findQuery?: string) => void
+  selectSessionByKey: (key: string) => void
+  navigate: (dir: -1 | 1) => void
+  openGlobalNewChat: () => void
+  openNewInProject: (session: Session) => void
+  closeNewChat: () => void
+  setSidebarVisible: (v: boolean) => void
+  setSidebarWidth: (w: number) => void
+  setSearch: (q: string) => void
+  setHostFilter: (h: string) => void
+  setAgentFilter: (a: string) => void
+  setRunningOnly: (v: boolean) => void
+  setShowEmpty: (v: boolean) => void
+  setShowHidden: (v: boolean) => void
+  setRightPane: (pane: RightPaneState) => void
+  toggleRightPane: (kind: 'changes' | 'inspector') => void
+  setRightPaneExpanded: (v: boolean) => void
+  openFilePreview: (target: FilePreviewTarget) => void
+  togglePin: (key: string) => void
+  toggleHidden: (key: string) => void
+  addHost: (host: string) => Promise<void>
+  removeHost: (host: string) => Promise<void>
+  renameSession: (session: Session, title: string) => Promise<void>
+  openCreatedSession: (session: Session) => void
+  setDraftText: (key: string, text: string) => void
+  setDraftImages: (key: string, images: DraftImage[]) => void
+  storeHistory: (key: string, data: History) => void
+  storeOwner: (key: string, owner: Owner) => void
+  storeInfo: (key: string, info: NativeInfo) => void
+  applyDelta: (delta: LiveDelta) => void
+  setRunningKeys: (keys: string[]) => void
+  setQuickSwitcherOpen: (v: boolean) => void
+  setSettingsOpen: (v: boolean) => void
+  setPairingOpen: (v: boolean) => void
+  setAddHostOpen: (v: boolean) => void
+  consumePendingFind: () => string | null
+}
+
+const DEFAULT_SETTINGS: AppSettings = {
+  hosts: ['local'],
+  appearance: 'system',
+  readingSize: 13.5,
+  wideReading: false,
+  notifyReplies: true,
+  dockBadge: true,
+  pins: [],
+  hidden: [],
+  sidebarMode: 'recent',
+  browseOrder: '机器|项目',
+  newDraft: { host: 'local', agent: 'DeepSeek Harness', project: '', message: '' }
+}
+
+export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
+  bootstrapped: false,
+  dark: true,
+  settings: DEFAULT_SETTINGS,
+  sessions: [],
+  online: [],
+  warnings: [],
+  loadingSessions: false,
+
+  selectedKey: null,
+  creating: false,
+  inheritedNewFrom: null,
+  sidebarVisible: true,
+  sidebarWidth: 288,
+  search: '',
+  hostFilter: '',
+  agentFilter: '',
+  runningOnly: false,
+  showEmpty: false,
+  showHidden: false,
+
+  trail: [],
+  cursor: -1,
+
+  rightPane: null,
+  rightPaneExpanded: false,
+
+  runningKeys: new Set<string>(),
+  drafts: {},
+  draftImages: {},
+  historyCache: {},
+  ownerCache: {},
+  infoCache: {},
+  liveDeltas: {},
+
+  quickSwitcherOpen: false,
+  settingsOpen: false,
+  pairingOpen: false,
+  addHostOpen: false,
+  pendingFindQuery: null,
+
+  init: async () => {
+    const boot = await window.onecode.bootstrap()
+    const isDark =
+      boot.settings.appearance === 'dark'
+        ? true
+        : boot.settings.appearance === 'light'
+          ? false
+          : boot.systemDark
+    document.documentElement.classList.toggle('dark', isDark)
+    const initialKey = boot.cachedSessions[0] ? sessionKey(boot.cachedSessions[0]) : null
+    set({
+      bootstrapped: true,
+      dark: isDark,
+      settings: boot.settings,
+      drafts: boot.drafts,
+      sessions: boot.cachedSessions,
+      runningKeys: new Set(boot.running),
+      selectedKey: initialKey,
+      trail: initialKey ? [initialKey] : [],
+      cursor: initialKey ? 0 : -1
+    })
+    await get().refreshSessions()
+  },
+
+  refreshSessions: async () => {
+    set({ loadingSessions: true })
+    try {
+      const hosts = get().settings.hosts
+      const idx = await window.onecode.listSessions(hosts)
+      const currentSelected = get().selectedKey
+      const nextSelected =
+        currentSelected && idx.sessions.some((s) => sessionKey(s) === currentSelected)
+          ? currentSelected
+          : idx.sessions[0]
+            ? sessionKey(idx.sessions[0])
+            : null
+      set((st) => ({
+        sessions: idx.sessions,
+        online: idx.online,
+        warnings: idx.warnings,
+        loadingSessions: false,
+        selectedKey: nextSelected,
+        trail: st.trail.length === 0 && nextSelected ? [nextSelected] : st.trail,
+        cursor: st.trail.length === 0 && nextSelected ? 0 : st.cursor
+      }))
+    } catch (err) {
+      set({
+        warnings: [err instanceof Error ? err.message : String(err)],
+        loadingSessions: false
+      })
+    }
+  },
+
+  updateSettings: async (patch) => {
+    const next = await window.onecode.updateSettings(patch)
+    if (patch.appearance) {
+      const isDark =
+        next.appearance === 'dark'
+          ? true
+          : next.appearance === 'light'
+            ? false
+            : window.matchMedia('(prefers-color-scheme: dark)').matches
+      document.documentElement.classList.toggle('dark', isDark)
+      set({ settings: next, dark: isDark })
+    } else {
+      set({ settings: next })
+    }
+  },
+
+  setDark: (dark) => {
+    document.documentElement.classList.toggle('dark', dark)
+    set({ dark })
+  },
+
+  selectSession: (session, findQuery) => {
+    const key = sessionKey(session)
+    const st = get()
+    let trail = st.trail
+    let cursor = st.cursor
+    if (trail[cursor] !== key) {
+      trail = [...trail.slice(0, cursor + 1), key].slice(-60)
+      cursor = trail.length - 1
+    }
+    set({
+      selectedKey: key,
+      creating: false,
+      inheritedNewFrom: null,
+      trail,
+      cursor,
+      pendingFindQuery: findQuery || null,
+      rightPane: st.rightPane?.kind === 'file' ? null : st.rightPane
+    })
+  },
+
+  selectSessionByKey: (key) => {
+    const found = get().sessions.find((s) => sessionKey(s) === key)
+    if (found) get().selectSession(found)
+  },
+
+  navigate: (dir) => {
+    const st = get()
+    const nextIdx = st.cursor + dir
+    if (nextIdx < 0 || nextIdx >= st.trail.length) return
+    const key = st.trail[nextIdx]
+    if (!st.sessions.some((s) => sessionKey(s) === key)) return
+    set({ selectedKey: key, creating: false, inheritedNewFrom: null, cursor: nextIdx })
+  },
+
+  openGlobalNewChat: () => {
+    const st = get()
+    const draftMsg = (st.settings.newDraft.message || '').trim()
+    const active = st.sessions.find((s) => sessionKey(s) === st.selectedKey)
+    if (!draftMsg && active) {
+      void get().updateSettings({
+        newDraft: {
+          ...st.settings.newDraft,
+          host: active.host,
+          agent: active.agent,
+          project: active.project || st.settings.newDraft.project
+        }
+      })
+      set({ creating: true, inheritedNewFrom: active.title })
+    } else {
+      set({ creating: true, inheritedNewFrom: null })
+    }
+    void window.onecode.setVisibleSession(null)
+  },
+
+  openNewInProject: (session) => {
+    const st = get()
+    void get().updateSettings({
+      newDraft: {
+        ...st.settings.newDraft,
+        host: session.host,
+        agent: session.agent,
+        project: session.project
+      }
+    })
+    set({ creating: true, inheritedNewFrom: session.title })
+    void window.onecode.setVisibleSession(null)
+  },
+
+  closeNewChat: () => set({ creating: false, inheritedNewFrom: null }),
+
+  setSidebarVisible: (v) => set({ sidebarVisible: v }),
+  setSidebarWidth: (w) => set({ sidebarWidth: Math.max(240, Math.min(380, w)) }),
+  setSearch: (q) => set({ search: q }),
+  setHostFilter: (h) => set({ hostFilter: h }),
+  setAgentFilter: (a) => set({ agentFilter: a }),
+  setRunningOnly: (v) => set({ runningOnly: v }),
+  setShowEmpty: (v) => set({ showEmpty: v }),
+  setShowHidden: (v) => set({ showHidden: v }),
+
+  setRightPane: (pane) => set({ rightPane: pane, rightPaneExpanded: false }),
+  toggleRightPane: (kind) =>
+    set((st) => ({
+      rightPane: st.rightPane?.kind === kind ? null : { kind },
+      rightPaneExpanded: false
+    })),
+  setRightPaneExpanded: (v) => set({ rightPaneExpanded: v }),
+  openFilePreview: (target) => set({ rightPane: { kind: 'file', target }, rightPaneExpanded: false }),
+
+  togglePin: (key) => {
+    const pins = get().settings.pins
+    const next = pins.includes(key) ? pins.filter((k) => k !== key) : [key, ...pins]
+    void get().updateSettings({ pins: next })
+  },
+
+  toggleHidden: (key) => {
+    const hidden = get().settings.hidden
+    const next = hidden.includes(key) ? hidden.filter((k) => k !== key) : [...hidden, key]
+    void get().updateSettings({ hidden: next })
+  },
+
+  addHost: async (raw) => {
+    const host = raw.trim()
+    if (!/^[A-Za-z0-9][A-Za-z0-9_@.-]*$/.test(host)) {
+      throw new Error('请输入 ~/.ssh/config 中的主机别名')
+    }
+    const hosts = get().settings.hosts
+    if (!hosts.includes(host)) {
+      await get().updateSettings({ hosts: [...hosts, host] })
+    }
+    await get().refreshSessions()
+  },
+
+  removeHost: async (host) => {
+    if (host === 'local') return
+    const nextHosts = get().settings.hosts.filter((h) => h !== host)
+    await get().updateSettings({ hosts: nextHosts })
+    set((st) => ({
+      sessions: st.sessions.filter((s) => s.host !== host),
+      online: st.online.filter((h) => h !== host)
+    }))
+  },
+
+  renameSession: async (session, title) => {
+    const clean = title.trim()
+    if (!clean || clean === session.title) return
+    await window.onecode.renameSession({ host: session.host, agent: session.agent, id: session.id, title: clean })
+    const key = sessionKey(session)
+    set((st) => ({
+      sessions: st.sessions.map((s) => (sessionKey(s) === key ? { ...s, title: clean } : s))
+    }))
+  },
+
+  openCreatedSession: (session) => {
+    const key = sessionKey(session)
+    set((st) => ({
+      sessions: [session, ...st.sessions.filter((s) => sessionKey(s) !== key)],
+      selectedKey: key,
+      creating: false,
+      inheritedNewFrom: null
+    }))
+    void get().refreshSessions()
+  },
+
+  setDraftText: (key, text) => {
+    void window.onecode.setDraft(key, text)
+    set((st) => {
+      const next = { ...st.drafts }
+      if (!text.trim()) delete next[key]
+      else next[key] = text
+      return { drafts: next }
+    })
+  },
+
+  setDraftImages: (key, images) => {
+    set((st) => {
+      const next = { ...st.draftImages }
+      if (!images.length) delete next[key]
+      else next[key] = images
+      return { draftImages: next }
+    })
+  },
+
+  storeHistory: (key, data) => {
+    set((st) => ({
+      historyCache: { ...st.historyCache, [key]: { data, stamp: Date.now() } }
+    }))
+  },
+
+  storeOwner: (key, owner) => {
+    set((st) => ({
+      ownerCache: { ...st.ownerCache, [key]: owner }
+    }))
+  },
+
+  storeInfo: (key, info) => {
+    set((st) => ({
+      infoCache: { ...st.infoCache, [key]: info }
+    }))
+  },
+
+  applyDelta: (delta) => {
+    const key = sessionKey(delta)
+    set((st) => {
+      const next = { ...st.liveDeltas }
+      if (delta.active || delta.text || delta.reasoning) next[key] = delta
+      else delete next[key]
+      return { liveDeltas: next }
+    })
+  },
+
+  setRunningKeys: (keys) => set({ runningKeys: new Set(keys) }),
+  setQuickSwitcherOpen: (v) => set({ quickSwitcherOpen: v }),
+  setSettingsOpen: (v) => set({ settingsOpen: v }),
+  setPairingOpen: (v) => set({ pairingOpen: v }),
+  setAddHostOpen: (v) => set({ addHostOpen: v }),
+  consumePendingFind: () => {
+    const q = get().pendingFindQuery
+    if (q) set({ pendingFindQuery: null })
+    return q
+  }
+}))

@@ -1,0 +1,410 @@
+import React, { useEffect, useMemo, useState } from 'react'
+import ReactMarkdown from 'react-markdown'
+import remarkGfm from 'remark-gfm'
+import { ChevronUp, ExternalLink, FileCode2, Maximize2, Minimize2, Sparkles } from 'lucide-react'
+import type { CodeComment } from '@shared/types'
+import { escapeSnakeCase, splitRichSegments, type VisualizeDirective } from '@shared/transcript'
+import { CodeBlock } from './CodeBlock'
+
+export interface MarkdownCallbacks {
+  host: string
+  projectRoot: string
+  onOpenFile: (path: string, line?: number, endLine?: number, comments?: CodeComment[], idx?: number) => void
+  onOpenImage: (src: string, alt: string) => void
+}
+
+function parseFileTarget(href: string): { path: string; line?: number; endLine?: number } | null {
+  const clean = href.replace(/^<|>$/g, '').trim()
+  if (!clean || /^(https?:|mailto:|#)/i.test(clean)) return null
+  const m = clean.match(/^(.+?)(?:#L(\d+)(?:-L?(\d+))?|:(\d+)(?:-(\d+))?)$/)
+  if (m) {
+    const start = Number(m[2] || m[4])
+    const end = m[3] || m[5] ? Number(m[3] || m[5]) : undefined
+    return { path: m[1].replace(/^file:\/\//, ''), line: start, endLine: end }
+  }
+  return { path: clean.replace(/^file:\/\//, '') }
+}
+
+function looksLikeNumericCell(text: string): boolean {
+  const t = text.replace(/\*\*/g, '').replace(/[≈~,%¥$ms秒分行个]/g, '').trim()
+  return /^[+-]?\d+(\.\d+)?(\s*[/→-]\s*[+-]?\d+(\.\d+)?)?$/.test(t)
+}
+
+function gradeBadgeColor(raw: string): string | null {
+  const t = raw.replace(/\*\*/g, '').trim().toUpperCase()
+  if (['P0', 'BLOCKING', 'FAIL', '失败', 'ERROR', 'CRITICAL'].includes(t)) return 'var(--error)'
+  if (['P1', 'HIGH', 'WARN', '警告'].includes(t)) return 'var(--warn)'
+  if (['PASS', 'OK', '通过', '完成'].includes(t)) return 'var(--ok)'
+  return null
+}
+
+function deltaTextColor(raw: string): string | null {
+  const t = raw.replace(/\*\*/g, '').trim()
+  if (/^\+\d/.test(t)) return 'var(--ok)'
+  if (/^-\d/.test(t)) return 'var(--error)'
+  return null
+}
+
+const CodeCommentsCard: React.FC<{
+  comments: CodeComment[]
+  onOpen: (comments: CodeComment[], idx: number) => void
+}> = ({ comments, onOpen }) => {
+  const sevStyle = (p?: number | null): { label: string; color: string; bg: string } | null => {
+    if (p === 0) return { label: 'P0', color: 'var(--error)', bg: 'var(--error-soft)' }
+    if (p === 1) return { label: 'P1', color: 'var(--warn)', bg: 'rgba(233,163,76,0.16)' }
+    if (p === 2) return { label: 'P2', color: 'var(--accent)', bg: 'var(--accent-soft)' }
+    if (p === 3) return { label: 'P3', color: 'var(--text-2)', bg: 'var(--subtle)' }
+    return null
+  }
+  return (
+    <div
+      className="my-3 rounded-[11px] border overflow-hidden divide-y"
+      style={{ background: 'var(--raised)', borderColor: 'var(--border)' }}
+    >
+      <div className="px-3.5 py-2 flex items-center gap-2 text-[12px] font-semibold" style={{ color: 'var(--text-2)', background: 'var(--subtle)' }}>
+        <FileCode2 size={13} style={{ color: 'var(--accent)' }} />
+        <span>代码审查意见（{comments.length} 条）</span>
+      </div>
+      {comments.map((c, idx) => {
+        const sev = sevStyle(c.priority)
+        const base = c.file.split('/').pop() || c.file
+        const loc = c.end > c.start ? `${base}:${c.start}–${c.end}` : `${base}:${c.start}`
+        return (
+          <div key={idx} className="px-3.5 py-3 space-y-1.5" style={{ borderColor: 'var(--border)' }}>
+            <div className="flex items-start gap-2">
+              {sev && (
+                <span
+                  className="px-1.5 py-0.5 rounded-[4px] text-[10.5px] font-semibold shrink-0 mt-0.5"
+                  style={{ color: sev.color, background: sev.bg }}
+                >
+                  {sev.label}
+                </span>
+              )}
+              <button
+                onClick={() => onOpen(comments, idx)}
+                className="text-left text-[13.5px] font-semibold hover:underline flex-1"
+                style={{ color: 'var(--text-1)' }}
+              >
+                {c.title.replace(/^\[P\d\]\s*/i, '')}
+              </button>
+              <button
+                onClick={() => onOpen(comments, idx)}
+                className="inline-flex items-center gap-1 px-2 h-[22px] rounded-[5px] text-[11px] font-mono shrink-0"
+                style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+              >
+                <FileCode2 size={11} />
+                <span>{loc}</span>
+              </button>
+            </div>
+            {c.body && (
+              <div className="text-[12.5px] leading-relaxed whitespace-pre-wrap" style={{ color: 'var(--text-2)' }}>
+                {c.body}
+              </div>
+            )}
+          </div>
+        )
+      })}
+    </div>
+  )
+}
+
+const VisualizeCard: React.FC<{
+  viz: VisualizeDirective
+  host: string
+  onOpenSource: (path: string) => void
+}> = ({ viz, host, onOpenSource }) => {
+  const [html, setHtml] = useState<string | null>(null)
+  const [collapsed, setCollapsed] = useState(false)
+
+  useEffect(() => {
+    let alive = true
+    if (host === 'local') {
+      void window.onecode.readLocalFile(viz.path).then((content) => {
+        if (alive) setHtml(content)
+      })
+    }
+    return () => {
+      alive = false
+    }
+  }, [viz.path, host])
+
+  const wrappedDoc = useMemo(() => {
+    if (!html) return ''
+    if (/<html[\s>]/i.test(html)) return html
+    return `<!doctype html><html style="color-scheme:light dark"><head><meta charset="utf-8"><meta name="color-scheme" content="light dark"><style>html,body{margin:0;padding:12px;background:Canvas;color:CanvasText;font-family:-apple-system,BlinkMacSystemFont,sans-serif}</style></head><body>${html}</body></html>`
+  }, [html])
+
+  return (
+    <div
+      className="my-3 rounded-[12px] border overflow-hidden"
+      style={{
+        background: 'var(--raised)',
+        borderColor: 'var(--border)',
+        marginLeft: viz.mode === 'wide' && !collapsed && html ? 'calc(-1 * min(160px, 12vw))' : undefined,
+        marginRight: viz.mode === 'wide' && !collapsed && html ? 'calc(-1 * min(160px, 12vw))' : undefined
+      }}
+    >
+      <div className="px-3.5 py-2 flex items-center gap-2 border-b" style={{ borderColor: 'var(--border)' }}>
+        <Sparkles size={13} style={{ color: 'var(--accent)' }} />
+        <span className="text-[13px] font-semibold truncate flex-1">{viz.title}</span>
+        {host === 'local' && (
+          <button
+            onClick={() => void window.onecode.openFinder(viz.path)}
+            className="px-2 h-[22px] rounded-[5px] text-[11px] inline-flex items-center gap-1"
+            style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+          >
+            <span>访达定位</span>
+            <ExternalLink size={10} />
+          </button>
+        )}
+        <button
+          onClick={() => onOpenSource(viz.path)}
+          className="px-2 h-[22px] rounded-[5px] text-[11.5px] hover:bg-[var(--hover)]"
+          style={{ color: 'var(--text-2)' }}
+        >
+          源码
+        </button>
+        {html && (
+          <button
+            onClick={() => setCollapsed((v) => !v)}
+            className="w-6 h-6 rounded flex items-center justify-center hover:bg-[var(--hover)]"
+            style={{ color: 'var(--text-3)' }}
+          >
+            <ChevronUp size={13} className="transition-transform" style={{ transform: collapsed ? 'rotate(180deg)' : undefined }} />
+          </button>
+        )}
+      </div>
+      {!collapsed && html ? (
+        <iframe
+          sandbox="allow-scripts"
+          srcDoc={wrappedDoc}
+          className="w-full h-[460px] border-0 block"
+          title={viz.title}
+        />
+      ) : (
+        <div className="px-3.5 py-2 text-[11.5px] font-mono truncate" style={{ color: 'var(--text-3)' }}>
+          {viz.path}
+        </div>
+      )}
+    </div>
+  )
+}
+
+const StickyTable: React.FC<{ children?: React.ReactNode }> = ({ children }) => {
+  const [wide, setWide] = useState(false)
+  return (
+    <div
+      className="my-3.5 relative rounded-[10px] border overflow-hidden transition-[margin] duration-150"
+      style={{
+        borderColor: 'var(--border)',
+        background: 'var(--canvas)',
+        marginLeft: wide ? 'calc(-1 * min(200px, 16vw))' : undefined,
+        marginRight: wide ? 'calc(-1 * min(200px, 16vw))' : undefined
+      }}
+    >
+      <button
+        onClick={() => setWide((v) => !v)}
+        title={wide ? '恢复正文列宽' : '展开至宽屏'}
+        className="absolute right-1.5 top-1.5 z-20 w-6 h-6 rounded-[5px] border flex items-center justify-center opacity-70 hover:opacity-100"
+        style={{ background: 'var(--raised)', borderColor: 'var(--border)', color: 'var(--text-2)' }}
+      >
+        {wide ? <Minimize2 size={11} /> : <Maximize2 size={11} />}
+      </button>
+      <div className="overflow-x-auto">
+        <table className="w-full border-collapse text-[12.5px] leading-[1.55] onecode-table">{children}</table>
+      </div>
+    </div>
+  )
+}
+
+export const MarkdownView: React.FC<{
+  text: string
+  callbacks?: MarkdownCallbacks
+  className?: string
+}> = React.memo(({ text, callbacks, className = '' }) => {
+  const segments = useMemo(() => splitRichSegments(text), [text])
+
+  return (
+    <div className={`onecode-md space-y-2.5 break-words ${className}`}>
+      {segments.map((seg, idx) => {
+        if (seg.kind === 'codeComments') {
+          return (
+            <CodeCommentsCard
+              key={idx}
+              comments={seg.comments}
+              onOpen={(comments, i) => {
+                const c = comments[i]
+                callbacks?.onOpenFile(c.file, c.start, c.end, comments, i)
+              }}
+            />
+          )
+        }
+        if (seg.kind === 'visualize') {
+          return (
+            <VisualizeCard
+              key={idx}
+              viz={seg.viz}
+              host={callbacks?.host || 'local'}
+              onOpenSource={(p) => callbacks?.onOpenFile(p)}
+            />
+          )
+        }
+        const safeMd = escapeSnakeCase(seg.text).replace(/<br\s*\/?>/gi, '  \n')
+        return (
+          <ReactMarkdown
+            key={idx}
+            remarkPlugins={[remarkGfm]}
+            components={{
+              h1: ({ children }) => <h1 className="text-[1.42em] font-semibold mt-5 mb-2 leading-snug">{children}</h1>,
+              h2: ({ children }) => <h2 className="text-[1.26em] font-semibold mt-4 mb-1.5 leading-snug">{children}</h2>,
+              h3: ({ children }) => <h3 className="text-[1.15em] font-semibold mt-3.5 mb-1 leading-snug">{children}</h3>,
+              h4: ({ children }) => <h4 className="text-[1.06em] font-semibold mt-3 mb-1 leading-snug">{children}</h4>,
+              p: ({ children }) => <p className="leading-[1.72] my-2">{children}</p>,
+              ul: ({ children }) => <ul className="list-disc pl-5 my-2 space-y-1.5 leading-[1.7]">{children}</ul>,
+              ol: ({ children }) => <ol className="list-decimal pl-5 my-2 space-y-1.5 leading-[1.7]">{children}</ol>,
+              li: ({ children }) => <li className="pl-0.5">{children}</li>,
+              hr: () => <hr className="my-4 border-0 border-t" style={{ borderColor: 'var(--border)' }} />,
+              blockquote: ({ children }) => (
+                <blockquote
+                  className="my-2.5 pl-3.5 border-l-[3px]"
+                  style={{ borderColor: 'var(--border-strong)', color: 'var(--text-2)' }}
+                >
+                  {children}
+                </blockquote>
+              ),
+              a: ({ href, children }) => {
+                const rawHref = href || ''
+                const isWeb = /^(https?:|mailto:)/i.test(rawHref)
+                const fileTarget = !isWeb ? parseFileTarget(rawHref) : null
+                if (fileTarget && callbacks) {
+                  return (
+                    <button
+                      type="button"
+                      onClick={() => callbacks.onOpenFile(fileTarget.path, fileTarget.line, fileTarget.endLine)}
+                      className="inline-flex items-center gap-1 px-1.5 py-[1px] mx-[1px] rounded-[5px] text-[0.92em] align-baseline hover:brightness-110 transition cursor-pointer"
+                      style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+                    >
+                      <FileCode2 size={11.5} className="shrink-0" />
+                      <span>{children}</span>
+                    </button>
+                  )
+                }
+                return (
+                  <a
+                    href={rawHref}
+                    onClick={(e) => {
+                      e.preventDefault()
+                      if (rawHref) void window.onecode.openExternal(rawHref)
+                    }}
+                    className="underline decoration-1 underline-offset-2 hover:opacity-80"
+                    style={{ color: 'var(--accent)' }}
+                  >
+                    {children}
+                  </a>
+                )
+              },
+              img: ({ src, alt }) => {
+                const rawSrc = src || ''
+                const resolvedSrc = rawSrc.startsWith('/') ? `file://${encodeURI(rawSrc)}` : rawSrc
+                return (
+                  <figure className="my-3">
+                    <img
+                      src={resolvedSrc}
+                      alt={alt || ''}
+                      onClick={() => callbacks?.onOpenImage(resolvedSrc, alt || '')}
+                      className="max-w-full max-h-[420px] rounded-[10px] border cursor-zoom-in object-contain"
+                      style={{ borderColor: 'var(--border)' }}
+                    />
+                    {alt && (
+                      <figcaption className="mt-1.5 text-[11.5px]" style={{ color: 'var(--text-3)' }}>
+                        {alt}
+                      </figcaption>
+                    )}
+                  </figure>
+                )
+              },
+              pre: ({ children }) => <>{children}</>,
+              code: ({ className: codeClass, children }) => {
+                const match = /language-([^\s]+)/.exec(codeClass || '')
+                const raw = String(children).replace(/\n$/, '')
+                const isBlock = Boolean(match) || raw.includes('\n')
+                if (isBlock) {
+                  return <CodeBlock language={match?.[1] || ''} code={raw} />
+                }
+                // Clickable inline URL inside code
+                if (/^https?:\/\/\S+$/.test(raw)) {
+                  return (
+                    <a
+                      href={raw}
+                      onClick={(e) => {
+                        e.preventDefault()
+                        void window.onecode.openExternal(raw)
+                      }}
+                      className="px-1.5 py-[1px] rounded-[5px] font-mono text-[0.9em] underline"
+                      style={{ background: 'var(--code-bg)', color: 'var(--accent)' }}
+                    >
+                      {raw}
+                    </a>
+                  )
+                }
+                return (
+                  <code
+                    className="px-1.5 py-[1.5px] rounded-[5px] font-mono text-[0.9em]"
+                    style={{ background: 'var(--code-bg)', color: 'var(--text-1)' }}
+                  >
+                    {children}
+                  </code>
+                )
+              },
+              table: ({ children }) => <StickyTable>{children}</StickyTable>,
+              thead: ({ children }) => (
+                <thead style={{ background: 'var(--subtle)', color: 'var(--text-2)' }}>{children}</thead>
+              ),
+              tr: ({ children }) => (
+                <tr className="border-b last:border-b-0 even:bg-[var(--hover)]/40" style={{ borderColor: 'var(--border)' }}>
+                  {children}
+                </tr>
+              ),
+              th: ({ children }) => (
+                <th className="px-3 py-2 text-left font-medium whitespace-nowrap first:sticky first:left-0 first:z-10 first:bg-[var(--subtle)] first:border-r" style={{ borderColor: 'var(--border)' }}>
+                  {children}
+                </th>
+              ),
+              td: ({ children }) => {
+                const plain = typeof children === 'string' ? children : ''
+                const isNum = plain ? looksLikeNumericCell(plain) : false
+                const badge = plain ? gradeBadgeColor(plain) : null
+                const delta = plain && !badge ? deltaTextColor(plain) : null
+                return (
+                  <td
+                    className={`px-3 py-2 align-top first:sticky first:left-0 first:z-10 first:font-medium first:bg-[var(--canvas)] first:border-r ${
+                      isNum ? 'text-right tabular-nums whitespace-nowrap' : ''
+                    }`}
+                    style={{ borderColor: 'var(--border)' }}
+                  >
+                    {badge ? (
+                      <span
+                        className="inline-block px-1.5 py-0.5 rounded-[4px] text-[11px] font-medium"
+                        style={{ color: badge, background: `color-mix(in srgb, ${badge} 15%, transparent)` }}
+                      >
+                        {children}
+                      </span>
+                    ) : delta ? (
+                      <span className="font-medium tabular-nums" style={{ color: delta }}>
+                        {children}
+                      </span>
+                    ) : (
+                      children
+                    )}
+                  </td>
+                )
+              }
+            }}
+          >
+            {safeMd}
+          </ReactMarkdown>
+        )
+      })}
+    </div>
+  )
+})

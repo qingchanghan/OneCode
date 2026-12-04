@@ -1,0 +1,647 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react'
+import {
+  Copy,
+  Download,
+  ExternalLink,
+  FolderOpen,
+  GitBranch,
+  Info,
+  Laptop,
+  MessageSquarePlus,
+  MoreHorizontal,
+  PanelLeft,
+  Search,
+  Server,
+  Terminal
+} from 'lucide-react'
+import {
+  canControlSession,
+  folderName,
+  machineLabel,
+  sessionKey,
+  type Session
+} from '@shared/types'
+import { shortTitle } from '@shared/format'
+import { userDisplayText } from '@shared/transcript'
+import { useWorkspaceStore } from './stores/workspace'
+import { AgentMark } from './components/AgentMark'
+import { Sidebar } from './components/Sidebar'
+import { TranscriptPanel } from './components/transcript/TranscriptPanel'
+import { ComposerPanel } from './components/composer/ComposerPanel'
+import { ChangesPane } from './components/rightpane/ChangesPane'
+import { FilePreviewPane } from './components/rightpane/FilePreviewPane'
+import { InspectorPane } from './components/rightpane/InspectorPane'
+import { NewChatPage } from './components/NewChatPage'
+import { AddHostModal, PairingModal, QuickSwitcherModal, SettingsModal } from './components/Modals'
+
+const ConversationWorkspace: React.FC<{ session: Session }> = ({ session }) => {
+  const key = sessionKey(session)
+  const {
+    settings,
+    sidebarVisible,
+    rightPane,
+    rightPaneExpanded,
+    historyCache,
+    ownerCache,
+    infoCache,
+    liveDeltas,
+    setSidebarVisible,
+    openNewInProject,
+    toggleRightPane,
+    setRightPane,
+    setRightPaneExpanded,
+    openFilePreview,
+    updateSettings,
+    storeHistory,
+    storeOwner,
+    storeInfo,
+    consumePendingFind
+  } = useWorkspaceStore()
+
+  const cachedHistory = historyCache[key]?.data || null
+  const owner = ownerCache[key] || null
+  const info = infoCache[key] || null
+  const liveDelta = liveDeltas[key] || null
+
+  const [loading, setLoading] = useState(!cachedHistory)
+  const [ownerError, setOwnerError] = useState('')
+  const [pagingBefore, setPagingBefore] = useState<number | null>(null)
+  const [pendingMsgs, setPendingMsgs] = useState<string[]>([])
+  const [findOpen, setFindOpen] = useState(false)
+  const [findQuery, setFindQuery] = useState('')
+  const [menuOpen, setMenuOpen] = useState(false)
+  const menuRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    const close = (e: MouseEvent): void => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) setMenuOpen(false)
+    }
+    window.addEventListener('mousedown', close)
+    return () => window.removeEventListener('mousedown', close)
+  }, [])
+
+  // Reset per-session UI state & consume cross-session search find query
+  useEffect(() => {
+    setPagingBefore(null)
+    setPendingMsgs([])
+    setOwnerError('')
+    setMenuOpen(false)
+    const jumpQuery = consumePendingFind()
+    if (jumpQuery) {
+      setFindOpen(true)
+      setFindQuery(jumpQuery)
+    } else {
+      setFindOpen(false)
+      setFindQuery('')
+    }
+  }, [key])
+
+  const loadHistory = useCallback(
+    async (beforeCursor: number | null = pagingBefore) => {
+      try {
+        const h = await window.onecode.getHistory({
+          host: session.host,
+          agent: session.agent,
+          id: session.id,
+          before: beforeCursor ?? undefined,
+          limit: 300
+        })
+        storeHistory(key, h)
+        if (beforeCursor === null) {
+          const recorded = new Set(
+            h.items
+              .filter((e) => e.kind === 'user')
+              .slice(-8)
+              .map((e) => userDisplayText(e).trim())
+          )
+          setPendingMsgs((prev) => prev.filter((m) => !recorded.has(m.trim())))
+        }
+      } finally {
+        setLoading(false)
+      }
+    },
+    [session.host, session.agent, session.id, key, pagingBefore, storeHistory]
+  )
+
+  const refreshStatus = useCallback(async () => {
+    if (!canControlSession(session)) return
+    try {
+      const lastReply = cachedHistory?.items
+        .slice()
+        .reverse()
+        .find((e) => e.kind === 'assistant' && !e.activityType)?.text
+      const next = await window.onecode.getStatus({ session, lastReply })
+      storeOwner(key, next)
+      setOwnerError('')
+    } catch (err) {
+      setOwnerError(err instanceof Error ? err.message : String(err))
+    }
+  }, [session, key, cachedHistory, storeOwner])
+
+  const loadInfo = useCallback(async () => {
+    try {
+      const next = await window.onecode.getInfo({ host: session.host, agent: session.agent, id: session.id })
+      storeInfo(key, next)
+    } catch {}
+  }, [session.host, session.agent, session.id, key, storeInfo])
+
+  // Initial load + persistent push subscriptions + lightweight status heartbeat
+  useEffect(() => {
+    let alive = true
+    setLoading(!useWorkspaceStore.getState().historyCache[key])
+
+    void (async () => {
+      await Promise.all([loadHistory(null), refreshStatus(), loadInfo()])
+      if (!alive) return
+      const rev = useWorkspaceStore.getState().historyCache[key]?.data.revision
+      await window.onecode.subscribe({
+        host: session.host,
+        agent: session.agent,
+        id: session.id,
+        limit: 300,
+        after: rev,
+        canStream: canControlSession(session)
+      })
+    })()
+
+    const timer = setInterval(() => {
+      if (alive) void refreshStatus()
+    }, owner?.running ? 3_000 : 10_000)
+
+    return () => {
+      alive = false
+      clearInterval(timer)
+      void window.onecode.unsubscribe({ host: session.host, agent: session.agent, id: session.id })
+    }
+  }, [key])
+
+  // Menu commands targeting active conversation
+  useEffect(() => {
+    return window.onecode.onMenuCommand((cmd) => {
+      if (cmd === 'findInSession') setFindOpen(true)
+      else if (cmd === 'interrupt' && owner?.running) {
+        void window.onecode.interruptTurn({
+          host: session.host,
+          agent: session.agent,
+          id: session.id,
+          expectedTurnId: owner.turn
+        })
+      }
+    })
+  }, [session, owner])
+
+  // Tour commands for visual verification
+  useEffect(() => {
+    return window.onecode.onTourCommand(({ cmd, arg }) => {
+      if (cmd === 'changes') toggleRightPane('changes')
+      else if (cmd === 'details') toggleRightPane('inspector')
+      else if (cmd === 'find') {
+        setFindOpen(true)
+        setFindQuery(arg)
+      } else if (cmd === 'openLink' && arg) {
+        openFilePreview({ host: session.host, path: arg, root: session.project })
+      }
+    })
+  }, [session, toggleRightPane, openFilePreview])
+
+  const exportMarkdown = async (): Promise<void> => {
+    const items = cachedHistory?.items || []
+    const md = items
+      .filter((e) => (e.kind === 'user' || e.kind === 'assistant') && !e.activityType)
+      .map((e) => (e.kind === 'user' ? `**用户**\n\n${userDisplayText(e)}` : `**${session.agent}**\n\n${e.text}`))
+      .join('\n\n---\n\n')
+    await window.onecode.exportMarkdown(shortTitle(session).slice(0, 48), md)
+  }
+
+  const showRight = rightPane !== null
+  const rightWidth = rightPaneExpanded ? '100%' : rightPane?.kind === 'inspector' ? 308 : 460
+
+  return (
+    <div className="flex-1 min-w-0 h-full flex overflow-hidden">
+      {/* Main conversation column */}
+      {!(showRight && rightPaneExpanded) && (
+        <div className="flex-1 min-w-0 h-full flex flex-col">
+          {/* Conversation header */}
+          <header
+            className="h-[62px] px-5 pt-2 border-b flex items-center gap-3 shrink-0 app-drag"
+            style={{ borderColor: 'var(--border)' }}
+          >
+            {!sidebarVisible && (
+              <button
+                onClick={() => setSidebarVisible(true)}
+                className="ml-[64px] w-7 h-7 rounded-[7px] flex items-center justify-center hover:bg-[var(--hover)] app-no-drag"
+                style={{ color: 'var(--text-2)' }}
+              >
+                <PanelLeft size={15} />
+              </button>
+            )}
+            <div className="flex-1 min-w-0">
+              <div className="text-[15px] font-semibold truncate">{shortTitle(session)}</div>
+              <div className="flex items-center gap-1.5 mt-0.5 text-[11.5px]" style={{ color: 'var(--text-2)' }}>
+                <span className="inline-flex items-center gap-1 px-1.5 py-[1px] rounded-[5px]" style={{ background: 'var(--subtle)' }}>
+                  <AgentMark agent={session.agent} size={12} />
+                  <span>{session.agent}</span>
+                </span>
+                <span className="inline-flex items-center gap-1 px-1.5 py-[1px] rounded-[5px]" style={{ background: 'var(--subtle)' }}>
+                  {session.host === 'local' ? <Laptop size={11} /> : <Server size={11} />}
+                  <span>{machineLabel(session.host)}</span>
+                </span>
+                <span
+                  className="inline-flex items-center px-1.5 py-[1px] rounded-[5px] truncate max-w-[200px]"
+                  style={{ background: 'var(--subtle)' }}
+                  title={session.project}
+                >
+                  {folderName(session.project)}
+                </span>
+                <span className="inline-flex items-center gap-1 pl-0.5 shrink-0">
+                  <span
+                    className="w-1.5 h-1.5 rounded-full"
+                    style={{ background: owner?.connected ? 'var(--ok)' : 'var(--text-3)' }}
+                  />
+                  <span>{owner?.running ? '执行中' : owner?.connected ? '已连接' : '检查中'}</span>
+                </span>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-0.5 app-no-drag" ref={menuRef}>
+              <button
+                onClick={() => openNewInProject(session)}
+                title="在此项目新建会话"
+                className="w-8 h-8 rounded-[8px] flex items-center justify-center hover:bg-[var(--hover)]"
+                style={{ color: 'var(--text-2)' }}
+              >
+                <MessageSquarePlus size={15} />
+              </button>
+              <button
+                onClick={() => toggleRightPane('changes')}
+                title="Git 变更（⇧⌘G）"
+                className="w-8 h-8 rounded-[8px] flex items-center justify-center hover:bg-[var(--hover)]"
+                style={{
+                  color: rightPane?.kind === 'changes' ? 'var(--accent)' : 'var(--text-2)',
+                  background: rightPane?.kind === 'changes' ? 'var(--accent-soft)' : undefined
+                }}
+              >
+                <GitBranch size={15} />
+              </button>
+              <button
+                onClick={() => toggleRightPane('inspector')}
+                title="会话详情（⇧⌘I）"
+                className="w-8 h-8 rounded-[8px] flex items-center justify-center hover:bg-[var(--hover)]"
+                style={{
+                  color: rightPane?.kind === 'inspector' ? 'var(--accent)' : 'var(--text-2)',
+                  background: rightPane?.kind === 'inspector' ? 'var(--accent-soft)' : undefined
+                }}
+              >
+                <Info size={15} />
+              </button>
+
+              <div className="relative">
+                <button
+                  onClick={() => setMenuOpen((v) => !v)}
+                  title="更多操作"
+                  className="w-8 h-8 rounded-[8px] flex items-center justify-center hover:bg-[var(--hover)]"
+                  style={{ color: 'var(--text-2)' }}
+                >
+                  <MoreHorizontal size={16} />
+                </button>
+                {menuOpen && (
+                  <div
+                    className="absolute right-0 top-9 w-[220px] rounded-[10px] p-1 border z-50 text-[12.5px]"
+                    style={{
+                      background: 'var(--raised)',
+                      borderColor: 'var(--border-strong)',
+                      boxShadow: 'var(--shadow-float)'
+                    }}
+                  >
+                    {session.host === 'local' && session.agent === 'Codex' && (
+                      <>
+                        <button
+                          onClick={() => {
+                            void window.onecode.openApp(session.id, 'codex')
+                            setMenuOpen(false)
+                          }}
+                          className="w-full px-2.5 py-1.5 rounded-[6px] flex items-center gap-2 hover:bg-[var(--hover)]"
+                        >
+                          <ExternalLink size={13} />
+                          <span>在 Codex 中继续</span>
+                        </button>
+                        <div className="my-1 border-t" style={{ borderColor: 'var(--border)' }} />
+                      </>
+                    )}
+                    <button
+                      onClick={() => {
+                        void updateSettings({ wideReading: !settings.wideReading })
+                        setMenuOpen(false)
+                      }}
+                      className="w-full px-2.5 py-1.5 rounded-[6px] flex items-center justify-between hover:bg-[var(--hover)]"
+                    >
+                      <span>宽屏排版</span>
+                      {settings.wideReading && <span style={{ color: 'var(--accent)' }}>✓</span>}
+                    </button>
+                    <button
+                      onClick={() => {
+                        setFindOpen(true)
+                        setMenuOpen(false)
+                      }}
+                      className="w-full px-2.5 py-1.5 rounded-[6px] flex items-center gap-2 hover:bg-[var(--hover)]"
+                    >
+                      <Search size={13} />
+                      <span>在会话中查找（⌘F）</span>
+                    </button>
+                    {session.host === 'local' && session.project && (
+                      <>
+                        <div className="my-1 border-t" style={{ borderColor: 'var(--border)' }} />
+                        <button
+                          onClick={() => {
+                            void window.onecode.openFinder(session.project)
+                            setMenuOpen(false)
+                          }}
+                          className="w-full px-2.5 py-1.5 rounded-[6px] flex items-center gap-2 hover:bg-[var(--hover)]"
+                        >
+                          <FolderOpen size={13} />
+                          <span>在访达中打开项目</span>
+                        </button>
+                        <button
+                          onClick={() => {
+                            void window.onecode.openApp(session.project, 'terminal')
+                            setMenuOpen(false)
+                          }}
+                          className="w-full px-2.5 py-1.5 rounded-[6px] flex items-center gap-2 hover:bg-[var(--hover)]"
+                        >
+                          <Terminal size={13} />
+                          <span>在终端中打开</span>
+                        </button>
+                        <button
+                          onClick={() => {
+                            void window.onecode.openApp(session.project, 'cursor')
+                            setMenuOpen(false)
+                          }}
+                          className="w-full px-2.5 py-1.5 rounded-[6px] flex items-center gap-2 hover:bg-[var(--hover)]"
+                        >
+                          <ExternalLink size={13} />
+                          <span>在 Cursor 中打开</span>
+                        </button>
+                      </>
+                    )}
+                    <div className="my-1 border-t" style={{ borderColor: 'var(--border)' }} />
+                    <button
+                      onClick={() => {
+                        void exportMarkdown()
+                        setMenuOpen(false)
+                      }}
+                      className="w-full px-2.5 py-1.5 rounded-[6px] flex items-center gap-2 hover:bg-[var(--hover)]"
+                    >
+                      <Download size={13} />
+                      <span>导出 Markdown…</span>
+                    </button>
+                    <button
+                      onClick={() => {
+                        void window.onecode.copyText(session.id)
+                        setMenuOpen(false)
+                      }}
+                      className="w-full px-2.5 py-1.5 rounded-[6px] flex items-center gap-2 hover:bg-[var(--hover)]"
+                    >
+                      <Copy size={13} />
+                      <span>复制会话 ID</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+          </header>
+
+          {/* Transcript */}
+          <TranscriptPanel
+            session={session}
+            history={cachedHistory}
+            loading={loading}
+            isRunning={Boolean(owner?.running)}
+            liveDelta={liveDelta}
+            pendingMessages={pendingMsgs}
+            findOpen={findOpen}
+            findQuery={findQuery}
+            onFindOpenChange={setFindOpen}
+            onFindQueryChange={setFindQuery}
+            pagingBefore={pagingBefore}
+            onLoadOlder={(b) => {
+              setPagingBefore(b)
+              void loadHistory(b)
+            }}
+            onBackToLatest={() => {
+              setPagingBefore(null)
+              void loadHistory(null)
+            }}
+          />
+
+          {/* Isolated zero-lag Markdown Composer */}
+          <ComposerPanel
+            session={session}
+            owner={owner}
+            ownerError={ownerError}
+            info={info}
+            todos={cachedHistory?.todos || []}
+            metrics={cachedHistory?.metrics}
+            beforePaging={pagingBefore !== null}
+            onSentOptimistic={(text, queuedToNextTurn) => {
+              if (!queuedToNextTurn && text.trim()) {
+                setPendingMsgs((prev) => [...prev, text])
+              }
+            }}
+            onRefreshStatus={refreshStatus}
+            onRefreshHistory={() => loadHistory(null)}
+            onRefreshInfo={loadInfo}
+          />
+        </div>
+      )}
+
+      {/* Docked Right Pane: Changes / File Preview / Inspector */}
+      {showRight && (
+        <div style={{ width: rightWidth }} className="h-full shrink-0 min-w-0">
+          {rightPane.kind === 'changes' ? (
+            <ChangesPane
+              session={session}
+              expanded={rightPaneExpanded}
+              onToggleExpand={() => setRightPaneExpanded(!rightPaneExpanded)}
+              onClose={() => setRightPane(null)}
+            />
+          ) : rightPane.kind === 'file' ? (
+            <FilePreviewPane
+              target={rightPane.target}
+              expanded={rightPaneExpanded}
+              onToggleExpand={() => setRightPaneExpanded(!rightPaneExpanded)}
+              onSwitchChanges={() => setRightPane({ kind: 'changes' })}
+              onSelectComment={(nextIdx) => {
+                const comments = rightPane.target.comments
+                if (!comments || !comments[nextIdx]) return
+                const c = comments[nextIdx]
+                openFilePreview({
+                  ...rightPane.target,
+                  path: c.file,
+                  line: c.start,
+                  endLine: c.end,
+                  activeCommentIndex: nextIdx
+                })
+              }}
+              onClose={() => setRightPane(null)}
+            />
+          ) : (
+            <InspectorPane
+              session={session}
+              owner={owner}
+              info={info}
+              metrics={cachedHistory?.metrics}
+              onClose={() => setRightPane(null)}
+            />
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+
+export const App: React.FC = () => {
+  const {
+    bootstrapped,
+    sessions,
+    selectedKey,
+    sidebarVisible,
+    sidebarWidth,
+    creating,
+    init,
+    refreshSessions,
+    setDark,
+    selectSession,
+    selectSessionByKey,
+    navigate,
+    openGlobalNewChat,
+    openNewInProject,
+    setSidebarVisible,
+    setSidebarWidth,
+    toggleRightPane,
+    storeHistory,
+    applyDelta,
+    setRunningKeys,
+    setQuickSwitcherOpen,
+    setSettingsOpen,
+    setSearch
+  } = useWorkspaceStore()
+
+  const searchInputRef = useRef<HTMLInputElement | null>(null)
+  const draggingRef = useRef(false)
+
+  useEffect(() => {
+    void init()
+    const unsubs = [
+      window.onecode.onHistoryPush((ev) => storeHistory(sessionKey(ev), ev.data)),
+      window.onecode.onDeltaPush((delta) => applyDelta(delta)),
+      window.onecode.onRunningChange((keys) => setRunningKeys(keys)),
+      window.onecode.onOpenSession((k) => selectSessionByKey(k)),
+      window.onecode.onThemeUpdated((dark) => setDark(dark)),
+      window.onecode.onMenuCommand((cmd) => {
+        switch (cmd) {
+          case 'newChat':
+            openGlobalNewChat()
+            break
+          case 'quickSwitcher':
+            setQuickSwitcherOpen(true)
+            break
+          case 'searchSidebar':
+            setSidebarVisible(true)
+            setTimeout(() => searchInputRef.current?.focus(), 40)
+            break
+          case 'navBack':
+            navigate(-1)
+            break
+          case 'navForward':
+            navigate(1)
+            break
+          case 'toggleSidebar':
+            setSidebarVisible(!useWorkspaceStore.getState().sidebarVisible)
+            break
+          case 'toggleChanges':
+            toggleRightPane('changes')
+            break
+          case 'toggleInspector':
+            toggleRightPane('inspector')
+            break
+          case 'settings':
+            setSettingsOpen(true)
+            break
+          case 'refresh':
+            void refreshSessions()
+            break
+        }
+      }),
+      window.onecode.onTourCommand(({ cmd, arg }) => {
+        const st = useWorkspaceStore.getState()
+        if (cmd === 'select') {
+          const match = st.sessions.find(
+            (s) => s.title.toLowerCase().includes(arg.toLowerCase()) || sessionKey(s).includes(arg)
+          )
+          if (match) selectSession(match)
+        } else if (cmd === 'search') {
+          setSearch(arg)
+        } else if (cmd === 'new') {
+          openGlobalNewChat()
+        } else if (cmd === 'newInProject') {
+          const active = st.sessions.find((s) => sessionKey(s) === st.selectedKey)
+          if (active) openNewInProject(active)
+        } else if (cmd === 'quick') {
+          setQuickSwitcherOpen(true)
+        } else if (cmd === 'settings') {
+          setSettingsOpen(true)
+        }
+      })
+    ]
+    // Periodic quiet sidebar list sync every 30 s
+    const refreshId = setInterval(() => void refreshSessions(), 30_000)
+    return () => {
+      unsubs.forEach((u) => u())
+      clearInterval(refreshId)
+    }
+  }, [])
+
+  const activeSession = sessions.find((s) => sessionKey(s) === selectedKey) || null
+
+  return (
+    <div className="w-full h-full flex overflow-hidden" style={{ background: 'var(--canvas)', color: 'var(--text-1)' }}>
+      {sidebarVisible && (
+        <div style={{ width: sidebarWidth }} className="h-full shrink-0 relative">
+          <Sidebar searchInputRef={searchInputRef} />
+          <div
+            onMouseDown={(e) => {
+              e.preventDefault()
+              draggingRef.current = true
+              const onMove = (ev: MouseEvent): void => {
+                if (draggingRef.current) setSidebarWidth(ev.clientX)
+              }
+              const onUp = (): void => {
+                draggingRef.current = false
+                window.removeEventListener('mousemove', onMove)
+                window.removeEventListener('mouseup', onUp)
+              }
+              window.addEventListener('mousemove', onMove)
+              window.addEventListener('mouseup', onUp)
+            }}
+            className="absolute right-0 top-0 bottom-0 w-1 cursor-col-resize hover:bg-[var(--accent)]/40 transition-colors"
+          />
+        </div>
+      )}
+
+      {creating ? (
+        <NewChatPage />
+      ) : activeSession ? (
+        <ConversationWorkspace key={sessionKey(activeSession)} session={activeSession} />
+      ) : (
+        <div className="flex-1 flex items-center justify-center text-[13px]" style={{ color: 'var(--text-3)' }}>
+          {bootstrapped ? '选择一个会话，或按 ⌘N 开始新会话' : '正在初始化 OneCode…'}
+        </div>
+      )}
+
+      <QuickSwitcherModal />
+      <SettingsModal />
+      <AddHostModal />
+      <PairingModal />
+    </div>
+  )
+}
