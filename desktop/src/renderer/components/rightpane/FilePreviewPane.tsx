@@ -10,14 +10,18 @@ import {
   GitBranch,
   Maximize2,
   Minimize2,
+  Plus,
   WrapText,
   X
 } from 'lucide-react'
 import type { FilePreviewTarget, RemoteFilePayload } from '@shared/types'
+import { formatReviewCommentsPrompt } from '@shared/diff'
+import { triggerHaptic } from '../../mobile-bridge'
 import { useWorkspaceStore } from '../../stores/workspace'
 import { AccentSpinner } from '../AgentMark'
 import { MarkdownView } from '../markdown/MarkdownView'
 import { highlightCodeLines } from '../markdown/shiki'
+import { InlineCommentBox } from './InlineCommentBox'
 
 interface FilePreviewPaneProps {
   target: FilePreviewTarget
@@ -25,6 +29,7 @@ interface FilePreviewPaneProps {
   onToggleExpand: () => void
   onSwitchChanges: () => void
   onSelectComment: (idx: number) => void
+  onSendCodeComment: (prompt: string) => Promise<void>
   onClose: () => void
 }
 
@@ -34,10 +39,14 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
   onToggleExpand,
   onSwitchChanges,
   onSelectComment,
+  onSendCodeComment,
   onClose
 }) => {
   const dark = useWorkspaceStore((s) => s.dark)
   const [payload, setPayload] = useState<RemoteFilePayload | null>(null)
+  const [commentRange, setCommentRange] = useState<{ start: number; end: number } | null>(null)
+  const [sendingComment, setSendingComment] = useState(false)
+  const [sentNote, setSentNote] = useState('')
   const [tokenLines, setTokenLines] = useState<Array<Array<{ content: string; color?: string }>> | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -45,6 +54,19 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
   const [wrap, setWrap] = useState(false)
   const [copied, setCopied] = useState(false)
   const codeBoxRef = useRef<HTMLDivElement>(null)
+  const [codePaneWidth, setCodePaneWidth] = useState<number>(460)
+
+  useEffect(() => {
+    const el = codeBoxRef.current
+    if (!el) return
+    const update = (): void => {
+      if (el.clientWidth > 0) setCodePaneWidth(el.clientWidth)
+    }
+    update()
+    const ro = new ResizeObserver(update)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [loading, payload?.path])
 
   const resolvedPath = payload?.path || target.path
   const displayName = resolvedPath.split('/').pop() || resolvedPath
@@ -221,42 +243,125 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
             </div>
           ) : (
             <div className="py-2 font-mono text-[12px] leading-[1.6]">
-              {(payload.text || '').split('\n').map((line, i) => {
-                const lineNo = i + 1
-                const startL = target.line ?? -1
-                const endL = target.endLine ?? startL
-                const isHighlighted = startL > 0 && lineNo >= startL && lineNo <= endL
-                return (
-                  <div
-                    key={lineNo}
-                    data-line={lineNo}
-                    className={`flex px-3 ${wrap ? 'whitespace-pre-wrap break-all' : 'whitespace-pre'}`}
-                    style={{
-                      background: isHighlighted ? 'var(--accent-soft)' : undefined,
-                      borderLeft: isHighlighted ? '3px solid var(--accent)' : '3px solid transparent'
-                    }}
-                  >
-                    <span className="w-10 pr-3 text-right select-none shrink-0 tabular-nums" style={{ color: 'var(--text-3)' }}>
-                      {lineNo}
-                    </span>
-                    <span className="flex-1">
-                      {tokenLines?.[i] ? (
-                        tokenLines[i].length > 0 ? (
-                          tokenLines[i].map((tok, ti) => (
-                            <span key={ti} style={{ color: tok.color }}>
-                              {tok.content}
-                            </span>
-                          ))
-                        ) : (
-                          ' '
+              {sentNote && (
+                <div className="mx-3 mb-2 px-3 py-1.5 rounded-[8px] font-sans text-[12px]" style={{ background: 'var(--ok-soft)', color: 'var(--ok)' }}>
+                  {sentNote}
+                </div>
+              )}
+              {(() => {
+                const allLines = (payload.text || '').split('\n')
+                const relPath =
+                  target.root && resolvedPath.startsWith(target.root.replace(/\/+$/, '') + '/')
+                    ? resolvedPath.slice(target.root.replace(/\/+$/, '').length + 1)
+                    : resolvedPath
+                return allLines.map((line, i) => {
+                  const lineNo = i + 1
+                  const startL = target.line ?? -1
+                  const endL = target.endLine ?? startL
+                  const isHighlighted = startL > 0 && lineNo >= startL && lineNo <= endL
+                  const inCommentSel = commentRange !== null && lineNo >= commentRange.start && lineNo <= commentRange.end
+                  const showBoxHere = commentRange !== null && lineNo === commentRange.end
+
+                  const snippet = showBoxHere
+                    ? allLines
+                        .slice(
+                          Math.max(0, commentRange.start - (commentRange.start === commentRange.end ? 2 : 1)),
+                          Math.min(allLines.length, commentRange.end + (commentRange.start === commentRange.end ? 2 : 0))
                         )
-                      ) : (
-                        line || ' '
+                        .map((l, idx) => {
+                          const num = Math.max(1, commentRange.start - (commentRange.start === commentRange.end ? 1 : 0)) + idx
+                          return `${String(num).padStart(4)} | ${l}`
+                        })
+                        .join('\n')
+                    : ''
+
+                  return (
+                    <React.Fragment key={lineNo}>
+                      <div
+                        data-line={lineNo}
+                        onClick={(e) => {
+                          triggerHaptic('light')
+                          setCommentRange((prev) =>
+                            e.shiftKey && prev
+                              ? { start: Math.min(prev.start, lineNo), end: Math.max(prev.end, lineNo) }
+                              : { start: lineNo, end: lineNo }
+                          )
+                        }}
+                        className={`flex px-2 group/line cursor-pointer hover:bg-[var(--hover)]/60 ${wrap ? 'whitespace-pre-wrap break-all' : 'whitespace-pre'}`}
+                        style={{
+                          background: inCommentSel || isHighlighted ? 'var(--accent-soft)' : undefined,
+                          borderLeft: inCommentSel || isHighlighted ? '3px solid var(--accent)' : '3px solid transparent'
+                        }}
+                      >
+                        <span className="w-[20px] shrink-0 flex items-center justify-center select-none">
+                          <span
+                            className={`w-[15px] h-[15px] rounded-[4px] flex items-center justify-center transition-opacity ${
+                              inCommentSel ? 'opacity-100' : 'opacity-0 group-hover/line:opacity-100'
+                            }`}
+                            style={{ background: 'var(--accent)', color: 'var(--accent-fg)' }}
+                          >
+                            <Plus size={10.5} strokeWidth={2.5} />
+                          </span>
+                        </span>
+                        <span className="w-9 pr-3 text-right select-none shrink-0 tabular-nums" style={{ color: 'var(--text-3)' }}>
+                          {lineNo}
+                        </span>
+                        <span className="flex-1">
+                          {tokenLines?.[i] ? (
+                            tokenLines[i].length > 0 ? (
+                              tokenLines[i].map((tok, ti) => (
+                                <span key={ti} style={{ color: tok.color }}>
+                                  {tok.content}
+                                </span>
+                              ))
+                            ) : (
+                              ' '
+                            )
+                          ) : (
+                            line || ' '
+                          )}
+                        </span>
+                      </div>
+                      {showBoxHere && commentRange && (
+                        <InlineCommentBox
+                          file={relPath}
+                          startLine={commentRange.start}
+                          endLine={commentRange.end}
+                          snippetPreview={snippet}
+                          sending={sendingComment}
+                          containerWidth={codePaneWidth}
+                          onSendNow={(txt) => {
+                            setSendingComment(true)
+                            const prompt = formatReviewCommentsPrompt([
+                              {
+                                id: String(Date.now()),
+                                file: relPath,
+                                startLine: commentRange.start,
+                                endLine: commentRange.end,
+                                snippet,
+                                lang: ext || '',
+                                comment: txt
+                              }
+                            ])
+                            void onSendCodeComment(prompt)
+                              .then(() => {
+                                triggerHaptic('success')
+                                setCommentRange(null)
+                                setSentNote('已将代码行与评论发给 Agent')
+                                setTimeout(() => setSentNote(''), 2600)
+                              })
+                              .catch((err) => {
+                                setSentNote(err instanceof Error ? err.message : String(err))
+                              })
+                              .finally(() => setSendingComment(false))
+                          }}
+                          onCancel={() => setCommentRange(null)}
+                        />
                       )}
-                    </span>
-                  </div>
-                )
-              })}
+                    </React.Fragment>
+                  )
+                })
+              })()}
             </div>
           )
         ) : (

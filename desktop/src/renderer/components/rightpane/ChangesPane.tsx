@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   ChevronRight,
@@ -6,24 +6,43 @@ import {
   FolderX,
   GitBranch,
   Maximize2,
+  MessageSquare,
   Minimize2,
+  Plus,
   RefreshCw,
+  Send,
+  Trash2,
   X
 } from 'lucide-react'
 import type { ChangeFile, ChangeIndex, ChangePatch, Session } from '@shared/types'
+import {
+  formatReviewCommentsPrompt,
+  parseUnifiedDiff,
+  type DiffRow,
+  type InlineReviewComment
+} from '@shared/diff'
+import { triggerHaptic } from '../../mobile-bridge'
 import { AccentSpinner } from '../AgentMark'
 import { RemoteFolderModal } from '../RemoteFolderModal'
+import { InlineCommentBox } from './InlineCommentBox'
 
 interface ChangesPaneProps {
   session: Session
   expanded: boolean
   onToggleExpand: () => void
+  onSendCodeComment: (prompt: string) => Promise<void>
   onClose: () => void
 }
 
 type ChangeScope = 'working' | 'staged' | 'branch'
 
-export const ChangesPane: React.FC<ChangesPaneProps> = ({ session, expanded, onToggleExpand, onClose }) => {
+export const ChangesPane: React.FC<ChangesPaneProps> = ({
+  session,
+  expanded,
+  onToggleExpand,
+  onSendCodeComment,
+  onClose
+}) => {
   const [scope, setScope] = useState<ChangeScope>('working')
   const [base, setBase] = useState('')
   const [contextLines, setContextLines] = useState(3)
@@ -37,6 +56,41 @@ export const ChangesPane: React.FC<ChangesPaneProps> = ({ session, expanded, onT
   const [loadingPatch, setLoadingPatch] = useState(false)
   const [autoFallbackDone, setAutoFallbackDone] = useState(false)
   const [seq, setSeq] = useState(0)
+
+  // Inline code review commenting (single line or Shift+click multi-line range)
+  const [commentAnchor, setCommentAnchor] = useState<{ startIdx: number; endIdx: number } | null>(null)
+  const [stagedComments, setStagedComments] = useState<InlineReviewComment[]>([])
+  const [sendingComment, setSendingComment] = useState(false)
+  const [commentFeedback, setCommentFeedback] = useState('')
+  const diffScrollRef = useRef<HTMLDivElement>(null)
+  const [diffPaneWidth, setDiffPaneWidth] = useState<number>(460)
+
+  useEffect(() => {
+    const el = diffScrollRef.current
+    if (!el) return
+    const update = (): void => {
+      if (el.clientWidth > 0) setDiffPaneWidth(el.clientWidth)
+    }
+    update()
+    const ro = new ResizeObserver(update)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [loading, index, selectedFile])
+
+  const diffRows = useMemo(() => (patch ? parseUnifiedDiff(patch.patch) : []), [patch])
+
+  useEffect(() => {
+    setCommentAnchor(null)
+  }, [selectedFile, scope, base])
+
+  useEffect(() => {
+    return window.onecode.onTourCommand(({ cmd }) => {
+      if (cmd === 'demoComment' && diffRows.length > 0) {
+        const hit = diffRows.find((r) => r.kind === 'add' || r.kind === 'del' || r.kind === 'ctx')
+        if (hit) setCommentAnchor({ startIdx: hit.idx, endIdx: hit.idx })
+      }
+    })
+  }, [diffRows])
 
   const activeProject = relocatedPath ?? session.project
 
@@ -145,6 +199,71 @@ export const ChangesPane: React.FC<ChangesPaneProps> = ({ session, expanded, onT
 
   const totalAdded = (index?.files || []).reduce((a, f) => a + (f.added || 0), 0)
   const totalRemoved = (index?.files || []).reduce((a, f) => a + (f.removed || 0), 0)
+
+  const handleRowCommentClick = (row: DiffRow, shiftKey: boolean): void => {
+    if (row.kind === 'meta' || row.kind === 'hunk') return
+    triggerHaptic('light')
+    setCommentAnchor((prev) => {
+      if (shiftKey && prev) {
+        return { startIdx: Math.min(prev.startIdx, row.idx), endIdx: Math.max(prev.endIdx, row.idx) }
+      }
+      return { startIdx: row.idx, endIdx: row.idx }
+    })
+  }
+
+  const buildCommentFromAnchor = (commentText: string): InlineReviewComment | null => {
+    if (!commentAnchor || !selectedFile) return null
+    const slice = diffRows.filter(
+      (r) => r.idx >= commentAnchor.startIdx && r.idx <= commentAnchor.endIdx && r.kind !== 'meta' && r.kind !== 'hunk'
+    )
+    if (!slice.length) return null
+    const allDel = slice.every((r) => r.kind === 'del')
+    const nums = slice.map((r) => (allDel ? r.oldLine : r.newLine ?? r.oldLine)).filter((n): n is number => n !== null)
+    const startLine = nums.length ? Math.min(...nums) : 1
+    const endLine = nums.length ? Math.max(...nums) : startLine
+
+    // Include +/- 2 surrounding context lines when commenting on a single line so LLM gets crisp context
+    const ctxStart = Math.max(0, commentAnchor.startIdx - (slice.length === 1 ? 2 : 0))
+    const ctxEnd = Math.min(diffRows.length - 1, commentAnchor.endIdx + (slice.length === 1 ? 2 : 0))
+    const snippetLines = diffRows
+      .slice(ctxStart, ctxEnd + 1)
+      .filter((r) => r.kind !== 'meta' && r.kind !== 'hunk')
+      .map((r) => {
+        const ln = r.newLine ?? r.oldLine ?? ''
+        const mark = r.kind === 'add' ? '+' : r.kind === 'del' ? '-' : ' '
+        const body = r.kind === 'add' || r.kind === 'del' || r.kind === 'ctx' ? r.text.slice(1) : r.text
+        return `${mark}${String(ln).padStart(4)} | ${body}`
+      })
+
+    return {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      file: selectedFile,
+      startLine,
+      endLine,
+      side: allDel ? 'old' : 'new',
+      snippet: snippetLines.join('\n'),
+      lang: 'diff',
+      comment: commentText
+    }
+  }
+
+  const dispatchComments = async (list: InlineReviewComment[], clearStaged = false): Promise<void> => {
+    if (!list.length || sendingComment) return
+    setSendingComment(true)
+    setCommentFeedback('')
+    try {
+      await onSendCodeComment(formatReviewCommentsPrompt(list))
+      triggerHaptic('success')
+      setCommentAnchor(null)
+      if (clearStaged) setStagedComments([])
+      setCommentFeedback(`已将 ${list.length} 条代码审查意见发给 ${session.agent}`)
+      setTimeout(() => setCommentFeedback(''), 3000)
+    } catch (err) {
+      setCommentFeedback(err instanceof Error ? err.message : String(err))
+    } finally {
+      setSendingComment(false)
+    }
+  }
 
   const renderErrorState = (kind: string, message: string, checkedPath: string): React.ReactNode => (
     <div className="flex-1 flex flex-col items-center justify-center px-6 text-center gap-2.5">
@@ -340,8 +459,47 @@ export const ChangesPane: React.FC<ChangesPaneProps> = ({ session, expanded, onT
             })}
           </div>
 
-          {/* Diff content */}
-          <div className="flex-1 overflow-auto p-3 font-mono text-[11.5px] leading-[1.55]" style={{ background: 'var(--canvas)' }}>
+          {/* Staged batch comments bar or send confirmation toast */}
+          {(stagedComments.length > 0 || commentFeedback) && (
+            <div
+              className="px-3 py-1.5 border-b flex items-center gap-2 text-[11.5px] shrink-0"
+              style={{
+                borderColor: 'var(--border)',
+                background: stagedComments.length > 0 ? 'var(--accent-soft)' : 'var(--ok-soft)',
+                color: stagedComments.length > 0 ? 'var(--accent)' : 'var(--ok)'
+              }}
+            >
+              {stagedComments.length > 0 ? (
+                <>
+                  <MessageSquare size={12} className="shrink-0" />
+                  <span className="font-medium flex-1 truncate">
+                    已暂存 {stagedComments.length} 条代码评论
+                  </span>
+                  <button
+                    onClick={() => setStagedComments([])}
+                    title="清空暂存评论"
+                    className="p-1 rounded hover:bg-black/10"
+                  >
+                    <Trash2 size={11.5} />
+                  </button>
+                  <button
+                    disabled={sendingComment}
+                    onClick={() => void dispatchComments(stagedComments, true)}
+                    className="px-2.5 h-6 rounded-[6px] font-medium inline-flex items-center gap-1"
+                    style={{ background: 'var(--accent)', color: 'var(--accent-fg)' }}
+                  >
+                    {sendingComment ? <AccentSpinner size={10} /> : <Send size={10.5} />}
+                    <span>发送全部</span>
+                  </button>
+                </>
+              ) : (
+                <span className="truncate flex-1">{commentFeedback}</span>
+              )}
+            </div>
+          )}
+
+          {/* Diff content with line numbers & hover/click inline + Comment */}
+          <div ref={diffScrollRef} className="flex-1 overflow-auto py-2 font-mono text-[11.5px] leading-[1.58]" style={{ background: 'var(--canvas)' }}>
             {loadingPatch ? (
               <div className="py-10 flex items-center justify-center gap-2 font-sans text-[12px]" style={{ color: 'var(--text-3)' }}>
                 <AccentSpinner size={12} />
@@ -349,37 +507,134 @@ export const ChangesPane: React.FC<ChangesPaneProps> = ({ session, expanded, onT
               </div>
             ) : patch ? (
               <div className="min-w-max">
-                {patch.patch.split('\n').map((line, i) => {
-                  const isAdd = line.startsWith('+') && !line.startsWith('+++')
-                  const isDel = line.startsWith('-') && !line.startsWith('---')
-                  const isHunk = line.startsWith('@@')
+                {diffRows.map((row) => {
+                  const isAdd = row.kind === 'add'
+                  const isDel = row.kind === 'del'
+                  const isHunk = row.kind === 'hunk'
+                  const commentable = row.kind === 'add' || row.kind === 'del' || row.kind === 'ctx'
+                  const inSelection =
+                    commentAnchor !== null && row.idx >= commentAnchor.startIdx && row.idx <= commentAnchor.endIdx
+                  const showBoxHere = commentAnchor !== null && row.idx === commentAnchor.endIdx
+                  const stagedOnLine = selectedFile
+                    ? stagedComments.filter(
+                        (c) =>
+                          c.file === selectedFile &&
+                          ((row.newLine != null && row.newLine >= c.startLine && row.newLine <= c.endLine && c.side !== 'old') ||
+                            (row.oldLine != null && row.oldLine >= c.startLine && row.oldLine <= c.endLine && c.side === 'old'))
+                      )
+                    : []
+
+                  const anchorMeta = showBoxHere ? buildCommentFromAnchor('') : null
+
                   return (
-                    <div
-                      key={i}
-                      className="px-2 whitespace-pre"
-                      style={{
-                        background: isAdd
-                          ? 'var(--ok-soft)'
-                          : isDel
-                            ? 'var(--error-soft)'
-                            : isHunk
-                              ? 'var(--accent-soft)'
-                              : undefined,
-                        color: isAdd
-                          ? 'var(--ok)'
-                          : isDel
-                            ? 'var(--error)'
-                            : isHunk
-                              ? 'var(--accent)'
-                              : 'var(--text-1)'
-                      }}
-                    >
-                      {line || ' '}
-                    </div>
+                    <React.Fragment key={row.idx}>
+                      <div
+                        onClick={(e) => commentable && handleRowCommentClick(row, e.shiftKey)}
+                        className={`flex items-stretch px-2 group/line ${commentable ? 'cursor-pointer hover:brightness-110' : ''}`}
+                        style={{
+                          background: inSelection
+                            ? 'var(--accent-soft)'
+                            : isAdd
+                              ? 'var(--ok-soft)'
+                              : isDel
+                                ? 'var(--error-soft)'
+                                : isHunk
+                                  ? 'color-mix(in srgb, var(--accent-soft) 65%, transparent)'
+                                  : undefined,
+                          borderLeft: inSelection ? '2px solid var(--accent)' : '2px solid transparent'
+                        }}
+                      >
+                        {/* Gutter + comment trigger */}
+                        <span className="w-[22px] shrink-0 flex items-center justify-center select-none">
+                          {commentable && (
+                            <button
+                              type="button"
+                              title="对此行添加审查评论并直接发送给 Agent（Shift+点击选多行）"
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                handleRowCommentClick(row, e.shiftKey)
+                              }}
+                              className={`w-[16px] h-[16px] rounded-[4px] flex items-center justify-center transition-opacity ${
+                                inSelection || stagedOnLine.length > 0
+                                  ? 'opacity-100'
+                                  : 'opacity-0 group-hover/line:opacity-100'
+                              }`}
+                              style={{ background: 'var(--accent)', color: 'var(--accent-fg)' }}
+                            >
+                              <Plus size={11} strokeWidth={2.5} />
+                            </button>
+                          )}
+                        </span>
+                        {/* Old / New line numbers */}
+                        {commentable && (
+                          <>
+                            <span className="w-8 pr-1.5 text-right select-none shrink-0 tabular-nums opacity-55" style={{ color: 'var(--text-3)' }}>
+                              {row.oldLine ?? ''}
+                            </span>
+                            <span className="w-8 pr-2.5 text-right select-none shrink-0 tabular-nums opacity-75" style={{ color: 'var(--text-3)' }}>
+                              {row.newLine ?? ''}
+                            </span>
+                          </>
+                        )}
+                        <span
+                          className="whitespace-pre flex-1 pr-3"
+                          style={{
+                            color: isAdd ? 'var(--ok)' : isDel ? 'var(--error)' : isHunk ? 'var(--accent)' : 'var(--text-1)'
+                          }}
+                        >
+                          {row.text || ' '}
+                        </span>
+                      </div>
+
+                      {/* Staged comment pill inline */}
+                      {stagedOnLine.map((sc) =>
+                        (sc.side === 'old' ? row.oldLine : row.newLine) === sc.endLine ? (
+                          <div
+                            key={sc.id}
+                            className="mx-3 my-1 px-2.5 py-1.5 rounded-[8px] border flex items-center gap-2 font-sans text-[12px]"
+                            style={{ background: 'var(--raised)', borderColor: 'var(--accent)', color: 'var(--text-1)' }}
+                          >
+                            <MessageSquare size={11.5} style={{ color: 'var(--accent)' }} className="shrink-0" />
+                            <span className="flex-1 truncate">{sc.comment}</span>
+                            <button
+                              onClick={() => setStagedComments((prev) => prev.filter((x) => x.id !== sc.id))}
+                              style={{ color: 'var(--text-3)' }}
+                            >
+                              <X size={12} />
+                            </button>
+                          </div>
+                        ) : null
+                      )}
+
+                      {/* Inline comment composer right below active line */}
+                      {showBoxHere && anchorMeta && (
+                        <InlineCommentBox
+                          file={anchorMeta.file}
+                          startLine={anchorMeta.startLine}
+                          endLine={anchorMeta.endLine}
+                          side={anchorMeta.side}
+                          snippetPreview={anchorMeta.snippet}
+                          sending={sendingComment}
+                          containerWidth={diffPaneWidth}
+                          onSendNow={(txt) => {
+                            const built = buildCommentFromAnchor(txt)
+                            if (built) void dispatchComments([built], false)
+                          }}
+                          onStage={(txt) => {
+                            const built = buildCommentFromAnchor(txt)
+                            if (built) {
+                              setStagedComments((prev) => [...prev, built])
+                              setCommentAnchor(null)
+                            }
+                          }}
+                          onCancel={() => setCommentAnchor(null)}
+                        />
+                      )}
+                    </React.Fragment>
                   )
                 })}
                 {patch.truncated && (
-                  <div className="mt-2 font-sans text-[11.5px]" style={{ color: 'var(--text-3)' }}>
+                  <div className="mt-2 px-3 font-sans text-[11.5px]" style={{ color: 'var(--text-3)' }}>
                     已显示前 2,000 行差异预览，后续内容已截断
                   </div>
                 )}

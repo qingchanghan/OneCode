@@ -264,6 +264,30 @@ const ConversationWorkspace: React.FC<{ session: Session; mobile?: boolean; onBa
     })
   }, [session, toggleRightPane, openFilePreview])
 
+  const sendCodeComment = useCallback(
+    async (prompt: string) => {
+      if (!canControlSession(session)) throw new Error('此会话暂不支持直接发送消息')
+      const curOwner = useWorkspaceStore.getState().ownerCache[key]
+      const op: 'send' | 'steer' | 'queue' = !curOwner?.connected
+        ? 'queue'
+        : curOwner.running
+          ? 'steer'
+          : 'send'
+      const res = await window.onecode.sendTurn({
+        host: session.host,
+        agent: session.agent,
+        id: session.id,
+        op,
+        text: prompt,
+        expectedTurnId: op === 'steer' ? curOwner?.turn : undefined
+      })
+      if (!res.accepted) throw new Error('原生服务未确认这条评论，请检查会话状态')
+      setPendingMsgs((prev) => [...prev, prompt])
+      await Promise.all([refreshStatus(), loadHistory()])
+    },
+    [session, key, refreshStatus, loadHistory]
+  )
+
   const exportMarkdown = async (): Promise<void> => {
     const items = cachedHistory?.items || []
     const md = items
@@ -630,6 +654,7 @@ const ConversationWorkspace: React.FC<{ session: Session; mobile?: boolean; onBa
               session={session}
               expanded={rightPaneExpanded}
               onToggleExpand={() => setRightPaneExpanded(!rightPaneExpanded)}
+              onSendCodeComment={sendCodeComment}
               onClose={() => setRightPane(null)}
             />
           ) : rightPane.kind === 'file' ? (
@@ -650,6 +675,7 @@ const ConversationWorkspace: React.FC<{ session: Session; mobile?: boolean; onBa
                   activeCommentIndex: nextIdx
                 })
               }}
+              onSendCodeComment={sendCodeComment}
               onClose={() => setRightPane(null)}
             />
           ) : (
