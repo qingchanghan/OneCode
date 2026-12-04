@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { EventEmitter } from 'node:events'
+import { StringDecoder } from 'node:string_decoder'
 import { app } from 'electron'
 import type { GlobalSearchResult, History, LiveDelta, Session, SessionIndex } from '@shared/types'
 
@@ -58,6 +59,8 @@ export class HostChannel extends EventEmitter {
   private nextId = 1
   private pending = new Map<number, PendingRequest>()
   private buffer = ''
+  private stdoutDecoder = new StringDecoder('utf8')
+  private stderrDecoder = new StringDecoder('utf8')
   private stderrTail = ''
   private activeHistorySubs = new Map<string, { agent: string; id: string; limit: number }>()
   private activeDeltaSubs = new Map<string, { agent: string; id: string }>()
@@ -155,6 +158,8 @@ export class HostChannel extends EventEmitter {
     return new Promise<void>((resolve, reject) => {
       this.stderrTail = ''
       this.buffer = ''
+      this.stdoutDecoder = new StringDecoder('utf8')
+      this.stderrDecoder = new StringDecoder('utf8')
       let proc: ChildProcessWithoutNullStreams
       let bootstrapFrame: Buffer | null = null
 
@@ -234,12 +239,13 @@ export class HostChannel extends EventEmitter {
       }, 14_000)
 
       proc.stderr.on('data', (chunk: Buffer) => {
-        this.stderrTail = (this.stderrTail + chunk.toString('utf8')).slice(-900)
+        this.stderrTail = (this.stderrTail + this.stderrDecoder.write(chunk)).slice(-900)
       })
 
       proc.stdout.on('data', (chunk: Buffer) => {
         if (this.proc !== proc) return
-        this.buffer += chunk.toString('utf8')
+        // StringDecoder preserves multi-byte UTF-8 characters (CJK / emoji) split across SSH/pipe chunk boundaries
+        this.buffer += this.stdoutDecoder.write(chunk)
         let nl = this.buffer.indexOf('\n')
         while (nl >= 0) {
           const line = this.buffer.slice(0, nl).trim()
