@@ -768,7 +768,7 @@ async def dispatch(req, reuse_http=False):
         elif req["agent"] in ("Claude Code","Antigravity"): result = await new_cli_session(req)
         else: raise NativeError("未知 Agent")
         return dict(result, project=req["project"])
-    if req.get("op") not in ("status","send","steer","queue","info","attachment","interrupt","rename","updateQueue"):raise NativeError("未知操作")
+    if req.get("op") not in ("status","send","steer","queue","info","attachment","interrupt","rename","updateQueue","answerQuestion"):raise NativeError("未知操作")
     if req["op"]=="rename":
         title=req.get("title")
         if not isinstance(title,str) or not title.strip() or len(title)>200: raise NativeError("请输入 200 字以内的标题")
@@ -871,10 +871,9 @@ async def follow_dsh_stream(sid, emit):
                         if vtype == "snapshot":
                             t, r = _extract_stream_snapshot(val.get("assistantStream"))
                             has_attempt = isinstance((val.get("assistantStream") or {}).get("activeAttempt"), dict)
-                            text, reasoning, active = t, r, has_attempt
-                            if active or text or reasoning:
-                                dirty = True
-                                flush(force=True)
+                            text, reasoning, active = (t, r, True) if has_attempt else ("", "", False)
+                            dirty = True
+                            flush(force=True)
                         elif vtype == "assistant-stream":
                             frame = val.get("frame") or {}
                             ftype = frame.get("type")
@@ -892,16 +891,18 @@ async def follow_dsh_stream(sid, emit):
                                     elif ctype == "reasoning-delta":
                                         reasoning += piece; active = True; dirty = True
                                 flush(force=False)
-                            elif ftype == "end":
+                            elif ftype in ("end", "abort", "error"):
                                 active = False; text = ""; reasoning = ""
                                 dirty = True
                                 flush(force=True)
                         elif vtype == "event":
                             entry = val.get("entry") or val
-                            if isinstance(entry, dict) and entry.get("type") in ("message/assistant", "turn/end"):
+                            if isinstance(entry, dict) and entry.get("type") in ("assistant/message", "message/assistant", "turn/end", "attempt/end"):
                                 if active or text or reasoning:
                                     active = False; text = ""; reasoning = ""; dirty = True; flush(force=True)
                 finally:
+                    if active or text or reasoning:
+                        active = False; text = ""; reasoning = ""; dirty = True; flush(force=True)
                     try: await ws.send_json({"type": "cancel", "streamId": stream_id})
                     except Exception: pass
                 return

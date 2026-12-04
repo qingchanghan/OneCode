@@ -385,7 +385,7 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
     [session.host, session.project, openFilePreview]
   )
 
-  const streamingNow = Boolean(liveDelta && liveDelta.active && (liveDelta.text || liveDelta.reasoning))
+  const streamingNow = Boolean(isRunning && liveDelta && liveDelta.active && (liveDelta.text || liveDelta.reasoning))
   const lastBlockWasUser = blocks.length === 0 || blocks[blocks.length - 1].kind === 'user'
   const activeHighlightId = matchBlockIds.length ? matchBlockIds[Math.min(hitIdx, matchBlockIds.length - 1)] : null
 

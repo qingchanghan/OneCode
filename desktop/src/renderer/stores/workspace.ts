@@ -508,9 +508,14 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   },
 
   storeOwner: (key, owner) => {
-    set((st) => ({
-      ownerCache: { ...st.ownerCache, [key]: owner }
-    }))
+    set((st) => {
+      if (!owner.running && st.liveDeltas[key]) {
+        const nextDeltas = { ...st.liveDeltas }
+        delete nextDeltas[key]
+        return { ownerCache: { ...st.ownerCache, [key]: owner }, liveDeltas: nextDeltas }
+      }
+      return { ownerCache: { ...st.ownerCache, [key]: owner } }
+    })
   },
 
   storeInfo: (key, info) => {
