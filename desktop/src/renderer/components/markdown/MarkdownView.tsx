@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { ChevronUp, ExternalLink, FileCode2, Maximize2, Minimize2, Sparkles } from 'lucide-react'
@@ -25,9 +25,23 @@ function parseFileTarget(href: string): { path: string; line?: number; endLine?:
   return { path: clean.replace(/^file:\/\//, '') }
 }
 
+function extractPlainText(node: React.ReactNode): string {
+  if (typeof node === 'string' || typeof node === 'number') return String(node)
+  if (Array.isArray(node)) return node.map(extractPlainText).join('')
+  if (React.isValidElement<{ children?: React.ReactNode }>(node)) {
+    return extractPlainText(node.props.children)
+  }
+  return ''
+}
+
 function looksLikeNumericCell(text: string): boolean {
-  const t = text.replace(/\*\*/g, '').replace(/[≈~,%¥$ms秒分行个]/g, '').trim()
-  return /^[+-]?\d+(\.\d+)?(\s*[/→-]\s*[+-]?\d+(\.\d+)?)?$/.test(t)
+  const cleaned = text
+    .replace(/\*\*/g, '')
+    .replace(/tok\/s|GiB|MiB|KiB|GB|MB|KB|ms|μs|us|ns/gi, '')
+    .replace(/[≈~,%¥$€×xX秒分行个次条步轮\s]/g, '')
+    .trim()
+  if (!cleaned) return false
+  return /^[+-]?\d+(\.\d+)?([/→-][+-]?\d+(\.\d+)?)?$/.test(cleaned)
 }
 
 function gradeBadgeColor(raw: string): string | null {
@@ -192,6 +206,59 @@ const VisualizeCard: React.FC<{
 
 const StickyTable: React.FC<{ children?: React.ReactNode }> = ({ children }) => {
   const [wide, setWide] = useState(false)
+  const [overflows, setOverflows] = useState(false)
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const tableRef = useRef<HTMLTableElement>(null)
+
+  useLayoutEffect(() => {
+    const table = tableRef.current
+    const scroller = scrollRef.current
+    if (!table || !scroller) return
+
+    // Align entire columns uniformly (header + every body cell, including bold/code cells)
+    const headCells = Array.from(table.querySelectorAll('thead tr:first-child th')) as HTMLElement[]
+    const bodyRows = Array.from(table.querySelectorAll('tbody tr')) as HTMLTableRowElement[]
+    const colCount = Math.max(headCells.length, ...bodyRows.map((r) => r.cells.length))
+
+    for (let c = 1; c < colCount; c++) {
+      let total = 0
+      let numeric = 0
+      for (const row of bodyRows) {
+        const cell = row.cells[c]
+        if (!cell) continue
+        const txt = (cell.textContent || '').trim()
+        if (!txt || txt === '-' || txt === '—' || txt === 'N/A') continue
+        total++
+        if (looksLikeNumericCell(txt)) numeric++
+      }
+      const alignRight = total > 0 && numeric / total >= 0.6
+      const th = headCells[c]
+      if (th && !th.dataset.explicitAlign) {
+        th.style.textAlign = alignRight ? 'right' : 'left'
+      }
+      for (const row of bodyRows) {
+        const td = row.cells[c] as HTMLElement | undefined
+        if (!td || td.dataset.explicitAlign) continue
+        td.style.textAlign = alignRight ? 'right' : 'left'
+        if (alignRight) {
+          td.style.fontVariantNumeric = 'tabular-nums'
+          td.style.whiteSpace = 'nowrap'
+        } else {
+          td.style.fontVariantNumeric = ''
+          td.style.whiteSpace = ''
+        }
+      }
+    }
+
+    const checkOverflow = (): void => {
+      setOverflows(scroller.scrollWidth > scroller.clientWidth + 6)
+    }
+    checkOverflow()
+    const ro = new ResizeObserver(checkOverflow)
+    ro.observe(scroller)
+    return () => ro.disconnect()
+  }, [children, wide])
+
   return (
     <div
       className="my-3.5 relative rounded-[10px] border overflow-hidden transition-[margin] duration-150"
@@ -202,16 +269,20 @@ const StickyTable: React.FC<{ children?: React.ReactNode }> = ({ children }) => 
         marginRight: wide ? 'calc(-1 * min(200px, 16vw))' : undefined
       }}
     >
-      <button
-        onClick={() => setWide((v) => !v)}
-        title={wide ? '恢复正文列宽' : '展开至宽屏'}
-        className="absolute right-1.5 top-1.5 z-20 w-6 h-6 rounded-[5px] border flex items-center justify-center opacity-70 hover:opacity-100"
-        style={{ background: 'var(--raised)', borderColor: 'var(--border)', color: 'var(--text-2)' }}
-      >
-        {wide ? <Minimize2 size={11} /> : <Maximize2 size={11} />}
-      </button>
-      <div className="overflow-x-auto">
-        <table className="w-full border-collapse text-[12.5px] leading-[1.55] onecode-table">{children}</table>
+      {(overflows || wide) && (
+        <button
+          onClick={() => setWide((v) => !v)}
+          title={wide ? '恢复正文列宽' : '展开至宽屏'}
+          className="absolute right-1.5 top-1.5 z-20 w-6 h-6 rounded-[5px] border flex items-center justify-center opacity-75 hover:opacity-100"
+          style={{ background: 'var(--raised)', borderColor: 'var(--border)', color: 'var(--text-2)' }}
+        >
+          {wide ? <Minimize2 size={11} /> : <Maximize2 size={11} />}
+        </button>
+      )}
+      <div ref={scrollRef} className="overflow-x-auto">
+        <table ref={tableRef} className="w-full border-collapse text-[12.5px] leading-[1.55] onecode-table">
+          {children}
+        </table>
       </div>
     </div>
   )
@@ -365,22 +436,24 @@ export const MarkdownView: React.FC<{
                   {children}
                 </tr>
               ),
-              th: ({ children }) => (
-                <th className="px-3 py-2 text-left font-medium whitespace-nowrap first:sticky first:left-0 first:z-10 first:bg-[var(--subtle)] first:border-r" style={{ borderColor: 'var(--border)' }}>
+              th: ({ style, children }) => (
+                <th
+                  data-explicit-align={style?.textAlign ? '1' : undefined}
+                  className="px-3.5 py-2 text-left font-medium whitespace-nowrap first:sticky first:left-0 first:z-10 first:bg-[var(--subtle)] first:border-r"
+                  style={{ ...style, borderColor: 'var(--border)' }}
+                >
                   {children}
                 </th>
               ),
-              td: ({ children }) => {
-                const plain = typeof children === 'string' ? children : ''
-                const isNum = plain ? looksLikeNumericCell(plain) : false
+              td: ({ style, children }) => {
+                const plain = extractPlainText(children).trim()
                 const badge = plain ? gradeBadgeColor(plain) : null
                 const delta = plain && !badge ? deltaTextColor(plain) : null
                 return (
                   <td
-                    className={`px-3 py-2 align-top first:sticky first:left-0 first:z-10 first:font-medium first:bg-[var(--canvas)] first:border-r ${
-                      isNum ? 'text-right tabular-nums whitespace-nowrap' : ''
-                    }`}
-                    style={{ borderColor: 'var(--border)' }}
+                    data-explicit-align={style?.textAlign ? '1' : undefined}
+                    className="px-3.5 py-2 align-top first:sticky first:left-0 first:z-10 first:font-medium first:bg-[var(--canvas)] first:border-r"
+                    style={{ ...style, borderColor: 'var(--border)' }}
                   >
                     {badge ? (
                       <span
