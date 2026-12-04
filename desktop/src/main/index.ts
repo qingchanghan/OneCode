@@ -1,15 +1,16 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { app, BrowserWindow, Menu, nativeTheme, shell } from 'electron'
+import { app, BrowserWindow, Menu, nativeTheme, screen, shell } from 'electron'
 import { HostConnectionPool } from './host-pool'
 import { registerIpcHandlers } from './ipc'
 import { RunWatcher } from './run-watcher'
-import { SettingsStore } from './settings'
+import { SettingsStore, type WindowBounds } from './settings'
 
 let mainWindow: BrowserWindow | null = null
 let pool: HostConnectionPool | null = null
 let watcher: RunWatcher | null = null
 let store: SettingsStore | null = null
+const isTourRun = process.argv.includes('--tour')
 
 function sendMenuCommand(command: string): void {
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -89,13 +90,29 @@ function buildAppMenu(): void {
   Menu.setApplicationMenu(Menu.buildFromTemplate(template))
 }
 
+function isBoundsVisibleOnAnyDisplay(b: WindowBounds): boolean {
+  const displays = screen.getAllDisplays()
+  return displays.some((d) => {
+    const wa = d.workArea
+    const overlapW = Math.min(b.x + b.width, wa.x + wa.width) - Math.max(b.x, wa.x)
+    const overlapH = Math.min(b.y + b.height, wa.y + wa.height) - Math.max(b.y, wa.y)
+    return overlapW >= 120 && overlapH >= 120
+  })
+}
+
 function createWindow(): BrowserWindow {
   const settings = store!.getSettings()
   nativeTheme.themeSource = settings.appearance
 
+  const saved = !isTourRun ? store!.getWindowBounds() : undefined
+  const validPos = saved && isBoundsVisibleOnAnyDisplay(saved)
+  const width = Math.max(820, saved?.width ?? 1440)
+  const height = Math.max(580, saved?.height ?? 900)
+
   const win = new BrowserWindow({
-    width: 1440,
-    height: 900,
+    width,
+    height,
+    ...(validPos ? { x: saved.x, y: saved.y } : {}),
     minWidth: 820,
     minHeight: 580,
     title: 'OneCode',
@@ -111,7 +128,41 @@ function createWindow(): BrowserWindow {
     }
   })
 
+  const persistBounds = (immediate = false): void => {
+    if (isTourRun || win.isDestroyed() || win.isMinimized()) return
+    const maximized = win.isMaximized()
+    const rect = win.getNormalBounds()
+    if (rect.width >= 820 && rect.height >= 580) {
+      store?.setWindowBounds(
+        { x: rect.x, y: rect.y, width: rect.width, height: rect.height, maximized },
+        immediate
+      )
+    }
+  }
+
+  let boundsTimer: NodeJS.Timeout | null = null
+  const scheduleBoundsSave = (): void => {
+    if (boundsTimer) clearTimeout(boundsTimer)
+    boundsTimer = setTimeout(() => {
+      boundsTimer = null
+      persistBounds(false)
+    }, 250)
+  }
+
+  win.on('resize', scheduleBoundsSave)
+  win.on('move', scheduleBoundsSave)
+  win.on('maximize', () => persistBounds(false))
+  win.on('unmaximize', () => persistBounds(false))
+  win.on('close', () => {
+    if (boundsTimer) {
+      clearTimeout(boundsTimer)
+      boundsTimer = null
+    }
+    persistBounds(true)
+  })
+
   win.once('ready-to-show', () => {
+    if (saved?.maximized) win.maximize()
     win.show()
   })
 
@@ -173,7 +224,6 @@ async function runTourIfRequested(win: BrowserWindow): Promise<void> {
   app.quit()
 }
 
-const isTourRun = process.argv.includes('--tour')
 if (!isTourRun && !app.requestSingleInstanceLock()) {
   app.quit()
 } else {

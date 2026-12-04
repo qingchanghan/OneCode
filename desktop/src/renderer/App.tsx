@@ -822,11 +822,19 @@ export const App: React.FC = () => {
             onMouseDown={(e) => {
               e.preventDefault()
               draggingRef.current = true
+              const prevSelect = document.body.style.userSelect
+              document.body.style.userSelect = 'none'
+              let latestW = sidebarWidth
               const onMove = (ev: MouseEvent): void => {
-                if (draggingRef.current) setSidebarWidth(ev.clientX)
+                if (draggingRef.current) {
+                  latestW = ev.clientX
+                  setSidebarWidth(latestW, false)
+                }
               }
               const onUp = (): void => {
                 draggingRef.current = false
+                document.body.style.userSelect = prevSelect
+                setSidebarWidth(latestW, true)
                 window.removeEventListener('mousemove', onMove)
                 window.removeEventListener('mouseup', onUp)
               }

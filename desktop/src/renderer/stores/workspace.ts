@@ -73,7 +73,7 @@ interface WorkspaceState {
   openNewInProject: (session: Session) => void
   closeNewChat: () => void
   setSidebarVisible: (v: boolean) => void
-  setSidebarWidth: (w: number) => void
+  setSidebarWidth: (w: number, commit?: boolean) => void
   setSearch: (q: string) => void
   setHostFilter: (h: string) => void
   setAgentFilter: (a: string) => void
@@ -184,6 +184,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       bootstrapped: true,
       dark: isDark,
       settings: boot.settings,
+      sidebarWidth: boot.settings.sidebarWidth || 288,
       rightPaneWidth: boot.settings.rightPaneWidth || 500,
       drafts: boot.drafts,
       sessions: boot.cachedSessions,
@@ -343,7 +344,11 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   closeNewChat: () => set({ creating: false, inheritedNewFrom: null }),
 
   setSidebarVisible: (v) => set({ sidebarVisible: v }),
-  setSidebarWidth: (w) => set({ sidebarWidth: Math.max(240, Math.min(380, w)) }),
+  setSidebarWidth: (w, commit) => {
+    const clamped = Math.round(Math.max(220, Math.min(420, w)))
+    set({ sidebarWidth: clamped })
+    if (commit) void get().updateSettings({ sidebarWidth: clamped })
+  },
   setSearch: (q) => set({ search: q }),
   setHostFilter: (h) => set({ hostFilter: h }),
   setAgentFilter: (a) => set({ agentFilter: a }),

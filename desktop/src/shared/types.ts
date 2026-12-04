@@ -346,6 +346,7 @@ export interface AppSettings {
   unread: string[]
   sidebarMode: 'recent' | 'grouped'
   browseOrder: string
+  sidebarWidth?: number
   rightPaneWidth?: number
   newDraft: {
     host: string

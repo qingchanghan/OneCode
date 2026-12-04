@@ -4,10 +4,19 @@ import { execFileSync } from 'node:child_process'
 import { app } from 'electron'
 import type { AppSettings, Session } from '@shared/types'
 
+export interface WindowBounds {
+  x: number
+  y: number
+  width: number
+  height: number
+  maximized?: boolean
+}
+
 interface StoredState {
   settings: AppSettings
   drafts: Record<string, string>
   cachedSessions: Session[]
+  windowBounds?: WindowBounds
 }
 
 const DEFAULT_SETTINGS: AppSettings = {
@@ -103,7 +112,8 @@ export class SettingsStore {
             newDraft: { ...DEFAULT_SETTINGS.newDraft, ...(parsed.settings?.newDraft || {}) }
           },
           drafts: parsed.drafts || {},
-          cachedSessions: Array.isArray(parsed.cachedSessions) ? parsed.cachedSessions : []
+          cachedSessions: Array.isArray(parsed.cachedSessions) ? parsed.cachedSessions : [],
+          windowBounds: parsed.windowBounds
         }
       }
     } catch {}
@@ -159,6 +169,16 @@ export class SettingsStore {
   setCachedSessions(sessions: Session[]): void {
     this.state.cachedSessions = sessions.slice(0, 600)
     this.scheduleFlush()
+  }
+
+  getWindowBounds(): WindowBounds | undefined {
+    return this.state.windowBounds
+  }
+
+  setWindowBounds(bounds: WindowBounds, immediate = false): void {
+    this.state.windowBounds = bounds
+    if (immediate) this.flushNow()
+    else this.scheduleFlush()
   }
 
   private scheduleFlush(): void {
