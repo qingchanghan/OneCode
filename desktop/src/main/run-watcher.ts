@@ -1,3 +1,6 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import { createRequire } from 'node:module'
 import { EventEmitter } from 'node:events'
 import { app, Notification } from 'electron'
 import { canControlSession, machineLabel, sessionKey, type History, type Session } from '@shared/types'
@@ -5,6 +8,23 @@ import { shortTitle } from '@shared/format'
 import type { HostConnectionPool } from './host-pool'
 import { dispatchWebhooks } from './notify-webhook'
 import type { SettingsStore } from './settings'
+
+interface NativeMacNotifier {
+  init: (onClick: (sessionKey: string) => void) => boolean
+  send: (title: string, subtitle: string, body: string, silent: boolean, sessionKey: string) => boolean
+}
+
+function loadNativeMacNotifier(): NativeMacNotifier | null {
+  if (process.platform !== 'darwin' || !app.isPackaged) return null
+  try {
+    const modPath = path.join(process.resourcesPath || '', 'Engine', 'onecode_notify.node')
+    if (!fs.existsSync(modPath)) return null
+    const req = createRequire(import.meta.url)
+    return req(modPath) as NativeMacNotifier
+  } catch {
+    return null
+  }
+}
 
 function cleanSummary(raw?: string | null, maxLen = 140): string {
   if (!raw) return ''
@@ -32,6 +52,7 @@ export class RunWatcher extends EventEmitter {
   private visibleKey: string | null = null
   private timer: NodeJS.Timeout | null = null
   private seededInitialQuestions = false
+  private nativeNotifier: NativeMacNotifier | null = null
 
   constructor(
     private pool: HostConnectionPool,
@@ -39,6 +60,46 @@ export class RunWatcher extends EventEmitter {
     private isWindowFocused: () => boolean = () => false
   ) {
     super()
+    this.nativeNotifier = loadNativeMacNotifier()
+    if (this.nativeNotifier) {
+      this.nativeNotifier.init((key) => {
+        if (key) this.emit('open', key)
+      })
+    }
+  }
+
+  private showDesktopNotification(opts: {
+    title: string
+    subtitle: string
+    body: string
+    silent: boolean
+    sessionKey?: string
+    critical?: boolean
+  }): boolean {
+    if (this.nativeNotifier) {
+      try {
+        return this.nativeNotifier.send(
+          opts.title,
+          opts.subtitle,
+          opts.body,
+          opts.silent,
+          opts.sessionKey || ''
+        )
+      } catch {}
+    }
+    if (Notification.isSupported()) {
+      const n = new Notification({
+        title: opts.title,
+        subtitle: opts.subtitle,
+        body: opts.body,
+        silent: opts.silent,
+        urgency: opts.critical ? 'critical' : 'normal'
+      })
+      if (opts.sessionKey) n.on('click', () => this.emit('open', opts.sessionKey))
+      n.show()
+      return true
+    }
+    return false
   }
 
   getRunningKeys(): string[] {
@@ -248,16 +309,13 @@ export class RunWatcher extends EventEmitter {
     const subtitle = `${session.agent} · ${machineLabel(session.host)} 回复完成`
     const body = showPreview ? summary || '新回复已就绪，点击查看' : '收到一条新回复，点击查看'
 
-    if (Notification.isSupported()) {
-      const n = new Notification({
-        title,
-        subtitle,
-        body,
-        silent: cfg.notifySound === false
-      })
-      n.on('click', () => this.emit('open', key))
-      n.show()
-    }
+    this.showDesktopNotification({
+      title,
+      subtitle,
+      body,
+      silent: cfg.notifySound === false,
+      sessionKey: key
+    })
 
     if (cfg.notifyWebhooks?.length) {
       void dispatchWebhooks(cfg.notifyWebhooks, {
@@ -284,17 +342,14 @@ export class RunWatcher extends EventEmitter {
     const subtitle = `${session.agent} · ${machineLabel(session.host)} 等待你的回答`
     const body = showPreview ? cleanSummary(question) || 'Agent 正在等待你的确认' : '收到一条新的 Agent 提问，点击回答'
 
-    if (Notification.isSupported()) {
-      const n = new Notification({
-        title,
-        subtitle,
-        body,
-        silent: cfg.notifySound === false,
-        urgency: 'critical'
-      })
-      n.on('click', () => this.emit('open', key))
-      n.show()
-    }
+    this.showDesktopNotification({
+      title,
+      subtitle,
+      body,
+      silent: cfg.notifySound === false,
+      sessionKey: key,
+      critical: true
+    })
 
     if (cfg.notifyWebhooks?.length) {
       void dispatchWebhooks(cfg.notifyWebhooks, {
@@ -315,17 +370,12 @@ export class RunWatcher extends EventEmitter {
     webhooks: Array<{ url: string; provider: string; ok: boolean; error?: string }>
   }> {
     const cfg = this.settings.getSettings()
-    let localShown = false
-    if (Notification.isSupported()) {
-      const n = new Notification({
-        title: 'OneCode 通知测试',
-        subtitle: '新回复与 Agent 提问提醒已就绪',
-        body: '当你切换窗口、后台运行或收到 Agent 提问时，将第一时间在这里提醒你。',
-        silent: cfg.notifySound === false
-      })
-      n.show()
-      localShown = true
-    }
+    const localShown = this.showDesktopNotification({
+      title: 'OneCode 通知测试',
+      subtitle: '新回复与 Agent 提问提醒已就绪',
+      body: '当你切换窗口、后台运行或收到 Agent 提问时，将第一时间在这里提醒你。',
+      silent: cfg.notifySound === false
+    })
     const webhooks = await dispatchWebhooks(cfg.notifyWebhooks || [], {
       event: 'test',
       title: 'OneCode 推送测试成功',

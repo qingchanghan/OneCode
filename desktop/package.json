@@ -10,7 +10,7 @@
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
     "start": "electron-vite preview",
     "build:ios-web": "vite build --config vite.mobile.config.ts",
-    "pack:mac": "electron-vite build && electron-builder --mac dir && codesign --force --deep --sign - dist/mac-arm64/OneCode.app"
+    "pack:mac": "electron-vite build && electron-builder --mac dir && sh build/sign-mac.sh"
   },
   "dependencies": {
     "@codemirror/commands": "^6.8.1",

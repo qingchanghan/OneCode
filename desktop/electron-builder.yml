@@ -1,4 +1,4 @@
-appId: dev.harnessdesk.mac
+appId: com.qingchanghan.onecode.mac
 productName: OneCode
 directories:
   buildResources: build
