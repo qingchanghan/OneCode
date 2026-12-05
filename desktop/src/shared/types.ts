@@ -340,6 +340,10 @@ export interface AppSettings {
   readingSize: number
   wideReading: boolean
   notifyReplies: boolean
+  notifyQuestions?: boolean
+  notifyPreview?: boolean
+  notifySound?: boolean
+  notifyWebhooks?: string[]
   dockBadge: boolean
   pins: string[]
   hidden: string[]

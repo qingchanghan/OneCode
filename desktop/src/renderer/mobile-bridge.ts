@@ -93,6 +93,7 @@ if (!window.onecode && window.webkit?.messageHandlers?.onecode) {
   const mobileApi: Window['onecode'] = {
     bootstrap: () => invoke('state:bootstrap'),
     updateSettings: (patch) => invoke('settings:update', patch),
+    testNotification: () => invoke('notify:test'),
     setDraft: (key, text) => invoke('drafts:set', key, text),
 
     listSessions: (hosts) => invoke('host:list', hosts || []),
@@ -133,6 +134,7 @@ if (!window.onecode && window.webkit?.messageHandlers?.onecode) {
     onHistoryPush: (cb) => on('stream:history', cb),
     onDeltaPush: (cb) => on('stream:delta', cb),
     onRunningChange: (cb) => on('stream:running', cb),
+    onQuestionsChange: (cb) => on('stream:questions', cb),
     onSessionFinished: (cb) => on('stream:finished', cb),
     onOpenSession: (cb) => on('ui:open-session', cb),
     onMenuCommand: (cb) => on('ui:command', cb),

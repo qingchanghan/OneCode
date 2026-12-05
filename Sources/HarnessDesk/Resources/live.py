@@ -167,6 +167,63 @@ async def new_codex_thread(rpc, cwd):
         pass
     return {"id":sid}
 
+def codex_pending_question(sid):
+    """Fast (<1 ms) tail check of a Codex thread's rollout JSONL for an unanswered request_user_input* call."""
+    home = Path(os.getenv("CODEX_HOME") or Path.home() / ".codex")
+    rollout = None
+    for db_path in sorted(home.glob("state_*.sqlite"), reverse=True):
+        try:
+            con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+            row = con.execute("SELECT rollout_path FROM threads WHERE id = ?", (sid,)).fetchone()
+            con.close()
+            if row and row[0]:
+                rollout = Path(row[0])
+                break
+        except Exception:
+            continue
+    if not rollout or not rollout.is_file():
+        return None
+    try:
+        size = rollout.stat().st_size
+        with rollout.open("rb") as f:
+            if size > 65536:
+                f.seek(size - 65536)
+                f.readline()
+            tail = f.read().decode("utf-8", errors="ignore")
+    except OSError:
+        return None
+    pending = None
+    for line in tail.splitlines():
+        if "request_user_input" not in line and "send_user_message_question_reply" not in line and '"role":"user"' not in line:
+            continue
+        try:
+            rec = json.loads(line)
+        except Exception:
+            continue
+        p = rec.get("payload") or {}
+        if rec.get("type") == "response_item" and p.get("type") in ("function_call", "custom_tool_call"):
+            name = str(p.get("name") or "")
+            if name in ("request_user_input_async", "request_user_input"):
+                try:
+                    args = json.loads(p.get("arguments") or p.get("input") or "{}")
+                except Exception:
+                    args = {}
+                qs = args.get("questions") or []
+                if isinstance(qs, list) and qs and isinstance(qs[0], dict):
+                    prompt = str(qs[0].get("question") or qs[0].get("title") or "").strip()
+                    if prompt and p.get("call_id"):
+                        pending = {"callId": str(p["call_id"]), "question": prompt[:240]}
+        elif rec.get("type") == "response_item" and p.get("type") == "message" and p.get("role") == "user":
+            txt = ""
+            for b in (p.get("content") or []):
+                if isinstance(b, dict) and isinstance(b.get("text"), str):
+                    txt += b["text"]
+            t = txt.strip()
+            if "send_user_message_question_reply" in t or (t and not t.startswith("<") and not t.startswith("Current runtime context") and not t.startswith("Time sampled")):
+                pending = None
+    return pending
+
+
 def codex_recently_written_externally(sid, seconds=6):
     """Detect whether native Codex Desktop just wrote to this unloaded thread in the last few seconds."""
     home = Path(os.getenv("CODEX_HOME") or Path.home()/".codex")
@@ -750,12 +807,23 @@ async def dispatch(req, reuse_http=False):
     if req.get("op") == "ping":
         return {"pong": True}
     if req.get("op") == "batchStatus":
-        # Fast multi-session status check over one persistent connection (0.3 ms/DSH session, concurrent Codex checks).
+        # Fast multi-session status + pending-question check over one persistent connection.
         items = req.get("sessions") or []
         async def one(item):
             try:
                 r = await asyncio.wait_for(dispatch({"op": "status", "agent": item["agent"], "id": item["id"]}, reuse_http=reuse_http), 6)
-                return {"agent": item["agent"], "id": item["id"], "connected": bool(r.get("connected")), "running": bool(r.get("running"))}
+                pq = None
+                pqs = r.get("pendingQuestions")
+                if isinstance(pqs, list) and pqs:
+                    first = pqs[0]
+                    q0 = (first.get("questions") or [{}])[0]
+                    if first.get("callId") and q0.get("question"):
+                        pq = {"callId": str(first["callId"]), "question": str(q0["question"])[:240]}
+                elif item["agent"] == "Codex":
+                    pq = codex_pending_question(item["id"])
+                out = {"agent": item["agent"], "id": item["id"], "connected": bool(r.get("connected")), "running": bool(r.get("running"))}
+                if pq: out["pendingQuestion"] = pq
+                return out
             except Exception:
                 return {"agent": item["agent"], "id": item["id"], "connected": False, "running": False}
         results = await asyncio.gather(*(one(x) for x in items[:30]))

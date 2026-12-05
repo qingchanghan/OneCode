@@ -1,19 +1,42 @@
 import { EventEmitter } from 'node:events'
 import { app, Notification } from 'electron'
-import { canControlSession, machineLabel, sessionKey, type Session } from '@shared/types'
+import { canControlSession, machineLabel, sessionKey, type History, type Session } from '@shared/types'
 import { shortTitle } from '@shared/format'
 import type { HostConnectionPool } from './host-pool'
+import { dispatchWebhooks } from './notify-webhook'
 import type { SettingsStore } from './settings'
+
+function cleanSummary(raw?: string | null, maxLen = 140): string {
+  if (!raw) return ''
+  return raw
+    .replace(/```[\s\S]*?```/g, '[代码]')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, '[图片]')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/[#>*_~]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen)
+}
+
+function buildDeepLink(session: Session): string {
+  const qs = new URLSearchParams({ host: session.host, agent: session.agent, id: session.id })
+  return `onecode://open?${qs.toString()}`
+}
 
 export class RunWatcher extends EventEmitter {
   private running = new Set<string>()
   private tracked = new Map<string, Session>()
+  private pendingQuestions = new Map<string, { callId: string; question: string }>()
+  private notifiedQuestionIds = new Set<string>()
   private visibleKey: string | null = null
   private timer: NodeJS.Timeout | null = null
+  private seededInitialQuestions = false
 
   constructor(
     private pool: HostConnectionPool,
-    private settings: SettingsStore
+    private settings: SettingsStore,
+    private isWindowFocused: () => boolean = () => false
   ) {
     super()
   }
@@ -22,38 +45,75 @@ export class RunWatcher extends EventEmitter {
     return [...this.running]
   }
 
+  getPendingQuestionKeys(): string[] {
+    return [...this.pendingQuestions.keys()]
+  }
+
   setVisible(key: string | null): void {
     this.visibleKey = key
   }
 
-  observe(session: Session, isRunning: boolean, lastReply?: string): void {
+  private isActivelyViewing(key: string): boolean {
+    return this.visibleKey === key && this.isWindowFocused()
+  }
+
+  observe(
+    session: Session,
+    isRunning: boolean,
+    lastReply?: string,
+    pendingQuestion?: { callId: string; question: string } | null
+  ): void {
     const key = sessionKey(session)
+    this.tracked.set(key, session)
+    if (pendingQuestion) {
+      this.observeQuestion(session, pendingQuestion)
+    } else if (this.pendingQuestions.delete(key)) {
+      this.emitQuestions()
+    }
+
     if (isRunning) {
       const added = !this.running.has(key)
       this.running.add(key)
-      this.tracked.set(key, session)
       this.ensureLoop()
       if (added) this.emitChange()
     } else if (this.running.delete(key)) {
-      this.tracked.delete(key)
       this.emitChange()
-      this.notifyFinished(session, lastReply)
+      void this.notifyFinished(session, lastReply)
     }
   }
 
+  private observeQuestion(session: Session, q: { callId: string; question: string }): void {
+    const key = sessionKey(session)
+    const prev = this.pendingQuestions.get(key)
+    const changed = !prev || prev.callId !== q.callId
+    this.pendingQuestions.set(key, q)
+    if (changed) this.emitQuestions()
+
+    const dedupeId = `${key}:${q.callId}`
+    if (this.notifiedQuestionIds.has(dedupeId)) return
+    this.notifiedQuestionIds.add(dedupeId)
+    // On first launch scan, seed existing historical unanswered questions without spamming old alerts
+    if (!this.seededInitialQuestions) return
+    void this.notifyQuestion(session, q.question)
+  }
+
   async probeRecent(sessions: Session[]): Promise<void> {
-    const cutoff = Date.now() - 25 * 60 * 1000
+    const cutoff = Date.now() - 30 * 60 * 1000
     const recent = sessions.filter((s) => canControlSession(s) && s.updated >= cutoff)
-    if (!recent.length) return
+    if (!recent.length) {
+      this.seededInitialQuestions = true
+      return
+    }
     const byHost = new Map<string, Session[]>()
     for (const s of recent) {
       const list = byHost.get(s.host) || []
-      if (list.length < 12) {
+      if (list.length < 14) {
         list.push(s)
         byHost.set(s.host, list)
       }
     }
     let changed = false
+    const finishedList: Session[] = []
     await Promise.all(
       [...byHost.entries()].map(async ([host, list]) => {
         const map = await this.pool.batchStatus(
@@ -62,25 +122,35 @@ export class RunWatcher extends EventEmitter {
         )
         for (const s of list) {
           const key = sessionKey(s)
-          const isRunning = map[key] === true
-          if (isRunning) {
+          const row = map[key]
+          if (!row) continue
+          this.tracked.set(key, s)
+          if (row.pendingQuestion) {
+            this.observeQuestion(s, row.pendingQuestion)
+          } else if (this.pendingQuestions.delete(key)) {
+            this.emitQuestions()
+          }
+          if (row.running) {
             if (!this.running.has(key)) changed = true
             this.running.add(key)
-            this.tracked.set(key, s)
             this.ensureLoop()
           } else if (this.running.delete(key)) {
-            this.tracked.delete(key)
             changed = true
+            finishedList.push(s)
           }
         }
       })
     )
+    this.seededInitialQuestions = true
     if (changed) this.emitChange()
+    for (const s of finishedList) {
+      void this.notifyFinished(s)
+    }
   }
 
   private ensureLoop(): void {
     if (this.timer) return
-    this.timer = setInterval(() => void this.tick(), 6_000)
+    this.timer = setInterval(() => void this.tick(), 5_000)
   }
 
   private async tick(): Promise<void> {
@@ -91,10 +161,14 @@ export class RunWatcher extends EventEmitter {
       }
       return
     }
-    const background = [...this.tracked.values()].filter((s) => sessionKey(s) !== this.visibleKey)
-    if (!background.length) return
+    // Check ALL running sessions (including the open session when window is unfocused/minimized!)
+    const activeSessions = [...this.running]
+      .map((k) => this.tracked.get(k))
+      .filter((s): s is Session => Boolean(s))
+    if (!activeSessions.length) return
+
     const byHost = new Map<string, Session[]>()
-    for (const s of background) {
+    for (const s of activeSessions) {
       const arr = byHost.get(s.host) || []
       arr.push(s)
       byHost.set(s.host, arr)
@@ -107,40 +181,162 @@ export class RunWatcher extends EventEmitter {
       )
       for (const s of list) {
         const key = sessionKey(s)
-        if (map[key] === false && this.running.delete(key)) {
-          this.tracked.delete(key)
+        const row = map[key]
+        if (!row) continue
+        if (row.pendingQuestion) {
+          this.observeQuestion(s, row.pendingQuestion)
+        } else if (this.pendingQuestions.delete(key)) {
+          this.emitQuestions()
+        }
+        if (!row.running && this.running.delete(key)) {
           changed = true
-          this.notifyFinished(s)
+          void this.notifyFinished(s)
         }
       }
     }
     if (changed) this.emitChange()
   }
 
-  private emitChange(): void {
-    const keys = this.getRunningKeys()
-    if (process.platform === 'darwin' && app.dock) {
-      const show = this.settings.getSettings().dockBadge
-      app.dock.setBadge(show && keys.length > 0 ? String(keys.length) : '')
+  private async fetchLatestReplySummary(session: Session): Promise<string> {
+    try {
+      const h = await this.pool.queryChannel(session.host).call<History>(
+        { op: 'history', agent: session.agent, id: session.id, limit: 16 },
+        8_000
+      )
+      const last = (h.items || [])
+        .slice()
+        .reverse()
+        .find((e) => e.kind === 'assistant' && !e.activityType && e.text?.trim())
+      return cleanSummary(last?.text)
+    } catch {
+      return ''
     }
-    this.emit('change', keys)
   }
 
-  private notifyFinished(session: Session, reply?: string): void {
+  private updateDockBadge(): void {
+    if (process.platform !== 'darwin' || !app.dock) return
+    const show = this.settings.getSettings().dockBadge
+    const count = this.pendingQuestions.size > 0 ? this.pendingQuestions.size : this.running.size
+    app.dock.setBadge(show && count > 0 ? String(count) : '')
+  }
+
+  private emitChange(): void {
+    this.updateDockBadge()
+    this.emit('change', this.getRunningKeys())
+  }
+
+  private emitQuestions(): void {
+    this.updateDockBadge()
+    this.emit('questions', this.getPendingQuestionKeys())
+  }
+
+  private async notifyFinished(session: Session, reply?: string): Promise<void> {
     const key = sessionKey(session)
-    if (this.visibleKey !== key) {
+    if (!this.isActivelyViewing(key)) {
       this.emit('finished', key)
     }
-    if (!this.settings.getSettings().notifyReplies) return
-    if (this.visibleKey === key) return
-    if (!Notification.isSupported()) return
-    const n = new Notification({
-      title: shortTitle(session),
-      subtitle: `${session.agent} · ${machineLabel(session.host)} 已完成`,
-      body: reply ? reply.replace(/[#*`>_]/g, '').slice(0, 160) : '回复已就绪，点击查看'
+    const cfg = this.settings.getSettings()
+    if (!cfg.notifyReplies) return
+    if (this.isActivelyViewing(key)) return
+
+    const showPreview = cfg.notifyPreview !== false
+    let summary = showPreview ? cleanSummary(reply) : ''
+    if (showPreview && !summary) {
+      summary = await this.fetchLatestReplySummary(session)
+    }
+    const title = shortTitle(session)
+    const subtitle = `${session.agent} · ${machineLabel(session.host)} 回复完成`
+    const body = showPreview ? summary || '新回复已就绪，点击查看' : '收到一条新回复，点击查看'
+
+    if (Notification.isSupported()) {
+      const n = new Notification({
+        title,
+        subtitle,
+        body,
+        silent: cfg.notifySound === false
+      })
+      n.on('click', () => this.emit('open', key))
+      n.show()
+    }
+
+    if (cfg.notifyWebhooks?.length) {
+      void dispatchWebhooks(cfg.notifyWebhooks, {
+        event: 'reply_finished',
+        title,
+        subtitle,
+        body,
+        host: session.host,
+        agent: session.agent,
+        sessionId: session.id,
+        deepLink: buildDeepLink(session)
+      })
+    }
+  }
+
+  private async notifyQuestion(session: Session, question: string): Promise<void> {
+    const key = sessionKey(session)
+    const cfg = this.settings.getSettings()
+    if (cfg.notifyQuestions === false) return
+    if (this.isActivelyViewing(key)) return
+
+    const showPreview = cfg.notifyPreview !== false
+    const title = `❓ ${shortTitle(session)}`
+    const subtitle = `${session.agent} · ${machineLabel(session.host)} 等待你的回答`
+    const body = showPreview ? cleanSummary(question) || 'Agent 正在等待你的确认' : '收到一条新的 Agent 提问，点击回答'
+
+    if (Notification.isSupported()) {
+      const n = new Notification({
+        title,
+        subtitle,
+        body,
+        silent: cfg.notifySound === false,
+        urgency: 'critical'
+      })
+      n.on('click', () => this.emit('open', key))
+      n.show()
+    }
+
+    if (cfg.notifyWebhooks?.length) {
+      void dispatchWebhooks(cfg.notifyWebhooks, {
+        event: 'question_asked',
+        title,
+        subtitle,
+        body,
+        host: session.host,
+        agent: session.agent,
+        sessionId: session.id,
+        deepLink: buildDeepLink(session)
+      })
+    }
+  }
+
+  async sendTestNotification(): Promise<{
+    localShown: boolean
+    webhooks: Array<{ url: string; provider: string; ok: boolean; error?: string }>
+  }> {
+    const cfg = this.settings.getSettings()
+    let localShown = false
+    if (Notification.isSupported()) {
+      const n = new Notification({
+        title: 'OneCode 通知测试',
+        subtitle: '新回复与 Agent 提问提醒已就绪',
+        body: '当你切换窗口、后台运行或收到 Agent 提问时，将第一时间在这里提醒你。',
+        silent: cfg.notifySound === false
+      })
+      n.show()
+      localShown = true
+    }
+    const webhooks = await dispatchWebhooks(cfg.notifyWebhooks || [], {
+      event: 'test',
+      title: 'OneCode 推送测试成功',
+      subtitle: '已连通新回复与提问实时推送',
+      body: '后续在收到新回复或 Agent 提问时，将自动把标题与摘要推送到此通道。',
+      host: 'local',
+      agent: 'OneCode',
+      sessionId: 'test',
+      deepLink: 'onecode://open'
     })
-    n.on('click', () => this.emit('open', sessionKey(session)))
-    n.show()
+    return { localShown, webhooks }
   }
 
   stop(): void {

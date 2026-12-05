@@ -1,6 +1,7 @@
 import PhotosUI
 import SwiftUI
 import UIKit
+import UserNotifications
 @preconcurrency import WebKit
 
 /// Serves the offline bundled React/TS static files (`index.html`, `mobile.js`, `mobile.css`)
@@ -44,7 +45,7 @@ private final class OneCodeBundleSchemeHandler: NSObject, WKURLSchemeHandler {
 /// Bridges the shared React/TS `window.onecode` API directly to the native iOS E2EE `PhoneRelay`,
 /// `PairingKeychain`, `PHPickerViewController`, `UIImpactFeedbackGenerator`, and persistent local store.
 @MainActor
-final class MobileWebBridge: NSObject, ObservableObject, WKScriptMessageHandler, PHPickerViewControllerDelegate {
+final class MobileWebBridge: NSObject, ObservableObject, WKScriptMessageHandler, PHPickerViewControllerDelegate, UNUserNotificationCenterDelegate {
     weak var webView: WKWebView?
     let model: WorkspaceModel
     var onOpenPairing: () -> Void = {}
@@ -58,6 +59,10 @@ final class MobileWebBridge: NSObject, ObservableObject, WKScriptMessageHandler,
     private var subAfter: String?
     private var pollTask: Task<Void, Never>?
     private var runningKeys: Set<String> = []
+    private var pendingQuestionKeys: Set<String> = []
+    private var notifiedQuestionIds: Set<String> = []
+    private var seededInitialQuestions = false
+    private var sessionMetaByKey: [String: (title: String, host: String, agent: String, id: String)] = [:]
     private var imagePickerContinuation: CheckedContinuation<[[String: String]], Never>?
 
     private static let settingsKey = "onecode.mobile.settings.v1"
@@ -66,6 +71,64 @@ final class MobileWebBridge: NSObject, ObservableObject, WKScriptMessageHandler,
 
     init(model: WorkspaceModel) {
         self.model = model
+        super.init()
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        center.requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification
+    ) async -> UNNotificationPresentationOptions {
+        [.banner, .sound, .list]
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse
+    ) async {
+        let key = response.notification.request.content.userInfo["sessionKey"] as? String
+        if let key, !key.isEmpty {
+            await MainActor.run {
+                self.emit(event: "ui:open-session", payload: key)
+            }
+        }
+    }
+
+    func handleDeepLink(_ url: URL) {
+        guard url.scheme == "onecode",
+              let comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return }
+        let items = comps.queryItems ?? []
+        let host = items.first(where: { $0.name == "host" })?.value ?? ""
+        let agent = items.first(where: { $0.name == "agent" })?.value ?? ""
+        let sid = items.first(where: { $0.name == "id" })?.value ?? ""
+        if !host.isEmpty && !agent.isEmpty && !sid.isEmpty {
+            emit(event: "ui:open-session", payload: "\(host)\u{1F}\(agent)\u{1F}\(sid)")
+        } else if !sid.isEmpty {
+            emit(event: "ui:open-session", payload: sid)
+        }
+    }
+
+    private func postLocalNotification(title: String, subtitle: String, body: String, sessionKey: String) {
+        let cfg = loadSettings()
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.subtitle = subtitle
+        content.body = body
+        if (cfg["notifySound"] as? Bool) ?? true {
+            content.sound = .default
+        }
+        content.userInfo = ["sessionKey": sessionKey]
+        let req = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
+    }
+
+    private func updateAppBadge() {
+        let cfg = loadSettings()
+        let unread = (cfg["unread"] as? [String])?.count ?? 0
+        let count = max(pendingQuestionKeys.count, unread)
+        UNUserNotificationCenter.current().setBadgeCount(count, withCompletionHandler: nil)
     }
 
     func stopPolling() {
@@ -109,6 +172,10 @@ final class MobileWebBridge: NSObject, ObservableObject, WKScriptMessageHandler,
             "readingSize": 14.5,
             "wideReading": false,
             "notifyReplies": true,
+            "notifyQuestions": true,
+            "notifyPreview": true,
+            "notifySound": true,
+            "notifyWebhooks": [],
             "dockBadge": false,
             "pins": [],
             "hidden": [],
@@ -179,14 +246,25 @@ final class MobileWebBridge: NSObject, ObservableObject, WKScriptMessageHandler,
                 "drafts": loadDrafts(),
                 "cachedSessions": loadCachedSessions(),
                 "running": Array(runningKeys),
+                "pendingQuestionKeys": Array(pendingQuestionKeys),
                 "systemDark": isDark
             ]
+
+        case "notify:test":
+            postLocalNotification(
+                title: "OneCode 通知测试",
+                subtitle: "新回复与 Agent 提问提醒已就绪",
+                body: "收到新回复或 Agent 提问时，将第一时间在 iPhone 上弹出提醒。",
+                sessionKey: ""
+            )
+            return ["localShown": true, "webhooks": []]
 
         case "settings:update":
             let patch = args.first as? [String: Any] ?? [:]
             var cur = loadSettings()
             for (k, v) in patch { cur[k] = v }
             saveSettings(cur)
+            updateAppBadge()
             return cur
 
         case "drafts:set":
@@ -257,11 +335,53 @@ final class MobileWebBridge: NSObject, ObservableObject, WKScriptMessageHandler,
                 s["hosts"] = allHostNames
                 saveSettings(s)
             }
-            // Detect sessions that finished since last poll -> fire independent OneCode unread dot
+            // Detect sessions that finished or received a new pending question since last poll
+            var nextPQKeys: Set<String> = []
+            let cfg = loadSettings()
+            let notifyReplies = (cfg["notifyReplies"] as? Bool) ?? true
+            let notifyQuestions = (cfg["notifyQuestions"] as? Bool) ?? true
+            let notifyPreview = (cfg["notifyPreview"] as? Bool) ?? true
+            for s in allSessions {
+                guard let h = s["host"] as? String, let ag = s["agent"] as? String, let sid = s["id"] as? String else { continue }
+                let k = "\(h)\u{1F}\(ag)\u{1F}\(sid)"
+                let title = (s["title"] as? String) ?? sid
+                sessionMetaByKey[k] = (title: title, host: h, agent: ag, id: sid)
+                if let pq = s["pendingQuestion"] as? [String: Any],
+                   let callId = pq["callId"] as? String, !callId.isEmpty {
+                    nextPQKeys.insert(k)
+                    let dedupe = "\(k):\(callId)"
+                    if !notifiedQuestionIds.contains(dedupe) {
+                        notifiedQuestionIds.insert(dedupe)
+                        if seededInitialQuestions && notifyQuestions && k != visibleSessionKey {
+                            let qText = (pq["question"] as? String) ?? "Agent 正在等待你的回答"
+                            postLocalNotification(
+                                title: "❓ \(title)",
+                                subtitle: "\(ag) · \(h) 等待你的回答",
+                                body: notifyPreview ? String(qText.prefix(140)) : "收到一条新的 Agent 提问，点击回答",
+                                sessionKey: k
+                            )
+                        }
+                    }
+                }
+            }
+            seededInitialQuestions = true
+            if nextPQKeys != pendingQuestionKeys {
+                pendingQuestionKeys = nextPQKeys
+                emit(event: "stream:questions", payload: Array(pendingQuestionKeys))
+            }
             for prev in runningKeys where !nextRunning.contains(prev) && prev != visibleSessionKey {
                 emit(event: "stream:finished", payload: prev)
+                if notifyReplies, let meta = sessionMetaByKey[prev] {
+                    postLocalNotification(
+                        title: meta.title,
+                        subtitle: "\(meta.agent) · \(meta.host) 回复完成",
+                        body: "新回复已就绪，点击查看",
+                        sessionKey: prev
+                    )
+                }
             }
             runningKeys = nextRunning
+            updateAppBadge()
             emit(event: "stream:running", payload: Array(runningKeys))
 
             allSessions.sort { (($0["updated"] as? Double) ?? 0) > (($1["updated"] as? Double) ?? 0) }
@@ -677,6 +797,9 @@ struct WebShellRootView: View {
         }
         .onAppear {
             bridgeHolder.bridge.onOpenPairing = { showPairing = true }
+        }
+        .onOpenURL { url in
+            bridgeHolder.bridge.handleDeepLink(url)
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active, model.relay != nil {

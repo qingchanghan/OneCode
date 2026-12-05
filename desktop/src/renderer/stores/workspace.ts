@@ -48,6 +48,7 @@ interface WorkspaceState {
   inspectorWidth: number
 
   runningKeys: Set<string>
+  pendingQuestionKeys: Set<string>
   drafts: Record<string, string>
   draftImages: Record<string, DraftImage[]>
   historyCache: Record<string, { data: History; stamp: number }>
@@ -104,6 +105,7 @@ interface WorkspaceState {
   storeInfo: (key: string, info: NativeInfo) => void
   applyDelta: (delta: LiveDelta) => void
   setRunningKeys: (keys: string[]) => void
+  setPendingQuestionKeys: (keys: string[]) => void
   setQuickSwitcherOpen: (v: boolean) => void
   setSettingsOpen: (v: boolean) => void
   setPairingOpen: (v: boolean) => void
@@ -157,6 +159,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   inspectorWidth: 320,
 
   runningKeys: new Set<string>(),
+  pendingQuestionKeys: new Set<string>(),
   drafts: {},
   draftImages: {},
   historyCache: {},
@@ -189,6 +192,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       drafts: boot.drafts,
       sessions: boot.cachedSessions,
       runningKeys: new Set(boot.running),
+      pendingQuestionKeys: new Set(boot.pendingQuestionKeys || []),
       selectedKey: initialKey,
       trail: initialKey ? [initialKey] : [],
       cursor: initialKey ? 0 : -1
@@ -535,6 +539,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   },
 
   setRunningKeys: (keys) => set({ runningKeys: new Set(keys) }),
+  setPendingQuestionKeys: (keys) => set({ pendingQuestionKeys: new Set(keys) }),
   setQuickSwitcherOpen: (v) => set({ quickSwitcherOpen: v }),
   setSettingsOpen: (v) => set({ settingsOpen: v }),
   setPairingOpen: (v) => set({ pairingOpen: v }),

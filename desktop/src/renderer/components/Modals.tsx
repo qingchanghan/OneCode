@@ -1,9 +1,21 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
-import { Plus, RefreshCw, Search, Server, Trash2, X } from 'lucide-react'
+import { Bell, Plus, RefreshCw, Search, Server, Trash2, X } from 'lucide-react'
 import { folderName, machineLabel, sessionKey } from '@shared/types'
 import { matchesSessionQuery, relativeStamp, shortTitle } from '@shared/format'
+import { isMobileShell } from '../mobile-bridge'
 import { useWorkspaceStore } from '../stores/workspace'
 import { AccentSpinner, AgentMark } from './AgentMark'
+
+function detectProviderLabel(raw: string): string {
+  const u = raw.trim().toLowerCase()
+  if (u.includes('api.day.app') || u.includes('bark')) return 'Bark'
+  if (u.includes('qyapi.weixin.qq.com')) return '企业微信'
+  if (u.includes('sctapi.ftqq.com') || u.includes('sc.ftqq.com')) return 'Server酱 · 个人微信'
+  if (u.includes('pushplus.plus')) return 'PushPlus · 个人微信'
+  if (u.includes('open.feishu.cn') || u.includes('open.larksuite.com')) return '飞书'
+  if (u.includes('oapi.dingtalk.com')) return '钉钉'
+  return 'Webhook'
+}
 
 export const QuickSwitcherModal: React.FC = () => {
   const { quickSwitcherOpen, setQuickSwitcherOpen, sessions, runningKeys, selectSession } = useWorkspaceStore()
@@ -109,8 +121,47 @@ export const SettingsModal: React.FC = () => {
   const { settingsOpen, setSettingsOpen, settings, online, updateSettings, removeHost, setAddHostOpen } = useWorkspaceStore()
   const [syncMsg, setSyncMsg] = useState('')
   const [syncingHost, setSyncingHost] = useState<string | null>(null)
+  const [webhookText, setWebhookText] = useState('')
+  const [testingNotify, setTestingNotify] = useState(false)
+  const [testResult, setTestResult] = useState('')
+  const mobile = isMobileShell()
+
+  useEffect(() => {
+    if (settingsOpen) {
+      setWebhookText((settings.notifyWebhooks || []).join('\n'))
+      setTestResult('')
+    }
+  }, [settingsOpen])
 
   if (!settingsOpen) return null
+
+  const saveWebhooks = (raw: string): string[] => {
+    const urls = raw
+      .split('\n')
+      .map((l) => l.trim())
+      .filter((l) => /^https?:\/\//i.test(l))
+    void updateSettings({ notifyWebhooks: urls })
+    return urls
+  }
+
+  const runNotifyTest = async (): Promise<void> => {
+    setTestingNotify(true)
+    setTestResult('')
+    saveWebhooks(webhookText)
+    try {
+      const res = await window.onecode.testNotification()
+      const parts: string[] = []
+      if (res.localShown) parts.push('本机系统通知已发送')
+      for (const w of res.webhooks || []) {
+        parts.push(w.ok ? `${w.provider} 推送成功` : `${w.provider} 失败（${w.error || '请检查链接'}）`)
+      }
+      setTestResult(parts.join(' · ') || '已触发测试')
+    } catch (err) {
+      setTestResult(err instanceof Error ? err.message : String(err))
+    } finally {
+      setTestingNotify(false)
+    }
+  }
 
   const syncHost = async (host: string): Promise<void> => {
     setSyncingHost(host)
@@ -186,28 +237,104 @@ export const SettingsModal: React.FC = () => {
             />
           </div>
 
-          {/* Toggles */}
+          {/* Layout & Notification toggles */}
           <div className="space-y-3 pt-2 border-t" style={{ borderColor: 'var(--border)' }}>
+            {!mobile && (
+              <label className="flex items-center justify-between cursor-pointer">
+                <div>
+                  <div className="font-medium">宽屏排版</div>
+                  <div className="text-[11.5px]" style={{ color: 'var(--text-3)' }}>将正文阅读区从 780px 展开至 1160px</div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={settings.wideReading}
+                  onChange={(e) => void updateSettings({ wideReading: e.target.checked })}
+                  className="w-4 h-4 accent-[var(--accent)]"
+                />
+              </label>
+            )}
+
+            <div className="pt-1 flex items-center justify-between">
+              <div className="inline-flex items-center gap-1.5 font-semibold text-[12.5px]" style={{ color: 'var(--text-2)' }}>
+                <Bell size={13} style={{ color: 'var(--accent)' }} />
+                <span>通知与推送</span>
+              </div>
+              <button
+                disabled={testingNotify}
+                onClick={() => void runNotifyTest()}
+                className="px-2.5 h-6 rounded-[6px] border text-[11.5px] font-medium hover:bg-[var(--hover)] disabled:opacity-50"
+                style={{ borderColor: 'var(--border-strong)', color: 'var(--accent)' }}
+              >
+                {testingNotify ? '发送中…' : '发送测试通知'}
+              </button>
+            </div>
+
             {(
               [
-                ['wideReading', '宽屏排版', '将正文阅读区从 780px 展开至 1160px'],
-                ['notifyReplies', '回复完成通知', '后台会话执行结束时发送 macOS 系统通知'],
-                ['dockBadge', 'Dock 图标显示回复中计数', '在程序坞图标右上角展示正在执行的会话数']
-              ] as const
-            ).map(([field, title, desc]) => (
+                ['notifyReplies', '新回复完成时通知', '后台会话或窗口未聚焦时收到新回复立即提醒', true],
+                ['notifyQuestions', '收到 Agent 提问时通知', 'Codex / DeepSeek Harness 等待你确认或回答时强提醒', true],
+                ['notifyPreview', '通知附带标题与正文摘要', '关闭后仅提示有新消息，隐藏正文内容保护隐私', true],
+                ['notifySound', '通知提示音', '弹出系统通知时播放提示音', true],
+                ...(!mobile ? ([['dockBadge', 'Dock 图标角标', '在程序坞图标右上角展示待回答 / 回复中数量', true]] as const) : [])
+              ] as Array<[keyof typeof settings, string, string, boolean]>
+            ).map(([field, title, desc, fallback]) => (
               <label key={field} className="flex items-center justify-between cursor-pointer">
-                <div>
+                <div className="pr-3">
                   <div className="font-medium">{title}</div>
                   <div className="text-[11.5px]" style={{ color: 'var(--text-3)' }}>{desc}</div>
                 </div>
                 <input
                   type="checkbox"
-                  checked={settings[field]}
+                  checked={(settings[field] as boolean | undefined) ?? fallback}
                   onChange={(e) => void updateSettings({ [field]: e.target.checked })}
-                  className="w-4 h-4 accent-[var(--accent)]"
+                  className="w-4 h-4 accent-[var(--accent)] shrink-0"
                 />
               </label>
             ))}
+
+            {!mobile && (
+              <div className="space-y-1.5 pt-1">
+                <div className="font-medium text-[12.5px]">微信 / Bark / Webhook 远程推送（每行 1 个链接）</div>
+                <div className="text-[11px] leading-relaxed" style={{ color: 'var(--text-3)' }}>
+                  自动识别：<b>Server酱</b> / <b>PushPlus</b>（直推个人微信）、<b>企业微信群机器人</b>、<b>Bark</b>（iPhone 锁屏秒推并支持点击直跳 OneCode）、飞书、钉钉或通用 Webhook。
+                </div>
+                <textarea
+                  rows={2}
+                  value={webhookText}
+                  onChange={(e) => setWebhookText(e.target.value)}
+                  onBlur={() => saveWebhooks(webhookText)}
+                  placeholder="https://sctapi.ftqq.com/xxx.send  或  https://api.day.app/你的Key/"
+                  className="w-full p-2.5 rounded-[8px] border bg-transparent font-mono text-[11.5px] outline-none resize-y"
+                  style={{ borderColor: 'var(--border-strong)', background: 'var(--subtle)' }}
+                />
+                {webhookText
+                  .split('\n')
+                  .map((l) => l.trim())
+                  .filter((l) => /^https?:\/\//i.test(l)).length > 0 && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {webhookText
+                      .split('\n')
+                      .map((l) => l.trim())
+                      .filter((l) => /^https?:\/\//i.test(l))
+                      .map((u, i) => (
+                        <span
+                          key={i}
+                          className="px-2 py-0.5 rounded-full text-[11px] font-medium"
+                          style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+                        >
+                          ✓ {detectProviderLabel(u)}
+                        </span>
+                      ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {testResult && (
+              <div className="text-[11.5px] px-2.5 py-1.5 rounded-[7px]" style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}>
+                {testResult}
+              </div>
+            )}
           </div>
 
           {/* Hosts */}

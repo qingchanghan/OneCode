@@ -60,6 +60,7 @@ export function registerIpcHandlers(
   pool.on('history', (ev) => sendToRenderer('stream:history', ev))
   pool.on('delta', (ev) => sendToRenderer('stream:delta', ev))
   watcher.on('change', (keys) => sendToRenderer('stream:running', keys))
+  watcher.on('questions', (keys) => sendToRenderer('stream:questions', keys))
   watcher.on('finished', (key) => sendToRenderer('stream:finished', key))
   watcher.on('open', (key) => {
     const win = getWindow()
@@ -76,8 +77,11 @@ export function registerIpcHandlers(
     drafts: store.getDrafts(),
     cachedSessions: store.getCachedSessions(),
     running: watcher.getRunningKeys(),
+    pendingQuestionKeys: watcher.getPendingQuestionKeys(),
     systemDark: nativeTheme.shouldUseDarkColors
   }))
+
+  ipcMain.handle('notify:test', () => watcher.sendTestNotification())
 
   ipcMain.handle('settings:update', (_e, patch: Partial<AppSettings>) => {
     const next = store.updateSettings(patch)
@@ -173,8 +177,18 @@ export function registerIpcHandlers(
     const { session, lastReply } = params
     const owner = await pool
       .liveChannel(session.host)
-      .call<{ connected: boolean; running: boolean; detail?: string; turn?: string }>({ op: 'status', agent: session.agent, id: session.id }, 25_000)
-    watcher.observe(session, Boolean(owner.running), lastReply)
+      .call<{
+        connected: boolean
+        running: boolean
+        detail?: string
+        turn?: string
+        pendingQuestions?: Array<{ callId: string; questions: Array<{ question: string }> }>
+      }>({ op: 'status', agent: session.agent, id: session.id }, 25_000)
+    const firstQ = owner.pendingQuestions?.[0]
+    const pq = firstQ?.callId && firstQ.questions?.[0]?.question
+      ? { callId: firstQ.callId, question: firstQ.questions[0].question }
+      : null
+    watcher.observe(session, Boolean(owner.running), lastReply, pq)
     return owner
   })
 

@@ -482,15 +482,23 @@ export class HostConnectionPool extends EventEmitter {
   async batchStatus(
     host: string,
     sessions: Array<{ agent: string; id: string }>
-  ): Promise<Record<string, boolean>> {
+  ): Promise<Record<string, { running: boolean; pendingQuestion?: { callId: string; question: string } }>> {
     if (!sessions.length) return {}
     try {
       const res = await this.liveChannel(host).call<{
-        statuses: Array<{ agent: string; id: string; running: boolean }>
+        statuses: Array<{
+          agent: string
+          id: string
+          running: boolean
+          pendingQuestion?: { callId: string; question: string }
+        }>
       }>({ op: 'batchStatus', sessions }, 15_000)
-      const out: Record<string, boolean> = {}
+      const out: Record<string, { running: boolean; pendingQuestion?: { callId: string; question: string } }> = {}
       for (const row of res.statuses || []) {
-        out[`${host}\u001f${row.agent}\u001f${row.id}`] = Boolean(row.running)
+        out[`${host}\u001f${row.agent}\u001f${row.id}`] = {
+          running: Boolean(row.running),
+          pendingQuestion: row.pendingQuestion
+        }
       }
       return out
     } catch {

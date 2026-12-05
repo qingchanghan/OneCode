@@ -248,7 +248,7 @@ if (!isTourRun && !app.requestSingleInstanceLock()) {
   app.whenReady().then(() => {
     store = new SettingsStore()
     pool = new HostConnectionPool()
-    watcher = new RunWatcher(pool, store)
+    watcher = new RunWatcher(pool, store, () => Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isFocused() && mainWindow.isVisible()))
     buildAppMenu()
     registerIpcHandlers(() => mainWindow, pool, watcher, store)
     mainWindow = createWindow()

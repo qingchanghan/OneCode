@@ -23,9 +23,14 @@ export interface OneCodeAPI {
     drafts: Record<string, string>
     cachedSessions: Session[]
     running: string[]
+    pendingQuestionKeys?: string[]
     systemDark: boolean
   }>
   updateSettings: (patch: Partial<AppSettings>) => Promise<AppSettings>
+  testNotification: () => Promise<{
+    localShown: boolean
+    webhooks: Array<{ url: string; provider: string; ok: boolean; error?: string }>
+  }>
   setDraft: (key: string, text: string) => Promise<boolean>
 
   listSessions: (hosts?: string[]) => Promise<SessionIndex>
@@ -83,6 +88,7 @@ export interface OneCodeAPI {
   onHistoryPush: (cb: (ev: { host: string; agent: string; id: string; data: History }) => void) => () => void
   onDeltaPush: (cb: (ev: LiveDelta) => void) => () => void
   onRunningChange: (cb: (keys: string[]) => void) => () => void
+  onQuestionsChange: (cb: (keys: string[]) => void) => () => void
   onSessionFinished: (cb: (key: string) => void) => () => void
   onOpenSession: (cb: (key: string) => void) => () => void
   onMenuCommand: (cb: (cmd: string) => void) => () => void
@@ -99,6 +105,7 @@ function listen<T>(channel: string, cb: (payload: T) => void): () => void {
 const api: OneCodeAPI = {
   bootstrap: () => ipcRenderer.invoke('state:bootstrap'),
   updateSettings: (patch) => ipcRenderer.invoke('settings:update', patch),
+  testNotification: () => ipcRenderer.invoke('notify:test'),
   setDraft: (key, text) => ipcRenderer.invoke('drafts:set', key, text),
 
   listSessions: (hosts) => ipcRenderer.invoke('host:list', hosts),
@@ -139,6 +146,7 @@ const api: OneCodeAPI = {
   onHistoryPush: (cb) => listen('stream:history', cb),
   onDeltaPush: (cb) => listen('stream:delta', cb),
   onRunningChange: (cb) => listen('stream:running', cb),
+  onQuestionsChange: (cb) => listen('stream:questions', cb),
   onSessionFinished: (cb) => listen('stream:finished', cb),
   onOpenSession: (cb) => listen('ui:open-session', cb),
   onMenuCommand: (cb) => listen('ui:command', cb),

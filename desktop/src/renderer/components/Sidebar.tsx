@@ -68,6 +68,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef, mobile = false
     cursor,
     trail,
     runningKeys,
+    pendingQuestionKeys,
     drafts,
     draftImages,
     refreshSessions,
@@ -199,6 +200,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef, mobile = false
     const k = sessionKey(s)
     const active = !mobile && !creating && k === selectedKey
     const isRunning = runningKeys.has(k)
+    const hasQuestion = pendingQuestionKeys.has(k)
     const isUnread = !active && unreadSet.has(k)
     const hasDraft = Boolean(drafts[k]?.trim() || draftImages[k]?.length)
     return (
@@ -249,7 +251,14 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef, mobile = false
           {hasMultipleHosts && s.host === 'local' && (
             <Laptop size={11} style={{ color: 'var(--accent)', opacity: 0.78 }} />
           )}
-          {isRunning ? (
+          {hasQuestion ? (
+            <span
+              className="px-1.5 py-0.5 rounded-[5px] text-[10.5px] font-semibold shrink-0"
+              style={{ background: 'rgba(233,163,76,0.18)', color: 'var(--warn)' }}
+            >
+              ? 待回答
+            </span>
+          ) : isRunning ? (
             <span className="flex items-center gap-1 text-[11px] font-medium" style={{ color: 'var(--accent)' }}>
               <AccentSpinner size={9.5} stroke={1.5} />
               回复中

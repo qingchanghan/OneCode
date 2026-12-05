@@ -63,6 +63,7 @@ class Host:
         self.slots_loop = None
         self.writing = set()
         self.running, self.running_time, self.running_task = set(), 0.0, None
+        self.pending_questions = {}
         self.index = None
         self.index_time = 0
 
@@ -76,26 +77,35 @@ class Host:
 
     async def refresh_running(self, sessions):
         try:
-            marked = await self.mark_running(sessions)
+            marked, pqs = await self.mark_running(sessions)
             self.running = {s["agent"]+"/"+s["id"] for s in marked if s.get("running")}
+            self.pending_questions = pqs
             self.running_time = time.monotonic()
         finally:
             self.running_task = None
 
     async def mark_running(self, sessions):
-        """Which of the recently active conversations are replying right now, so phones can show it
-        in the list. Only Codex/DeepSeek Harness sessions touched in the last 15 minutes are asked."""
+        """Which of the recently active conversations are replying right now or waiting for a question answer."""
         now = time.time() * 1000
-        recent = [s for s in sessions if s["agent"] in ("Codex","DeepSeek Harness") and now - s.get("updated",0) < 15*60_000
-                  and not (s["agent"]=="Codex" and sys.platform=="darwin")][:8]
+        recent = [s for s in sessions if s["agent"] in ("Codex","DeepSeek Harness") and now - s.get("updated",0) < 25*60_000][:12]
         async def probe(s):
             try:
                 state = await asyncio.wait_for(dispatch({"op":"status","agent":s["agent"],"id":s["id"]}), 4)
-                return s["agent"]+"/"+s["id"] if state.get("running") else None
+                key = s["agent"]+"/"+s["id"]
+                pq = None
+                pqs = state.get("pendingQuestions")
+                if isinstance(pqs, list) and pqs:
+                    first = pqs[0]
+                    q0 = (first.get("questions") or [{}])[0]
+                    if first.get("callId") and q0.get("question"):
+                        pq = {"callId": str(first["callId"]), "question": str(q0["question"])[:240]}
+                return key, bool(state.get("running")), pq
             except Exception:
-                return None
-        running = {key for key in await asyncio.gather(*(probe(s) for s in recent)) if key}
-        return [dict(s, running=True) if s["agent"]+"/"+s["id"] in running else s for s in sessions]
+                return s["agent"]+"/"+s["id"], False, None
+        rows = await asyncio.gather(*(probe(s) for s in recent))
+        running = {k for k, r, _ in rows if r}
+        pqs = {k: pq for k, _, pq in rows if pq}
+        return [dict(s, running=True) if s["agent"]+"/"+s["id"] in running else s for s in sessions], pqs
 
     async def run(self, rid, data):
         if abs(time.time()-int(data["ts"])) > 90:
@@ -115,7 +125,14 @@ class Host:
                 # The very first list waits briefly, so a phone's first screen already shows what is replying.
                 try: await asyncio.wait_for(asyncio.shield(self.running_task), 2.5)
                 except (asyncio.TimeoutError, Exception): pass
-            return {"host":self.config["name"], "sessions":[dict(s, running=True) if s["agent"]+"/"+s["id"] in self.running else s for s in self.index]}
+            out_sessions = []
+            for s in self.index:
+                k = s["agent"]+"/"+s["id"]
+                extra = {}
+                if k in self.running: extra["running"] = True
+                if k in self.pending_questions: extra["pendingQuestion"] = self.pending_questions[k]
+                out_sessions.append(dict(s, **extra) if extra else s)
+            return {"host":self.config["name"], "sessions":out_sessions}
         if op=="folders":
             return await asyncio.to_thread(query,"local",{"op":"folders","path":data.get("project") or "~"})
         if op=="searchAll":

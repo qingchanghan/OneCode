@@ -718,6 +718,7 @@ export const App: React.FC = () => {
     storeHistory,
     applyDelta,
     setRunningKeys,
+    setPendingQuestionKeys,
     markUnread,
     setQuickSwitcherOpen,
     setSettingsOpen,
@@ -741,6 +742,7 @@ export const App: React.FC = () => {
       window.onecode.onHistoryPush((ev) => storeHistory(sessionKey(ev), ev.data)),
       window.onecode.onDeltaPush((delta) => applyDelta(delta)),
       window.onecode.onRunningChange((keys) => setRunningKeys(keys)),
+      window.onecode.onQuestionsChange((keys) => setPendingQuestionKeys(keys)),
       window.onecode.onSessionFinished((k) => markUnread(k)),
       window.onecode.onOpenSession((k) => {
         const found = useWorkspaceStore.getState().sessions.find(
