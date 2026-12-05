@@ -229,6 +229,38 @@ async function scanCodex() {
     add('Codex',r.id,title,r.cwd,r.updated_at*1000,r.rollout_path,!!r.archived,subagent)
   }
 }
+/**
+ * Claude Code's open TUI periodically appends non-chat housekeeping records (`agent-setting`, `mode`,
+ * `permission-mode`, `atis-latch`, `cost-state`, `system: away_summary`) that bump file `mtimeMs`
+ * even when no real messages were exchanged. Read the last 64 KB tail to extract the timestamp of
+ * the latest actual `user`/`assistant` message so idle Claude sessions never jump to "刚刚" or spam unread.
+ */
+function claudeLastMessageTime(file, fallbackMs) {
+  let fd
+  try {
+    const st = fs.statSync(file)
+    const win = Math.min(st.size, 131072)
+    if (win <= 0) return fallbackMs
+    const buf = Buffer.alloc(win)
+    fd = fs.openSync(file, 'r')
+    fs.readSync(fd, buf, 0, win, st.size - win)
+    const lines = buf.toString('utf8').split('\n')
+    for (let i = lines.length - 1; i >= (st.size > win ? 1 : 0); i--) {
+      const ln = lines[i].trim()
+      if (!ln || (!ln.includes('"user"') && !ln.includes('"assistant"'))) continue
+      try {
+        const r = JSON.parse(ln)
+        if ((r.type === 'user' && !r.isMeta) || r.type === 'assistant') {
+          const ts = safeTime(r.timestamp)
+          if (ts > 0) return ts
+        }
+      } catch {}
+    }
+  } catch {} finally {
+    if (fd !== undefined) try { fs.closeSync(fd) } catch {}
+  }
+  return fallbackMs
+}
 async function scanClaude() {
   const base = path.join(claude,'projects')
   for (const dir of entries(base).filter(e => e.isDirectory())) {
@@ -248,7 +280,8 @@ async function scanClaude() {
         }
         if (project && custom) break
       }
-      add('Claude Code',f.name.slice(0,-6),custom || title,project,fs.statSync(file).mtimeMs,file)
+      const mtime = fs.statSync(file).mtimeMs
+      add('Claude Code',f.name.slice(0,-6),custom || title,project,claudeLastMessageTime(file, mtime),file)
     }
   }
 }
