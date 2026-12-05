@@ -1,5 +1,5 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { ArrowDown, ArrowUp, Check, CheckCircle2, Copy, Paperclip, Search, X } from 'lucide-react'
+import { ArrowDown, ArrowUp, Check, CheckCircle2, ChevronDown, ChevronRight, Copy, Layers, Paperclip, Search, X } from 'lucide-react'
 import type { Event, History, ImageReference, LiveDelta, Session } from '@shared/types'
 import { compactDuration, relativeStamp } from '@shared/format'
 import {
@@ -240,6 +240,41 @@ export interface TranscriptPanelProps {
   onFindQueryChange: (q: string) => void
   onLoadOlder: () => void
   mobile?: boolean
+}
+
+const CompactionDivider: React.FC<{ summary: string }> = ({ summary }) => {
+  const [open, setOpen] = useState(false)
+  return (
+    <div className="my-4">
+      <div className="flex items-center gap-3">
+        <div className="h-[1px] flex-1" style={{ background: 'var(--border)' }} />
+        <button
+          onClick={() => summary && setOpen((v) => !v)}
+          className="px-2.5 py-1 rounded-full text-[11px] inline-flex items-center gap-1.5 hover:bg-[var(--hover)] transition-colors"
+          style={{ color: 'var(--text-3)', background: 'var(--subtle)' }}
+        >
+          <Layers size={11} />
+          <span>上下文已自动压缩</span>
+          {summary && (
+            <>
+              <span style={{ opacity: 0.65 }}>·</span>
+              <span>{open ? '收起摘要' : '查看摘要'}</span>
+              {open ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+            </>
+          )}
+        </button>
+        <div className="h-[1px] flex-1" style={{ background: 'var(--border)' }} />
+      </div>
+      {open && summary && (
+        <div
+          className="mt-2.5 px-4 py-3 rounded-[10px] border text-[12px] max-h-[340px] overflow-y-auto"
+          style={{ background: 'var(--subtle)', borderColor: 'var(--border)', color: 'var(--text-2)' }}
+        >
+          <MarkdownView text={summary} />
+        </div>
+      )}
+    </div>
+  )
 }
 
 export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
@@ -513,6 +548,8 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
                 >
                   {block.kind === 'user' ? (
                     <UserBubble block={block} session={session} callbacks={callbacks} />
+                  ) : block.kind === 'compaction' ? (
+                    <CompactionDivider summary={block.summary} />
                   ) : block.kind === 'notice' ? (
                     <div
                       className="px-3 py-1.5 rounded-[8px] border flex items-center gap-2 text-[12px]"

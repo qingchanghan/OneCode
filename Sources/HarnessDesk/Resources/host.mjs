@@ -596,7 +596,7 @@ function firstToken(stream) {
 
 // Latest-page reads of large append-only transcripts resume from a checkpoint saved at the
 // end of the previous read, instead of parsing the whole file again.
-const HISTORY_CACHE_VERSION = 7
+const HISTORY_CACHE_VERSION = 8
 // Primary user/assistant messages allow long reports (up to 120K chars); raw tool logs stay capped at 12K.
 const messageTextLimit = (kind, activityType) =>
   ((kind === 'assistant' || kind === 'user') && (!activityType || activityType === 'commentary')) ? 120000 : 12000
@@ -798,7 +798,18 @@ function publicItems(agent,r) {
       const g=r.data?.goal
       push('activity',[r.data?.operation,g?.objective,g?.phase].filter(Boolean).join(' · '),'goal')
     }
-    if (r.type==='user/message') blocks('user',r.data?.content,r.data?.source?.kind==='time-context'?'clock':undefined)
+    if (r.type==='user/message') {
+      const skind = r.data?.source?.kind
+      const joined = visibleText(r.data?.content)
+      if (skind === 'compaction' || skind === 'compaction-checkpoint' || skind === 'checkpoint' ||
+          /^\s*This is an automatically generated checkpoint/i.test(joined) ||
+          /<compacted-summary>[\s\S]*<\/compacted-summary>/i.test(joined)) {
+        const inner = joined.match(/<compacted-summary>([\s\S]*?)<\/compacted-summary>/i)?.[1]?.trim() || joined.trim()
+        push('activity', inner, 'compaction')
+      } else {
+        blocks('user',r.data?.content,skind==='time-context'?'clock':undefined)
+      }
+    }
     if (r.type==='assistant/message') {
       const content = r.data?.message?.content
       const doingWork = Array.isArray(content) && content.some(b => b.type === 'tool-call')

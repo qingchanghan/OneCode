@@ -19,6 +19,18 @@ export interface VisualizeDirective {
   mode: string
 }
 
+export function isCompactionEvent(e: Event): boolean {
+  if (e.activityType === 'compaction') return true
+  if (e.kind !== 'user') return false
+  const t = (e.text || '').trim()
+  return (
+    t.startsWith('This is an automatically generated checkpoint') ||
+    t.startsWith('<compacted-summary>') ||
+    t === '</compacted-summary>' ||
+    t.startsWith('## Primary Request and Intent')
+  )
+}
+
 export function isContextWrapper(e: Event): boolean {
   if (e.kind === 'activity') return true
   if (e.kind !== 'user') return false
@@ -28,6 +40,9 @@ export function isContextWrapper(e: Event): boolean {
     t.startsWith('Current runtime context.') ||
     t.startsWith('Time sampled while preparing') ||
     t.startsWith('This is an automatically generated checkpoint') ||
+    t.startsWith('<compacted-summary>') ||
+    t === '</compacted-summary>' ||
+    t.startsWith('## Primary Request and Intent') ||
     t.startsWith('<system-reminder>') ||
     t.startsWith('<environment_context>') ||
     t.startsWith('<user_instructions>') ||
@@ -91,6 +106,7 @@ export function userDisplayText(e: Event): string {
 }
 
 export function isActivityEvent(e: Event): boolean {
+  if (e.activityType === 'compaction') return false
   if (e.kind === 'tool' || e.kind === 'summary' || e.kind === 'activity') return true
   if (e.kind === 'assistant' && e.activityType && e.activityType !== 'commentary') return true
   return false
@@ -356,6 +372,7 @@ export type TranscriptBlock =
       questions: QuestionReply[] | null
     }
   | { kind: 'notice'; id: number; notice: BackgroundNotice; at?: number | null }
+  | { kind: 'compaction'; id: number; summary: string; at?: number | null }
   | { kind: 'process'; id: number; block: ActivityBlock; showByline: boolean; model?: string | null; isActive: boolean }
   | {
       kind: 'assistant'
@@ -404,6 +421,26 @@ export function buildTranscriptBlocks(events: Event[], start: number, isRunning:
     const notice = parseBackgroundNotice(ev)
     if (notice) {
       blocks.push({ kind: 'notice', id: absId, notice, at: ev.at })
+      i++
+      continue
+    }
+
+    // Context compaction checkpoints (merged into one quiet collapsible divider instead of fake user bubbles)
+    if (isCompactionEvent(ev)) {
+      const parts: string[] = []
+      const cleanChunk = (raw: string): string =>
+        raw
+          .replace(/^This is an automatically generated checkpoint[^\n]*\n*/i, '')
+          .replace(/<\/?compacted-summary>/gi, '')
+          .trim()
+      const first = cleanChunk(ev.text || '')
+      if (first) parts.push(first)
+      while (i + 1 < events.length && isCompactionEvent(events[i + 1])) {
+        i++
+        const next = cleanChunk(events[i].text || '')
+        if (next) parts.push(next)
+      }
+      blocks.push({ kind: 'compaction', id: absId, summary: parts.join('\n\n'), at: ev.at })
       i++
       continue
     }
