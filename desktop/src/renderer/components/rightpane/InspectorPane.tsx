@@ -146,10 +146,10 @@ export const InspectorPane: React.FC<InspectorPaneProps> = ({ session, owner, in
                 <span>{act.turns}</span>
               </div>
             )}
-            {act?.tps != null && act.tps > 0 && (
+            {act?.decodeTokens != null && act?.decodeMs != null && act.decodeMs > 0 && (
               <div className="flex justify-between tabular-nums">
                 <span style={{ color: 'var(--text-3)' }}>输出速度</span>
-                <span>{Math.round(act.tps)} tok/s</span>
+                <span>{Math.round((1000 * act.decodeTokens) / act.decodeMs)} tok/s</span>
               </div>
             )}
           </Section>

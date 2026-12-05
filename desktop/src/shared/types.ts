@@ -146,10 +146,13 @@ export interface SessionMetrics {
     turns?: number | null
     steps?: number | null
     turnMs?: number | null
-    modelMs?: number | null
+    llmMs?: number | null
     toolMs?: number | null
     ttftMs?: number | null
-    tps?: number | null
+    ttftSteps?: number | null
+    decodeTokens?: number | null
+    decodeMs?: number | null
+    decodeBasis?: string | null
   } | null
   tokens?: {
     total?: number | null
@@ -157,22 +160,19 @@ export interface SessionMetrics {
     cost?: number | null
     currency?: string | null
     partial?: boolean | null
-    unpriced?: boolean | null
-    counts?: {
-      input?: number | null
-      output?: number | null
-      cacheRead?: number | null
-      cacheWrite?: number | null
-    } | null
+    unpriced?: number | boolean | null
+    counts?: Record<string, number> | null
+    fees?: Record<string, number> | null
+    missing?: string[] | null
   } | null
   context?: {
     used?: number | null
     window?: number | null
     ratio?: number | null
-    system?: number | null
-    tools?: number | null
-    messages?: number | null
-    other?: number | null
+    source?: string | null
+    systemTokens?: number | null
+    toolsTokens?: number | null
+    messageTokens?: number | null
   } | null
 }
 
