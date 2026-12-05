@@ -1,8 +1,73 @@
-import React, { useState } from 'react'
+import React, { useEffect, useState } from 'react'
 import { CheckCircle2, ChevronRight, Sparkles, XCircle } from 'lucide-react'
 import type { ActivityBlock as ActivityBlockModel, MergedStep } from '@shared/transcript'
+import { useWorkspaceStore } from '../../stores/workspace'
 import { AccentSpinner } from '../AgentMark'
+import { highlightCodeLines } from '../markdown/shiki'
 import { MarkdownView, type MarkdownCallbacks } from '../markdown/MarkdownView'
+
+const HighlightedInlineDiff: React.FC<{ diff: string; filePath?: string | null }> = ({ diff, filePath }) => {
+  const dark = useWorkspaceStore((s) => s.dark)
+  const rawLines = diff.split('\n').slice(0, 80)
+  const [tokens, setTokens] = useState<Array<Array<{ content: string; color?: string }>> | null>(null)
+
+  useEffect(() => {
+    setTokens(null)
+    const ext = filePath && filePath.includes('.') ? filePath.split('.').pop() || '' : ''
+    if (!ext) return
+    const stripped = rawLines.map((l) => (l.startsWith('+') || l.startsWith('-') || l.startsWith(' ') ? l.slice(1) : l))
+    let alive = true
+    void highlightCodeLines(stripped.join('\n'), ext, dark).then((res) => {
+      if (alive && res) setTokens(res)
+    })
+    return () => {
+      alive = false
+    }
+  }, [diff, filePath, dark])
+
+  return (
+    <pre className="m-0 whitespace-pre overflow-x-auto leading-[1.5]">
+      {rawLines.map((line, i) => {
+        const isAdd = line.startsWith('+') && !line.startsWith('+++')
+        const isDel = line.startsWith('-') && !line.startsWith('---')
+        const isHunk = line.startsWith('@@')
+        const hasMarker = isAdd || isDel || line.startsWith(' ')
+        const body = hasMarker ? line.slice(1) : line
+        const toks = tokens?.[i]
+        return (
+          <div
+            key={i}
+            className="flex px-1.5 rounded-[3px]"
+            style={{
+              background: isAdd ? 'var(--ok-soft)' : isDel ? 'var(--error-soft)' : undefined,
+              color: isHunk ? 'var(--accent)' : 'var(--text-1)'
+            }}
+          >
+            {hasMarker && (
+              <span
+                className="w-3.5 shrink-0 select-none font-semibold"
+                style={{ color: isAdd ? 'var(--ok)' : isDel ? 'var(--error)' : 'var(--text-3)' }}
+              >
+                {isAdd ? '+' : isDel ? '−' : ' '}
+              </span>
+            )}
+            <span className="flex-1">
+              {toks && !isHunk
+                ? toks.length > 0
+                  ? toks.map((t, ti) => (
+                      <span key={ti} style={{ color: t.color }}>
+                        {t.content}
+                      </span>
+                    ))
+                  : ' '
+                : body || ' '}
+            </span>
+          </div>
+        )
+      })}
+    </pre>
+  )
+}
 
 interface ActivityBlockProps {
   block: ActivityBlockModel
@@ -83,20 +148,7 @@ export const ActivityBlockView: React.FC<ActivityBlockProps> = ({ block, isActiv
                 $ {p.event.command}
               </div>
             )}
-            {p.event.diff && (
-              <pre className="m-0 whitespace-pre-wrap leading-[1.45]">
-                {p.event.diff.split('\n').slice(0, 80).map((line, i) => (
-                  <div
-                    key={i}
-                    style={{
-                      color: line.startsWith('+') ? 'var(--ok)' : line.startsWith('-') ? 'var(--error)' : 'var(--text-2)'
-                    }}
-                  >
-                    {line || ' '}
-                  </div>
-                ))}
-              </pre>
-            )}
+            {p.event.diff && <HighlightedInlineDiff diff={p.event.diff} filePath={p.event.subject} />}
             {p.results.map((r, i) =>
               r.text?.trim() ? (
                 <pre key={i} className="m-0 max-h-[220px] overflow-y-auto whitespace-pre-wrap break-all leading-[1.45]">

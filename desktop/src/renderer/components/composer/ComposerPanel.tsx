@@ -643,7 +643,7 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
                   onClick={() => void interrupt()}
                   disabled={stopping}
                   title="停止当前轮（⌘.）"
-                  className="w-7 h-7 rounded-full flex items-center justify-center transition-colors"
+                  className="w-7 h-7 shrink-0 rounded-full flex items-center justify-center transition-colors"
                   style={{
                     background: !canSend ? 'var(--accent)' : 'transparent',
                     color: !canSend ? 'var(--accent-fg)' : 'var(--text-1)',
@@ -659,7 +659,7 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
                   disabled={!canSend}
                   onClick={() => void sendMessage('send')}
                   title="不打断当前轮，在它结束后发送"
-                  className="px-2 h-7 rounded-[7px] text-[12px] hover:bg-[var(--hover)] disabled:opacity-40"
+                  className="px-2 h-7 shrink-0 whitespace-nowrap rounded-[7px] text-[12px] hover:bg-[var(--hover)] disabled:opacity-40"
                   style={{ color: 'var(--text-2)' }}
                 >
                   排到下一轮
@@ -671,7 +671,7 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
                   disabled={!canSend}
                   onClick={() => void sendMessage(operation)}
                   title={operation === 'steer' ? '引导当前轮' : '发送（Return）'}
-                  className="w-7 h-7 rounded-full flex items-center justify-center transition-all disabled:opacity-35"
+                  className="w-7 h-7 shrink-0 rounded-full flex items-center justify-center transition-all disabled:opacity-35"
                   style={{
                     background: canSend ? 'var(--accent)' : 'var(--subtle)',
                     color: canSend ? 'var(--accent-fg)' : 'var(--text-3)'

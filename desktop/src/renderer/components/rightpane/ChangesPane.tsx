@@ -22,7 +22,9 @@ import {
   type InlineReviewComment
 } from '@shared/diff'
 import { triggerHaptic } from '../../mobile-bridge'
+import { useWorkspaceStore } from '../../stores/workspace'
 import { AccentSpinner } from '../AgentMark'
+import { highlightCodeLines } from '../markdown/shiki'
 import { RemoteFolderModal } from '../RemoteFolderModal'
 import { InlineCommentBox } from './InlineCommentBox'
 
@@ -43,6 +45,7 @@ export const ChangesPane: React.FC<ChangesPaneProps> = ({
   onSendCodeComment,
   onClose
 }) => {
+  const dark = useWorkspaceStore((s) => s.dark)
   const [scope, setScope] = useState<ChangeScope>('working')
   const [base, setBase] = useState('')
   const [contextLines, setContextLines] = useState(3)
@@ -78,6 +81,29 @@ export const ChangesPane: React.FC<ChangesPaneProps> = ({
   }, [loading, index, selectedFile])
 
   const diffRows = useMemo(() => (patch ? parseUnifiedDiff(patch.patch) : []), [patch])
+
+  // Syntax-highlight all code rows with Shiki while preserving green/red diff backgrounds
+  const [tokenMap, setTokenMap] = useState<Map<number, Array<{ content: string; color?: string }>> | null>(null)
+  useEffect(() => {
+    setTokenMap(null)
+    if (!diffRows.length || !selectedFile) return
+    const ext = selectedFile.includes('.') ? selectedFile.split('.').pop() || '' : ''
+    const codeRows = diffRows.filter((r) => r.kind === 'add' || r.kind === 'del' || r.kind === 'ctx')
+    if (!codeRows.length || codeRows.length > 4000) return
+    const stripped = codeRows.map((r) => (r.text.length > 0 ? r.text.slice(1) : ''))
+    let alive = true
+    void highlightCodeLines(stripped.join('\n'), ext, dark).then((lines) => {
+      if (!alive || !lines) return
+      const map = new Map<number, Array<{ content: string; color?: string }>>()
+      for (let i = 0; i < codeRows.length && i < lines.length; i++) {
+        map.set(codeRows[i].idx, lines[i])
+      }
+      setTokenMap(map)
+    })
+    return () => {
+      alive = false
+    }
+  }, [diffRows, selectedFile, dark])
 
   useEffect(() => {
     setCommentAnchor(null)
@@ -541,7 +567,13 @@ export const ChangesPane: React.FC<ChangesPaneProps> = ({
                                 : isHunk
                                   ? 'color-mix(in srgb, var(--accent-soft) 65%, transparent)'
                                   : undefined,
-                          borderLeft: inSelection ? '2px solid var(--accent)' : '2px solid transparent'
+                          borderLeft: inSelection
+                            ? '2px solid var(--accent)'
+                            : isAdd
+                              ? '2px solid color-mix(in srgb, var(--ok) 65%, transparent)'
+                              : isDel
+                                ? '2px solid color-mix(in srgb, var(--error) 65%, transparent)'
+                                : '2px solid transparent'
                         }}
                       >
                         {/* Gutter + comment trigger */}
@@ -565,24 +597,46 @@ export const ChangesPane: React.FC<ChangesPaneProps> = ({
                             </button>
                           )}
                         </span>
-                        {/* Old / New line numbers */}
+                        {/* Old / New line numbers + dedicated +/- marker column */}
                         {commentable && (
                           <>
                             <span className="w-8 pr-1.5 text-right select-none shrink-0 tabular-nums opacity-55" style={{ color: 'var(--text-3)' }}>
                               {row.oldLine ?? ''}
                             </span>
-                            <span className="w-8 pr-2.5 text-right select-none shrink-0 tabular-nums opacity-75" style={{ color: 'var(--text-3)' }}>
+                            <span className="w-8 pr-2 text-right select-none shrink-0 tabular-nums opacity-75" style={{ color: 'var(--text-3)' }}>
                               {row.newLine ?? ''}
+                            </span>
+                            <span
+                              className="w-4 text-center select-none shrink-0 font-semibold mr-1"
+                              style={{ color: isAdd ? 'var(--ok)' : isDel ? 'var(--error)' : 'var(--text-3)' }}
+                            >
+                              {isAdd ? '+' : isDel ? '−' : ' '}
                             </span>
                           </>
                         )}
                         <span
                           className="whitespace-pre flex-1 pr-3"
                           style={{
-                            color: isAdd ? 'var(--ok)' : isDel ? 'var(--error)' : isHunk ? 'var(--accent)' : 'var(--text-1)'
+                            color: isHunk ? 'var(--accent)' : row.kind === 'meta' ? 'var(--text-3)' : 'var(--text-1)'
                           }}
                         >
-                          {row.text || ' '}
+                          {commentable ? (
+                            (() => {
+                              const toks = tokenMap?.get(row.idx)
+                              if (toks) {
+                                return toks.length > 0
+                                  ? toks.map((tok, ti) => (
+                                      <span key={ti} style={{ color: tok.color }}>
+                                        {tok.content}
+                                      </span>
+                                    ))
+                                  : ' '
+                              }
+                              return row.text.length > 0 ? row.text.slice(1) || ' ' : ' '
+                            })()
+                          ) : (
+                            row.text || ' '
+                          )}
                         </span>
                       </div>
 
