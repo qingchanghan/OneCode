@@ -140,6 +140,7 @@ export const StatusBar: React.FC<{ metrics?: SessionMetrics | null; agent: strin
           </span>
         )}
         {tokens?.total != null && <span>{compactTokens(tokens.total)} tok</span>}
+        {cacheHit != null && <span>缓存命中 {fmtPercent(cacheHit)}</span>}
         {costVal != null ? (
           <span>
             {hasUnpriced ? '≥ ' : ''}
@@ -232,15 +233,22 @@ export const StatusBar: React.FC<{ metrics?: SessionMetrics | null; agent: strin
                   <span>{compactDuration(act.toolMs)}</span>
                 </div>
               )}
-              {meanTtftMs != null && meanTtftMs > 0 && (
+              {meanTtftMs != null && meanTtftMs > 0 ? (
                 <div className="flex justify-between tabular-nums">
                   <span style={{ color: 'var(--text-3)' }}>平均首 Token 延迟（TTFT）</span>
                   <span>{(meanTtftMs / 1000).toFixed(1)} 秒</span>
                 </div>
-              )}
+              ) : agent === 'Codex' && tps != null ? (
+                <div className="flex justify-between">
+                  <span style={{ color: 'var(--text-3)' }}>平均首 Token 延迟（TTFT）</span>
+                  <span style={{ color: 'var(--text-3)' }}>Codex 日志未记录</span>
+                </div>
+              ) : null}
               {tps != null && (
                 <div className="flex justify-between tabular-nums">
-                  <span style={{ color: 'var(--text-3)' }}>输出速度（TPS）</span>
+                  <span style={{ color: 'var(--text-3)' }}>
+                    输出速度（TPS）{tpsIsEstimate ? ' · 含首字等待' : ''}
+                  </span>
                   <span>
                     {tpsIsEstimate ? '≈ ' : ''}
                     {tps.toFixed(1)} tok/s
