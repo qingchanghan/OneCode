@@ -89,7 +89,16 @@ export class HostChannel extends EventEmitter {
         timer
       })
       try {
-        proc.stdin.write(JSON.stringify({ id: rid, req }) + '\n')
+        proc.stdin.write(JSON.stringify({ id: rid, req }) + '\n', (err) => {
+          if (!err) return
+          const entry = this.pending.get(rid)
+          if (entry) {
+            clearTimeout(entry.timer)
+            this.pending.delete(rid)
+            entry.reject(new Error(`连接已中断（${err.message}），正在自动重连`))
+          }
+          this.teardown('写入连接失败')
+        })
       } catch (err) {
         clearTimeout(timer)
         this.pending.delete(rid)
@@ -135,6 +144,11 @@ export class HostChannel extends EventEmitter {
         await this.call({ op: 'unsubscribeStream', agent, id }, 5_000)
       } catch {}
     }
+  }
+
+  /** Drop the current pipe while keeping active subscriptions so the next call reconnects cleanly (e.g. after sleep/Wi-Fi switch). */
+  reset(): void {
+    this.teardown('网络变化或系统唤醒，正在重建连接')
   }
 
   shutdown(): void {
@@ -287,9 +301,26 @@ export class HostChannel extends EventEmitter {
         this.stderrTail += err.message
         onClose()
       })
+      // Critical: handle async EPIPE / broken-pipe errors on stdio streams when Wi-Fi drops or Mac wakes from sleep
+      proc.stdin.on('error', (err) => {
+        this.stderrTail += err.message
+        onClose()
+      })
+      proc.stdout.on('error', () => {})
+      proc.stderr.on('error', () => {})
 
       if (bootstrapFrame) {
-        proc.stdin.write(bootstrapFrame)
+        try {
+          proc.stdin.write(bootstrapFrame, (err) => {
+            if (err) {
+              this.stderrTail += err.message
+              onClose()
+            }
+          })
+        } catch (err) {
+          this.stderrTail += err instanceof Error ? err.message : String(err)
+          onClose()
+        }
       }
     })
   }
@@ -464,6 +495,15 @@ export class HostConnectionPool extends EventEmitter {
       return out
     } catch {
       return {}
+    }
+  }
+
+  resetRemoteChannels(): void {
+    for (const [host, ch] of this.queryChannels.entries()) {
+      if (host !== 'local') ch.reset()
+    }
+    for (const [host, ch] of this.liveChannels.entries()) {
+      if (host !== 'local') ch.reset()
     }
   }
 

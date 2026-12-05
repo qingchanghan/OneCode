@@ -1,6 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { app, BrowserWindow, Menu, nativeTheme, screen, shell } from 'electron'
+import { app, BrowserWindow, Menu, nativeTheme, powerMonitor, screen, shell } from 'electron'
 import { HostConnectionPool } from './host-pool'
 import { registerIpcHandlers } from './ipc'
 import { RunWatcher } from './run-watcher'
@@ -11,6 +11,17 @@ let pool: HostConnectionPool | null = null
 let watcher: RunWatcher | null = null
 let store: SettingsStore | null = null
 const isTourRun = process.argv.includes('--tour')
+
+// Never pop Electron's scary modal dialog on benign broken-pipe / Wi-Fi drop errors
+process.stdout?.on('error', () => {})
+process.stderr?.on('error', () => {})
+process.on('uncaughtException', (err: NodeJS.ErrnoException) => {
+  const code = err?.code || ''
+  if (code === 'EPIPE' || code === 'ECONNRESET' || code === 'ERR_STREAM_DESTROYED') {
+    return
+  }
+  console.error('[main uncaughtException]', err)
+})
 
 function sendMenuCommand(command: string): void {
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -242,6 +253,12 @@ if (!isTourRun && !app.requestSingleInstanceLock()) {
     registerIpcHandlers(() => mainWindow, pool, watcher, store)
     mainWindow = createWindow()
     void runTourIfRequested(mainWindow)
+
+    // Proactively drop stale pre-sleep SSH sockets when waking at office/home and reconnect smoothly
+    powerMonitor.on('resume', () => {
+      pool?.resetRemoteChannels()
+      setTimeout(() => sendMenuCommand('refresh'), 1_500)
+    })
 
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) {
