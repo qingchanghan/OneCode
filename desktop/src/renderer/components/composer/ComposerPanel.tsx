@@ -237,12 +237,16 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
           setOptions({})
           await onRefreshInfo()
         }
-        const queuedToNextTurn = op === 'send' && session.agent === 'DeepSeek Harness' && Boolean(owner?.running)
-        if (op !== 'send') {
-          setFeedback({ text: op === 'queue' ? '已加入 Codex 原生队列' : '已送达当前轮', error: false })
+        // While DSH is actively running, BOTH `steer` (next-step) and `send` (next-turn) live in DSH's `inbox`
+        // (rendered cleanly in QueuedMessagesDock) until DSH admits them into the transcript; never duplicate as a pending bubble.
+        const heldInDshInbox = session.agent === 'DeepSeek Harness' && Boolean(owner?.running)
+        if (op === 'queue') {
+          setFeedback({ text: '已加入 Codex 原生队列', error: false })
+        } else if (op === 'steer' && !heldInDshInbox) {
+          setFeedback({ text: '已送达当前轮', error: false })
         }
-        onSentOptimistic(text, queuedToNextTurn)
-        if (queuedToNextTurn) await onRefreshStatus()
+        onSentOptimistic(text, heldInDshInbox)
+        if (heldInDshInbox) await onRefreshStatus()
       } else {
         setFeedback({ text: '原生服务未确认这条消息，请先核对记录', error: true })
       }

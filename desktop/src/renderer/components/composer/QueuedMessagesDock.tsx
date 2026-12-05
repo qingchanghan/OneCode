@@ -77,12 +77,21 @@ export const QueuedMessagesDock: React.FC<QueuedMessagesDockProps> = ({
             ) : (
               <>
                 <span className="flex-1 min-w-0 line-clamp-2 leading-snug">{item.text}</span>
-                {item.target === 'next-step' && (
+                {item.target === 'next-step' ? (
                   <span
+                    title="当前步骤结束后立即注入当前轮（可在注入前编辑或删除）"
                     className="px-1.5 py-0.5 rounded-[4px] text-[10px] font-medium shrink-0"
                     style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
                   >
-                    下一步
+                    引导当前轮
+                  </span>
+                ) : (
+                  <span
+                    title="等待当前整轮结束后发送（点右侧 ↑ 可立即转为引导当前轮）"
+                    className="px-1.5 py-0.5 rounded-[4px] text-[10px] font-medium shrink-0"
+                    style={{ background: 'var(--subtle)', color: 'var(--text-3)' }}
+                  >
+                    排到下一轮
                   </span>
                 )}
                 <div className="flex items-center gap-1 shrink-0">

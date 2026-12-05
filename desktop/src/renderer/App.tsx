@@ -109,23 +109,25 @@ const ConversationWorkspace: React.FC<{ session: Session; mobile?: boolean; onBa
     }
   }, [key])
 
-  // Reconcile optimistic pending user bubbles whenever history updates (both initial load & live fs.watch pushes)
+  // Reconcile optimistic pending user bubbles against both recorded transcript AND active DSH inbox queue
   useEffect(() => {
-    if (!cachedHistory || pendingMsgs.length === 0) return
-    const recentUserTexts = cachedHistory.items
+    if (pendingMsgs.length === 0) return
+    const recorded = (cachedHistory?.items || [])
       .filter((e) => e.kind === 'user')
       .slice(-10)
       .map((e) => userDisplayText(e).trim())
       .filter(Boolean)
-    if (!recentUserTexts.length) return
+    const inQueue = (owner?.queued || []).map((q) => q.text.trim()).filter(Boolean)
+    const allKnown = [...recorded, ...inQueue]
+    if (!allKnown.length) return
     setPendingMsgs((prev) =>
       prev.filter((m) => {
         const needle = m.trim()
         if (!needle) return false
-        return !recentUserTexts.some((recorded) => recorded === needle || recorded.includes(needle))
+        return !allKnown.some((known) => known === needle || known.includes(needle))
       })
     )
-  }, [cachedHistory?.revision, cachedHistory?.items.length])
+  }, [cachedHistory?.revision, cachedHistory?.items.length, owner?.queued, pendingMsgs.length])
 
   const loadHistory = useCallback(async () => {
     try {
