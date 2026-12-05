@@ -1107,9 +1107,9 @@ function readFilePreview(request) {
     return {kind:'dir',path:target,entries}
   }
   const ext=path.extname(target).toLowerCase()
-  const imageTypes={'.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp','.gif':'image/gif','.bmp':'image/bmp'}
+  const imageTypes={'.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp','.gif':'image/gif','.bmp':'image/bmp','.svg':'image/svg+xml'}
   if (imageTypes[ext]) {
-    if (st.size>8*1024*1024) throw new Error('图片超过 8 MB，暂不支持远程预览')
+    if (st.size>15*1024*1024) throw new Error('图片超过 15 MB，暂不支持远程预览')
     return {kind:'image',path:target,mediaType:imageTypes[ext],data:fs.readFileSync(target).toString('base64')}
   }
   const limit=512*1024

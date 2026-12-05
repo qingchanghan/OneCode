@@ -7,7 +7,108 @@ import 'katex/dist/katex.min.css'
 import { ChevronUp, ExternalLink, FileCode2, Maximize2, Minimize2, Sparkles } from 'lucide-react'
 import type { CodeComment } from '@shared/types'
 import { escapeSnakeCase, splitRichSegments, type VisualizeDirective } from '@shared/transcript'
+import { AccentSpinner } from '../AgentMark'
 import { CodeBlock } from './CodeBlock'
+
+const remoteImageCache = new Map<string, string>()
+
+const MarkdownImage: React.FC<{
+  rawSrc: string
+  alt: string
+  callbacks?: MarkdownCallbacks
+}> = ({ rawSrc, alt, callbacks }) => {
+  const isDirect = /^(https?:|data:|blob:)/i.test(rawSrc)
+  const cleanPath = useMemo(() => {
+    let p = rawSrc.replace(/^<|>$/g, '').trim()
+    if (p.startsWith('file://')) p = p.slice('file://'.length)
+    try {
+      p = decodeURIComponent(p)
+    } catch {}
+    return p
+  }, [rawSrc])
+
+  const cacheKey = `${callbacks?.host || 'local'}\0${callbacks?.projectRoot || ''}\0${cleanPath}`
+  const [dataUrl, setDataUrl] = useState<string | null>(() =>
+    isDirect ? rawSrc : remoteImageCache.get(cacheKey) || null
+  )
+  const [error, setError] = useState('')
+
+  useEffect(() => {
+    if (isDirect) {
+      setDataUrl(rawSrc)
+      setError('')
+      return
+    }
+    const cached = remoteImageCache.get(cacheKey)
+    if (cached) {
+      setDataUrl(cached)
+      setError('')
+      return
+    }
+    if (!cleanPath || !callbacks) {
+      setError('无法定位图片路径')
+      return
+    }
+    let alive = true
+    setError('')
+    void window.onecode
+      .readFile({ host: callbacks.host, path: cleanPath, root: callbacks.projectRoot })
+      .then((res) => {
+        if (!alive) return
+        if (res.kind === 'image' && res.data) {
+          const uri = `data:${res.mediaType || 'image/png'};base64,${res.data}`
+          if (remoteImageCache.size > 120) {
+            const first = remoteImageCache.keys().next().value
+            if (first) remoteImageCache.delete(first)
+          }
+          remoteImageCache.set(cacheKey, uri)
+          setDataUrl(uri)
+        } else {
+          setError(`不是支持的图片文件（${cleanPath}）`)
+        }
+      })
+      .catch((err) => {
+        if (alive) setError(err instanceof Error ? err.message : String(err))
+      })
+    return () => {
+      alive = false
+    }
+  }, [isDirect, rawSrc, cleanPath, cacheKey, callbacks])
+
+  return (
+    <figure className="my-3">
+      {dataUrl ? (
+        <img
+          src={dataUrl}
+          alt={alt}
+          onClick={() => callbacks?.onOpenImage(dataUrl, alt)}
+          className="max-w-full max-h-[520px] rounded-[10px] border cursor-zoom-in object-contain bg-[var(--raised)]"
+          style={{ borderColor: 'var(--border)' }}
+        />
+      ) : error ? (
+        <div
+          className="px-3.5 py-2.5 rounded-[9px] border text-[12px] font-mono break-all"
+          style={{ background: 'var(--subtle)', borderColor: 'var(--border)', color: 'var(--text-3)' }}
+        >
+          图片无法加载：{error}
+        </div>
+      ) : (
+        <div
+          className="h-[92px] rounded-[10px] border flex items-center justify-center gap-2 text-[12px]"
+          style={{ background: 'var(--subtle)', borderColor: 'var(--border)', color: 'var(--text-3)' }}
+        >
+          <AccentSpinner size={12} />
+          <span>正在加载图片…</span>
+        </div>
+      )}
+      {alt && (
+        <figcaption className="mt-1.5 text-[11.5px]" style={{ color: 'var(--text-3)' }}>
+          {alt}
+        </figcaption>
+      )}
+    </figure>
+  )
+}
 
 export interface MarkdownCallbacks {
   host: string
@@ -346,6 +447,7 @@ export const MarkdownView: React.FC<{
         return (
           <ReactMarkdown
             key={idx}
+            urlTransform={(u) => u}
             remarkPlugins={[remarkGfm, remarkMath, remarkBrTag]}
             rehypePlugins={[[rehypeKatex, { strict: false, throwOnError: false }]]}
             components={{
@@ -397,26 +499,9 @@ export const MarkdownView: React.FC<{
                   </a>
                 )
               },
-              img: ({ src, alt }) => {
-                const rawSrc = src || ''
-                const resolvedSrc = rawSrc.startsWith('/') ? `file://${encodeURI(rawSrc)}` : rawSrc
-                return (
-                  <figure className="my-3">
-                    <img
-                      src={resolvedSrc}
-                      alt={alt || ''}
-                      onClick={() => callbacks?.onOpenImage(resolvedSrc, alt || '')}
-                      className="max-w-full max-h-[420px] rounded-[10px] border cursor-zoom-in object-contain"
-                      style={{ borderColor: 'var(--border)' }}
-                    />
-                    {alt && (
-                      <figcaption className="mt-1.5 text-[11.5px]" style={{ color: 'var(--text-3)' }}>
-                        {alt}
-                      </figcaption>
-                    )}
-                  </figure>
-                )
-              },
+              img: ({ src, alt }) => (
+                <MarkdownImage rawSrc={src || ''} alt={alt || ''} callbacks={callbacks} />
+              ),
               pre: ({ children }) => <>{children}</>,
               code: ({ className: codeClass, children }) => {
                 const match = /language-([^\s]+)/.exec(codeClass || '')

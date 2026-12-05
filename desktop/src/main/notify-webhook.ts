@@ -27,11 +27,30 @@ function buildRequestForUrl(rawUrl: string, payload: PushNotificationPayload): {
   const mdBody = `**${payload.subtitle}**\n\n${payload.body || '请打开 OneCode 查看详情'}`
 
   // 1. Bark (iOS native APNs push + 1-tap deep-link directly into OneCode)
+  // Accepts https://api.day.app/<KEY>/, https://api.day.app/<KEY>/title/body?..., or self-hosted Bark URLs.
   if (lower.includes('api.day.app') || lower.includes('bark')) {
-    const endpoint = url.replace(/\/+$/, '')
-    const postUrl = endpoint.endsWith('/push') ? endpoint : endpoint
+    try {
+      const parsed = new URL(url)
+      const segments = parsed.pathname.split('/').filter(Boolean)
+      const firstSeg = segments[0] || ''
+      if (firstSeg && firstSeg !== 'push') {
+        return {
+          url: `${parsed.origin}/push`,
+          body: JSON.stringify({
+            device_key: firstSeg,
+            title: fullTitle,
+            subtitle: payload.subtitle,
+            body: payload.body || '点击打开 OneCode 查看',
+            group: 'OneCode',
+            level: payload.event === 'question_asked' ? 'timeSensitive' : 'active',
+            sound: payload.event === 'question_asked' ? 'bell' : 'minuet',
+            url: payload.deepLink
+          })
+        }
+      }
+    } catch {}
     return {
-      url: postUrl,
+      url: url.replace(/\/+$/, ''),
       body: JSON.stringify({
         title: fullTitle,
         subtitle: payload.subtitle,
