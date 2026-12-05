@@ -670,22 +670,61 @@ export function splitRichSegments(raw: string): RichSegment[] {
   return out
 }
 
-/** Escapes intra-word underscores (`use_psum_layout`) outside backticks & links so remark never italicizes identifiers. */
+/**
+ * Normalizes LaTeX `\(...\)` / `\[...\]` delimiters outside code blocks and escapes intra-word
+ * underscores (`use_psum_layout`) outside code, links, and LaTeX math spans (`$...$`, `$$...$$`)
+ * so remark never italicizes identifiers while preserving math subscripts like `$L_i$`.
+ */
 export function escapeSnakeCase(text: string): string {
-  if (!text.includes('_')) return text
   const lines = text.split('\n')
   let inFence = false
+  let inDisplayMath = false
   return lines
-    .map((line) => {
-      const t = line.trim()
+    .map((rawLine) => {
+      const t = rawLine.trim()
       if (t.startsWith('```') || t.startsWith('~~~')) {
         inFence = !inFence
-        return line
+        return rawLine
       }
-      if (inFence) return line
+      if (inFence) return rawLine
+      if (t === '$$') {
+        inDisplayMath = !inDisplayMath
+        return rawLine
+      }
+      if (inDisplayMath) return rawLine
+
+      // First normalize \[ ... \] and \( ... \) outside inline backticks
+      let line = ''
+      let inCodePass = false
+      for (let i = 0; i < rawLine.length; i++) {
+        const c = rawLine[i]
+        if (c === '`') {
+          inCodePass = !inCodePass
+          line += c
+          continue
+        }
+        if (!inCodePass && c === '\\' && i + 1 < rawLine.length) {
+          const next = rawLine[i + 1]
+          if (next === '[' || next === ']') {
+            line += '$$'
+            i++
+            continue
+          }
+          if (next === '(' || next === ')') {
+            line += '$'
+            i++
+            continue
+          }
+        }
+        line += c
+      }
+
+      if (!line.includes('_')) return line
+
       let out = ''
       let inCode = false
       let inUrl = false
+      let inMath = false
       for (let i = 0; i < line.length; i++) {
         const c = line[i]
         if (c === '`') {
@@ -694,20 +733,42 @@ export function escapeSnakeCase(text: string): string {
           continue
         }
         if (!inCode) {
-          if (c === '(' && i > 0 && line[i - 1] === ']') {
-            inUrl = true
-            out += c
-            continue
-          }
-          if (inUrl && c === ')') {
-            inUrl = false
-            out += c
-            continue
-          }
-          if (!inUrl && c === '_' && i > 0 && i + 1 < line.length) {
-            if (/[A-Za-z0-9]/.test(line[i - 1]) && /[A-Za-z0-9]/.test(line[i + 1])) {
-              out += '\\_'
+          if (c === '$' && (i === 0 || line[i - 1] !== '\\')) {
+            // Handle both $$ and single $
+            if (line[i + 1] === '$') {
+              inMath = !inMath
+              out += '$$'
+              i++
               continue
+            }
+            // Only enter single-$ math when there's a closing unescaped $ later on the line
+            if (!inMath) {
+              const rest = line.slice(i + 1)
+              if (rest.includes('$') && !/^\s/.test(rest)) {
+                inMath = true
+              }
+            } else {
+              inMath = false
+            }
+            out += c
+            continue
+          }
+          if (!inMath) {
+            if (c === '(' && i > 0 && line[i - 1] === ']') {
+              inUrl = true
+              out += c
+              continue
+            }
+            if (inUrl && c === ')') {
+              inUrl = false
+              out += c
+              continue
+            }
+            if (!inUrl && c === '_' && i > 0 && i + 1 < line.length) {
+              if (/[A-Za-z0-9]/.test(line[i - 1]) && /[A-Za-z0-9]/.test(line[i + 1])) {
+                out += '\\_'
+                continue
+              }
             }
           }
         }

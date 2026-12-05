@@ -126,6 +126,17 @@ body,
   opacity: 0.92;
 }
 
+/* Crisp KaTeX math sizing & safe horizontal overflow on narrow mobile screens */
+.onecode-md .katex {
+  font-size: 1.05em;
+}
+.onecode-md .katex-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 6px 2px;
+  margin: 10px 0;
+}
+
 /* Native iPhone WKWebView touch & Safe Area ergonomics */
 @media (max-width: 767px) {
   html,

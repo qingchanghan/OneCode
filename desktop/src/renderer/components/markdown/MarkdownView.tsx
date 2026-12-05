@@ -1,6 +1,9 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
+import remarkMath from 'remark-math'
+import rehypeKatex from 'rehype-katex'
+import 'katex/dist/katex.min.css'
 import { ChevronUp, ExternalLink, FileCode2, Maximize2, Minimize2, Sparkles } from 'lucide-react'
 import type { CodeComment } from '@shared/types'
 import { escapeSnakeCase, splitRichSegments, type VisualizeDirective } from '@shared/transcript'
@@ -343,7 +346,8 @@ export const MarkdownView: React.FC<{
         return (
           <ReactMarkdown
             key={idx}
-            remarkPlugins={[remarkGfm, remarkBrTag]}
+            remarkPlugins={[remarkGfm, remarkMath, remarkBrTag]}
+            rehypePlugins={[[rehypeKatex, { strict: false, throwOnError: false }]]}
             components={{
               h1: ({ children }) => <h1 className="text-[1.42em] font-semibold mt-5 mb-2 leading-snug">{children}</h1>,
               h2: ({ children }) => <h2 className="text-[1.26em] font-semibold mt-4 mb-1.5 leading-snug">{children}</h2>,
