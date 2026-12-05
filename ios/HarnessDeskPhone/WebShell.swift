@@ -586,6 +586,18 @@ final class MobileWebBridge: NSObject, ObservableObject, WKScriptMessageHandler,
             }
             return true
 
+        case "native:copyImage":
+            if let src = args.first as? String, src.hasPrefix("data:"),
+               let comma = src.firstIndex(of: ",") {
+                let b64 = String(src[src.index(after: comma)...])
+                if let data = Data(base64Encoded: b64), let img = UIImage(data: data) {
+                    UIPasteboard.general.image = img
+                    UINotificationFeedbackGenerator().notificationOccurred(.success)
+                    return true
+                }
+            }
+            return false
+
         case "native:pickImages":
             return await presentPhotoPicker()
 

@@ -265,6 +265,7 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
   const findInputRef = useRef<HTMLInputElement>(null)
   const [following, setFollowing] = useState(true)
   const [lightbox, setLightbox] = useState<{ src: string; alt: string } | null>(null)
+  const [lightboxCopied, setLightboxCopied] = useState(false)
   const [hitIdx, setHitIdx] = useState(0)
 
   // Seamless scroll-up auto-loading with pixel-exact anchor preservation
@@ -660,9 +661,26 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
           <div className="max-w-[92vw] max-h-[86vh] flex flex-col items-center gap-3" onClick={(e) => e.stopPropagation()}>
             <img src={lightbox.src} alt={lightbox.alt} className="max-w-full max-h-[80vh] rounded-[10px] object-contain shadow-2xl" />
             <div className="flex items-center gap-3 text-[12.5px] text-white/80">
-              {lightbox.alt && <span>{lightbox.alt}</span>}
+              {lightbox.alt && <span className="max-w-[50vw] truncate">{lightbox.alt}</span>}
               <button
-                onClick={() => setLightbox(null)}
+                onClick={() => {
+                  void window.onecode.copyImage(lightbox.src).then((ok) => {
+                    if (ok) {
+                      setLightboxCopied(true)
+                      setTimeout(() => setLightboxCopied(false), 1500)
+                    }
+                  })
+                }}
+                className="px-3 py-1 rounded-[6px] bg-white/15 hover:bg-white/25 text-white inline-flex items-center gap-1.5"
+              >
+                {lightboxCopied ? <Check size={12} /> : <Copy size={12} />}
+                <span>{lightboxCopied ? '已复制图片' : '复制图片'}</span>
+              </button>
+              <button
+                onClick={() => {
+                  setLightbox(null)
+                  setLightboxCopied(false)
+                }}
                 className="px-3 py-1 rounded-[6px] bg-white/15 hover:bg-white/25 text-white"
               >
                 关闭

@@ -84,6 +84,7 @@ export interface OneCodeAPI {
   pickImages: () => Promise<Array<{ name: string; mediaType: string; data: string }>>
   exportMarkdown: (name: string, content: string) => Promise<boolean>
   copyText: (text: string) => Promise<boolean>
+  copyImage: (dataUrlOrHttpUrl: string) => Promise<boolean>
 
   onHistoryPush: (cb: (ev: { host: string; agent: string; id: string; data: History }) => void) => () => void
   onDeltaPush: (cb: (ev: LiveDelta) => void) => () => void
@@ -142,6 +143,7 @@ const api: OneCodeAPI = {
   pickImages: () => ipcRenderer.invoke('native:pickImages'),
   exportMarkdown: (n, c) => ipcRenderer.invoke('native:exportMarkdown', n, c),
   copyText: (t) => ipcRenderer.invoke('native:copyText', t),
+  copyImage: (src) => ipcRenderer.invoke('native:copyImage', src),
 
   onHistoryPush: (cb) => listen('stream:history', cb),
   onDeltaPush: (cb) => listen('stream:delta', cb),

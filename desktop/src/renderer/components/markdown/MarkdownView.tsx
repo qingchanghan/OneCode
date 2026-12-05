@@ -4,7 +4,7 @@ import remarkGfm from 'remark-gfm'
 import remarkMath from 'remark-math'
 import rehypeKatex from 'rehype-katex'
 import 'katex/dist/katex.min.css'
-import { ChevronUp, ExternalLink, FileCode2, Maximize2, Minimize2, Sparkles } from 'lucide-react'
+import { Check, ChevronUp, Copy, ExternalLink, FileCode2, Maximize2, Minimize2, Sparkles } from 'lucide-react'
 import type { CodeComment } from '@shared/types'
 import { escapeSnakeCase, splitRichSegments, type VisualizeDirective } from '@shared/transcript'
 import { AccentSpinner } from '../AgentMark'
@@ -32,6 +32,26 @@ const MarkdownImage: React.FC<{
     isDirect ? rawSrc : remoteImageCache.get(cacheKey) || null
   )
   const [error, setError] = useState('')
+  const [copied, setCopied] = useState(false)
+  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number } | null>(null)
+
+  useEffect(() => {
+    if (!ctxMenu) return
+    const close = (): void => setCtxMenu(null)
+    window.addEventListener('mousedown', close)
+    return () => window.removeEventListener('mousedown', close)
+  }, [ctxMenu])
+
+  const handleCopyImage = async (e?: React.MouseEvent): Promise<void> => {
+    e?.stopPropagation()
+    setCtxMenu(null)
+    if (!dataUrl) return
+    const ok = await window.onecode.copyImage(dataUrl)
+    if (ok) {
+      setCopied(true)
+      setTimeout(() => setCopied(false), 1500)
+    }
+  }
 
   useEffect(() => {
     if (isDirect) {
@@ -78,13 +98,69 @@ const MarkdownImage: React.FC<{
   return (
     <figure className="my-3">
       {dataUrl ? (
-        <img
-          src={dataUrl}
-          alt={alt}
-          onClick={() => callbacks?.onOpenImage(dataUrl, alt)}
-          className="max-w-full max-h-[520px] rounded-[10px] border cursor-zoom-in object-contain bg-[var(--raised)]"
-          style={{ borderColor: 'var(--border)' }}
-        />
+        <div
+          className="relative inline-block max-w-full group/img"
+          onContextMenu={(e) => {
+            e.preventDefault()
+            setCtxMenu({ x: e.clientX, y: e.clientY })
+          }}
+        >
+          <img
+            src={dataUrl}
+            alt={alt}
+            onClick={() => callbacks?.onOpenImage(dataUrl, alt)}
+            className="max-w-full max-h-[520px] rounded-[10px] border cursor-zoom-in object-contain bg-[var(--raised)] block"
+            style={{ borderColor: 'var(--border)' }}
+          />
+          <button
+            type="button"
+            onClick={(e) => void handleCopyImage(e)}
+            title="复制图片到剪贴板"
+            className={`absolute top-2.5 right-2.5 h-[28px] px-2.5 rounded-[7px] border inline-flex items-center gap-1.5 text-[11.5px] font-medium backdrop-blur-md transition-opacity cursor-pointer ${
+              copied ? 'opacity-100' : 'opacity-0 group-hover/img:opacity-100 focus:opacity-100'
+            }`}
+            style={{
+              background: 'color-mix(in srgb, var(--raised) 88%, transparent)',
+              borderColor: 'var(--border-strong)',
+              color: copied ? 'var(--ok)' : 'var(--text-1)',
+              boxShadow: 'var(--shadow-float)'
+            }}
+          >
+            {copied ? <Check size={12} /> : <Copy size={12} />}
+            <span>{copied ? '已复制' : '复制图片'}</span>
+          </button>
+          {ctxMenu && (
+            <div
+              className="fixed w-[144px] rounded-[9px] p-1 z-50 border text-[12.5px]"
+              style={{
+                left: Math.min(ctxMenu.x, window.innerWidth - 160),
+                top: Math.min(ctxMenu.y, window.innerHeight - 110),
+                background: 'var(--raised)',
+                borderColor: 'var(--border-strong)',
+                boxShadow: 'var(--shadow-float)'
+              }}
+              onMouseDown={(e) => e.stopPropagation()}
+            >
+              <button
+                onClick={() => void handleCopyImage()}
+                className="w-full px-2.5 py-1.5 rounded-[6px] flex items-center gap-2 hover:bg-[var(--hover)]"
+              >
+                <Copy size={13} />
+                <span>复制图片</span>
+              </button>
+              <button
+                onClick={() => {
+                  setCtxMenu(null)
+                  callbacks?.onOpenImage(dataUrl, alt)
+                }}
+                className="w-full px-2.5 py-1.5 rounded-[6px] flex items-center gap-2 hover:bg-[var(--hover)]"
+              >
+                <Maximize2 size={13} />
+                <span>查看大图</span>
+              </button>
+            </div>
+          )}
+        </div>
       ) : error ? (
         <div
           className="px-3.5 py-2.5 rounded-[9px] border text-[12px] font-mono break-all"

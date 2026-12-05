@@ -130,6 +130,7 @@ if (!window.onecode && window.webkit?.messageHandlers?.onecode) {
     pickImages: () => invoke('native:pickImages'),
     exportMarkdown: (n, c) => invoke('native:exportMarkdown', n, c),
     copyText: (t) => invoke('native:copyText', t),
+    copyImage: (src) => invoke('native:copyImage', src),
 
     onHistoryPush: (cb) => on('stream:history', cb),
     onDeltaPush: (cb) => on('stream:delta', cb),

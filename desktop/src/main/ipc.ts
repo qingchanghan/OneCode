@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { execFile } from 'node:child_process'
-import { app, BrowserWindow, clipboard, ipcMain, nativeTheme } from 'electron'
+import { app, BrowserWindow, clipboard, ipcMain, nativeImage, nativeTheme } from 'electron'
 import type { AppSettings, PriceSpec, Session } from '@shared/types'
 import { HostConnectionPool } from './host-pool'
 import { RunWatcher } from './run-watcher'
@@ -328,5 +328,25 @@ export function registerIpcHandlers(
   ipcMain.handle('native:copyText', (_e, text: string) => {
     clipboard.writeText(text)
     return true
+  })
+  ipcMain.handle('native:copyImage', async (_e, src: string) => {
+    try {
+      if (src.startsWith('data:')) {
+        const img = nativeImage.createFromDataURL(src)
+        if (!img.isEmpty()) {
+          clipboard.writeImage(img)
+          return true
+        }
+      } else if (/^https?:\/\//i.test(src)) {
+        const res = await fetch(src)
+        const buf = Buffer.from(await res.arrayBuffer())
+        const img = nativeImage.createFromBuffer(buf)
+        if (!img.isEmpty()) {
+          clipboard.writeImage(img)
+          return true
+        }
+      }
+    } catch {}
+    return false
   })
 }
