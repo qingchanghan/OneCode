@@ -1,5 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { Check, Code2, Copy, Eye, Image as ImageIcon, Maximize2, Minus, Plus, X } from 'lucide-react'
+import { isMobileShell } from '../../mobile-bridge'
 import { useWorkspaceStore } from '../../stores/workspace'
 import { AccentSpinner } from '../AgentMark'
 import { CodeBlock } from './CodeBlock'
@@ -181,6 +183,35 @@ export const MermaidBlock: React.FC<{ code: string }> = ({ code }) => {
   const [copiedCode, setCopiedCode] = useState(false)
   const [copiedImg, setCopiedImg] = useState(false)
   const containerRef = useRef<HTMLDivElement>(null)
+  const mobile = isMobileShell()
+
+  useEffect(() => {
+    if (!lightboxOpen) return
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') setLightboxOpen(false)
+      else if ((e.metaKey || e.ctrlKey) && (e.key === '=' || e.key === '+')) {
+        e.preventDefault()
+        setZoom((z) => Math.min(3, Number((z + 0.2).toFixed(2))))
+      } else if ((e.metaKey || e.ctrlKey) && e.key === '-') {
+        e.preventDefault()
+        setZoom((z) => Math.max(0.4, Number((z - 0.2).toFixed(2))))
+      } else if ((e.metaKey || e.ctrlKey) && e.key === '0') {
+        e.preventDefault()
+        setZoom(1)
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [lightboxOpen])
+
+  useEffect(() => {
+    return window.onecode.onTourCommand(({ cmd }) => {
+      if (cmd === 'mermaidZoom' && svg) {
+        setZoom(1.2)
+        setLightboxOpen(true)
+      }
+    })
+  }, [svg])
 
   useEffect(() => {
     let alive = true
@@ -358,69 +389,84 @@ export const MermaidBlock: React.FC<{ code: string }> = ({ code }) => {
         </div>
       </div>
 
-      {/* Interactive zoomable Lightbox */}
-      {lightboxOpen && svg && (
-        <div
-          className="fixed inset-0 z-50 bg-black/80 flex flex-col"
-          onClick={() => setLightboxOpen(false)}
-        >
+      {/* Interactive zoomable Lightbox rendered via Portal directly on document.body */}
+      {lightboxOpen &&
+        svg &&
+        createPortal(
           <div
-            className="h-12 px-4 flex items-center gap-2 border-b border-white/10 text-white/90 text-[12.5px] shrink-0"
-            onClick={(e) => e.stopPropagation()}
+            className="fixed inset-0 z-[9999] bg-black/82 backdrop-blur-sm flex flex-col"
+            onClick={() => setLightboxOpen(false)}
           >
-            <span className="font-mono font-medium">Mermaid 图表预览</span>
-            <div className="flex-1" />
-            <button
-              onClick={() => setZoom((z) => Math.max(0.4, Number((z - 0.2).toFixed(2))))}
-              className="w-7 h-7 rounded-[6px] bg-white/10 hover:bg-white/20 flex items-center justify-center"
-              title="缩小"
-            >
-              <Minus size={13} />
-            </button>
-            <button
-              onClick={() => setZoom(1)}
-              className="px-2.5 h-7 rounded-[6px] bg-white/10 hover:bg-white/20 tabular-nums text-[12px]"
-            >
-              {Math.round(zoom * 100)}%
-            </button>
-            <button
-              onClick={() => setZoom((z) => Math.min(3, Number((z + 0.25).toFixed(2))))}
-              className="w-7 h-7 rounded-[6px] bg-white/10 hover:bg-white/20 flex items-center justify-center"
-              title="放大"
-            >
-              <Plus size={13} />
-            </button>
-            <button
-              onClick={() => void copyAsImage()}
-              className="px-3 h-7 rounded-[6px] bg-white/15 hover:bg-white/25 inline-flex items-center gap-1.5"
-            >
-              {copiedImg ? <Check size={12} /> : <ImageIcon size={12} />}
-              <span>{copiedImg ? '已复制图片' : '复制图片'}</span>
-            </button>
-            <button
-              onClick={() => setLightboxOpen(false)}
-              className="w-7 h-7 rounded-[6px] bg-white/15 hover:bg-white/25 flex items-center justify-center"
-              title="关闭"
-            >
-              <X size={14} />
-            </button>
-          </div>
-          <div
-            className="flex-1 overflow-auto p-8 flex items-start justify-center"
-            onClick={(e) => e.stopPropagation()}
-          >
+            {/* Top toolbar clears macOS traffic lights (86px left) and iOS Safe Area */}
             <div
-              className="rounded-[12px] p-6 border shadow-2xl origin-top transition-transform"
+              className={`h-[48px] pr-4 flex items-center gap-2 border-b border-white/10 text-white/90 text-[12.5px] shrink-0 select-none ${
+                mobile ? 'pl-4' : 'pl-[88px]'
+              }`}
               style={{
-                background: dark ? '#14151A' : '#FFFFFF',
-                borderColor: 'var(--border-strong)',
-                transform: `scale(${zoom})`
+                paddingTop: mobile ? 'var(--sat)' : undefined,
+                height: mobile ? 'calc(48px + var(--sat))' : 48,
+                background: 'rgba(14, 15, 20, 0.72)'
               }}
-              dangerouslySetInnerHTML={{ __html: svg }}
-            />
-          </div>
-        </div>
-      )}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <span className="font-mono font-medium truncate">Mermaid 图表预览</span>
+              <div className="flex-1" />
+              <button
+                onClick={() => setZoom((z) => Math.max(0.4, Number((z - 0.2).toFixed(2))))}
+                className="w-7 h-7 rounded-[6px] bg-white/10 hover:bg-white/20 flex items-center justify-center shrink-0"
+                title="缩小（⌘-）"
+              >
+                <Minus size={13} />
+              </button>
+              <button
+                onClick={() => setZoom(1)}
+                className="px-2.5 h-7 rounded-[6px] bg-white/10 hover:bg-white/20 tabular-nums text-[12px] shrink-0"
+                title="重置缩放（⌘0）"
+              >
+                {Math.round(zoom * 100)}%
+              </button>
+              <button
+                onClick={() => setZoom((z) => Math.min(3, Number((z + 0.25).toFixed(2))))}
+                className="w-7 h-7 rounded-[6px] bg-white/10 hover:bg-white/20 flex items-center justify-center shrink-0"
+                title="放大（⌘+）"
+              >
+                <Plus size={13} />
+              </button>
+              <button
+                onClick={() => void copyAsImage()}
+                className="px-3 h-7 rounded-[6px] bg-white/15 hover:bg-white/25 inline-flex items-center gap-1.5 shrink-0 whitespace-nowrap"
+              >
+                {copiedImg ? <Check size={12} /> : <ImageIcon size={12} />}
+                <span>{copiedImg ? '已复制图片' : '复制图片'}</span>
+              </button>
+              <button
+                onClick={() => setLightboxOpen(false)}
+                className="w-7 h-7 rounded-[6px] bg-white/15 hover:bg-white/25 flex items-center justify-center shrink-0"
+                title="关闭（Esc）"
+              >
+                <X size={14} />
+              </button>
+            </div>
+
+            {/* Dead-center scrollable viewport (both horizontally & vertically centered!) */}
+            <div className="flex-1 overflow-auto p-6" onClick={() => setLightboxOpen(false)}>
+              <div className="min-w-full min-h-full flex items-center justify-center">
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  className="rounded-[14px] p-6 border shadow-2xl transition-transform"
+                  style={{
+                    background: dark ? '#14151A' : '#FFFFFF',
+                    borderColor: 'var(--border-strong)',
+                    transform: `scale(${zoom})`,
+                    transformOrigin: 'center center'
+                  }}
+                  dangerouslySetInnerHTML={{ __html: svg }}
+                />
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
     </>
   )
 }
