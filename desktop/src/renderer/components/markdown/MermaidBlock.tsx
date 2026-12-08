@@ -1,10 +1,24 @@
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Check, Code2, Copy, Eye, Image as ImageIcon, Maximize2, Minus, Plus, X } from 'lucide-react'
 import { isMobileShell } from '../../mobile-bridge'
 import { useWorkspaceStore } from '../../stores/workspace'
 import { AccentSpinner } from '../AgentMark'
 import { CodeBlock } from './CodeBlock'
+
+function parseSvgSize(svgMarkup: string | null): { w: number; h: number } {
+  if (!svgMarkup) return { w: 640, h: 480 }
+  const vb = svgMarkup.match(/viewBox="([^"]+)"/)
+  if (vb) {
+    const nums = vb[1].trim().split(/[\s,]+/).map(Number)
+    if (nums.length === 4 && nums[2] > 0 && nums[3] > 0) {
+      return { w: nums[2], h: nums[3] }
+    }
+  }
+  const mw = svgMarkup.match(/max-width:\s*([0-9.]+)px/)
+  const w = mw ? Number(mw[1]) : 640
+  return { w: Number.isFinite(w) && w > 0 ? w : 640, h: 480 }
+}
 
 type MermaidAPI = typeof import('mermaid').default
 
@@ -185,33 +199,54 @@ export const MermaidBlock: React.FC<{ code: string }> = ({ code }) => {
   const containerRef = useRef<HTMLDivElement>(null)
   const mobile = isMobileShell()
 
+  const naturalSize = useMemo(() => parseSvgSize(svg), [svg])
+  // Strip Mermaid's inline `style="max-width: ...px"` for Lightbox so explicit width/height scaling always takes effect
+  const lightboxSvg = useMemo(
+    () => (svg ? svg.replace(/(<svg\b[^>]*?)\sstyle="[^"]*"/i, '$1') : null),
+    [svg]
+  )
+
+  const computeAutoFitZoom = (): number => {
+    const availW = Math.max(320, window.innerWidth - (mobile ? 48 : 160))
+    const availH = Math.max(320, window.innerHeight - (mobile ? 140 : 180))
+    const fit = Math.min(availW / naturalSize.w, availH / naturalSize.h)
+    return Number(Math.max(0.45, Math.min(2.4, fit)).toFixed(2))
+  }
+
+  const openLightbox = (): void => {
+    if (!svg) return
+    setZoom(computeAutoFitZoom())
+    setLightboxOpen(true)
+  }
+
   useEffect(() => {
     if (!lightboxOpen) return
     const onKey = (e: KeyboardEvent): void => {
       if (e.key === 'Escape') setLightboxOpen(false)
       else if ((e.metaKey || e.ctrlKey) && (e.key === '=' || e.key === '+')) {
         e.preventDefault()
-        setZoom((z) => Math.min(3, Number((z + 0.2).toFixed(2))))
+        setZoom((z) => Math.min(4, Number((z + 0.25).toFixed(2))))
       } else if ((e.metaKey || e.ctrlKey) && e.key === '-') {
         e.preventDefault()
-        setZoom((z) => Math.max(0.4, Number((z - 0.2).toFixed(2))))
+        setZoom((z) => Math.max(0.35, Number((z - 0.2).toFixed(2))))
       } else if ((e.metaKey || e.ctrlKey) && e.key === '0') {
         e.preventDefault()
-        setZoom(1)
+        setZoom(computeAutoFitZoom())
       }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [lightboxOpen])
+  }, [lightboxOpen, naturalSize])
 
   useEffect(() => {
-    return window.onecode.onTourCommand(({ cmd }) => {
+    return window.onecode.onTourCommand(({ cmd, arg }) => {
       if (cmd === 'mermaidZoom' && svg) {
-        setZoom(1.2)
+        const parsed = arg ? Number(arg) : NaN
+        setZoom(Number.isFinite(parsed) && parsed > 0 ? parsed : computeAutoFitZoom())
         setLightboxOpen(true)
       }
     })
-  }, [svg])
+  }, [svg, naturalSize])
 
   useEffect(() => {
     let alive = true
@@ -333,10 +368,7 @@ export const MermaidBlock: React.FC<{ code: string }> = ({ code }) => {
             <span>源码</span>
           </button>
           <button
-            onClick={() => {
-              setZoom(1)
-              setLightboxOpen(true)
-            }}
+            onClick={openLightbox}
             disabled={!svg}
             className="px-2 h-6 rounded-[5px] inline-flex items-center gap-1 hover:bg-[var(--hover)] disabled:opacity-40"
             title="全屏放大查看"
@@ -366,12 +398,7 @@ export const MermaidBlock: React.FC<{ code: string }> = ({ code }) => {
         {/* Rendered SVG surface */}
         <div
           ref={containerRef}
-          onClick={() => {
-            if (svg) {
-              setZoom(1)
-              setLightboxOpen(true)
-            }
-          }}
+          onClick={openLightbox}
           className="p-4 overflow-x-auto flex justify-center cursor-zoom-in"
           style={{ background: dark ? '#14151A' : '#FFFFFF' }}
         >
@@ -394,74 +421,95 @@ export const MermaidBlock: React.FC<{ code: string }> = ({ code }) => {
         svg &&
         createPortal(
           <div
-            className="fixed inset-0 z-[9999] bg-black/82 backdrop-blur-sm flex flex-col"
+            className="fixed inset-0 z-[9999] bg-black/82 backdrop-blur-sm flex flex-col no-drag"
             onClick={() => setLightboxOpen(false)}
           >
-            {/* Top toolbar clears macOS traffic lights (86px left) and iOS Safe Area */}
+            {/* Top toolbar clears macOS traffic lights (88px left) and iOS Safe Area; explicitly no-drag */}
             <div
-              className={`h-[48px] pr-4 flex items-center gap-2 border-b border-white/10 text-white/90 text-[12.5px] shrink-0 select-none ${
+              className={`h-[48px] pr-4 flex items-center gap-2 border-b border-white/10 text-white/90 text-[12.5px] shrink-0 select-none no-drag ${
                 mobile ? 'pl-4' : 'pl-[88px]'
               }`}
               style={{
                 paddingTop: mobile ? 'var(--sat)' : undefined,
                 height: mobile ? 'calc(48px + var(--sat))' : 48,
-                background: 'rgba(14, 15, 20, 0.72)'
+                background: 'rgba(14, 15, 20, 0.78)'
               }}
               onClick={(e) => e.stopPropagation()}
             >
               <span className="font-mono font-medium truncate">Mermaid 图表预览</span>
               <div className="flex-1" />
               <button
-                onClick={() => setZoom((z) => Math.max(0.4, Number((z - 0.2).toFixed(2))))}
-                className="w-7 h-7 rounded-[6px] bg-white/10 hover:bg-white/20 flex items-center justify-center shrink-0"
+                type="button"
+                onClick={() => setZoom((z) => Math.max(0.35, Number((z - 0.25).toFixed(2))))}
+                className="w-7 h-7 rounded-[6px] bg-white/10 hover:bg-white/25 flex items-center justify-center shrink-0 cursor-pointer no-drag"
                 title="缩小（⌘-）"
               >
                 <Minus size={13} />
               </button>
               <button
-                onClick={() => setZoom(1)}
-                className="px-2.5 h-7 rounded-[6px] bg-white/10 hover:bg-white/20 tabular-nums text-[12px] shrink-0"
-                title="重置缩放（⌘0）"
+                type="button"
+                onClick={() => setZoom(computeAutoFitZoom())}
+                className="px-2.5 h-7 rounded-[6px] bg-white/10 hover:bg-white/25 tabular-nums text-[12px] shrink-0 cursor-pointer no-drag"
+                title="适应窗口（⌘0）"
               >
                 {Math.round(zoom * 100)}%
               </button>
               <button
-                onClick={() => setZoom((z) => Math.min(3, Number((z + 0.25).toFixed(2))))}
-                className="w-7 h-7 rounded-[6px] bg-white/10 hover:bg-white/20 flex items-center justify-center shrink-0"
+                type="button"
+                onClick={() => setZoom((z) => Math.min(4, Number((z + 0.25).toFixed(2))))}
+                className="w-7 h-7 rounded-[6px] bg-white/10 hover:bg-white/25 flex items-center justify-center shrink-0 cursor-pointer no-drag"
                 title="放大（⌘+）"
               >
                 <Plus size={13} />
               </button>
               <button
+                type="button"
                 onClick={() => void copyAsImage()}
-                className="px-3 h-7 rounded-[6px] bg-white/15 hover:bg-white/25 inline-flex items-center gap-1.5 shrink-0 whitespace-nowrap"
+                className="px-3 h-7 rounded-[6px] bg-white/15 hover:bg-white/25 inline-flex items-center gap-1.5 shrink-0 whitespace-nowrap cursor-pointer no-drag"
               >
                 {copiedImg ? <Check size={12} /> : <ImageIcon size={12} />}
                 <span>{copiedImg ? '已复制图片' : '复制图片'}</span>
               </button>
               <button
+                type="button"
                 onClick={() => setLightboxOpen(false)}
-                className="w-7 h-7 rounded-[6px] bg-white/15 hover:bg-white/25 flex items-center justify-center shrink-0"
+                className="w-7 h-7 rounded-[6px] bg-white/15 hover:bg-white/25 flex items-center justify-center shrink-0 cursor-pointer no-drag"
                 title="关闭（Esc）"
               >
                 <X size={14} />
               </button>
             </div>
 
-            {/* Dead-center scrollable viewport (both horizontally & vertically centered!) */}
-            <div className="flex-1 overflow-auto p-6" onClick={() => setLightboxOpen(false)}>
+            {/* True-vector responsive SVG scaling (overrides Mermaid inline max-width so +/- genuinely scales crisp vector) */}
+            <div
+              className="flex-1 overflow-auto p-6"
+              onClick={() => setLightboxOpen(false)}
+              onWheel={(e) => {
+                if (e.metaKey || e.ctrlKey) {
+                  e.preventDefault()
+                  const delta = e.deltaY < 0 ? 0.15 : -0.15
+                  setZoom((z) => Math.max(0.4, Math.min(3.5, Number((z + delta).toFixed(2)))))
+                }
+              }}
+            >
               <div className="min-w-full min-h-full flex items-center justify-center">
                 <div
                   onClick={(e) => e.stopPropagation()}
-                  className="rounded-[14px] p-6 border shadow-2xl transition-transform"
+                  className="rounded-[14px] p-6 border shadow-2xl shrink-0"
                   style={{
                     background: dark ? '#14151A' : '#FFFFFF',
-                    borderColor: 'var(--border-strong)',
-                    transform: `scale(${zoom})`,
-                    transformOrigin: 'center center'
+                    borderColor: 'var(--border-strong)'
                   }}
-                  dangerouslySetInnerHTML={{ __html: svg }}
-                />
+                >
+                  <div
+                    className="[&>svg]:w-full [&>svg]:h-full [&>svg]:max-w-none [&>svg]:block"
+                    style={{
+                      width: Math.round(naturalSize.w * zoom),
+                      height: Math.round(naturalSize.h * zoom)
+                    }}
+                    dangerouslySetInnerHTML={{ __html: lightboxSvg || svg }}
+                  />
+                </div>
               </div>
             </div>
           </div>,
