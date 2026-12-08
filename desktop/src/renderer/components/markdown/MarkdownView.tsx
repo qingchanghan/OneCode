@@ -9,6 +9,7 @@ import type { CodeComment } from '@shared/types'
 import { escapeSnakeCase, splitRichSegments, type VisualizeDirective } from '@shared/transcript'
 import { AccentSpinner } from '../AgentMark'
 import { CodeBlock } from './CodeBlock'
+import { MermaidBlock } from './MermaidBlock'
 
 const remoteImageCache = new Map<string, string>()
 
@@ -584,7 +585,11 @@ export const MarkdownView: React.FC<{
                 const raw = String(children).replace(/\n$/, '')
                 const isBlock = Boolean(match) || raw.includes('\n')
                 if (isBlock) {
-                  return <CodeBlock language={match?.[1] || ''} code={raw} />
+                  const lang = match?.[1] || ''
+                  if (lang.toLowerCase() === 'mermaid') {
+                    return <MermaidBlock code={raw} />
+                  }
+                  return <CodeBlock language={lang} code={raw} />
                 }
                 // Clickable inline URL inside code
                 if (/^https?:\/\/\S+$/.test(raw)) {
