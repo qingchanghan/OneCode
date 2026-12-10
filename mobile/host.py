@@ -149,6 +149,18 @@ class Host:
             if data.get("file"): req_c["file"] = str(data["file"])
             if isinstance(data.get("context"), int): req_c["context"] = data["context"]
             return await asyncio.to_thread(query, "local", req_c)
+        if op=="team":
+            action = str(data.get("action") or "list")
+            if action not in ("ensure", "list", "create", "addMember", "removeMember", "pause", "resume", "extend", "delete", "webhooks"):
+                raise ValueError("未知团队操作")
+            import orch as orch_mod
+            return await asyncio.to_thread(
+                orch_mod.admin_cli_call,
+                action,
+                data.get("payload") or {},
+                self.config["name"],
+                orch_mod.DEFAULT_PORT,
+            )
         if op=="create":
             agent=data.get("agent")
             if agent not in AGENTS: raise ValueError("请选择 Agent")

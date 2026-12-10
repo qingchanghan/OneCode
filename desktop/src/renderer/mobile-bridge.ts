@@ -132,6 +132,15 @@ if (!window.onecode && window.webkit?.messageHandlers?.onecode) {
     copyText: (t) => invoke('native:copyText', t),
     copyImage: (src) => invoke('native:copyImage', src),
 
+    listTeams: (hosts) => invoke('team:list', hosts),
+    createTeam: (input) => invoke('team:create', input),
+    addTeamMember: (p) => invoke('team:addMember', p),
+    removeTeamMember: (p) => invoke('team:removeMember', p),
+    pauseTeam: (p) => invoke('team:pause', p),
+    resumeTeam: (p) => invoke('team:resume', p),
+    extendTeamTurns: (p) => invoke('team:extend', p),
+    deleteTeam: (p) => invoke('team:delete', p),
+
     onHistoryPush: (cb) => on('stream:history', cb),
     onDeltaPush: (cb) => on('stream:delta', cb),
     onRunningChange: (cb) => on('stream:running', cb),

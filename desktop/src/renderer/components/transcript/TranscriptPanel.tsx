@@ -6,6 +6,7 @@ import {
   activityLabel,
   buildTranscriptBlocks,
   extractLiveStatus,
+  parseTeamMessageSource,
   stabilizeStreamingMarkdown,
   type TranscriptBlock
 } from '@shared/transcript'
@@ -80,7 +81,8 @@ const UserBubble: React.FC<{
 }> = ({ block, session, callbacks }) => {
   const [expanded, setExpanded] = useState(false)
   const [ctxOpen, setCtxOpen] = useState(false)
-  const text = block.displayText
+  const parsedTeam = parseTeamMessageSource(block.displayText)
+  const text = parsedTeam.body
   const lines = text.split('\n')
   const isLong = lines.length > 10 || text.length > 650
   const shown = expanded || !isLong ? text : lines.slice(0, 6).join('\n').slice(0, 420) + ' …'
@@ -121,23 +123,42 @@ const UserBubble: React.FC<{
         )}
         {shown && (
           <div
-            className="max-w-[82%] px-4 py-2.5 rounded-[16px] text-[1em] leading-[1.65]"
-            style={{ background: 'var(--user-bubble)', color: 'var(--text-1)' }}
+            className="max-w-[82%] rounded-[16px] text-[1em] leading-[1.65] overflow-hidden"
+            style={{
+              background: parsedTeam.source ? 'color-mix(in srgb, var(--accent-soft) 55%, var(--user-bubble))' : 'var(--user-bubble)',
+              border: parsedTeam.source ? '1px solid color-mix(in srgb, var(--accent) 42%, var(--border))' : undefined,
+              color: 'var(--text-1)'
+            }}
           >
-            {renderMd ? (
-              <MarkdownView text={shown} callbacks={callbacks} />
-            ) : (
-              <div className="whitespace-pre-wrap break-words">{shown}</div>
-            )}
-            {isLong && (
-              <button
-                onClick={() => setExpanded((v) => !v)}
-                className="mt-1.5 text-[11.5px] font-medium hover:underline"
-                style={{ color: 'var(--accent)' }}
+            {parsedTeam.source && (
+              <div
+                className="px-3.5 py-1.5 text-[11px] font-semibold flex items-center justify-between gap-2 border-b"
+                style={{
+                  background: 'color-mix(in srgb, var(--accent-soft) 85%, transparent)',
+                  borderColor: 'color-mix(in srgb, var(--accent) 28%, var(--border))',
+                  color: 'var(--accent)'
+                }}
               >
-                {expanded ? '收起' : `展开全部（共 ${lines.length} 行）`}
-              </button>
+                <span>From {parsedTeam.source.fromAlias}</span>
+                {parsedTeam.source.turn != null && <span className="tabular-nums opacity-80">第 {parsedTeam.source.turn} 轮</span>}
+              </div>
             )}
+            <div className="px-4 py-2.5">
+              {renderMd ? (
+                <MarkdownView text={shown} callbacks={callbacks} />
+              ) : (
+                <div className="whitespace-pre-wrap break-words">{shown}</div>
+              )}
+              {isLong && (
+                <button
+                  onClick={() => setExpanded((v) => !v)}
+                  className="mt-1.5 text-[11.5px] font-medium hover:underline"
+                  style={{ color: 'var(--accent)' }}
+                >
+                  {expanded ? '收起' : `展开全部（共 ${lines.length} 行）`}
+                </button>
+              )}
+            </div>
           </div>
         )}
         {block.attachments.length > 0 && (

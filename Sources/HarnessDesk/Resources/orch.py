@@ -1,0 +1,1341 @@
+#!/usr/bin/env python3
+"""Host-resident OneCode Agent Team daemon (`Lead` -> `Worker` -> `Sub-agent`).
+
+Runs persistently on localhost (127.0.0.1) on both local Mac and remote hosts (e.g. H20),
+so same-host Agent Teams keep running autonomously even if Mac sleeps or disconnects.
+"""
+import argparse
+import asyncio
+import fcntl
+import hashlib
+import json
+import os
+import secrets
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+def _resolve_base_dir():
+    home = Path.home()
+    candidates = [home / ".onecode", home / ".local" / "share" / "onecode", Path(f"/tmp/onecode-{os.getuid()}")]
+    for c in candidates:
+        if c.exists() and os.access(c, os.W_OK):
+            return c
+        parent = c.parent
+        while not parent.exists() and parent != parent.parent:
+            parent = parent.parent
+        if parent.exists() and os.access(parent, os.W_OK):
+            return c
+    return Path(f"/tmp/onecode-{os.getuid()}")
+
+
+def _resolve_cli_path(base_dir):
+    home = Path.home()
+    local_bin = home / ".local" / "bin"
+    if (local_bin.exists() and os.access(local_bin, os.W_OK)) or (local_bin.parent.exists() and os.access(local_bin.parent, os.W_OK)):
+        return local_bin / "onecode-orch"
+    return base_dir / "bin" / "onecode-orch"
+
+
+BASE_DIR = _resolve_base_dir()
+STATE_DIR = Path(os.getenv("ONECODE_ORCH_DIR") or (BASE_DIR / "orch"))
+STATE_FILE = STATE_DIR / "state.json"
+DAEMON_FILE = STATE_DIR / "daemon.json"
+TOKENS_DIR = STATE_DIR / "tokens"
+LOCK_FILE = STATE_DIR / "daemon.lock"
+CLI_PATH = Path(os.getenv("ONECODE_ORCH_BIN") or _resolve_cli_path(BASE_DIR))
+DEFAULT_PORT = int(os.getenv("ONECODE_ORCH_PORT") or "18477")
+
+CLI_SCRIPT = r'''#!/usr/bin/env python3
+"""Scoped CLI used by Lead / Worker agents to coordinate OneCode Agent Teams."""
+import argparse
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+
+
+def load_creds(token_file):
+    url = os.getenv("ONECODE_ORCH_URL", "").strip()
+    token = os.getenv("ONECODE_ORCH_TOKEN", "").strip()
+    if token_file and os.path.isfile(token_file):
+        try:
+            d = json.load(open(token_file, "r", encoding="utf-8"))
+            url = d.get("url") or url
+            token = d.get("token") or token
+        except Exception as e:
+            print(json.dumps({"ok": False, "error": f"Failed to read token file: {e}"}, ensure_ascii=False))
+            sys.exit(1)
+    if not url or not token:
+        print(json.dumps({"ok": False, "error": "Missing --token-file or ONECODE_ORCH_URL/ONECODE_ORCH_TOKEN"}, ensure_ascii=False))
+        sys.exit(1)
+    return url.rstrip("/"), token
+
+
+def call(url, token, path, payload=None, timeout=1900):
+    data = json.dumps(payload or {}, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        f"{url}{path}",
+        data=data,
+        method="POST",
+        headers={
+            "Content-Type": "application/json; charset=utf-8",
+            "Authorization": f"Bearer {token}",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            print(raw)
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", errors="replace")
+        print(raw or json.dumps({"ok": False, "error": f"HTTP {e.code}"}, ensure_ascii=False))
+        sys.exit(1)
+    except Exception as e:
+        print(json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False))
+        sys.exit(1)
+
+
+def main():
+    p = argparse.ArgumentParser(prog="onecode-orch", description="OneCode Agent Team coordinator CLI")
+    p.add_argument("--token-file", default=os.getenv("ONECODE_ORCH_TOKEN_FILE", ""))
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("list", help="List direct workers / sub-agents under your node")
+
+    sp = sub.add_parser("spawn", help="Create a new Worker or Sub-agent session")
+    sp.add_argument("--alias", required=True, help="Short role alias, e.g. code-impl, bench, review")
+    sp.add_argument("--agent", default="", help="Agent type: Codex, DeepSeek Harness, or Claude Code")
+    sp.add_argument("--project", default="", help="Working directory path")
+    sp.add_argument("--model", default="", help="Optional model override")
+    sp.add_argument("--effort", default="", help="Optional reasoning effort")
+    sp.add_argument("--brief", default="", help="Optional initial task prompt sent right away")
+    sp.add_argument("--wait", action="store_true", help="Wait for initial brief completion")
+    sp.add_argument("--timeout", type=int, default=1800)
+
+    st = sub.add_parser("status", help="Check status and pending question of a child node")
+    st.add_argument("alias")
+
+    sn = sub.add_parser("send", help="Send an instruction to a child node")
+    sn.add_argument("alias")
+    sn.add_argument("--text", required=True, help="Message text")
+    sn.add_argument("--mode", choices=["send", "steer"], default="send")
+    sn.add_argument("--wait", action="store_true", help="Block until child finishes turn or asks a question")
+    sn.add_argument("--timeout", type=int, default=1800)
+
+    rd = sub.add_parser("read", help="Read recent messages from a child node")
+    rd.add_argument("alias")
+    rd.add_argument("--last", type=int, default=4)
+
+    df = sub.add_parser("diff", help="Inspect git diff summary of a child node's workspace")
+    df.add_argument("alias")
+    df.add_argument("--scope", choices=["working", "staged", "branch"], default="working")
+
+    an = sub.add_parser("answer", help="Answer a child node's pending question")
+    an.add_argument("alias")
+    an.add_argument("--call-id", required=True)
+    an.add_argument("--answer", required=True)
+
+    it = sub.add_parser("interrupt", help="Interrupt a running child node")
+    it.add_argument("alias")
+
+    dn = sub.add_parser("done", help="Mark the Agent Team completed and notify the user")
+    dn.add_argument("--summary", default="任务已完成")
+
+    args = p.parse_args()
+    url, token = load_creds(args.token_file)
+
+    if args.cmd == "list":
+        call(url, token, "/node/list")
+    elif args.cmd == "spawn":
+        call(url, token, "/node/spawn", {
+            "alias": args.alias,
+            "agent": args.agent,
+            "project": args.project,
+            "model": args.model,
+            "effort": args.effort,
+            "brief": args.brief,
+            "wait": args.wait,
+            "timeout": args.timeout,
+        }, timeout=max(60, args.timeout + 30))
+    elif args.cmd == "status":
+        call(url, token, "/node/status", {"alias": args.alias})
+    elif args.cmd == "send":
+        call(url, token, "/node/send", {
+            "alias": args.alias,
+            "text": args.text,
+            "mode": args.mode,
+            "wait": args.wait,
+            "timeout": args.timeout,
+        }, timeout=max(60, args.timeout + 30))
+    elif args.cmd == "read":
+        call(url, token, "/node/read", {"alias": args.alias, "last": args.last})
+    elif args.cmd == "diff":
+        call(url, token, "/node/diff", {"alias": args.alias, "scope": args.scope})
+    elif args.cmd == "answer":
+        call(url, token, "/node/answer", {"alias": args.alias, "callId": args.call_id, "answer": args.answer})
+    elif args.cmd == "interrupt":
+        call(url, token, "/node/interrupt", {"alias": args.alias})
+    elif args.cmd == "done":
+        call(url, token, "/node/done", {"summary": args.summary})
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+
+def now_ms():
+    return int(time.time() * 1000)
+
+
+def session_key(host, agent, sid):
+    return f"{host}\x1f{agent}\x1f{sid}"
+
+
+def ensure_dirs():
+    STATE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    TOKENS_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    CLI_PATH.parent.mkdir(parents=True, exist_ok=True)
+
+
+def install_cli():
+    ensure_dirs()
+    if not CLI_PATH.exists() or CLI_PATH.read_text(encoding="utf-8", errors="ignore") != CLI_SCRIPT:
+        tmp = CLI_PATH.with_suffix(".tmp")
+        tmp.write_text(CLI_SCRIPT, encoding="utf-8")
+        os.chmod(tmp, 0o755)
+        os.replace(tmp, CLI_PATH)
+
+
+def token_file_for(team_id, node_key):
+    h = hashlib.sha256(f"{team_id}:{node_key}".encode("utf-8")).hexdigest()[:16]
+    return TOKENS_DIR / f"{h}.json"
+
+
+def write_node_token_file(team_id, node_key, url, token, alias):
+    ensure_dirs()
+    tf = token_file_for(team_id, node_key)
+    tmp = tf.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump({"url": url, "token": token, "teamId": team_id, "alias": alias}, f, ensure_ascii=False)
+    os.replace(tmp, tf)
+    return str(tf)
+
+
+def load_state():
+    if not STATE_FILE.exists():
+        return {"version": 1, "webhooks": [], "teams": {}}
+    try:
+        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return {"version": 1, "webhooks": [], "teams": {}}
+        data.setdefault("version", 1)
+        data.setdefault("webhooks", [])
+        data.setdefault("teams", {})
+        return data
+    except Exception:
+        return {"version": 1, "webhooks": [], "teams": {}}
+
+
+def save_state(state):
+    ensure_dirs()
+    tmp = STATE_FILE.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(state, f, indent=2, ensure_ascii=False)
+    os.replace(tmp, STATE_FILE)
+
+
+def send_webhook_sync(urls, title, subtitle, body, urgent=False):
+    valid = [u.strip() for u in (urls or []) if isinstance(u, str) and u.strip().startswith(("http://", "https://"))]
+    for raw in valid:
+        low = raw.lower()
+        try:
+            url = raw
+            if "api.day.app" in low or "bark" in low:
+                from urllib.parse import urlsplit
+                sp = urlsplit(raw)
+                segs = [s for s in sp.path.split("/") if s]
+                if segs and segs[0] != "push":
+                    url = f"{sp.scheme}://{sp.netloc}/push"
+                    payload = {
+                        "device_key": segs[0],
+                        "title": title,
+                        "subtitle": subtitle,
+                        "body": body,
+                        "group": "OneCode",
+                        "level": "timeSensitive" if urgent else "active",
+                        "sound": "bell" if urgent else "minuet",
+                        "url": "onecode://open",
+                    }
+                else:
+                    payload = {"title": title, "subtitle": subtitle, "body": body, "group": "OneCode"}
+            elif "qyapi.weixin.qq.com" in low:
+                payload = {"msgtype": "markdown", "markdown": {"content": f"### {title}\n> {subtitle}\n\n{body}"}}
+            elif "sctapi.ftqq.com" in low or "sc.ftqq.com" in low:
+                payload = {"title": title[:32], "desp": f"**{subtitle}**\n\n{body}"}
+            elif "pushplus.plus" in low:
+                from urllib.parse import parse_qs, urlsplit
+                sp = urlsplit(raw)
+                tok = (parse_qs(sp.query).get("token") or [""])[0]
+                url = raw.split("?")[0] if "/send" in raw else "https://www.pushplus.plus/send"
+                payload = {"token": tok, "title": title, "content": f"**{subtitle}**\n\n{body}", "template": "markdown"}
+            elif "open.feishu.cn" in low or "open.larksuite.com" in low:
+                payload = {"msg_type": "text", "content": {"text": f"{title}\n{subtitle}\n\n{body}"}}
+            elif "oapi.dingtalk.com" in low:
+                payload = {"msgtype": "markdown", "markdown": {"title": title, "text": f"### {title}\n> {subtitle}\n\n{body}"}}
+            else:
+                payload = {"event": "team_update", "title": title, "subtitle": subtitle, "body": body}
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                method="POST",
+                headers={"Content-Type": "application/json; charset=utf-8"},
+            )
+            urllib.request.urlopen(req, timeout=8).read()
+        except Exception:
+            pass
+
+
+def build_agent_briefing(team, node, cli_path, token_file, user_task=""):
+    depth = node["depth"]
+    max_depth = team["maxDepth"]
+    can_spawn = node.get("allowSubspawn", True) and depth < max_depth
+    direct_children = [n for n in team["nodes"] if n.get("parentKey") == node["sessionKey"]]
+    role_title = "Lead" if depth == 0 else ("Worker" if depth == 1 else "Sub-agent")
+    cmd = f"{cli_path} --token-file {token_file}"
+
+    lines = [
+        f"[OneCode Agent Team · 角色: {role_title} ({node['alias']})]",
+        f"团队名称: {team['title']}",
+        f"团队轮数预算: {team['maxTurns'] if team['maxTurns'] is not None else '无上限'} 轮（最大层级深度: {max_depth}，最大节点数: {team['maxNodes']}）",
+        "",
+        "你已接入 OneCode Agent Team 协调工具，可直接通过终端命令调度你名下的节点（严禁猜测或访问未授权的其他会话）：",
+        f"- 查看当前名下节点: `{cmd} list`",
+        f"- 给节点派发指令并等待回复（不消耗你的 Token，推荐放后台任务或设长超时）:",
+        f"  `{cmd} send <别名> --text \"你的明确指令\" --wait --timeout 1800`",
+        f"- 查看节点状态 / 最近回复 / Git Diff / 打断:",
+        f"  `{cmd} status <别名>` | `{cmd} read <别名> --last 4` | `{cmd} diff <别名>` | `{cmd} interrupt <别名>`",
+    ]
+    if team.get("questionPolicy") == "parent_first":
+        lines.append(f"- 若子节点返回 `status: \"question\"`，你有权直接代答（不确定再向用户确认）: `{cmd} answer <别名> --call-id <callId> --answer \"你的回答\"`")
+    if can_spawn:
+        allowed = ", ".join(team.get("allowedAgents") or ["Codex", "DeepSeek Harness", "Claude Code"])
+        default_proj = team.get("defaultProject") or node.get("project") or ""
+        next_role = "Worker" if depth == 0 else "Sub-agent"
+        lines.append(
+            f"- 按需动态派生新的 {next_role}（可用 Agent: {allowed}；默认目录: {default_proj or '当前目录'}）:\n"
+            f"  `{cmd} spawn --alias <英文或中文角色名> --agent \"Codex\" --project \"{default_proj}\" --brief \"首轮任务\" --wait`"
+        )
+    if depth == 0:
+        lines.append(f"- 当全部目标验收达标准备收尾汇报时，请调用: `{cmd} done --summary \"简明成果摘要\"`")
+
+    if direct_children:
+        lines.append("")
+        lines.append("当前已挂载在你名下的初始节点：")
+        for c in direct_children:
+            lines.append(f"- 别名 `{c['alias']}` · {c['agent']} · 主机 {c['host']} · 目录 {c.get('project') or '默认'}")
+    elif depth == 0 and team.get("workerMode") == "auto":
+        lines.append("")
+        lines.append("当前为【Lead 自主规划模式】：尚未预设固定 Worker。请先快速理解任务与代码库，自行决定需要拆分几个什么角色的 Worker，用 `spawn` 按需创建并推进执行。")
+
+    if user_task:
+        lines.append("")
+        lines.append("## 任务目标")
+        lines.append(user_task)
+
+    return "\n".join(lines)
+
+
+class LocalRuntimeAdapter:
+    """Talks directly to sibling live.py & host.mjs on this host (zero SSH hops when same-host)."""
+
+    def __init__(self, host_label="local"):
+        self.host_label = host_label
+        self._live = None
+
+    def _get_live(self):
+        if self._live is None:
+            import live as live_mod
+            self._live = live_mod
+        return self._live
+
+    async def live_call(self, req):
+        live = self._get_live()
+        return await live.dispatch(req, reuse_http=True)
+
+    async def host_query(self, req):
+        import base64
+        b64 = base64.b64encode(json.dumps(req, ensure_ascii=False).encode("utf-8")).decode("ascii")
+        node_bin = os.getenv("ONECODE_NODE_BIN") or "node"
+        if node_bin == "node":
+            for cand in ("/opt/homebrew/bin/node", "/usr/local/bin/node"):
+                if os.path.isfile(cand):
+                    node_bin = cand
+                    break
+        proc = await asyncio.create_subprocess_exec(
+            node_bin, "--no-warnings", str(HERE / "host.mjs"), b64,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        out, err = await asyncio.wait_for(proc.communicate(), timeout=25)
+        if proc.returncode != 0:
+            raise RuntimeError((err or out).decode("utf-8", errors="replace").strip() or "host.mjs failed")
+        return json.loads(out.decode("utf-8", errors="replace"))
+
+
+class TeamEngine:
+    """Core state machine for Agent Teams (pure async, easily unit-testable with mock runtime)."""
+
+    def __init__(self, runtime, base_url, host_label="local", state=None):
+        self.runtime = runtime
+        self.base_url = base_url.rstrip("/")
+        self.host_label = host_label
+        self.state = state if state is not None else load_state()
+        self._lock = asyncio.Lock()
+
+    def _persist(self):
+        save_state(self.state)
+
+    def _public_team(self, team):
+        # Strip secret node tokens before returning team metadata to UI/admin callers
+        nodes = [{k: v for k, v in n.items() if k != "token"} for n in team.get("nodes", [])]
+        return {**team, "nodes": nodes}
+
+    def list_teams(self):
+        teams = list(self.state.get("teams", {}).values())
+        teams.sort(key=lambda t: t.get("updatedAt", 0), reverse=True)
+        return [self._public_team(t) for t in teams]
+
+    def set_webhooks(self, urls):
+        self.state["webhooks"] = [u.strip() for u in (urls or []) if isinstance(u, str) and u.strip()]
+        self._persist()
+        return {"ok": True, "count": len(self.state["webhooks"])}
+
+    def _find_by_token(self, token):
+        for team in self.state.get("teams", {}).values():
+            for node in team.get("nodes", []):
+                if node.get("token") and secrets.compare_digest(node["token"], token):
+                    return team, node
+        return None, None
+
+    def _find_child(self, team, parent_key, alias):
+        needle = (alias or "").strip().lower()
+        for n in team.get("nodes", []):
+            if n.get("parentKey") == parent_key and n.get("alias", "").strip().lower() == needle:
+                return n
+        # Fallback: match by sessionId or partial alias within direct children
+        for n in team.get("nodes", []):
+            if n.get("parentKey") == parent_key and (n.get("sessionId") == alias or needle in n.get("alias", "").lower()):
+                return n
+        return None
+
+    def _has_ancestor(self, team, start_key, candidate_key):
+        cur = start_key
+        seen = set()
+        by_key = {n["sessionKey"]: n for n in team.get("nodes", [])}
+        while cur and cur not in seen:
+            if cur == candidate_key:
+                return True
+            seen.add(cur)
+            cur = (by_key.get(cur) or {}).get("parentKey")
+        return False
+
+    def _add_node(self, team, *, host, agent, session_id, alias, parent_key, depth, project="", allow_subspawn=True):
+        sk = session_key(host, agent, session_id)
+        if any(n["sessionKey"] == sk for n in team["nodes"]):
+            raise ValueError(f"会话 {session_id} 已经在该 Agent Team 中")
+        if parent_key and self._has_ancestor(team, parent_key, sk):
+            raise ValueError("不能将祖先节点绑定为子节点（禁止成环）")
+        if len(team["nodes"]) >= team["maxNodes"]:
+            raise ValueError(f"已达整树节点上限（{team['maxNodes']} 个）")
+        if depth > team["maxDepth"]:
+            raise ValueError(f"超出最大递归层级限制（最大 {team['maxDepth']} 层）")
+        # Ensure unique alias among siblings
+        base_alias = (alias or ("Lead" if depth == 0 else "Worker")).strip()
+        final_alias = base_alias
+        idx = 2
+        existing = {n["alias"].lower() for n in team["nodes"] if n.get("parentKey") == parent_key}
+        while final_alias.lower() in existing:
+            final_alias = f"{base_alias}-{idx}"
+            idx += 1
+        tok = secrets.token_urlsafe(32)
+        node = {
+            "sessionKey": sk,
+            "host": host,
+            "agent": agent,
+            "sessionId": session_id,
+            "alias": final_alias,
+            "parentKey": parent_key,
+            "depth": depth,
+            "project": project,
+            "allowSubspawn": bool(allow_subspawn) and depth < team["maxDepth"],
+            "token": tok,
+            "addedAt": now_ms(),
+        }
+        tf = write_node_token_file(team["id"], sk, self.base_url, tok, final_alias)
+        node["tokenFile"] = tf
+        team["nodes"].append(node)
+        team["updatedAt"] = now_ms()
+        return node
+
+    async def create_team(self, cfg):
+        install_cli()
+        team_id = "team-" + secrets.token_hex(6)
+        host = cfg.get("host") or self.host_label
+        lead_cfg = cfg.get("lead") or {}
+        lead_agent = lead_cfg.get("agent") or "DeepSeek Harness"
+        lead_project = lead_cfg.get("project") or ""
+        lead_options = lead_cfg.get("options") or {}
+        max_turns = cfg.get("maxTurns")
+        if max_turns is not None:
+            max_turns = max(1, int(max_turns))
+        max_depth = max(1, min(3, int(cfg.get("maxDepth", 2))))
+        max_nodes = max(2, min(20, int(cfg.get("maxNodes", 8))))
+        allow_subspawn = cfg.get("allowSubspawn", True)
+        worker_mode = cfg.get("workerMode") or "auto"
+        allowed_agents = cfg.get("allowedAgents") or ["Codex", "DeepSeek Harness", "Claude Code"]
+        question_policy = cfg.get("questionPolicy") or "parent_first"
+        title = (cfg.get("title") or "").strip() or (cfg.get("task") or "Agent Team").strip().splitlines()[0][:48]
+
+        # 1. Create or reuse Lead session
+        lead_sid = lead_cfg.get("sessionId")
+        if not lead_sid:
+            created = await self.runtime.live_call({
+                "op": "create",
+                "agent": lead_agent,
+                "project": lead_project,
+                "text": "",
+                "options": lead_options,
+                "localDesktop": host == "local",
+            })
+            lead_sid = created["id"]
+            lead_project = created.get("project") or lead_project
+            try:
+                await self.runtime.live_call({"op": "rename", "agent": lead_agent, "id": lead_sid, "title": title})
+            except Exception:
+                pass
+
+        team = {
+            "id": team_id,
+            "title": title,
+            "host": host,
+            "rootKey": session_key(host, lead_agent, lead_sid),
+            "status": "active",
+            "workerMode": worker_mode,
+            "allowedAgents": allowed_agents,
+            "defaultProject": lead_project,
+            "nodes": [],
+            "dispatches": [],
+            "maxTurns": max_turns,
+            "usedTurns": 0,
+            "maxDepth": max_depth,
+            "maxNodes": max_nodes,
+            "allowSubspawn": bool(allow_subspawn),
+            "questionPolicy": question_policy,
+            "createdAt": now_ms(),
+            "updatedAt": now_ms(),
+        }
+
+        lead_node = self._add_node(
+            team,
+            host=host,
+            agent=lead_agent,
+            session_id=lead_sid,
+            alias="Lead",
+            parent_key=None,
+            depth=0,
+            project=lead_project,
+            allow_subspawn=True,
+        )
+
+        # 2. Bind existing or pre-create initial Workers
+        for w in (cfg.get("workers") or []):
+            w_host = w.get("host") or host
+            w_agent = w.get("agent") or "Codex"
+            w_proj = w.get("project") or lead_project
+            w_alias = w.get("alias") or w_agent
+            w_sid = w.get("sessionId")
+            if not w_sid:
+                w_created = await self.runtime.live_call({
+                    "op": "create",
+                    "agent": w_agent,
+                    "project": w_proj,
+                    "text": "",
+                    "options": w.get("options") or {},
+                    "localDesktop": w_host == "local",
+                })
+                w_sid = w_created["id"]
+                w_proj = w_created.get("project") or w_proj
+                try:
+                    await self.runtime.live_call({"op": "rename", "agent": w_agent, "id": w_sid, "title": f"{w_alias} · {title[:24]}"})
+                except Exception:
+                    pass
+            self._add_node(
+                team,
+                host=w_host,
+                agent=w_agent,
+                session_id=w_sid,
+                alias=w_alias,
+                parent_key=lead_node["sessionKey"],
+                depth=1,
+                project=w_proj,
+                allow_subspawn=allow_subspawn,
+            )
+
+        async with self._lock:
+            self.state["teams"][team_id] = team
+            self._persist()
+
+        # 3. Kick off Lead with the structured mission brief & scoped tool instructions
+        user_task = (cfg.get("task") or "").strip()
+        if user_task or not lead_cfg.get("sessionId"):
+            brief = build_agent_briefing(team, lead_node, str(CLI_PATH), lead_node["tokenFile"], user_task)
+            await self.runtime.live_call({
+                "op": "send",
+                "agent": lead_agent,
+                "id": lead_sid,
+                "text": brief,
+                "options": lead_options if lead_options else None,
+            })
+
+        return self._public_team(team)
+
+    async def add_member(self, team_id, parent_key, w):
+        async with self._lock:
+            team = self.state["teams"].get(team_id)
+            if not team:
+                raise ValueError("协作树不存在")
+            parent = next((n for n in team["nodes"] if n["sessionKey"] == parent_key), None)
+            if not parent:
+                parent = next((n for n in team["nodes"] if n["sessionKey"] == team["rootKey"]), None)
+            depth = parent["depth"] + 1
+        w_host = w.get("host") or team["host"]
+        w_agent = w.get("agent") or "Codex"
+        w_proj = w.get("project") or team.get("defaultProject") or ""
+        w_alias = w.get("alias") or w_agent
+        w_sid = w.get("sessionId")
+        if not w_sid:
+            w_created = await self.runtime.live_call({
+                "op": "create",
+                "agent": w_agent,
+                "project": w_proj,
+                "text": "",
+                "options": w.get("options") or {},
+                "localDesktop": w_host == "local",
+            })
+            w_sid = w_created["id"]
+            w_proj = w_created.get("project") or w_proj
+        async with self._lock:
+            self._add_node(
+                team,
+                host=w_host,
+                agent=w_agent,
+                session_id=w_sid,
+                alias=w_alias,
+                parent_key=parent["sessionKey"],
+                depth=depth,
+                project=w_proj,
+                allow_subspawn=team.get("allowSubspawn", True),
+            )
+            self._persist()
+            return self._public_team(team)
+
+    async def remove_member(self, team_id, member_key):
+        async with self._lock:
+            team = self.state["teams"].get(team_id)
+            if not team:
+                raise ValueError("协作树不存在")
+            if member_key == team["rootKey"]:
+                raise ValueError("不能解绑 Lead 根节点，如需结束请删除或暂停整棵协作树")
+            # Remove target and its descendants cleanly
+            to_drop = {member_key}
+            changed = True
+            while changed:
+                changed = False
+                for n in team["nodes"]:
+                    if n.get("parentKey") in to_drop and n["sessionKey"] not in to_drop:
+                        to_drop.add(n["sessionKey"])
+                        changed = True
+            team["nodes"] = [n for n in team["nodes"] if n["sessionKey"] not in to_drop]
+            team["updatedAt"] = now_ms()
+            self._persist()
+            return self._public_team(team)
+
+    async def pause_team(self, team_id):
+        """Hard-interrupt pause: freeze tokens immediately AND interrupt every node in the tree."""
+        async with self._lock:
+            team = self.state["teams"].get(team_id)
+            if not team:
+                raise ValueError("协作树不存在")
+            team["status"] = "paused"
+            team["updatedAt"] = now_ms()
+            nodes = list(team["nodes"])
+            self._persist()
+
+        interrupted = []
+        async def stop_one(n):
+            try:
+                await asyncio.wait_for(
+                    self.runtime.live_call({"op": "interrupt", "agent": n["agent"], "id": n["sessionId"]}),
+                    8,
+                )
+                interrupted.append(n["alias"])
+            except Exception:
+                pass
+
+        await asyncio.gather(*(stop_one(n) for n in nodes))
+        return {"team": self._public_team(team), "interrupted": interrupted}
+
+    async def resume_team(self, team_id):
+        async with self._lock:
+            team = self.state["teams"].get(team_id)
+            if not team:
+                raise ValueError("协作树不存在")
+            team["status"] = "active"
+            team["updatedAt"] = now_ms()
+            self._persist()
+            return self._public_team(team)
+
+    async def extend_turns(self, team_id, delta=20):
+        async with self._lock:
+            team = self.state["teams"].get(team_id)
+            if not team:
+                raise ValueError("协作树不存在")
+            if team["maxTurns"] is not None:
+                team["maxTurns"] += int(delta)
+            if team["status"] == "paused":
+                team["status"] = "active"
+            team["updatedAt"] = now_ms()
+            self._persist()
+            return self._public_team(team)
+
+    async def delete_team(self, team_id):
+        async with self._lock:
+            team = self.state["teams"].pop(team_id, None)
+            if team:
+                for n in team.get("nodes", []):
+                    tf = n.get("tokenFile")
+                    if tf:
+                        try:
+                            Path(tf).unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                self._persist()
+        return {"ok": True}
+
+    # --- Scoped Node API (called by Lead / Worker via onecode-orch CLI) ---
+
+    async def node_list(self, token):
+        team, node = self._find_by_token(token)
+        if not team:
+            raise PermissionError("无效的协同 Token")
+        children = [n for n in team["nodes"] if n.get("parentKey") == node["sessionKey"]]
+        out = []
+        for c in children:
+            st = {}
+            try:
+                st = await asyncio.wait_for(
+                    self.runtime.live_call({"op": "status", "agent": c["agent"], "id": c["sessionId"]}), 6
+                )
+            except Exception:
+                pass
+            pqs = st.get("pendingQuestions") or []
+            out.append({
+                "alias": c["alias"],
+                "host": c["host"],
+                "agent": c["agent"],
+                "sessionId": c["sessionId"],
+                "depth": c["depth"],
+                "project": c.get("project", ""),
+                "running": bool(st.get("running")),
+                "connected": bool(st.get("connected")),
+                "hasPendingQuestion": bool(pqs),
+            })
+        rem = None if team["maxTurns"] is None else max(0, team["maxTurns"] - team["usedTurns"])
+        return {
+            "ok": True,
+            "teamTitle": team["title"],
+            "teamStatus": team["status"],
+            "yourAlias": node["alias"],
+            "yourDepth": node["depth"],
+            "canSpawn": bool(node.get("allowSubspawn")) and node["depth"] < team["maxDepth"] and len(team["nodes"]) < team["maxNodes"],
+            "usedTurns": team["usedTurns"],
+            "maxTurns": team["maxTurns"],
+            "remainingTurns": rem,
+            "children": out,
+        }
+
+    async def node_spawn(self, token, body):
+        team, node = self._find_by_token(token)
+        if not team:
+            raise PermissionError("无效的协同 Token")
+        if team["status"] != "active":
+            return {"ok": False, "error": "paused_by_user", "message": "用户已暂停或中断当前 Agent Team"}
+        if not node.get("allowSubspawn") or node["depth"] >= team["maxDepth"]:
+            return {"ok": False, "error": "depth_limit", "message": f"当前节点无权派生下一级（最大深度 {team['maxDepth']}）"}
+        if len(team["nodes"]) >= team["maxNodes"]:
+            return {"ok": False, "error": "node_limit", "message": f"已达整树节点上限（{team['maxNodes']}）"}
+
+        alias = (body.get("alias") or "").strip()
+        if not alias:
+            return {"ok": False, "error": "missing_alias", "message": "请提供 --alias 角色别名"}
+        allowed = team.get("allowedAgents") or ["Codex", "DeepSeek Harness", "Claude Code"]
+        agent = (body.get("agent") or allowed[0]).strip()
+        if agent not in allowed:
+            agent = allowed[0]
+        project = (body.get("project") or node.get("project") or team.get("defaultProject") or "").strip()
+        opts = {}
+        if body.get("model"):
+            opts["model"] = body["model"]
+        if body.get("effort"):
+            opts["effort"] = body["effort"]
+
+        created = await self.runtime.live_call({
+            "op": "create",
+            "agent": agent,
+            "project": project,
+            "text": "",
+            "options": opts or None,
+            "localDesktop": team["host"] == "local",
+        })
+        sid = created["id"]
+        proj = created.get("project") or project
+        try:
+            await self.runtime.live_call({"op": "rename", "agent": agent, "id": sid, "title": f"{alias} · {team['title'][:24]}"})
+        except Exception:
+            pass
+
+        async with self._lock:
+            child = self._add_node(
+                team,
+                host=team["host"],
+                agent=agent,
+                session_id=sid,
+                alias=alias,
+                parent_key=node["sessionKey"],
+                depth=node["depth"] + 1,
+                project=proj,
+                allow_subspawn=team.get("allowSubspawn", True),
+            )
+            self._persist()
+
+        res = {
+            "ok": True,
+            "alias": child["alias"],
+            "agent": child["agent"],
+            "sessionId": child["sessionId"],
+            "depth": child["depth"],
+            "project": child["project"],
+        }
+        brief = (body.get("brief") or "").strip()
+        if brief:
+            send_res = await self.node_send(token, {
+                "alias": child["alias"],
+                "text": brief,
+                "mode": "send",
+                "wait": bool(body.get("wait")),
+                "timeout": int(body.get("timeout") or 1800),
+            })
+            res["initialSend"] = send_res
+        return res
+
+    async def node_status(self, token, body):
+        team, node = self._find_by_token(token)
+        if not team:
+            raise PermissionError("无效的协同 Token")
+        child = self._find_child(team, node["sessionKey"], body.get("alias"))
+        if not child:
+            return {"ok": False, "error": "child_not_found", "message": f"找不到子节点: {body.get('alias')}"}
+        st = await self.runtime.live_call({"op": "status", "agent": child["agent"], "id": child["sessionId"]})
+        pqs = st.get("pendingQuestions") or []
+        return {
+            "ok": True,
+            "alias": child["alias"],
+            "running": bool(st.get("running")),
+            "connected": bool(st.get("connected")),
+            "pendingQuestion": pqs[0] if pqs else None,
+        }
+
+    async def _fetch_last_reply(self, child):
+        try:
+            h = await self.runtime.host_query({"op": "history", "agent": child["agent"], "id": child["sessionId"], "limit": 24})
+            items = h.get("items") or []
+            for ev in reversed(items):
+                if ev.get("kind") == "assistant" and not ev.get("activityType") and (ev.get("text") or "").strip():
+                    return ev["text"].strip()
+            for ev in reversed(items):
+                if ev.get("kind") == "assistant" and (ev.get("text") or "").strip():
+                    return ev["text"].strip()
+        except Exception:
+            pass
+        return ""
+
+    async def node_send(self, token, body):
+        team, node = self._find_by_token(token)
+        if not team:
+            raise PermissionError("无效的协同 Token")
+        if team["status"] != "active":
+            return {"ok": False, "error": "paused_by_user", "message": "当前 Agent Team 已被用户暂停/中断"}
+        child = self._find_child(team, node["sessionKey"], body.get("alias"))
+        if not child:
+            return {"ok": False, "error": "child_not_found", "message": f"找不到子节点: {body.get('alias')}"}
+        raw_text = (body.get("text") or "").strip()
+        if not raw_text:
+            return {"ok": False, "error": "empty_text", "message": "消息内容不能为空"}
+
+        async with self._lock:
+            if team["maxTurns"] is not None and team["usedTurns"] >= team["maxTurns"]:
+                send_webhook_sync(
+                    self.state.get("webhooks"),
+                    f"Agent Team 达到轮数上限：{team['title']}",
+                    f"已完成 {team['usedTurns']}/{team['maxTurns']} 轮协作",
+                    "请打开 OneCode 查看成果，或点「+ 续 20 轮」继续推进。",
+                    urgent=True,
+                )
+                return {
+                    "ok": False,
+                    "status": "budget_exceeded",
+                    "error": "budget_exceeded",
+                    "message": f"已达协作轮数上限（{team['usedTurns']}/{team['maxTurns']}），请向用户汇总当前进展并等待续轮。",
+                }
+            team["usedTurns"] += 1
+            turn_num = team["usedTurns"]
+            dispatch_id = "d-" + secrets.token_hex(5)
+            dispatch_rec = {
+                "id": dispatch_id,
+                "fromAlias": node["alias"],
+                "fromKey": node["sessionKey"],
+                "toAlias": child["alias"],
+                "toKey": child["sessionKey"],
+                "turn": turn_num,
+                "text": raw_text[:400],
+                "status": "running",
+                "startedAt": now_ms(),
+            }
+            team["dispatches"] = (team.get("dispatches") or [])[-39:] + [dispatch_rec]
+            team["updatedAt"] = now_ms()
+            self._persist()
+
+        # Include sub-agent capability brief if this child hasn't been briefed yet & can spawn
+        extra = ""
+        if child.get("allowSubspawn") and child["depth"] < team["maxDepth"] and not child.get("briefed"):
+            extra = "\n\n" + build_agent_briefing(team, child, str(CLI_PATH), child["tokenFile"])
+            child["briefed"] = True
+            self._persist()
+
+        header = f"[OneCode Team · From「{node['alias']}」· 第 {turn_num} 轮]"
+        full_text = f"{header}\n{raw_text}{extra}"
+
+        mode = body.get("mode") or "send"
+        st0 = {}
+        try:
+            st0 = await self.runtime.live_call({"op": "status", "agent": child["agent"], "id": child["sessionId"]})
+        except Exception:
+            pass
+        op = "steer" if (mode == "steer" and st0.get("running")) else "send"
+        res = await self.runtime.live_call({
+            "op": op,
+            "agent": child["agent"],
+            "id": child["sessionId"],
+            "text": full_text,
+            "expectedTurnId": st0.get("turn") if op == "steer" else None,
+        })
+        if not res.get("accepted"):
+            return {"ok": False, "error": "not_accepted", "message": "目标节点未确认收到消息"}
+
+        rem = None if team["maxTurns"] is None else max(0, team["maxTurns"] - team["usedTurns"])
+        if not body.get("wait"):
+            return {"ok": True, "status": "sent", "dispatchId": dispatch_id, "turn": turn_num, "remainingTurns": rem}
+
+        # Block quietly polling child status (0 parent tokens consumed) until done / question / paused / timeout
+        timeout_s = max(10, min(7200, int(body.get("timeout") or 1800)))
+        deadline = time.monotonic() + timeout_s
+        saw_running = False
+        await asyncio.sleep(1.2)
+        while time.monotonic() < deadline:
+            cur_team = self.state["teams"].get(team["id"])
+            if not cur_team or cur_team["status"] != "active":
+                dispatch_rec["status"] = "paused"
+                dispatch_rec["finishedAt"] = now_ms()
+                self._persist()
+                return {"ok": False, "status": "paused_by_user", "error": "paused_by_user", "message": "用户中断了 Agent Team"}
+
+            try:
+                st = await asyncio.wait_for(
+                    self.runtime.live_call({"op": "status", "agent": child["agent"], "id": child["sessionId"]}), 10
+                )
+            except Exception:
+                await asyncio.sleep(2.5)
+                continue
+
+            pqs = st.get("pendingQuestions") or []
+            if pqs:
+                q0 = pqs[0]
+                if team.get("questionPolicy") == "ask_human":
+                    q_txt = ((q0.get("questions") or [{}])[0]).get("question", "子节点正在等待你的回答")
+                    send_webhook_sync(
+                        self.state.get("webhooks"),
+                        f"❓ {child['alias']} 等待你的回答",
+                        f"Agent Team · {team['title']}",
+                        q_txt[:140],
+                        urgent=True,
+                    )
+                dispatch_rec["status"] = "question"
+                self._persist()
+                return {
+                    "ok": True,
+                    "status": "question",
+                    "alias": child["alias"],
+                    "pendingQuestion": q0,
+                    "remainingTurns": rem,
+                }
+
+            if st.get("running"):
+                saw_running = True
+            elif saw_running or (time.monotonic() > deadline - timeout_s + 4.0):
+                reply = await self._fetch_last_reply(child)
+                dispatch_rec["status"] = "completed"
+                dispatch_rec["replySummary"] = reply[:240]
+                dispatch_rec["finishedAt"] = now_ms()
+                team["updatedAt"] = now_ms()
+                self._persist()
+                return {
+                    "ok": True,
+                    "status": "completed",
+                    "alias": child["alias"],
+                    "turn": turn_num,
+                    "replyText": reply[:12000],
+                    "remainingTurns": rem,
+                }
+            await asyncio.sleep(2.0)
+
+        dispatch_rec["status"] = "timeout"
+        self._persist()
+        return {"ok": True, "status": "timeout", "alias": child["alias"], "message": f"等待 {timeout_s} 秒仍未完成，可用 status/read 继续跟进"}
+
+    async def node_read(self, token, body):
+        team, node = self._find_by_token(token)
+        if not team:
+            raise PermissionError("无效的协同 Token")
+        child = self._find_child(team, node["sessionKey"], body.get("alias"))
+        if not child:
+            return {"ok": False, "error": "child_not_found"}
+        last_n = max(1, min(16, int(body.get("last") or 4)))
+        h = await self.runtime.host_query({"op": "history", "agent": child["agent"], "id": child["sessionId"], "limit": 60})
+        msgs = []
+        for ev in (h.get("items") or []):
+            if ev.get("kind") in ("user", "assistant") and not ev.get("activityType") and (ev.get("text") or "").strip():
+                msgs.append({"role": ev["kind"], "text": ev["text"][:3000], "at": ev.get("at")})
+        return {"ok": True, "alias": child["alias"], "messages": msgs[-last_n:]}
+
+    async def node_diff(self, token, body):
+        team, node = self._find_by_token(token)
+        if not team:
+            raise PermissionError("无效的协同 Token")
+        child = self._find_child(team, node["sessionKey"], body.get("alias"))
+        if not child:
+            return {"ok": False, "error": "child_not_found"}
+        scope = body.get("scope") or "working"
+        res = await self.runtime.host_query({"op": "changes", "root": child.get("project") or team.get("defaultProject") or "", "scope": scope})
+        files = res.get("files") or []
+        return {
+            "ok": True,
+            "alias": child["alias"],
+            "branch": res.get("branch"),
+            "fileCount": len(files),
+            "files": [{"path": f.get("path"), "status": f.get("status"), "added": f.get("added"), "removed": f.get("removed")} for f in files[:40]],
+        }
+
+    async def node_answer(self, token, body):
+        team, node = self._find_by_token(token)
+        if not team:
+            raise PermissionError("无效的协同 Token")
+        if team.get("questionPolicy") == "ask_human":
+            return {"ok": False, "error": "policy_ask_human", "message": "当前团队策略要求提问交由人类直接回答"}
+        child = self._find_child(team, node["sessionKey"], body.get("alias"))
+        if not child:
+            return {"ok": False, "error": "child_not_found"}
+        res = await self.runtime.live_call({
+            "op": "answerQuestion",
+            "agent": child["agent"],
+            "id": child["sessionId"],
+            "callId": body.get("callId"),
+            "answers": [{"question": "Lead reply", "answer": body.get("answer") or ""}],
+        })
+        return {"ok": bool(res.get("accepted")), "result": res}
+
+    async def node_interrupt(self, token, body):
+        team, node = self._find_by_token(token)
+        if not team:
+            raise PermissionError("无效的协同 Token")
+        child = self._find_child(team, node["sessionKey"], body.get("alias"))
+        if not child:
+            return {"ok": False, "error": "child_not_found"}
+        res = await self.runtime.live_call({"op": "interrupt", "agent": child["agent"], "id": child["sessionId"]})
+        return {"ok": True, "alias": child["alias"], "result": res}
+
+    async def node_done(self, token, body):
+        team, node = self._find_by_token(token)
+        if not team:
+            raise PermissionError("无效的协同 Token")
+        if node["depth"] != 0:
+            return {"ok": False, "error": "lead_only", "message": "仅 Lead 可标记整个 Agent Team 完成"}
+        summary = (body.get("summary") or "任务已完成").strip()
+        async with self._lock:
+            team["status"] = "completed"
+            team["completionSummary"] = summary[:400]
+            team["updatedAt"] = now_ms()
+            self._persist()
+        send_webhook_sync(
+            self.state.get("webhooks"),
+            f"✅ Agent Team 完成：{team['title']}",
+            f"共协作 {team['usedTurns']} 轮 · {len(team['nodes'])} 个节点",
+            summary[:140],
+            urgent=False,
+        )
+        return {"ok": True, "status": "completed", "summary": summary}
+
+
+def build_web_app(engine, admin_token):
+    from aiohttp import web
+
+    def check_admin(req):
+        auth = req.headers.get("Authorization", "")
+        if not auth.startswith("Bearer ") or not secrets.compare_digest(auth[7:], admin_token):
+            raise web.HTTPUnauthorized(text=json.dumps({"ok": False, "error": "unauthorized"}))
+
+    def get_bearer(req):
+        auth = req.headers.get("Authorization", "")
+        if not auth.startswith("Bearer "):
+            raise web.HTTPUnauthorized(text=json.dumps({"ok": False, "error": "missing_bearer"}))
+        return auth[7:]
+
+    async def read_json(req):
+        try:
+            return await req.json()
+        except Exception:
+            return {}
+
+    async def wrap(coro):
+        try:
+            val = await coro
+            return web.json_response(val)
+        except PermissionError as e:
+            return web.json_response({"ok": False, "error": str(e)}, status=401)
+        except ValueError as e:
+            return web.json_response({"ok": False, "error": str(e)}, status=400)
+        except Exception as e:
+            return web.json_response({"ok": False, "error": str(e)[:300]}, status=500)
+
+    app = web.Application()
+    app.router.add_get("/health", lambda _r: web.json_response({"ok": True, "pid": os.getpid(), "host": engine.host_label}))
+
+    # Admin routes (used by OneCode Desktop / Mobile Host)
+    async def admin_list(r): check_admin(r); return web.json_response({"ok": True, "teams": engine.list_teams()})
+    async def admin_create(r): check_admin(r); return await wrap(engine.create_team(await read_json(r)))
+    async def admin_add(r): check_admin(r); b = await read_json(r); return await wrap(engine.add_member(b["teamId"], b.get("parentKey"), b.get("member") or {}))
+    async def admin_remove(r): check_admin(r); b = await read_json(r); return await wrap(engine.remove_member(b["teamId"], b["sessionKey"]))
+    async def admin_pause(r): check_admin(r); b = await read_json(r); return await wrap(engine.pause_team(b["teamId"]))
+    async def admin_resume(r): check_admin(r); b = await read_json(r); return await wrap(engine.resume_team(b["teamId"]))
+    async def admin_extend(r): check_admin(r); b = await read_json(r); return await wrap(engine.extend_turns(b["teamId"], b.get("delta", 20)))
+    async def admin_delete(r): check_admin(r); b = await read_json(r); return await wrap(engine.delete_team(b["teamId"]))
+    async def admin_webhooks(r): check_admin(r); b = await read_json(r); return web.json_response(engine.set_webhooks(b.get("webhooks") or []))
+
+    app.router.add_post("/admin/list", admin_list)
+    app.router.add_post("/admin/create", admin_create)
+    app.router.add_post("/admin/addMember", admin_add)
+    app.router.add_post("/admin/removeMember", admin_remove)
+    app.router.add_post("/admin/pause", admin_pause)
+    app.router.add_post("/admin/resume", admin_resume)
+    app.router.add_post("/admin/extend", admin_extend)
+    app.router.add_post("/admin/delete", admin_delete)
+    app.router.add_post("/admin/webhooks", admin_webhooks)
+
+    # Scoped Agent Node routes (used by onecode-orch CLI)
+    app.router.add_post("/node/list", lambda r: wrap(engine.node_list(get_bearer(r))))
+    app.router.add_post("/node/spawn", lambda r: wrap(engine.node_spawn(get_bearer(r), await_json_sync(r))))
+
+    # Wrap async JSON read cleanly for node routes
+    async def node_route(r, fn):
+        tok = get_bearer(r)
+        body = await read_json(r)
+        return await wrap(fn(tok, body))
+
+    app.router._resources.pop()  # replace placeholder /node/spawn
+    app.router.add_post("/node/spawn", lambda r: node_route(r, engine.node_spawn))
+    app.router.add_post("/node/status", lambda r: node_route(r, engine.node_status))
+    app.router.add_post("/node/send", lambda r: node_route(r, engine.node_send))
+    app.router.add_post("/node/read", lambda r: node_route(r, engine.node_read))
+    app.router.add_post("/node/diff", lambda r: node_route(r, engine.node_diff))
+    app.router.add_post("/node/answer", lambda r: node_route(r, engine.node_answer))
+    app.router.add_post("/node/interrupt", lambda r: node_route(r, engine.node_interrupt))
+    app.router.add_post("/node/done", lambda r: node_route(r, engine.node_done))
+    return app
+
+
+def await_json_sync(_r):
+    return {}
+
+
+def read_running_daemon():
+    if not DAEMON_FILE.exists():
+        return None
+    try:
+        info = json.loads(DAEMON_FILE.read_text(encoding="utf-8"))
+        pid = int(info.get("pid") or 0)
+        port = int(info.get("port") or 0)
+        if pid <= 0 or port <= 0:
+            return None
+        os.kill(pid, 0)
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as resp:
+            if resp.status == 200:
+                return info
+    except Exception:
+        return None
+    return None
+
+
+def pick_port(preferred):
+    for p in (preferred, 0):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            s.bind(("127.0.0.1", p))
+            port = s.getsockname()[1]
+            s.close()
+            return port
+        except OSError:
+            s.close()
+    raise RuntimeError("No free localhost port")
+
+
+async def run_daemon(host_label, port):
+    from aiohttp import web
+
+    ensure_dirs()
+    install_cli()
+    lock_fd = open(LOCK_FILE, "w")
+    try:
+        fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        existing = read_running_daemon()
+        if existing:
+            print(json.dumps(existing))
+            return
+        raise
+
+    actual_port = pick_port(port)
+    admin_token = secrets.token_urlsafe(32)
+    base_url = f"http://127.0.0.1:{actual_port}"
+    engine = TeamEngine(LocalRuntimeAdapter(host_label), base_url, host_label=host_label)
+    # Refresh token files with current daemon URL on restart so existing Teams keep working across daemon restarts
+    for team in engine.state.get("teams", {}).values():
+        for node in team.get("nodes", []):
+            if node.get("token"):
+                node["tokenFile"] = write_node_token_file(team["id"], node["sessionKey"], base_url, node["token"], node["alias"])
+    save_state(engine.state)
+
+    app = build_web_app(engine, admin_token)
+    runner = web.AppRunner(app, access_log=None)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", actual_port)
+    await site.start()
+
+    info = {"pid": os.getpid(), "port": actual_port, "url": base_url, "adminToken": admin_token, "host": host_label}
+    tmp = DAEMON_FILE.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(info, f)
+    os.replace(tmp, DAEMON_FILE)
+
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, stop.set)
+        except NotImplementedError:
+            pass
+    await stop.wait()
+    await runner.cleanup()
+
+
+def ensure_daemon_running(host_label, port):
+    existing = read_running_daemon()
+    if existing:
+        install_cli()
+        return existing
+    ensure_dirs()
+    install_cli()
+    log_path = STATE_DIR / "daemon.log"
+    with open(log_path, "ab") as log:
+        subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "--daemon", "--host-label", host_label, "--port", str(port)],
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=log,
+            start_new_session=True,
+        )
+    for _ in range(40):
+        time.sleep(0.2)
+        info = read_running_daemon()
+        if info:
+            return info
+    raise RuntimeError("orch.py daemon failed to start within 8s")
+
+
+def admin_cli_call(op, payload, host_label, port):
+    info = ensure_daemon_running(host_label, port)
+    if op == "ensure":
+        return {"ok": True, "pid": info["pid"], "port": info["port"], "host": info.get("host", host_label)}
+    req = urllib.request.Request(
+        f"{info['url']}/admin/{op}",
+        data=json.dumps(payload or {}, ensure_ascii=False).encode("utf-8"),
+        method="POST",
+        headers={
+            "Content-Type": "application/json; charset=utf-8",
+            "Authorization": f"Bearer {info['adminToken']}",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=180) as resp:
+        return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+
+def main():
+    ap = argparse.ArgumentParser(description="OneCode Agent Team daemon & admin interface")
+    ap.add_argument("--daemon", action="store_true", help="Run persistent HTTP daemon on 127.0.0.1")
+    ap.add_argument("--host-label", default="local")
+    ap.add_argument("--port", type=int, default=DEFAULT_PORT)
+    ap.add_argument("--admin", default="", help="Admin op: ensure|list|create|addMember|removeMember|pause|resume|extend|delete|webhooks")
+    args = ap.parse_args()
+
+    if args.daemon:
+        asyncio.run(run_daemon(args.host_label, args.port))
+        return
+
+    if args.admin:
+        raw = sys.stdin.read().strip()
+        payload = json.loads(raw) if raw else {}
+        try:
+            res = admin_cli_call(args.admin, payload, args.host_label, args.port)
+            print(json.dumps(res, ensure_ascii=False))
+        except Exception as e:
+            print(json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False))
+            sys.exit(1)
+        return
+
+    ap.print_help()
+
+
+if __name__ == "__main__":
+    main()

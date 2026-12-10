@@ -11,6 +11,8 @@ extraResources:
     to: Engine/host.mjs
   - from: ../Sources/HarnessDesk/Resources/live.py
     to: Engine/live.py
+  - from: ../Sources/HarnessDesk/Resources/orch.py
+    to: Engine/orch.py
   - from: ../Sources/HarnessDesk/Resources/hdesk.py
     to: Engine/hdesk.py
   - from: ../Sources/HarnessDesk/Resources/claude_meter.py

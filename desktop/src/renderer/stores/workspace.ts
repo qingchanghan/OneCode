@@ -1,5 +1,6 @@
 import { create } from 'zustand'
 import {
+  type AgentTeam,
   type AppSettings,
   type DraftImage,
   type FilePreviewTarget,
@@ -22,6 +23,11 @@ interface WorkspaceState {
   dark: boolean
   settings: AppSettings
   sessions: Session[]
+  teams: AgentTeam[]
+  teamSplitEnabled: boolean
+  activeWorkerKey: string | null
+  newTeamOpen: boolean
+  newTeamPresetWorkerKey: string | null
   online: string[]
   warnings: string[]
   loadingSessions: boolean
@@ -106,6 +112,13 @@ interface WorkspaceState {
   applyDelta: (delta: LiveDelta) => void
   setRunningKeys: (keys: string[]) => void
   setPendingQuestionKeys: (keys: string[]) => void
+  refreshTeams: () => Promise<void>
+  upsertTeam: (team: AgentTeam) => void
+  removeTeamLocal: (teamId: string) => void
+  setTeamSplitEnabled: (v: boolean) => void
+  setActiveWorkerKey: (key: string | null) => void
+  openNewTeamModal: (presetWorkerKey?: string | null) => void
+  closeNewTeamModal: () => void
   setQuickSwitcherOpen: (v: boolean) => void
   setSettingsOpen: (v: boolean) => void
   setPairingOpen: (v: boolean) => void
@@ -133,6 +146,11 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   dark: true,
   settings: DEFAULT_SETTINGS,
   sessions: [],
+  teams: [],
+  teamSplitEnabled: true,
+  activeWorkerKey: null,
+  newTeamOpen: false,
+  newTeamPresetWorkerKey: null,
   online: [],
   warnings: [],
   loadingSessions: false,
@@ -540,6 +558,25 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
   setRunningKeys: (keys) => set({ runningKeys: new Set(keys) }),
   setPendingQuestionKeys: (keys) => set({ pendingQuestionKeys: new Set(keys) }),
+  refreshTeams: async () => {
+    try {
+      const hosts = get().settings.hosts
+      const list = await window.onecode.listTeams(hosts)
+      set({ teams: Array.isArray(list) ? list : [] })
+    } catch {}
+  },
+  upsertTeam: (team) =>
+    set((st) => {
+      const exists = st.teams.some((t) => t.id === team.id)
+      const next = exists ? st.teams.map((t) => (t.id === team.id ? team : t)) : [team, ...st.teams]
+      return { teams: next }
+    }),
+  removeTeamLocal: (teamId) => set((st) => ({ teams: st.teams.filter((t) => t.id !== teamId) })),
+  setTeamSplitEnabled: (v) => set({ teamSplitEnabled: v }),
+  setActiveWorkerKey: (key) => set({ activeWorkerKey: key }),
+  openNewTeamModal: (presetWorkerKey = null) =>
+    set({ newTeamOpen: true, newTeamPresetWorkerKey: presetWorkerKey, creating: false }),
+  closeNewTeamModal: () => set({ newTeamOpen: false, newTeamPresetWorkerKey: null }),
   setQuickSwitcherOpen: (v) => set({ quickSwitcherOpen: v }),
   setSettingsOpen: (v) => set({ settingsOpen: v }),
   setPairingOpen: (v) => set({ pairingOpen: v }),

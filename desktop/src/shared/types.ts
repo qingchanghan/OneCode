@@ -334,6 +334,82 @@ export interface PriceSpec {
   }> | null
 }
 
+export interface TeamNode {
+  sessionKey: string
+  host: string
+  agent: string
+  sessionId: string
+  alias: string
+  parentKey: string | null
+  depth: number
+  project?: string
+  allowSubspawn?: boolean
+  addedAt: number
+}
+
+export interface TeamDispatch {
+  id: string
+  fromAlias: string
+  fromKey: string
+  toAlias: string
+  toKey: string
+  turn: number
+  text: string
+  status: 'running' | 'completed' | 'question' | 'paused' | 'timeout'
+  replySummary?: string
+  startedAt: number
+  finishedAt?: number
+}
+
+export interface AgentTeam {
+  id: string
+  title: string
+  host: string
+  rootKey: string
+  status: 'active' | 'paused' | 'completed'
+  workerMode: 'auto' | 'manual'
+  allowedAgents: string[]
+  defaultProject?: string
+  nodes: TeamNode[]
+  dispatches?: TeamDispatch[]
+  maxTurns: number | null
+  usedTurns: number
+  maxDepth: number
+  maxNodes: number
+  allowSubspawn: boolean
+  questionPolicy: 'parent_first' | 'ask_human'
+  completionSummary?: string
+  createdAt: number
+  updatedAt: number
+}
+
+export interface TeamCreateInput {
+  title?: string
+  host: string
+  workerMode: 'auto' | 'manual'
+  allowedAgents?: string[]
+  lead: {
+    agent: string
+    project: string
+    sessionId?: string
+    options?: Record<string, string>
+  }
+  workers?: Array<{
+    alias: string
+    host?: string
+    agent: string
+    project?: string
+    sessionId?: string
+    options?: Record<string, string>
+  }>
+  task: string
+  maxTurns: number | null
+  maxDepth: number
+  maxNodes: number
+  allowSubspawn: boolean
+  questionPolicy: 'parent_first' | 'ask_human'
+}
+
 export interface AppSettings {
   hosts: string[]
   appearance: 'system' | 'light' | 'dark'

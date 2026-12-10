@@ -28,7 +28,7 @@ def ssh(host, *remote):
             pass
     return cmd + ["--", host, *remote]
 
-PHONE_FILES = ["Sources/HarnessDesk/Resources/" + n for n in ("host.mjs", "live.py", "hdesk.py", "claude_meter.py", "rthprice.py")] + ["mobile/host.py"]
+PHONE_FILES = ["Sources/HarnessDesk/Resources/" + n for n in ("host.mjs", "live.py", "orch.py", "hdesk.py", "claude_meter.py", "rthprice.py")] + ["mobile/host.py"]
 
 def sync_phone_host(host, source, known_root=None, known_args=None):
     """Bring the phone service running on an SSH host up to date with `source` (a folder laid out

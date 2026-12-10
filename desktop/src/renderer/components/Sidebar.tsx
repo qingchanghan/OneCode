@@ -17,6 +17,7 @@ import {
   Settings,
   Smartphone,
   SquarePen,
+  Users,
   X
 } from 'lucide-react'
 import {
@@ -69,13 +70,19 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef, mobile = false
     trail,
     runningKeys,
     pendingQuestionKeys,
+    teams,
+    activeWorkerKey,
     drafts,
     draftImages,
     refreshSessions,
     updateSettings,
     selectSession,
+    selectSessionByKey,
     navigate,
     openGlobalNewChat,
+    openNewTeamModal,
+    setActiveWorkerKey,
+    setTeamSplitEnabled,
     setSidebarVisible,
     setSearch,
     setHostFilter,
@@ -403,35 +410,65 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef, mobile = false
 
       {/* New Chat & Search */}
       <div className={`${mobile ? 'px-3.5' : 'px-2.5'} flex flex-col gap-1.5 shrink-0`}>
-        {!mobile && (
-          <button
-            onClick={openGlobalNewChat}
-            className="w-full h-[32px] px-2.5 rounded-[8px] flex items-center gap-2 text-[13px] font-medium transition-colors"
-            style={{
-              background: creating ? 'var(--selected)' : 'transparent',
-              color: 'var(--text-1)'
-            }}
-            onMouseEnter={(e) => {
-              if (!creating) e.currentTarget.style.background = 'var(--hover)'
-            }}
-            onMouseLeave={(e) => {
-              if (!creating) e.currentTarget.style.background = 'transparent'
-            }}
-          >
-            <SquarePen size={14} />
-            <span>新会话</span>
-            {hasNewChatDraft && (
-              <span
-                className="text-[10.5px] px-1.5 py-0.5 rounded-[4px] font-medium"
-                style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
-              >
-                草稿
+        {!mobile ? (
+          <div className="flex items-center gap-1.5">
+            <button
+              onClick={openGlobalNewChat}
+              className="flex-1 h-[32px] px-2.5 rounded-[8px] flex items-center gap-2 text-[12.5px] font-medium transition-colors"
+              style={{
+                background: creating ? 'var(--selected)' : 'transparent',
+                color: 'var(--text-1)'
+              }}
+              onMouseEnter={(e) => {
+                if (!creating) e.currentTarget.style.background = 'var(--hover)'
+              }}
+              onMouseLeave={(e) => {
+                if (!creating) e.currentTarget.style.background = 'transparent'
+              }}
+            >
+              <SquarePen size={13.5} />
+              <span>新会话</span>
+              {hasNewChatDraft && (
+                <span
+                  className="text-[10px] px-1 py-0.5 rounded-[4px] font-medium"
+                  style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+                >
+                  草稿
+                </span>
+              )}
+              <span className="ml-auto text-[10.5px]" style={{ color: 'var(--text-3)' }}>
+                ⌘N
               </span>
-            )}
-            <span className="ml-auto text-[11px]" style={{ color: 'var(--text-3)' }}>
-              ⌘N
-            </span>
-          </button>
+            </button>
+            <button
+              onClick={() => openNewTeamModal(null)}
+              title="新建 Agent Team（Lead / Worker / Sub-agent 多 Agent 协同）"
+              className="h-[32px] px-2.5 rounded-[8px] border flex items-center gap-1.5 text-[12px] font-medium shrink-0 hover:brightness-110 transition-colors"
+              style={{
+                background: 'var(--accent-soft)',
+                borderColor: 'color-mix(in srgb, var(--accent) 32%, transparent)',
+                color: 'var(--accent)'
+              }}
+            >
+              <Users size={13} />
+              <span>Team</span>
+            </button>
+          </div>
+        ) : (
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => openNewTeamModal(null)}
+              className="flex-1 h-[34px] px-3 rounded-[9px] border flex items-center justify-center gap-1.5 text-[12.5px] font-medium"
+              style={{
+                background: 'var(--accent-soft)',
+                borderColor: 'color-mix(in srgb, var(--accent) 35%, transparent)',
+                color: 'var(--accent)'
+              }}
+            >
+              <Users size={13.5} />
+              <span>新建 Agent Team</span>
+            </button>
+          </div>
         )}
 
         {/* Search input */}
@@ -643,6 +680,128 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef, mobile = false
 
       {/* Scrollable session list */}
       <div className="flex-1 overflow-y-auto px-2 py-2 space-y-0.5">
+        {/* Agent Teams collapsible Lead -> Worker -> Sub-agent tree cards */}
+        {teams.length > 0 && !search.trim() && (
+          <div className="mb-2.5 space-y-1.5">
+            <div className="px-2.5 py-1 flex items-center gap-1.5 text-[11px] font-semibold" style={{ color: 'var(--accent)' }}>
+              <Users size={11} />
+              <span>Agent Teams ({teams.length})</span>
+            </div>
+            {teams.map((team) => {
+              const collapsed = collapsedGroups.has(`team:${team.id}`)
+              const toggleTeam = (): void => {
+                setCollapsedGroups((prev) => {
+                  const next = new Set(prev)
+                  const tid = `team:${team.id}`
+                  if (next.has(tid)) next.delete(tid)
+                  else next.add(tid)
+                  return next
+                })
+              }
+              const leadNode = team.nodes.find((n) => n.depth === 0)
+              const childrenByParent = new Map<string, typeof team.nodes>()
+              for (const n of team.nodes) {
+                if (n.parentKey) {
+                  const arr = childrenByParent.get(n.parentKey) || []
+                  arr.push(n)
+                  childrenByParent.set(n.parentKey, arr)
+                }
+              }
+              const renderTeamBranch = (node: (typeof team.nodes)[number]): React.ReactNode => {
+                const kids = childrenByParent.get(node.sessionKey) || []
+                const isLead = node.depth === 0
+                const isSelected = isLead ? selectedKey === node.sessionKey : activeWorkerKey === node.sessionKey || selectedKey === node.sessionKey
+                const isRun = runningKeys.has(node.sessionKey)
+                const hasQ = pendingQuestionKeys.has(node.sessionKey)
+                return (
+                  <div key={node.sessionKey}>
+                    <button
+                      onClick={() => {
+                        if (mobile) {
+                          selectSessionByKey(node.sessionKey)
+                          onSelectMobile?.()
+                        } else if (isLead) {
+                          setTeamSplitEnabled(true)
+                          selectSessionByKey(node.sessionKey)
+                        } else {
+                          setTeamSplitEnabled(true)
+                          if (selectedKey !== team.rootKey) selectSessionByKey(team.rootKey)
+                          setActiveWorkerKey(node.sessionKey)
+                        }
+                      }}
+                      className="w-full flex items-center gap-1.5 px-2 h-[29px] rounded-[7px] text-left transition-colors hover:bg-[var(--hover)]"
+                      style={{
+                        paddingLeft: isLead ? 6 : 8 + node.depth * 13,
+                        background: isSelected ? 'var(--selected)' : undefined
+                      }}
+                    >
+                      {isLead && (
+                        <span
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            toggleTeam()
+                          }}
+                          className="w-4 h-4 flex items-center justify-center shrink-0"
+                          style={{ color: 'var(--text-3)' }}
+                        >
+                          <ChevronRight size={11} style={{ transform: collapsed ? undefined : 'rotate(90deg)' }} />
+                        </span>
+                      )}
+                      <AgentMark agent={node.agent} size={13} />
+                      <span
+                        className="text-[12px] truncate flex-1"
+                        style={{
+                          color: isSelected ? 'var(--text-1)' : 'var(--text-2)',
+                          fontWeight: isLead || isSelected ? 600 : 400
+                        }}
+                      >
+                        {isLead ? team.title : node.alias}
+                      </span>
+                      {isLead ? (
+                        <span
+                          className="px-1.5 py-0.5 rounded-[4px] text-[9.5px] font-semibold shrink-0"
+                          style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+                        >
+                          Lead
+                        </span>
+                      ) : node.depth >= 2 ? (
+                        <span
+                          className="px-1 rounded-[4px] text-[9.5px] font-medium shrink-0"
+                          style={{ background: 'var(--subtle)', color: 'var(--text-3)' }}
+                        >
+                          L{node.depth}
+                        </span>
+                      ) : null}
+                      {hasQ ? (
+                        <span className="px-1 py-0.5 rounded-[4px] text-[10px] font-semibold shrink-0" style={{ background: 'rgba(233,163,76,0.18)', color: 'var(--warn)' }}>
+                          ?
+                        </span>
+                      ) : isRun ? (
+                        <AccentSpinner size={9.5} stroke={1.6} />
+                      ) : null}
+                    </button>
+                    {!collapsed && kids.length > 0 && (
+                      <div className="space-y-0.5">{kids.map((k) => renderTeamBranch(k))}</div>
+                    )}
+                  </div>
+                )
+              }
+              return (
+                <div
+                  key={team.id}
+                  className="p-1 rounded-[10px] border space-y-0.5"
+                  style={{
+                    background: 'color-mix(in srgb, var(--accent-soft) 24%, transparent)',
+                    borderColor: 'color-mix(in srgb, var(--accent) 24%, var(--border))'
+                  }}
+                >
+                  {leadNode && renderTeamBranch(leadNode)}
+                </div>
+              )
+            })}
+          </div>
+        )}
+
         {settings.sidebarMode === 'recent' ? (
           <>
             {pinnedRows.length > 0 && (
@@ -922,6 +1081,17 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef, mobile = false
               }}
             />
             <span>{unreadSet.has(sessionKey(ctxMenu.session)) ? '标为已读' : '标为未读'}</span>
+          </button>
+          <button
+            onClick={() => {
+              openNewTeamModal(sessionKey(ctxMenu.session))
+              setCtxMenu(null)
+            }}
+            className="w-full px-2.5 py-1.5 rounded-[6px] flex items-center gap-2 hover:bg-[var(--hover)]"
+            style={{ color: 'var(--accent)' }}
+          >
+            <Users size={13} />
+            <span>组建 Agent Team…</span>
           </button>
           <button
             onClick={() => {

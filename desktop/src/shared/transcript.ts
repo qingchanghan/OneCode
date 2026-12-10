@@ -91,6 +91,22 @@ export function parseBackgroundNotice(e: Event): BackgroundNotice | null {
   }
 }
 
+export interface TeamSourceTag {
+  fromAlias: string
+  turn?: number
+}
+
+export function parseTeamMessageSource(text: string): { source: TeamSourceTag | null; body: string } {
+  const m = text.match(/^\[OneCode Team · From「([^」]+)」(?: · 第 (\d+) 轮)?\]\s*\n?([\s\S]*)$/)
+  if (!m) return { source: null, body: text }
+  // Strip any injected sub-agent briefing appendix so the child transcript stays clean for the human
+  const cleanBody = m[3].replace(/\n{1,2}\[OneCode Agent Team · 角色:[\s\S]*$/, '').trim()
+  return {
+    source: { fromAlias: m[1], turn: m[2] ? Number(m[2]) : undefined },
+    body: cleanBody || m[3].trim()
+  }
+}
+
 export function userDisplayText(e: Event): string {
   const qa = parseQuestionReplies(e)
   if (qa) return qa.map((p) => p.answer).filter(Boolean).join('\n')

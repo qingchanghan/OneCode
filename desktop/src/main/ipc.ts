@@ -2,8 +2,9 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { execFile } from 'node:child_process'
 import { app, BrowserWindow, clipboard, ipcMain, nativeImage, nativeTheme } from 'electron'
-import type { AppSettings, PriceSpec, Session } from '@shared/types'
+import type { AppSettings, PriceSpec, Session, TeamCreateInput } from '@shared/types'
 import { HostConnectionPool } from './host-pool'
+import { TeamManager } from './orchestration'
 import { RunWatcher } from './run-watcher'
 import { SettingsStore } from './settings'
 import {
@@ -48,7 +49,8 @@ export function registerIpcHandlers(
   getWindow: () => BrowserWindow | null,
   pool: HostConnectionPool,
   watcher: RunWatcher,
-  store: SettingsStore
+  store: SettingsStore,
+  teams: TeamManager
 ): void {
   const sendToRenderer = (channel: string, payload: unknown): void => {
     const win = getWindow()
@@ -88,8 +90,36 @@ export function registerIpcHandlers(
     if (patch.appearance) {
       nativeTheme.themeSource = patch.appearance
     }
+    if (patch.notifyWebhooks) {
+      for (const h of next.hosts) void teams.syncWebhooksToHost(h)
+    }
     return next
   })
+
+  // Agent Team (Lead / Worker / Sub-agent) orchestration across local & persistent remote daemons
+  ipcMain.handle('team:list', (_e, hosts?: string[]) => teams.listAllTeams(hosts || store.getSettings().hosts))
+  ipcMain.handle('team:create', (_e, input: TeamCreateInput) => teams.createTeam(input))
+  ipcMain.handle(
+    'team:addMember',
+    (
+      _e,
+      p: {
+        host: string
+        teamId: string
+        parentKey: string | null
+        member: { alias: string; agent: string; project?: string; sessionId?: string; options?: Record<string, string> }
+      }
+    ) => teams.addMember(p.host, p.teamId, p.parentKey, p.member)
+  )
+  ipcMain.handle('team:removeMember', (_e, p: { host: string; teamId: string; sessionKey: string }) =>
+    teams.removeMember(p.host, p.teamId, p.sessionKey)
+  )
+  ipcMain.handle('team:pause', (_e, p: { host: string; teamId: string }) => teams.pauseTeam(p.host, p.teamId))
+  ipcMain.handle('team:resume', (_e, p: { host: string; teamId: string }) => teams.resumeTeam(p.host, p.teamId))
+  ipcMain.handle('team:extend', (_e, p: { host: string; teamId: string; delta?: number }) =>
+    teams.extendTurns(p.host, p.teamId, p.delta ?? 20)
+  )
+  ipcMain.handle('team:delete', (_e, p: { host: string; teamId: string }) => teams.deleteTeam(p.host, p.teamId))
 
   ipcMain.handle('drafts:set', (_e, key: string, text: string) => {
     store.setDraft(key, text)

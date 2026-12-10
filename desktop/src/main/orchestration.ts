@@ -1,0 +1,200 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { spawn } from 'node:child_process'
+import { app } from 'electron'
+import type { AgentTeam, TeamCreateInput } from '@shared/types'
+import type { SettingsStore } from './settings'
+
+function resolveEngineDir(): string {
+  if (app.isPackaged) {
+    return path.join(process.resourcesPath, 'Engine')
+  }
+  return path.resolve(__dirname, '../../../Sources/HarnessDesk/Resources')
+}
+
+function findLocalPython(): string {
+  const candidates = ['/opt/homebrew/bin/python3', '/usr/local/bin/python3', '/usr/bin/python3']
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c
+  }
+  return 'python3'
+}
+
+function sshBaseArgs(host: string): string[] {
+  const sockDir = path.join(os.tmpdir(), 'onecode-ssh')
+  try {
+    fs.mkdirSync(sockDir, { mode: 0o700, recursive: true })
+  } catch {}
+  return [
+    '-o', 'BatchMode=yes',
+    '-o', 'ConnectTimeout=8',
+    '-o', 'ServerAliveInterval=15',
+    '-o', 'ServerAliveCountMax=3',
+    '-o', 'ControlMaster=auto',
+    '-o', `ControlPath=${path.join(sockDir, 'orch-%C')}`,
+    '-o', 'ControlPersist=300',
+    '--',
+    host
+  ]
+}
+
+function runProcess(cmd: string, args: string[], stdinText: string, timeoutMs = 60_000): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const proc = spawn(cmd, args, { stdio: ['pipe', 'pipe', 'pipe'] })
+    let out = ''
+    let err = ''
+    let done = false
+    const timer = setTimeout(() => {
+      if (done) return
+      done = true
+      try { proc.kill('SIGTERM') } catch {}
+      reject(new Error(`操作超时（${Math.round(timeoutMs / 1000)}s）`))
+    }, timeoutMs)
+
+    proc.stdout.on('data', (c: Buffer) => { out += c.toString('utf8') })
+    proc.stderr.on('data', (c: Buffer) => { err += c.toString('utf8') })
+    proc.stdin.on('error', () => {})
+    proc.on('error', (e) => {
+      if (done) return
+      done = true
+      clearTimeout(timer)
+      reject(e)
+    })
+    proc.on('close', (code) => {
+      if (done) return
+      done = true
+      clearTimeout(timer)
+      if (code !== 0) {
+        reject(new Error(out.trim() || err.trim() || `退出码 ${code}`))
+      } else {
+        resolve(out.trim())
+      }
+    })
+    try {
+      proc.stdin.write(stdinText)
+      proc.stdin.end()
+    } catch {}
+  })
+}
+
+export class TeamManager {
+  private syncedHosts = new Set<string>()
+
+  constructor(private settings: SettingsStore) {}
+
+  private async ensureRemoteEngine(host: string): Promise<string> {
+    if (host === 'local') return path.join(resolveEngineDir(), 'orch.py')
+    if (!this.syncedHosts.has(host)) {
+      const engineDir = resolveEngineDir()
+      const files = ['orch.py', 'live.py', 'host.mjs', 'claude_meter.py', 'rthprice.py']
+      const bundle: Record<string, string> = {}
+      for (const name of files) {
+        const p = path.join(engineDir, name)
+        if (fs.existsSync(p)) {
+          bundle[name] = fs.readFileSync(p, 'utf8')
+        }
+      }
+      const script =
+        'python3 -c "import json,os,sys; ' +
+        'cands=[os.path.expanduser(\'~/.onecode/engine\'),os.path.expanduser(\'~/.local/share/onecode/engine\'),f\'/tmp/onecode-{os.getuid()}/engine\']; ' +
+        'd=None\n' +
+        'for c in cands:\n' +
+        '  try:\n' +
+        '    os.makedirs(c,exist_ok=True); d=c; break\n' +
+        '  except OSError: continue\n' +
+        'b=json.load(sys.stdin)\n' +
+        '[open(os.path.join(d,k),\'w\',encoding=\'utf-8\').write(v) for k,v in b.items()]\n' +
+        'print(d)"'
+      await runProcess('/usr/bin/ssh', [...sshBaseArgs(host), script], JSON.stringify(bundle), 25_000)
+      this.syncedHosts.add(host)
+    }
+    return 'orch.py'
+  }
+
+  private async callHostAdmin<T>(host: string, op: string, payload: Record<string, unknown> = {}, timeoutMs = 90_000): Promise<T> {
+    const body = JSON.stringify(payload)
+    let raw: string
+    if (host === 'local') {
+      const orchPath = path.join(resolveEngineDir(), 'orch.py')
+      raw = await runProcess(
+        findLocalPython(),
+        [orchPath, '--admin', op, '--host-label', 'local'],
+        body,
+        timeoutMs
+      )
+    } else {
+      await this.ensureRemoteEngine(host)
+      const remoteCmd =
+        `p=""; ` +
+        `for cand in "$HOME/workspace/cc_workspace/harnessdesk-mobile/venv/bin/python" "/data/$(whoami)/workspace/cc_workspace/harnessdesk-mobile/venv/bin/python" "$(command -v python3.9 || true)" "$(command -v python3 || true)"; do ` +
+        `if [ -n "$cand" ] && [ -x "$cand" ] && "$cand" -c "import aiohttp" 2>/dev/null; then p="$cand"; break; fi; done; ` +
+        `[ -n "$p" ] || p="$(command -v python3)"; ` +
+        `eng=""; for d in "$HOME/.onecode/engine" "$HOME/.local/share/onecode/engine" "/tmp/onecode-$(id -u)/engine"; do [ -f "$d/orch.py" ] && { eng="$d/orch.py"; break; }; done; ` +
+        `exec "$p" "$eng" --admin ${op} --host-label ${JSON.stringify(host)}`
+      raw = await runProcess('/usr/bin/ssh', [...sshBaseArgs(host), remoteCmd], body, timeoutMs)
+    }
+    const line = raw.split('\n').reverse().find((l) => l.trim().startsWith('{')) || raw
+    const parsed = JSON.parse(line) as T & { ok?: boolean; error?: string }
+    if (parsed && parsed.ok === false && parsed.error) {
+      throw new Error(parsed.error)
+    }
+    return parsed
+  }
+
+  async syncWebhooksToHost(host: string): Promise<void> {
+    const webhooks = this.settings.getSettings().notifyWebhooks || []
+    try {
+      await this.callHostAdmin(host, 'webhooks', { webhooks }, 15_000)
+    } catch {}
+  }
+
+  async listAllTeams(hosts: string[]): Promise<AgentTeam[]> {
+    const results = await Promise.all(
+      hosts.map(async (host) => {
+        try {
+          const res = await this.callHostAdmin<{ ok: boolean; teams: AgentTeam[] }>(host, 'list', {}, 15_000)
+          return (res.teams || []).map((t) => ({ ...t, host }))
+        } catch {
+          return [] as AgentTeam[]
+        }
+      })
+    )
+    return results.flat().sort((a, b) => b.updatedAt - a.updatedAt)
+  }
+
+  async createTeam(input: TeamCreateInput): Promise<AgentTeam> {
+    await this.syncWebhooksToHost(input.host)
+    return this.callHostAdmin<AgentTeam>(input.host, 'create', input as unknown as Record<string, unknown>, 180_000)
+  }
+
+  async addMember(
+    host: string,
+    teamId: string,
+    parentKey: string | null,
+    member: { alias: string; agent: string; project?: string; sessionId?: string; options?: Record<string, string> }
+  ): Promise<AgentTeam> {
+    return this.callHostAdmin<AgentTeam>(host, 'addMember', { teamId, parentKey, member }, 120_000)
+  }
+
+  async removeMember(host: string, teamId: string, sessionKey: string): Promise<AgentTeam> {
+    return this.callHostAdmin<AgentTeam>(host, 'removeMember', { teamId, sessionKey }, 20_000)
+  }
+
+  async pauseTeam(host: string, teamId: string): Promise<{ team: AgentTeam; interrupted: string[] }> {
+    return this.callHostAdmin<{ team: AgentTeam; interrupted: string[] }>(host, 'pause', { teamId }, 30_000)
+  }
+
+  async resumeTeam(host: string, teamId: string): Promise<AgentTeam> {
+    return this.callHostAdmin<AgentTeam>(host, 'resume', { teamId }, 20_000)
+  }
+
+  async extendTurns(host: string, teamId: string, delta = 20): Promise<AgentTeam> {
+    return this.callHostAdmin<AgentTeam>(host, 'extend', { teamId, delta }, 20_000)
+  }
+
+  async deleteTeam(host: string, teamId: string): Promise<boolean> {
+    await this.callHostAdmin(host, 'delete', { teamId }, 20_000)
+    return true
+  }
+}

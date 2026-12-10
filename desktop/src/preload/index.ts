@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import type {
+  AgentTeam,
   AppSettings,
   ChangeIndex,
   ChangePatch,
@@ -14,7 +15,8 @@ import type {
   RemoteDirectory,
   RemoteFilePayload,
   Session,
-  SessionIndex
+  SessionIndex,
+  TeamCreateInput
 } from '@shared/types'
 
 export interface OneCodeAPI {
@@ -86,6 +88,20 @@ export interface OneCodeAPI {
   copyText: (text: string) => Promise<boolean>
   copyImage: (dataUrlOrHttpUrl: string) => Promise<boolean>
 
+  listTeams: (hosts?: string[]) => Promise<AgentTeam[]>
+  createTeam: (input: TeamCreateInput) => Promise<AgentTeam>
+  addTeamMember: (params: {
+    host: string
+    teamId: string
+    parentKey: string | null
+    member: { alias: string; agent: string; project?: string; sessionId?: string; options?: Record<string, string> }
+  }) => Promise<AgentTeam>
+  removeTeamMember: (params: { host: string; teamId: string; sessionKey: string }) => Promise<AgentTeam>
+  pauseTeam: (params: { host: string; teamId: string }) => Promise<{ team: AgentTeam; interrupted: string[] }>
+  resumeTeam: (params: { host: string; teamId: string }) => Promise<AgentTeam>
+  extendTeamTurns: (params: { host: string; teamId: string; delta?: number }) => Promise<AgentTeam>
+  deleteTeam: (params: { host: string; teamId: string }) => Promise<boolean>
+
   onHistoryPush: (cb: (ev: { host: string; agent: string; id: string; data: History }) => void) => () => void
   onDeltaPush: (cb: (ev: LiveDelta) => void) => () => void
   onRunningChange: (cb: (keys: string[]) => void) => () => void
@@ -144,6 +160,15 @@ const api: OneCodeAPI = {
   exportMarkdown: (n, c) => ipcRenderer.invoke('native:exportMarkdown', n, c),
   copyText: (t) => ipcRenderer.invoke('native:copyText', t),
   copyImage: (src) => ipcRenderer.invoke('native:copyImage', src),
+
+  listTeams: (hosts) => ipcRenderer.invoke('team:list', hosts),
+  createTeam: (input) => ipcRenderer.invoke('team:create', input),
+  addTeamMember: (p) => ipcRenderer.invoke('team:addMember', p),
+  removeTeamMember: (p) => ipcRenderer.invoke('team:removeMember', p),
+  pauseTeam: (p) => ipcRenderer.invoke('team:pause', p),
+  resumeTeam: (p) => ipcRenderer.invoke('team:resume', p),
+  extendTeamTurns: (p) => ipcRenderer.invoke('team:extend', p),
+  deleteTeam: (p) => ipcRenderer.invoke('team:delete', p),
 
   onHistoryPush: (cb) => listen('stream:history', cb),
   onDeltaPush: (cb) => listen('stream:delta', cb),

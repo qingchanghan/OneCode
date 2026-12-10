@@ -35,6 +35,9 @@ import { FilePreviewPane } from './components/rightpane/FilePreviewPane'
 import { InspectorPane } from './components/rightpane/InspectorPane'
 import { NewChatPage } from './components/NewChatPage'
 import { AddHostModal, PairingModal, QuickSwitcherModal, SettingsModal } from './components/Modals'
+import { NewTeamModal } from './components/team/NewTeamModal'
+import { findTeamForSession, MobileTeamStrip, TeamControlBar } from './components/team/TeamWorkspace'
+import { WorkerSessionPane } from './components/team/WorkerSessionPane'
 
 const ConversationWorkspace: React.FC<{ session: Session; mobile?: boolean; onBackMobile?: () => void }> = ({
   session,
@@ -45,6 +48,12 @@ const ConversationWorkspace: React.FC<{ session: Session; mobile?: boolean; onBa
   const {
     settings,
     sidebarVisible,
+    teams,
+    teamSplitEnabled,
+    activeWorkerKey,
+    setActiveWorkerKey,
+    refreshTeams,
+    selectSessionByKey,
     rightPane,
     rightPaneExpanded,
     rightPaneWidth,
@@ -68,6 +77,9 @@ const ConversationWorkspace: React.FC<{ session: Session; mobile?: boolean; onBa
     storeInfo,
     consumePendingFind
   } = useWorkspaceStore()
+
+  const activeTeam = findTeamForSession(teams, key)
+  const showTeamSplit = Boolean(activeTeam && !mobile && teamSplitEnabled && !rightPane)
 
   const cachedHistory = historyCache[key]?.data || null
   const owner = ownerCache[key] || null
@@ -578,47 +590,79 @@ const ConversationWorkspace: React.FC<{ session: Session; mobile?: boolean; onBa
             </div>
           </header>
 
-          {/* Transcript */}
-          <TranscriptPanel
-            session={session}
-            history={cachedHistory}
-            loading={loading}
-            loadingOlder={loadingOlder}
-            isRunning={Boolean(owner?.running)}
-            liveDelta={liveDelta}
-            pendingMessages={pendingMsgs}
-            findOpen={findOpen}
-            findQuery={findQuery}
-            onFindOpenChange={setFindOpen}
-            onFindQueryChange={setFindQuery}
-            onLoadOlder={() => void loadOlderHistory()}
-            mobile={mobile}
-          />
+          {/* Agent Team Control Bar + Mobile Horizontal Switcher */}
+          {activeTeam && (
+            <>
+              <TeamControlBar team={activeTeam} mobile={Boolean(mobile)} onRefresh={refreshTeams} />
+              {mobile && (
+                <MobileTeamStrip
+                  team={activeTeam}
+                  currentKey={key}
+                  onSelectKey={(targetKey) => selectSessionByKey(targetKey)}
+                />
+              )}
+            </>
+          )}
 
-          {/* Isolated zero-lag Markdown Composer */}
-          <ComposerPanel
-            session={session}
-            owner={owner}
-            ownerError={ownerError}
-            info={info}
-            todos={cachedHistory?.todos || []}
-            pendingQuestions={
-              owner?.pendingQuestions?.length
-                ? owner.pendingQuestions
-                : cachedHistory?.pendingQuestions || []
-            }
-            metrics={cachedHistory?.metrics}
-            beforePaging={false}
-            mobile={mobile}
-            onSentOptimistic={(text, queuedToNextTurn) => {
-              if (!queuedToNextTurn && text.trim()) {
-                setPendingMsgs((prev) => [...prev, text])
-              }
-            }}
-            onRefreshStatus={refreshStatus}
-            onRefreshHistory={() => loadHistory()}
-            onRefreshInfo={loadInfo}
-          />
+          {/* Main Area: Single Transcript OR Left-Lead + Right-Multi-Worker Split View */}
+          <div className="flex-1 min-h-0 flex overflow-hidden">
+            <div className="flex-1 min-w-0 flex flex-col min-h-0">
+              {/* Transcript */}
+              <TranscriptPanel
+                session={session}
+                history={cachedHistory}
+                loading={loading}
+                loadingOlder={loadingOlder}
+                isRunning={Boolean(owner?.running)}
+                liveDelta={liveDelta}
+                pendingMessages={pendingMsgs}
+                findOpen={findOpen}
+                findQuery={findQuery}
+                onFindOpenChange={setFindOpen}
+                onFindQueryChange={setFindQuery}
+                onLoadOlder={() => void loadOlderHistory()}
+                mobile={mobile}
+              />
+
+              {/* Isolated zero-lag Markdown Composer */}
+              <ComposerPanel
+                session={session}
+                owner={owner}
+                ownerError={ownerError}
+                info={info}
+                todos={cachedHistory?.todos || []}
+                pendingQuestions={
+                  owner?.pendingQuestions?.length
+                    ? owner.pendingQuestions
+                    : cachedHistory?.pendingQuestions || []
+                }
+                metrics={cachedHistory?.metrics}
+                beforePaging={false}
+                mobile={mobile}
+                onSentOptimistic={(text, queuedToNextTurn) => {
+                  if (!queuedToNextTurn && text.trim()) {
+                    setPendingMsgs((prev) => [...prev, text])
+                  }
+                }}
+                onRefreshStatus={refreshStatus}
+                onRefreshHistory={() => loadHistory()}
+                onRefreshInfo={loadInfo}
+              />
+            </div>
+
+            {showTeamSplit && activeTeam && (
+              <div
+                className="w-[46%] min-w-[360px] max-w-[60%] h-full border-l flex flex-col min-h-0 shrink-0"
+                style={{ borderColor: 'var(--border)' }}
+              >
+                <WorkerSessionPane
+                  team={activeTeam}
+                  selectedWorkerKey={activeWorkerKey}
+                  onSelectWorker={(wk) => setActiveWorkerKey(wk)}
+                />
+              </div>
+            )}
+          </div>
         </div>
       )}
 
@@ -706,6 +750,11 @@ export const App: React.FC = () => {
     creating,
     init,
     refreshSessions,
+    refreshTeams,
+    openNewTeamModal,
+    upsertTeam,
+    setActiveWorkerKey,
+    setTeamSplitEnabled,
     setDark,
     selectSession,
     selectSessionByKey,
@@ -807,11 +856,54 @@ export const App: React.FC = () => {
           setQuickSwitcherOpen(true)
         } else if (cmd === 'settings') {
           setSettingsOpen(true)
+        } else if (cmd === 'newTeam') {
+          openNewTeamModal(null)
+        } else if (cmd === 'demoTeam') {
+          // Non-destructive visual tour preview using real sessions in the sidebar
+          const list = st.sessions
+          if (list.length >= 2) {
+            const leadS = list[0]
+            const w1 = list[1]
+            const w2 = list[2] || list[1]
+            const lk = sessionKey(leadS)
+            const w1k = sessionKey(w1)
+            const w2k = sessionKey(w2)
+            upsertTeam({
+              id: 'tour-demo-team',
+              title: shortTitle(leadS),
+              host: leadS.host,
+              rootKey: lk,
+              status: 'active',
+              workerMode: 'auto',
+              allowedAgents: ['Codex', 'DeepSeek Harness', 'Claude Code'],
+              defaultProject: leadS.project,
+              nodes: [
+                { sessionKey: lk, host: leadS.host, agent: leadS.agent, sessionId: leadS.id, alias: 'Lead', parentKey: null, depth: 0, project: leadS.project, allowSubspawn: true, addedAt: Date.now() },
+                { sessionKey: w1k, host: w1.host, agent: w1.agent, sessionId: w1.id, alias: 'code-impl', parentKey: lk, depth: 1, project: w1.project, allowSubspawn: true, addedAt: Date.now() },
+                ...(w2k !== w1k ? [{ sessionKey: w2k, host: w2.host, agent: w2.agent, sessionId: w2.id, alias: 'bench-verify', parentKey: w1k, depth: 2, project: w2.project, allowSubspawn: false, addedAt: Date.now() }] : [])
+              ],
+              maxTurns: 30,
+              usedTurns: 9,
+              maxDepth: 2,
+              maxNodes: 8,
+              allowSubspawn: true,
+              questionPolicy: 'parent_first',
+              createdAt: Date.now(),
+              updatedAt: Date.now()
+            })
+            setTeamSplitEnabled(true)
+            selectSessionByKey(lk)
+            setActiveWorkerKey(w1k)
+          }
         }
       })
     ]
-    // Periodic quiet sidebar list sync every 30 s
-    const refreshId = setInterval(() => void refreshSessions(), 30_000)
+    void refreshTeams()
+    // Periodic quiet sidebar list & team sync every 20 s
+    const refreshId = setInterval(() => {
+      void refreshSessions()
+      void refreshTeams()
+    }, 20_000)
     return () => {
       unsubs.forEach((u) => u())
       clearInterval(refreshId)
@@ -839,6 +931,7 @@ export const App: React.FC = () => {
         )}
         <SettingsModal />
         <PairingModal />
+        <NewTeamModal onSwitchSingle={openGlobalNewChat} />
       </div>
     )
   }
@@ -890,6 +983,7 @@ export const App: React.FC = () => {
       <SettingsModal />
       <AddHostModal />
       <PairingModal />
+      <NewTeamModal onSwitchSingle={openGlobalNewChat} />
     </div>
   )
 }

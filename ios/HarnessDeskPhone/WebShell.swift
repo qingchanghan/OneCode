@@ -579,6 +579,28 @@ final class MobileWebBridge: NSObject, ObservableObject, WKScriptMessageHandler,
             }
             return true
 
+        case "team:list":
+            guard let base = model.relay else { return [] }
+            let routes = (try? await base.hosts()) ?? []
+            var allTeams: [[String: Any]] = []
+            for r in routes where r.online {
+                if let res = try? await base.routed(r.id).callRaw(["op": "team", "action": "list", "payload": [:]]) as? [String: Any],
+                   let list = res["teams"] as? [[String: Any]] {
+                    for var t in list {
+                        t["host"] = r.name
+                        allTeams.append(t)
+                    }
+                }
+            }
+            return allTeams
+
+        case "team:create", "team:addMember", "team:removeMember", "team:pause", "team:resume", "team:extend", "team:delete":
+            let p = args.first as? [String: Any] ?? [:]
+            let host = (p["host"] as? String) ?? ""
+            let action = String(method.dropFirst("team:".count))
+            let relay = try relayForHost(host)
+            return try await relay.callRaw(["op": "team", "action": action, "payload": p])
+
         case "native:copyText":
             if let text = args.first as? String {
                 UIPasteboard.general.string = text

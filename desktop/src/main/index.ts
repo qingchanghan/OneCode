@@ -3,6 +3,7 @@ import path from 'node:path'
 import { app, BrowserWindow, Menu, nativeTheme, powerMonitor, screen, shell } from 'electron'
 import { HostConnectionPool } from './host-pool'
 import { registerIpcHandlers } from './ipc'
+import { TeamManager } from './orchestration'
 import { RunWatcher } from './run-watcher'
 import { SettingsStore, type WindowBounds } from './settings'
 
@@ -10,6 +11,7 @@ let mainWindow: BrowserWindow | null = null
 let pool: HostConnectionPool | null = null
 let watcher: RunWatcher | null = null
 let store: SettingsStore | null = null
+let teams: TeamManager | null = null
 const isTourRun = process.argv.includes('--tour')
 
 // Never pop Electron's scary modal dialog on benign broken-pipe / Wi-Fi drop errors
@@ -249,8 +251,9 @@ if (!isTourRun && !app.requestSingleInstanceLock()) {
     store = new SettingsStore()
     pool = new HostConnectionPool()
     watcher = new RunWatcher(pool, store, () => Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isFocused() && mainWindow.isVisible()))
+    teams = new TeamManager(store)
     buildAppMenu()
-    registerIpcHandlers(() => mainWindow, pool, watcher, store)
+    registerIpcHandlers(() => mainWindow, pool, watcher, store, teams)
     mainWindow = createWindow()
     void runTourIfRequested(mainWindow)
 
