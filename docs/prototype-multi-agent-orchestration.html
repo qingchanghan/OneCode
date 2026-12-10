@@ -1,0 +1,904 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>OneCode 多 Agent 树状协同 · 高保真产品原型</title>
+<style>
+  :root {
+    --bg: #0f1014;
+    --shelf: #14151a;
+    --canvas: #121318;
+    --raised: #1a1c24;
+    --subtle: #1e2029;
+    --hover: rgba(255,255,255,0.06);
+    --border: rgba(255,255,255,0.08);
+    --border-strong: rgba(255,255,255,0.14);
+    --text-1: #eef0f4;
+    --text-2: #a9b0c0;
+    --text-3: #6e7588;
+    --accent: #6c78e8;
+    --accent-soft: rgba(108,120,232,0.16);
+    --accent-fg: #ffffff;
+    --ok: #3ec98c;
+    --ok-soft: rgba(62,201,140,0.14);
+    --warn: #e9a34c;
+    --warn-soft: rgba(233,163,76,0.16);
+    --error: #e8636d;
+    --error-soft: rgba(232,99,109,0.15);
+    --shadow-float: 0 20px 56px rgba(0,0,0,0.55), 0 0 0 1px rgba(255,255,255,0.08);
+    --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif;
+    --mono: "SF Mono", ui-monospace, Menlo, monospace;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: #090a0d;
+    color: var(--text-1);
+    font-family: var(--font);
+    font-size: 13px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+  .screen { display: none; }
+  .screen.active { display: block; }
+
+  /* Desktop Shell Frame (1440x900) */
+  .mac-frame {
+    width: 1440px;
+    height: 900px;
+    background: var(--bg);
+    display: flex;
+    overflow: hidden;
+    position: relative;
+  }
+  .traffic {
+    display: flex; gap: 8px; padding: 14px 16px 10px;
+  }
+  .dot { width: 12px; height: 12px; border-radius: 50%; }
+  .dot.r { background: #ff5f57; } .dot.y { background: #febc2e; } .dot.g { background: #28c840; }
+
+  /* Sidebar */
+  .sidebar {
+    width: 268px;
+    background: var(--shelf);
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    flex-shrink: 0;
+  }
+  .sb-top { padding: 4px 12px 10px; display: flex; flex-direction: column; gap: 8px; }
+  .sb-btn {
+    height: 32px; padding: 0 10px; border-radius: 8px;
+    display: flex; align-items: center; justify-content: space-between;
+    color: var(--text-1); font-weight: 500; font-size: 12.5px;
+    background: var(--accent-soft); border: 1px solid rgba(108,120,232,0.32);
+  }
+  .sb-search {
+    height: 30px; padding: 0 10px; border-radius: 7px;
+    background: var(--subtle); border: 1px solid var(--border);
+    color: var(--text-3); font-size: 12px; display: flex; align-items: center; justify-content: space-between;
+  }
+  .sb-tabs { display: grid; grid-template-columns: 1fr 1fr; background: var(--subtle); padding: 2px; border-radius: 7px; font-size: 11.5px; }
+  .sb-tab { text-align: center; padding: 4px 0; border-radius: 5px; color: var(--text-3); }
+  .sb-tab.on { background: var(--raised); color: var(--text-1); font-weight: 500; }
+  .sb-pills { display: flex; gap: 6px; padding: 2px 0; }
+  .pill {
+    font-size: 11px; padding: 2px 8px; border-radius: 999px;
+    background: var(--subtle); color: var(--text-2); display: inline-flex; align-items: center; gap: 5px;
+  }
+  .pill.accent { background: var(--accent-soft); color: var(--accent); }
+  .pill.warn { background: var(--warn-soft); color: var(--warn); }
+  .pill.ok { background: var(--ok-soft); color: var(--ok); }
+  .pill.err { background: var(--error-soft); color: var(--error); }
+
+  .sb-list { flex: 1; overflow-y: auto; padding: 4px 8px 12px; }
+  .sb-sec { font-size: 11px; color: var(--text-3); padding: 10px 8px 4px; font-weight: 500; }
+  .row {
+    display: flex; align-items: center; gap: 7px; padding: 6.5px 8px;
+    border-radius: 8px; color: var(--text-2); font-size: 12.5px; position: relative;
+  }
+  .row.selected { background: rgba(108,120,232,0.16); color: var(--text-1); font-weight: 500; }
+  .row .title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .row .meta { font-size: 11px; color: var(--text-3); flex-shrink: 0; }
+  .agent-badge {
+    width: 16px; height: 16px; border-radius: 4px; flex-shrink: 0;
+    display: inline-flex; align-items: center; justify-content: center; font-size: 10px; font-weight: 700;
+  }
+  .ag-dsh { background: rgba(77,107,254,0.22); color: #7c9aff; }
+  .ag-codex { background: rgba(16,163,127,0.2); color: #4cd4ac; }
+  .ag-claude { background: rgba(217,119,87,0.22); color: #eb9474; }
+
+  /* Tree indentation inside sidebar */
+  .tree-wrap {
+    margin: 2px 0 6px; padding: 3px; border-radius: 10px;
+    background: rgba(108,120,232,0.05); border: 1px solid rgba(108,120,232,0.14);
+  }
+  .tree-child {
+    margin-left: 14px; padding-left: 10px; border-left: 1.5px solid rgba(108,120,232,0.28);
+  }
+  .tree-grand {
+    margin-left: 28px; padding-left: 10px; border-left: 1.5px dashed rgba(255,255,255,0.16);
+  }
+  .tag-mini {
+    font-size: 10px; padding: 1px 5px; border-radius: 4px; font-weight: 600; flex-shrink: 0;
+  }
+  .tag-parent { background: var(--accent-soft); color: #9ea8ff; }
+  .tag-child { background: rgba(255,255,255,0.07); color: var(--text-2); }
+  .tag-run { color: var(--accent); font-size: 11px; display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
+  .spin {
+    width: 9px; height: 9px; border-radius: 50%; border: 1.6px solid rgba(108,120,232,0.25);
+    border-top-color: var(--accent); display: inline-block;
+  }
+  .sb-foot {
+    height: 40px; padding: 0 12px; border-top: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; font-size: 11.5px; color: var(--text-3);
+  }
+
+  /* Main Area */
+  .main { flex: 1; display: flex; flex-direction: column; min-width: 0; background: var(--canvas); }
+  .topbar {
+    height: 50px; padding: 0 16px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-shrink: 0;
+  }
+  .tb-left { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .tb-title { font-size: 14px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+  .tb-meta { display: flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--text-3); }
+  .chip {
+    padding: 1.5px 7px; border-radius: 5px; background: var(--subtle); color: var(--text-2); font-size: 11px;
+  }
+  .tb-actions { display: flex; align-items: center; gap: 6px; }
+  .icon-btn {
+    height: 28px; padding: 0 9px; border-radius: 7px; border: 1px solid var(--border-strong);
+    background: var(--raised); color: var(--text-2); font-size: 11.5px;
+    display: inline-flex; align-items: center; gap: 5px;
+  }
+  .icon-btn.active { border-color: rgba(108,120,232,0.5); background: var(--accent-soft); color: #b5bdff; }
+
+  /* Orchestration Control Strip */
+  .orch-bar {
+    height: 38px; padding: 0 16px; border-bottom: 1px solid rgba(108,120,232,0.22);
+    background: linear-gradient(90deg, rgba(108,120,232,0.13), rgba(62,201,140,0.06) 65%, rgba(26,28,36,0.9));
+    display: flex; align-items: center; gap: 10px; font-size: 12px; flex-shrink: 0;
+  }
+  .orch-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+  .orch-stat { color: var(--text-2); font-variant-numeric: tabular-nums; }
+  .orch-stat b { color: var(--text-1); font-weight: 600; }
+  .orch-btn {
+    height: 24px; padding: 0 9px; border-radius: 6px; font-size: 11.5px; font-weight: 500;
+    border: 1px solid var(--border-strong); background: rgba(255,255,255,0.05); color: var(--text-1);
+    display: inline-flex; align-items: center; gap: 4px;
+  }
+  .orch-btn.danger {
+    border-color: rgba(232,99,109,0.45); background: rgba(232,99,109,0.16); color: #ff8a93;
+  }
+
+  /* Split Workspace */
+  .split { flex: 1; display: flex; min-height: 0; }
+  .pane { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+  .pane-left { flex: 1.06; border-right: 1px solid var(--border); }
+  .pane-right { flex: 0.94; background: #101116; }
+
+  .pane-subhead {
+    height: 36px; padding: 0 14px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; gap: 6px; font-size: 12px; background: var(--shelf); flex-shrink: 0;
+  }
+  .child-tab {
+    height: 26px; padding: 0 10px; border-radius: 6px; display: inline-flex; align-items: center; gap: 6px;
+    font-size: 11.5px; color: var(--text-2); border: 1px solid transparent;
+  }
+  .child-tab.on { background: var(--raised); color: var(--text-1); border-color: var(--border-strong); font-weight: 500; }
+  .child-tab.add { color: var(--accent); border: 1px dashed rgba(108,120,232,0.4); }
+  .breadcrumb {
+    height: 28px; padding: 0 14px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 11px; color: var(--text-3); background: rgba(255,255,255,0.015); flex-shrink: 0;
+  }
+  .bc-chain { display: flex; align-items: center; gap: 6px; }
+  .bc-node { padding: 1px 6px; border-radius: 4px; }
+  .bc-node.cur { background: var(--accent-soft); color: #b5bdff; font-weight: 500; }
+
+  /* Transcripts */
+  .chat { flex: 1; overflow-y: auto; padding: 16px 20px; display: flex; flex-direction: column; gap: 14px; }
+  .user-bubble {
+    align-self: flex-end; max-width: 86%; padding: 10px 14px; border-radius: 13px;
+    background: #232634; border: 1px solid rgba(255,255,255,0.08); color: var(--text-1); font-size: 13px;
+  }
+  .from-parent-bubble {
+    align-self: flex-end; max-width: 90%; border-radius: 12px; overflow: hidden;
+    border: 1px solid rgba(108,120,232,0.4); background: rgba(108,120,232,0.1);
+  }
+  .fp-head {
+    padding: 5px 11px; font-size: 11px; font-weight: 600; color: #b5bdff;
+    background: rgba(108,120,232,0.16); border-bottom: 1px solid rgba(108,120,232,0.22);
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  .fp-body { padding: 9px 12px; font-size: 12.5px; color: var(--text-1); }
+
+  .asst-head { display: flex; align-items: center; gap: 7px; font-size: 12.5px; font-weight: 600; margin-bottom: 6px; }
+  .asst-head span.sub { font-weight: 400; font-size: 11.5px; color: var(--text-3); }
+  .step-line {
+    font-size: 12px; color: var(--text-3); display: flex; align-items: center; gap: 6px; margin-bottom: 8px;
+  }
+
+  /* Parent Dispatch Card inside Parent Transcript */
+  .dispatch-card {
+    border-radius: 11px; border: 1px solid rgba(108,120,232,0.34);
+    background: var(--raised); overflow: hidden; margin: 6px 0;
+  }
+  .dc-head {
+    padding: 7px 12px; background: rgba(108,120,232,0.1); border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; font-size: 11.5px;
+  }
+  .dc-title { display: flex; align-items: center; gap: 7px; font-weight: 600; color: #c7ceff; }
+  .dc-link { color: var(--accent); font-size: 11px; font-weight: 500; }
+  .dc-body { padding: 9px 12px; font-size: 12.5px; color: var(--text-2); }
+  .dc-foot {
+    padding: 6px 12px; border-top: 1px solid var(--border); background: rgba(255,255,255,0.02);
+    display: flex; align-items: center; justify-content: space-between; font-size: 11px; color: var(--text-3);
+  }
+  .dc-reply {
+    margin-top: 6px; padding: 7px 10px; border-radius: 7px;
+    background: var(--subtle); border-left: 2.5px solid var(--ok); color: var(--text-2); font-size: 12px;
+  }
+
+  /* Inline Diff Snippet */
+  .mini-diff {
+    border-radius: 8px; border: 1px solid var(--border); background: #0d0e12;
+    font-family: var(--mono); font-size: 11px; padding: 7px 0; overflow: hidden; margin: 6px 0;
+  }
+  .dl { padding: 1px 10px; white-space: pre; }
+  .dl.add { background: rgba(62,201,140,0.14); border-left: 2px solid var(--ok); }
+  .dl.del { background: rgba(232,99,109,0.14); border-left: 2px solid var(--error); }
+  .kw { color: #f47067; } .fn { color: #dcbdfb; } .str { color: #96d0ff; } .num { color: #6cb6ff; }
+
+  /* Composer */
+  .comp-wrap { padding: 8px 16px 10px; border-top: 1px solid var(--border); flex-shrink: 0; }
+  .comp-box {
+    border-radius: 12px; border: 1px solid var(--border-strong); background: var(--raised);
+    padding: 9px 11px 7px; display: flex; flex-direction: column; gap: 7px;
+  }
+  .comp-ph { font-size: 12.5px; color: var(--text-3); }
+  .comp-bar { display: flex; align-items: center; justify-content: space-between; font-size: 11.5px; color: var(--text-3); }
+  .comp-send {
+    width: 24px; height: 24px; border-radius: 50%; background: var(--accent); color: #fff;
+    display: inline-flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 700;
+  }
+  .status-strip {
+    margin-top: 6px; text-align: center; font-size: 11px; color: var(--text-3); font-variant-numeric: tabular-nums;
+  }
+
+  /* Screen 2: New Orchestration Modal */
+  .modal-backdrop {
+    position: absolute; inset: 0; background: rgba(6,7,10,0.72); backdrop-filter: blur(5px);
+    display: flex; align-items: center; justify-content: center;
+  }
+  .modal {
+    width: 720px; border-radius: 16px; background: var(--raised);
+    border: 1px solid var(--border-strong); box-shadow: var(--shadow-float);
+    overflow: hidden; display: flex; flex-direction: column;
+  }
+  .m-head {
+    padding: 14px 20px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  .m-tabs { display: inline-flex; background: var(--subtle); padding: 3px; border-radius: 9px; gap: 3px; }
+  .m-tab { padding: 5px 14px; border-radius: 7px; font-size: 12.5px; color: var(--text-2); }
+  .m-tab.on { background: var(--accent); color: #fff; font-weight: 600; }
+  .m-body { padding: 18px 20px; display: flex; flex-direction: column; gap: 16px; }
+  .sec-label { font-size: 12px; font-weight: 600; color: var(--text-1); margin-bottom: 8px; display: flex; align-items: center; justify-content: space-between; }
+  .sec-label span.hint { font-weight: 400; font-size: 11px; color: var(--text-3); }
+  .grid-4 { display: grid; grid-template-columns: 1fr 1.25fr 1.15fr 1.4fr; gap: 8px; }
+  .field {
+    padding: 7px 10px; border-radius: 8px; background: var(--subtle); border: 1px solid var(--border-strong);
+    display: flex; flex-direction: column; gap: 2px;
+  }
+  .field label { font-size: 10px; color: var(--text-3); }
+  .field .val { font-size: 12px; color: var(--text-1); font-weight: 500; display: flex; align-items: center; justify-content: space-between; }
+
+  .child-list { display: flex; flex-direction: column; gap: 7px; }
+  .child-item {
+    padding: 9px 12px; border-radius: 9px; background: var(--subtle); border: 1px solid var(--border);
+    display: flex; align-items: center; gap: 10px; font-size: 12px;
+  }
+  .kind-pill { font-size: 10.5px; padding: 2px 7px; border-radius: 5px; font-weight: 600; flex-shrink: 0; }
+  .kp-bind { background: var(--ok-soft); color: var(--ok); }
+  .kp-new { background: var(--accent-soft); color: #a7b1ff; }
+  .alias-box {
+    padding: 2px 8px; border-radius: 5px; background: var(--raised); border: 1px solid var(--border-strong);
+    font-size: 11.5px; color: var(--text-1);
+  }
+  .child-actions { display: flex; gap: 8px; margin-top: 8px; }
+  .ghost-btn {
+    height: 30px; padding: 0 12px; border-radius: 8px; border: 1px dashed rgba(108,120,232,0.45);
+    background: rgba(108,120,232,0.08); color: #aeb8ff; font-size: 12px; font-weight: 500;
+    display: inline-flex; align-items: center; gap: 5px;
+  }
+
+  .prompt-box {
+    padding: 10px 12px; border-radius: 10px; background: #121319; border: 1px solid var(--border-strong);
+    font-size: 12.5px; color: var(--text-1); line-height: 1.6;
+  }
+  .policy-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .policy-card {
+    padding: 10px 12px; border-radius: 10px; background: var(--subtle); border: 1px solid var(--border);
+    display: flex; flex-direction: column; gap: 7px;
+  }
+  .seg-row { display: flex; gap: 5px; }
+  .seg {
+    flex: 1; text-align: center; padding: 4px 0; border-radius: 6px; font-size: 11.5px;
+    background: var(--raised); color: var(--text-2); border: 1px solid var(--border);
+  }
+  .seg.on { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 600; }
+  .toggle-line { display: flex; align-items: center; justify-content: space-between; font-size: 12px; color: var(--text-2); }
+  .chk {
+    width: 16px; height: 16px; border-radius: 4px; background: var(--accent); color: #fff;
+    display: inline-flex; align-items: center; justify-content: center; font-size: 11px; font-weight: 700;
+  }
+  .m-foot {
+    padding: 12px 20px; border-top: 1px solid var(--border); background: var(--shelf);
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  .btn-primary {
+    height: 34px; padding: 0 18px; border-radius: 9px; background: var(--accent); color: #fff;
+    font-size: 13px; font-weight: 600; border: none; display: inline-flex; align-items: center; gap: 6px;
+  }
+  .btn-cancel {
+    height: 34px; padding: 0 14px; border-radius: 9px; background: transparent; color: var(--text-2);
+    font-size: 12.5px; border: 1px solid var(--border-strong);
+  }
+
+  /* Screen 3: Mobile Showcase (2 iPhone 17 Pro Max frames side-by-side) */
+  .mobile-stage {
+    width: 1120px; height: 900px; background: #0c0d12;
+    display: flex; align-items: center; justify-content: center; gap: 48px; padding: 28px;
+  }
+  .iphone {
+    width: 396px; height: 836px; border-radius: 48px; background: var(--canvas);
+    border: 8px solid #262934; box-shadow: 0 28px 70px rgba(0,0,0,0.7);
+    overflow: hidden; display: flex; flex-direction: column; position: relative;
+  }
+  .island {
+    width: 116px; height: 30px; border-radius: 20px; background: #000;
+    margin: 10px auto 6px; flex-shrink: 0;
+  }
+  .m-nav {
+    padding: 6px 14px 8px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  .m-orch-strip {
+    padding: 7px 12px; border-bottom: 1px solid rgba(108,120,232,0.24);
+    background: rgba(108,120,232,0.1); display: flex; align-items: center; gap: 6px; overflow: hidden;
+  }
+  .m-chip {
+    padding: 4px 9px; border-radius: 999px; font-size: 11px; white-space: nowrap;
+    background: var(--raised); color: var(--text-2); border: 1px solid var(--border);
+    display: inline-flex; align-items: center; gap: 5px;
+  }
+  .m-chip.on { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 600; }
+  .m-label {
+    text-align: center; font-size: 13px; color: var(--text-2); margin-top: 12px; font-weight: 500;
+  }
+</style>
+</head>
+<body>
+
+<!-- ======================== SCREEN 1: DESKTOP SPLIT WORKSPACE ======================== -->
+<section id="screen-split" class="screen active">
+  <div class="mac-frame">
+    <!-- Left Sidebar with Tree Hierarchy -->
+    <aside class="sidebar">
+      <div class="traffic"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span></div>
+      <div class="sb-top">
+        <div class="sb-btn"><span>＋ 新建会话 / 多 Agent 协同</span><span style="opacity:.65;font-size:11px">⌘N</span></div>
+        <div class="sb-search"><span>⌕ 搜索会话</span><span>⇧⌘F</span></div>
+        <div class="sb-tabs"><div class="sb-tab on">最近</div><div class="sb-tab">分组</div></div>
+        <div class="sb-pills">
+          <span class="pill accent"><span class="spin"></span> 协同 1 树</span>
+          <span class="pill warn">? 待回答 1</span>
+        </div>
+      </div>
+
+      <div class="sb-list">
+        <div class="sb-sec">今天</div>
+
+        <!-- Collapsible Multi-Agent Tree -->
+        <div class="tree-wrap">
+          <div class="row selected">
+            <span style="font-size:10px;color:var(--text-3)">▾</span>
+            <span class="agent-badge ag-dsh">D</span>
+            <span class="title">DSpark 融合优化总控</span>
+            <span class="tag-mini tag-parent">父</span>
+          </div>
+          <div class="tree-child">
+            <div class="row" style="background:rgba(255,255,255,0.04);color:var(--text-1)">
+              <span style="font-size:10px;color:var(--text-3)">▾</span>
+              <span class="agent-badge ag-codex">C</span>
+              <span class="title">代码修改 · dspark</span>
+              <span class="tag-run"><span class="spin"></span>回复中</span>
+            </div>
+          </div>
+          <div class="tree-grand">
+            <div class="row">
+              <span class="agent-badge ag-codex">C</span>
+              <span class="title">修复融合单测（孙）</span>
+              <span class="meta" style="color:var(--ok)">✓ 完成</span>
+            </div>
+          </div>
+          <div class="tree-child">
+            <div class="row">
+              <span class="agent-badge ag-dsh">D</span>
+              <span class="title">基准压测 · sglang-bench</span>
+              <span class="pill warn" style="padding:1px 6px;font-size:10px">? 待回答</span>
+            </div>
+          </div>
+          <div class="tree-child">
+            <div class="row">
+              <span class="agent-badge ag-claude">A</span>
+              <span class="title">安全与边界审查</span>
+              <span class="meta">2分钟前</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="row"><span class="agent-badge ag-dsh">D</span><span class="title">OneCode 开发</span><span class="meta">12分钟前</span></div>
+        <div class="row"><span class="agent-badge ag-codex">C</span><span class="title">对比 DeepInfer 和 sglang</span><span class="meta">1小时前</span></div>
+        <div class="row"><span class="agent-badge ag-dsh">D</span><span class="title">评测问题排查</span><span class="meta">3小时前</span></div>
+
+        <div class="sb-sec">昨天</div>
+        <div class="row"><span class="agent-badge ag-codex">C</span><span class="title">sglang bench</span><span class="meta">昨天</span></div>
+        <div class="row"><span class="agent-badge ag-dsh">D</span><span class="title">dspark adaptive 分支 refine</span><span class="meta">昨天</span></div>
+        <div class="row"><span class="agent-badge ag-dsh">D</span><span class="title">福建自驾游攻略分享形式</span><span class="meta">昨天</span></div>
+      </div>
+
+      <div class="sb-foot">
+        <span style="display:inline-flex;align-items:center;gap:6px"><span style="width:7px;height:7px;border-radius:50%;background:var(--ok)"></span>2/2 在线 · 远端常驻桥就绪</span>
+        <span>⚙ 设置</span>
+      </div>
+    </aside>
+
+    <!-- Main Split Workspace -->
+    <div class="main">
+      <!-- Top Header -->
+      <div class="topbar">
+        <div class="tb-left">
+          <div class="tb-title">
+            <span>DSpark 融合优化总控</span>
+            <span class="tag-mini tag-parent">多 Agent 协作树</span>
+          </div>
+          <div class="tb-meta">
+            <span class="chip">DeepSeek Harness</span>
+            <span class="chip">远端开发机 (常驻)</span>
+            <span class="chip">sglang-hilab</span>
+            <span style="color:var(--ok)">● 执行中</span>
+          </div>
+        </div>
+        <div class="tb-actions">
+          <div class="icon-btn active">◫ 父子分屏</div>
+          <div class="icon-btn">⎇ 变更</div>
+          <div class="icon-btn">ⓘ 拓扑图</div>
+          <div class="icon-btn">⋯</div>
+        </div>
+      </div>
+
+      <!-- Orchestration Control Strip -->
+      <div class="orch-bar">
+        <span class="orch-dot"></span>
+        <span class="orch-stat"><b>协作中</b> · 远端常驻守护（Mac 合盖继续运行）</span>
+        <span class="orch-stat">·</span>
+        <span class="orch-stat">节点 <b>4/8</b>（深度 <b>2/2</b>）</span>
+        <span class="orch-stat">·</span>
+        <span class="orch-stat">已交互 <b>11 / 30 轮</b></span>
+        <div style="flex:1"></div>
+        <span class="orch-btn">＋ 续 20 轮</span>
+        <span class="orch-btn">＋ 绑定/新建子节点</span>
+        <span class="orch-btn danger">■ 中断整棵树</span>
+      </div>
+
+      <!-- Left Parent + Right Multi-Child Split -->
+      <div class="split">
+        <!-- LEFT PANE: PARENT AGENT -->
+        <div class="pane pane-left">
+          <div class="pane-subhead">
+            <span class="agent-badge ag-dsh">D</span>
+            <span style="font-weight:600">父 Agent · DeepSeek Harness</span>
+            <span style="color:var(--text-3);font-size:11px">Gemini 4 Neon</span>
+            <div style="flex:1"></div>
+            <span class="tag-run"><span class="spin"></span>等待「代码修改」完成…</span>
+          </div>
+
+          <div class="chat">
+            <div class="user-bubble">
+              你作为总控，指挥「代码修改」把 top16 统计算子融合进采样核，每次改完先看它的 Git Diff，再派「基准压测」在 H800 上跑 3 组对比；如果遇到单测报错可允许它自行派孙节点修单测，直到吞吐提升 ≥10% 且单测全绿后向我汇报。
+            </div>
+
+            <div>
+              <div class="asst-head">
+                <span class="agent-badge ag-dsh">D</span> DeepSeek Harness <span class="sub">Gemini 4 Neon</span>
+              </div>
+              <div class="step-line">▸ ✓ 读取 3 个文件 · 检查 3 个子节点状态 · 4.2 秒</div>
+
+              <!-- Completed Dispatch Card -->
+              <div class="dispatch-card">
+                <div class="dc-head">
+                  <div class="dc-title">
+                    <span>↗ 派发给「代码修改」</span>
+                    <span class="chip" style="font-size:10px">第 10 轮 · Codex</span>
+                  </div>
+                  <span class="dc-link">在右侧定位 ↗</span>
+                </div>
+                <div class="dc-body">
+                  请把 `dspark_top16.py` 中的 `tile_top16_out` 合并进 `sample_markov_step`，省去中间 `[7, B, V]` 显存写出，完成后触发融合单测回归。
+                  <div class="dc-reply">
+                    <b style="color:var(--ok)">✓ 子节点已回复（耗时 2 分 18 秒 · 派生孙节点「修复融合单测」已全绿）</b><br/>
+                    已完成融合并删除旧文件，15/15 单测（117/117 用例）全部通过，等待压测验收。
+                  </div>
+                </div>
+                <div class="dc-foot">
+                  <span>改动 2 个文件 (+142 / -189)</span>
+                  <span style="color:var(--accent)">查看 Diff</span>
+                </div>
+              </div>
+
+              <!-- Active In-Flight Dispatch Card -->
+              <div class="dispatch-card" style="border-color:rgba(108,120,232,0.58)">
+                <div class="dc-head" style="background:rgba(108,120,232,0.18)">
+                  <div class="dc-title">
+                    <span class="spin"></span>
+                    <span>↗ 正在派发给「代码修改」</span>
+                    <span class="chip" style="font-size:10px">第 11 轮 · 后台等待不烧 Token</span>
+                  </div>
+                  <span class="dc-link">右侧实时查看 ▸</span>
+                </div>
+                <div class="dc-body">
+                  审阅了刚才的 Diff，第 214 行 `top_p == 1.0` 分支仍分配了临时 buffer；请把该分支改成 zero-alloc 路径后再重新跑一轮压测校验。
+                </div>
+                <div class="dc-foot">
+                  <span>onecode-orch send 代码修改 --wait（已挂起 48 秒）</span>
+                  <span style="color:var(--error)">单独打断此步</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="comp-wrap">
+            <div class="comp-box">
+              <div class="comp-ph">随时补充或纠偏父 Agent 策略（发送将引导总控当前轮）…</div>
+              <div class="comp-bar">
+                <span>＋ &nbsp; Gemini 4 Neon ⌄ &nbsp; 极高 ⌄</span>
+                <span class="comp-send">↑</span>
+              </div>
+            </div>
+            <div class="status-strip">11 轮 · 46 步 &nbsp; 124 tok/s &nbsp; 18.2M tok &nbsp; 缓存命中 91% &nbsp; ¥28.60 &nbsp; ◔ 24%</div>
+          </div>
+        </div>
+
+        <!-- RIGHT PANE: MULTI-CHILD TABBED DECK -->
+        <div class="pane pane-right">
+          <div class="pane-subhead" style="gap:5px;overflow-x:auto">
+            <div class="child-tab on">
+              <span class="agent-badge ag-codex" style="width:14px;height:14px;font-size:9px">C</span>
+              <span>代码修改</span>
+              <span class="spin"></span>
+              <span class="tag-mini tag-child">+1 孙</span>
+            </div>
+            <div class="child-tab">
+              <span class="agent-badge ag-dsh" style="width:14px;height:14px;font-size:9px">D</span>
+              <span>基准压测</span>
+              <span style="color:var(--warn);font-weight:700">?</span>
+            </div>
+            <div class="child-tab">
+              <span class="agent-badge ag-claude" style="width:14px;height:14px;font-size:9px">A</span>
+              <span>边界审查</span>
+            </div>
+            <div class="child-tab add">＋ 子会话</div>
+          </div>
+
+          <!-- Recursive Tree Breadcrumb -->
+          <div class="breadcrumb">
+            <div class="bc-chain">
+              <span class="bc-node">总控</span>
+              <span>›</span>
+              <span class="bc-node cur">代码修改 (子 · L1)</span>
+              <span>›</span>
+              <span class="bc-node" style="color:var(--ok)">修复融合单测 (孙 · L2 ✓)</span>
+            </div>
+            <span>Codex · GPT-6.2 · 远端开发机</span>
+          </div>
+
+          <div class="chat">
+            <!-- Message clearly attributed to Parent Agent -->
+            <div class="from-parent-bubble">
+              <div class="fp-head">
+                <span>🤖 来自父会话「DSpark 融合优化总控」 · 第 11 轮</span>
+                <span style="opacity:.7">48 秒前</span>
+              </div>
+              <div class="fp-body">
+                审阅了刚才的 Diff，第 214 行 `top_p == 1.0` 分支仍分配了临时 buffer；请把该分支改成 zero-alloc 路径后再重新跑一轮压测校验。
+              </div>
+            </div>
+
+            <div>
+              <div class="asst-head">
+                <span class="agent-badge ag-codex">C</span> Codex <span class="sub">GPT-6.2-Astra · 执行中</span>
+              </div>
+              <div class="step-line"><span class="spin"></span> 正在编辑 dspark_sampling.py · 运行 1 条命令</div>
+
+              <div class="mini-diff">
+                <div class="dl del">-     <span class="kw">if</span> top_p == <span class="num">1.0</span>:</div>
+                <div class="dl del">-         buf = torch.empty((<span class="num">7</span>, B, V), device=logits.device)</div>
+                <div class="dl add">+     <span class="kw">if</span> top_p == <span class="num">1.0</span>:</div>
+                <div class="dl add">+         <span class="fn">_sample_fused_zero_alloc</span>(logits, out_ids, out_stats)</div>
+              </div>
+
+              <p style="font-size:12.5px;color:var(--text-2);margin-top:8px">
+                已将 `top_p == 1.0` 路径切到原地归约内核，省去临时显存分配；正在重跑 `test_fused_top16_statistics` 验证数值逐位一致…
+              </p>
+
+              <!-- Grandchild spawn notice inside child transcript -->
+              <div style="margin-top:10px;padding:7px 10px;border-radius:8px;border:1px solid var(--border);background:var(--subtle);font-size:11.5px;color:var(--text-2);display:flex;align-items:center;justify-content:space-between">
+                <span>↳ 上一轮自主派生孙节点 <b>「修复融合单测」</b>（已完成 · 117/117 通过）</span>
+                <span style="color:var(--accent)">查看孙会话 ▸</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="comp-wrap">
+            <div class="comp-box">
+              <div class="comp-ph">人工直接给子节点「代码修改」插话或接管…</div>
+              <div class="comp-bar">
+                <span>＋ &nbsp; GPT-6.2-Astra ⌄ &nbsp; 高 ⌄</span>
+                <span class="comp-send" style="background:var(--subtle);color:var(--text-3)">■</span>
+              </div>
+            </div>
+            <div class="status-strip">19 轮 · 84 步 &nbsp; ≈58 tok/s &nbsp; 41.6M tok &nbsp; 缓存命中 96% &nbsp; 订阅制 &nbsp; ◔ 39%</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ======================== SCREEN 2: NEW ORCHESTRATION MODAL ======================== -->
+<section id="screen-modal" class="screen">
+  <div class="mac-frame">
+    <!-- Dimmed Background Hint -->
+    <div style="width:100%;height:100%;background:radial-gradient(circle at 30% 20%, rgba(108,120,232,0.12), #0f1014 60%)"></div>
+    <div class="modal-backdrop">
+      <div class="modal">
+        <div class="m-head">
+          <div class="m-tabs">
+            <div class="m-tab">普通会话</div>
+            <div class="m-tab on">✦ 多 Agent 协同</div>
+          </div>
+          <span style="color:var(--text-3);font-size:16px">×</span>
+        </div>
+
+        <div class="m-body">
+          <!-- 1. Parent Agent -->
+          <div>
+            <div class="sec-label">
+              <span>1. 父 Agent（总控 / 验收官）</span>
+              <span class="hint">默认远端开发机 + DeepSeek Harness（常驻守护，Mac 合盖不断跑）</span>
+            </div>
+            <div class="grid-4">
+              <div class="field"><label>运行主机</label><div class="val"><span>远端开发机 (常驻)</span><span>⌄</span></div></div>
+              <div class="field"><label>父 Agent</label><div class="val"><span style="display:inline-flex;align-items:center;gap:5px"><span class="agent-badge ag-dsh" style="width:14px;height:14px;font-size:9px">D</span>DeepSeek Harness</span><span>⌄</span></div></div>
+              <div class="field"><label>模型</label><div class="val"><span>Gemini 4 Neon</span><span>⌄</span></div></div>
+              <div class="field"><label>工作目录</label><div class="val"><span>/workspace/sglang-hilab</span><span>⌄</span></div></div>
+            </div>
+          </div>
+
+          <!-- 2. Children (Existing + New) -->
+          <div>
+            <div class="sec-label">
+              <span>2. 初始子会话（可多选，支持绑定已有会话 + 预设新建）</span>
+              <span class="hint">也可留空，让父 Agent 启动后按需自行派生</span>
+            </div>
+            <div class="child-list">
+              <div class="child-item">
+                <span class="kind-pill kp-bind">绑定已有</span>
+                <span class="agent-badge ag-codex">C</span>
+                <div style="flex:1;min-width:0">
+                  <div style="font-weight:500">sglang bench · 远端开发机</div>
+                  <div style="font-size:11px;color:var(--text-3)">保留已有 114 轮压测上下文 · GPT-6.2-Astra</div>
+                </div>
+                <span style="font-size:11px;color:var(--text-3)">角色名</span>
+                <span class="alias-box">基准压测</span>
+                <span style="color:var(--text-3)">×</span>
+              </div>
+              <div class="child-item">
+                <span class="kind-pill kp-new">预设新建</span>
+                <span class="agent-badge ag-codex">C</span>
+                <div style="flex:1;min-width:0">
+                  <div style="font-weight:500">Codex · GPT-6.2-Astra · 远端开发机</div>
+                  <div style="font-size:11px;color:var(--text-3)">目录：/workspace/worktrees/dspark-adaptive-pd</div>
+                </div>
+                <span style="font-size:11px;color:var(--text-3)">角色名</span>
+                <span class="alias-box">代码修改</span>
+                <span style="color:var(--text-3)">×</span>
+              </div>
+              <div class="child-item">
+                <span class="kind-pill kp-new">预设新建</span>
+                <span class="agent-badge ag-claude">A</span>
+                <div style="flex:1;min-width:0">
+                  <div style="font-weight:500">Claude Code · Opus · 远端开发机</div>
+                  <div style="font-size:11px;color:var(--text-3)">目录：/workspace/worktrees/dspark-adaptive-pd</div>
+                </div>
+                <span style="font-size:11px;color:var(--text-3)">角色名</span>
+                <span class="alias-box">边界审查</span>
+                <span style="color:var(--text-3)">×</span>
+              </div>
+            </div>
+            <div class="child-actions">
+              <div class="ghost-btn">＋ 绑定已有会话…</div>
+              <div class="ghost-btn">＋ 预设新建子会话</div>
+            </div>
+          </div>
+
+          <!-- 3. Task Objective -->
+          <div>
+            <div class="sec-label">
+              <span>3. 给父 Agent 的总任务书</span>
+              <span class="hint">OneCode 会自动追加角色清单与 onecode-orch 工具协议</span>
+            </div>
+            <div class="prompt-box">
+              指挥「代码修改」完成融合算子改造，每改一版先让「边界审查」检查内存越界与回退逻辑，再由「基准压测」跑 3 组对比。若单测报错允许子节点派生孙节点独立修复，直到吞吐提升 ≥10% 且单测全绿后向我汇总报告。
+            </div>
+          </div>
+
+          <!-- 4. Long-running Budget & Recursion Controls -->
+          <div class="policy-grid">
+            <div class="policy-card">
+              <div style="font-size:12px;font-weight:600">长程交互轮数上限（可随时 +20 轮续命）</div>
+              <div class="seg-row">
+                <div class="seg">15 轮</div>
+                <div class="seg on">30 轮 · 推荐</div>
+                <div class="seg">100 轮</div>
+                <div class="seg">无上限</div>
+              </div>
+              <div class="toggle-line">
+                <span>暂停整树时直接中断所有运行中节点</span>
+                <span class="chk">✓</span>
+              </div>
+            </div>
+            <div class="policy-card">
+              <div style="font-size:12px;font-weight:600">动态派生与递归护栏（默认开启孙节点）</div>
+              <div class="toggle-line">
+                <span>允许子 Agent 自主派生孙 Agent</span>
+                <span class="chk">✓</span>
+              </div>
+              <div style="display:flex;gap:8px;font-size:11.5px;color:var(--text-2)">
+                <span class="chip">最大深度：2 层（父→子→孙）</span>
+                <span class="chip">整树上限：8 节点</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="m-foot">
+          <span style="font-size:11.5px;color:var(--text-3)">完工、触达轮数上限或升级提问时，自动发送 Mac 横幅 + iPhone Bark 推送</span>
+          <div style="display:flex;gap:8px">
+            <button class="btn-cancel">取消</button>
+            <button class="btn-primary">▶ 启动协同树</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ======================== SCREEN 3: MOBILE iPHONE VIEWS ======================== -->
+<section id="screen-mobile" class="screen">
+  <div class="mobile-stage">
+    <!-- Phone 1: Active Tree Conversation with Horizontal Switcher -->
+    <div>
+      <div class="iphone">
+        <div class="island"></div>
+        <div class="m-nav">
+          <span style="color:var(--text-2);font-size:13px">‹ 列表</span>
+          <div style="text-align:center">
+            <div style="font-size:13.5px;font-weight:600">DSpark 融合优化总控</div>
+            <div style="font-size:10.5px;color:var(--ok)">● 协同中 · 11/30 轮 · 远端常驻</div>
+          </div>
+          <span class="orch-btn danger" style="height:24px;padding:0 8px;font-size:11px">■ 中断</span>
+        </div>
+
+        <!-- Horizontal Parent/Child/Grandchild Switcher -->
+        <div class="m-orch-strip">
+          <span class="m-chip on">父·总控</span>
+          <span class="m-chip"><span class="spin"></span>子·代码修改</span>
+          <span class="m-chip" style="border-color:rgba(233,163,76,0.5);color:var(--warn)">? 子·压测</span>
+          <span class="m-chip">孙·单测 ✓</span>
+        </div>
+
+        <div class="chat" style="padding:12px 14px;gap:11px">
+          <div class="user-bubble" style="font-size:12.5px">
+            指挥「代码修改」完成融合改造并由「基准压测」验证吞吐提升 ≥10%。
+          </div>
+          <div class="dispatch-card">
+            <div class="dc-head" style="padding:6px 10px">
+              <span class="dc-title" style="font-size:11px"><span class="spin"></span> 派发给「代码修改」· 第11轮</span>
+              <span class="dc-link">切过去 ▸</span>
+            </div>
+            <div class="dc-body" style="font-size:12px;padding:8px 10px">
+              请把第 214 行 `top_p == 1.0` 分支改为 zero-alloc 路径并重跑单测。
+            </div>
+          </div>
+          <div class="dispatch-card" style="border-color:rgba(233,163,76,0.45)">
+            <div class="dc-head" style="background:var(--warn-soft);padding:6px 10px">
+              <span style="color:var(--warn);font-weight:600;font-size:11px">? 「基准压测」升级提问给你</span>
+              <span style="color:var(--warn);font-size:11px">去回答 ▸</span>
+            </div>
+            <div class="dc-body" style="font-size:12px;padding:8px 10px">
+              H800 当前有 2 台空闲集群，是否同时跑 BS=48 与 BS=64 两组对比？
+            </div>
+          </div>
+        </div>
+
+        <div class="comp-wrap" style="padding:8px 12px 18px">
+          <div class="comp-box">
+            <div class="comp-ph" style="font-size:12px">纠偏父 Agent 或点上方芯片切子节点…</div>
+            <div class="comp-bar"><span>＋ &nbsp; Gemini 4 Neon ⌄</span><span class="comp-send">↑</span></div>
+          </div>
+        </div>
+      </div>
+      <div class="m-label">iPhone 视图 A：顶部横向芯片单手秒切 父/子/孙 + 一键中断</div>
+    </div>
+
+    <!-- Phone 2: Sidebar Tree Overview -->
+    <div>
+      <div class="iphone">
+        <div class="island"></div>
+        <div class="m-nav">
+          <span style="font-size:16px;font-weight:700">OneCode</span>
+          <span class="pill accent">＋ 协同</span>
+        </div>
+        <div style="padding:10px 12px">
+          <div class="sb-search" style="margin-bottom:10px"><span>⌕ 搜索会话与协作树</span></div>
+          <div class="sb-pills" style="margin-bottom:10px">
+            <span class="pill accent"><span class="spin"></span> 协同 1</span>
+            <span class="pill warn">? 待回答 1</span>
+            <span class="pill">● 未读 2</span>
+          </div>
+
+          <div class="tree-wrap" style="padding:6px">
+            <div class="row selected">
+              <span style="font-size:10px;color:var(--text-3)">▾</span>
+              <span class="agent-badge ag-dsh">D</span>
+              <span class="title">DSpark 融合优化总控</span>
+              <span class="tag-mini tag-parent">11/30轮</span>
+            </div>
+            <div class="tree-child">
+              <div class="row"><span class="agent-badge ag-codex">C</span><span class="title">代码修改 · dspark</span><span class="tag-run"><span class="spin"></span>回复中</span></div>
+            </div>
+            <div class="tree-grand">
+              <div class="row"><span class="agent-badge ag-codex">C</span><span class="title">修复融合单测（孙）</span><span class="meta" style="color:var(--ok)">✓ 完成</span></div>
+            </div>
+            <div class="tree-child">
+              <div class="row"><span class="agent-badge ag-dsh">D</span><span class="title">基准压测 · sglang-bench</span><span class="pill warn" style="padding:1px 6px;font-size:10px">? 待回答</span></div>
+            </div>
+            <div class="tree-child">
+              <div class="row"><span class="agent-badge ag-claude">A</span><span class="title">边界审查</span><span class="meta">2分钟前</span></div>
+            </div>
+          </div>
+
+          <div class="sb-sec">独立会话</div>
+          <div class="row"><span class="agent-badge ag-dsh">D</span><span class="title">OneCode 开发</span><span class="meta">12分钟前</span></div>
+          <div class="row"><span class="agent-badge ag-codex">C</span><span class="title">对比 DeepInfer 和 sglang</span><span class="meta">1小时前</span></div>
+          <div class="row"><span class="agent-badge ag-dsh">D</span><span class="title">评测问题排查</span><span class="meta">3小时前</span></div>
+        </div>
+      </div>
+      <div class="m-label">iPhone 视图 B：树状折叠列表一眼看清整棵 Agent 协作树状态</div>
+    </div>
+  </div>
+</section>
+
+<script>
+  const hash = location.hash.replace('#', '');
+  if (hash && document.getElementById(hash)) {
+    document.querySelectorAll('.screen').forEach(s => s.classList.remove('active'));
+    document.getElementById(hash).classList.add('active');
+  }
+</script>
+</body>
+</html>
