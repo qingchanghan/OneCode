@@ -581,7 +581,7 @@ final class MobileWebBridge: NSObject, ObservableObject, WKScriptMessageHandler,
 
         case "team:list":
             guard let base = model.relay else { return [] }
-            let routes = (try? await base.hosts()) ?? []
+            let routes = (try? await base.machines()) ?? []
             var allTeams: [[String: Any]] = []
             for r in routes where r.online {
                 if let res = try? await base.routed(r.id).callRaw(["op": "team", "action": "list", "payload": [:]]) as? [String: Any],
