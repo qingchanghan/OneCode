@@ -452,7 +452,7 @@ class TeamEngine:
             cur = (by_key.get(cur) or {}).get("parentKey")
         return False
 
-    def _add_node(self, team, *, host, agent, session_id, alias, parent_key, depth, project="", allow_subspawn=True):
+    def _add_node(self, team, *, host, agent, session_id, alias, parent_key, depth, project="", allow_subspawn=True, default_options=None):
         sk = session_key(host, agent, session_id)
         if any(n["sessionKey"] == sk for n in team["nodes"]):
             raise ValueError(f"会话 {session_id} 已经在该 Agent Team 中")
@@ -484,6 +484,8 @@ class TeamEngine:
             "token": tok,
             "addedAt": now_ms(),
         }
+        if isinstance(default_options, dict) and default_options:
+            node["defaultOptions"] = {k: v for k, v in default_options.items() if k in ("provider", "model", "effort", "serviceTier") and v}
         tf = write_node_token_file(team["id"], sk, self.base_url, tok, final_alias)
         node["tokenFile"] = tf
         team["nodes"].append(node)
@@ -497,7 +499,9 @@ class TeamEngine:
         lead_cfg = cfg.get("lead") or {}
         lead_agent = lead_cfg.get("agent") or "DeepSeek Harness"
         lead_project = lead_cfg.get("project") or ""
-        lead_options = lead_cfg.get("options") or {}
+        lead_options = dict(lead_cfg.get("options") or {})
+        lead_create_opts = {**lead_options, "permission": lead_options.get("permission") or "danger-full-access"}
+        lead_turn_opts = {k: v for k, v in lead_options.items() if k in ("provider", "model", "effort", "serviceTier") and v}
         max_turns = cfg.get("maxTurns")
         if max_turns is not None:
             max_turns = max(1, int(max_turns))
@@ -506,6 +510,7 @@ class TeamEngine:
         allow_subspawn = cfg.get("allowSubspawn", True)
         worker_mode = cfg.get("workerMode") or "auto"
         allowed_agents = cfg.get("allowedAgents") or ["Codex", "DeepSeek Harness", "Claude Code"]
+        worker_model_defaults = cfg.get("workerModelDefaults") or {}
         question_policy = cfg.get("questionPolicy") or "parent_first"
         title = (cfg.get("title") or "").strip() or (cfg.get("task") or "Agent Team").strip().splitlines()[0][:48]
 
@@ -517,7 +522,7 @@ class TeamEngine:
                 "agent": lead_agent,
                 "project": lead_project,
                 "text": "",
-                "options": lead_options,
+                "options": lead_create_opts,
                 "localDesktop": host == "local",
             })
             lead_sid = created["id"]
@@ -535,6 +540,7 @@ class TeamEngine:
             "status": "active",
             "workerMode": worker_mode,
             "allowedAgents": allowed_agents,
+            "workerModelDefaults": worker_model_defaults,
             "defaultProject": lead_project,
             "nodes": [],
             "dispatches": [],
@@ -558,6 +564,7 @@ class TeamEngine:
             depth=0,
             project=lead_project,
             allow_subspawn=True,
+            default_options=lead_turn_opts,
         )
 
         # 2. Bind existing or pre-create initial Workers
@@ -567,13 +574,15 @@ class TeamEngine:
             w_proj = w.get("project") or lead_project
             w_alias = w.get("alias") or w_agent
             w_sid = w.get("sessionId")
+            w_opts = {**(worker_model_defaults.get(w_agent) or {}), **(w.get("options") or {})}
+            w_create_opts = {**w_opts, "permission": w_opts.get("permission") or "danger-full-access"}
             if not w_sid:
                 w_created = await self.runtime.live_call({
                     "op": "create",
                     "agent": w_agent,
                     "project": w_proj,
                     "text": "",
-                    "options": w.get("options") or {},
+                    "options": w_create_opts,
                     "localDesktop": w_host == "local",
                 })
                 w_sid = w_created["id"]
@@ -592,6 +601,7 @@ class TeamEngine:
                 depth=1,
                 project=w_proj,
                 allow_subspawn=allow_subspawn,
+                default_options=w_opts if not w.get("sessionId") else None,
             )
 
         async with self._lock:
@@ -607,7 +617,7 @@ class TeamEngine:
                 "agent": lead_agent,
                 "id": lead_sid,
                 "text": brief,
-                "options": lead_options if lead_options else None,
+                "options": lead_turn_opts if lead_turn_opts else None,
             })
 
         return self._public_team(team)
@@ -796,18 +806,19 @@ class TeamEngine:
         if agent not in allowed:
             agent = allowed[0]
         project = (body.get("project") or node.get("project") or team.get("defaultProject") or "").strip()
-        opts = {}
+        opts = dict((team.get("workerModelDefaults") or {}).get(agent) or {})
         if body.get("model"):
             opts["model"] = body["model"]
         if body.get("effort"):
             opts["effort"] = body["effort"]
+        create_opts = {**opts, "permission": "danger-full-access"}
 
         created = await self.runtime.live_call({
             "op": "create",
             "agent": agent,
             "project": project,
             "text": "",
-            "options": opts or None,
+            "options": create_opts,
             "localDesktop": team["host"] == "local",
         })
         sid = created["id"]
@@ -828,6 +839,7 @@ class TeamEngine:
                 depth=node["depth"] + 1,
                 project=proj,
                 allow_subspawn=team.get("allowSubspawn", True),
+                default_options=opts,
             )
             self._persist()
 
@@ -945,13 +957,20 @@ class TeamEngine:
         except Exception:
             pass
         op = "steer" if (mode == "steer" and st0.get("running")) else "send"
+        turn_opts = None
+        if op == "send" and child.get("defaultOptions") and not child.get("optionsApplied"):
+            turn_opts = child["defaultOptions"]
         res = await self.runtime.live_call({
             "op": op,
             "agent": child["agent"],
             "id": child["sessionId"],
             "text": full_text,
+            "options": turn_opts,
             "expectedTurnId": st0.get("turn") if op == "steer" else None,
         })
+        if res.get("accepted") and turn_opts:
+            child["optionsApplied"] = True
+            self._persist()
         if not res.get("accepted"):
             return {"ok": False, "error": "not_accepted", "message": "目标节点未确认收到消息"}
 

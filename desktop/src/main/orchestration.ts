@@ -22,7 +22,8 @@ function findLocalPython(): string {
 }
 
 function sshBaseArgs(host: string): string[] {
-  const sockDir = path.join(os.tmpdir(), 'onecode-ssh')
+  // Use short /tmp path so Unix socket stays well under macOS's 104-byte sun_path limit
+  const sockDir = '/tmp/oc-ssh'
   try {
     fs.mkdirSync(sockDir, { mode: 0o700, recursive: true })
   } catch {}
@@ -32,7 +33,7 @@ function sshBaseArgs(host: string): string[] {
     '-o', 'ServerAliveInterval=15',
     '-o', 'ServerAliveCountMax=3',
     '-o', 'ControlMaster=auto',
-    '-o', `ControlPath=${path.join(sockDir, 'orch-%C')}`,
+    '-o', `ControlPath=${sockDir}/%C`,
     '-o', 'ControlPersist=300',
     '--',
     host

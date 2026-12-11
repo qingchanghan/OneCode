@@ -1,10 +1,17 @@
 import React, { useEffect, useMemo, useState } from 'react'
-import { Bot, Folder, Plus, Sparkles, Trash2, Users, X } from 'lucide-react'
-import { SUPPORTED_AGENTS, machineLabel, sessionKey, type Session, type TeamCreateInput } from '@shared/types'
-import { shortTitle } from '@shared/format'
+import { Bot, Folder, Gauge, Plus, Sparkles, Trash2, Users, X, Zap } from 'lucide-react'
+import { SUPPORTED_AGENTS, machineLabel, sessionKey, type NativeInfo, type Session, type TeamCreateInput } from '@shared/types'
+import { effortLabel, shortTitle } from '@shared/format'
 import { useWorkspaceStore } from '../../stores/workspace'
 import { AccentSpinner, AgentMark } from '../AgentMark'
 import { RemoteFolderModal } from '../RemoteFolderModal'
+
+interface ModelSelection {
+  provider: string
+  model: string
+  effort: string
+  serviceTier: string
+}
 
 interface WorkerDraft {
   id: string
@@ -15,15 +22,126 @@ interface WorkerDraft {
   project: string
   sessionId?: string
   sessionTitle?: string
+  sel: ModelSelection
 }
 
 const LEAD_AGENTS = ['DeepSeek Harness', 'Codex', 'Claude Code'] as const
+const EMPTY_SEL: ModelSelection = { provider: '', model: '', effort: '', serviceTier: '' }
 const TURN_PRESETS: Array<{ label: string; value: number | null }> = [
   { label: '15 轮', value: 15 },
   { label: '30 轮 · 推荐', value: 30 },
   { label: '100 轮', value: 100 },
   { label: '无上限', value: null }
 ]
+
+function selectionToOptions(sel: ModelSelection): Record<string, string> | undefined {
+  const out: Record<string, string> = {}
+  if (sel.model) {
+    out.model = sel.model
+    if (sel.provider) out.provider = sel.provider
+  }
+  if (sel.effort) out.effort = sel.effort
+  if (sel.serviceTier) out.serviceTier = sel.serviceTier
+  return Object.keys(out).length ? out : undefined
+}
+
+function tierShortLabel(id: string): string {
+  if (id === '__standard') return '标准'
+  if (id === 'priority' || id === 'fast') return '快速'
+  if (id === 'ultrafast') return '超快'
+  return id
+}
+
+const InlineModelPickers: React.FC<{
+  catalog: NativeInfo | null
+  sel: ModelSelection
+  onChange: (next: ModelSelection) => void
+  compact?: boolean
+}> = ({ catalog, sel, onChange, compact = false }) => {
+  if (!catalog || catalog.models.length === 0) return null
+  const active =
+    (sel.model
+      ? catalog.models.find((m) => m.model === sel.model && (!sel.provider || m.provider === sel.provider))
+      : null) ||
+    catalog.models.find((m) => m.model === catalog.model && (!catalog.provider || m.provider === catalog.provider)) ||
+    catalog.models.find((m) => m.isDefault) ||
+    catalog.models[0]
+
+  const effort = sel.effort || catalog.effort || active?.defaultEffort || ''
+  const tiers = active?.tiers || []
+  const tier = sel.serviceTier || catalog.serviceTier || '__standard'
+  const hCls = compact ? 'h-6 text-[11px] px-1.5' : 'h-7 text-[12px] px-2'
+
+  return (
+    <div className="flex flex-wrap items-center gap-1.5">
+      <select
+        value={active ? `${active.provider || ''}\u001f${active.model}` : ''}
+        onChange={(e) => {
+          const [prov, mod] = e.target.value.split('\u001f')
+          const m = catalog.models.find((x) => x.model === mod && (x.provider || '') === prov)
+          onChange({
+            provider: prov,
+            model: mod,
+            effort: m && sel.effort && !m.efforts.includes(sel.effort) ? '' : sel.effort,
+            serviceTier: m && sel.serviceTier && sel.serviceTier !== '__standard' && !m.tiers.includes(sel.serviceTier) ? '' : sel.serviceTier
+          })
+        }}
+        className={`${hCls} rounded-[6px] border bg-transparent font-medium outline-none max-w-[160px]`}
+        style={{ background: 'var(--raised)', borderColor: 'var(--border-strong)' }}
+      >
+        {catalog.models.map((m) => (
+          <option key={`${m.provider || ''}/${m.model}`} value={`${m.provider || ''}\u001f${m.model}`}>
+            {m.label}
+          </option>
+        ))}
+      </select>
+
+      {active && active.efforts.length > 0 && (
+        <span
+          className={`${hCls} rounded-[6px] border inline-flex items-center gap-1`}
+          style={{ background: 'var(--raised)', borderColor: 'var(--border-strong)' }}
+        >
+          <Gauge size={10.5} style={{ color: 'var(--text-3)' }} />
+          <select
+            value={effort}
+            onChange={(e) => onChange({ ...sel, effort: e.target.value })}
+            className="bg-transparent font-medium outline-none"
+          >
+            {active.efforts.map((ef) => (
+              <option key={ef} value={ef}>
+                {effortLabel(ef)}
+              </option>
+            ))}
+          </select>
+        </span>
+      )}
+
+      {tiers.length > 0 && (
+        <span
+          className={`${hCls} rounded-[6px] border inline-flex items-center gap-1`}
+          style={{
+            background: tier !== '__standard' ? 'var(--accent-soft)' : 'var(--raised)',
+            borderColor: tier !== '__standard' ? 'var(--accent)' : 'var(--border-strong)',
+            color: tier !== '__standard' ? 'var(--accent)' : 'var(--text-1)'
+          }}
+        >
+          <Zap size={10.5} fill={tier !== '__standard' ? 'currentColor' : 'none'} />
+          <select
+            value={tier}
+            onChange={(e) => onChange({ ...sel, serviceTier: e.target.value })}
+            className="bg-transparent font-medium outline-none"
+          >
+            {['__standard', ...tiers].map((t) => (
+              <option key={t} value={t}>
+                {tierShortLabel(t)}
+              </option>
+            ))}
+          </select>
+        </span>
+      )}
+    </div>
+  )
+}
 
 export const NewTeamModal: React.FC<{ onSwitchSingle?: () => void }> = ({ onSwitchSingle }) => {
   const {
@@ -32,6 +150,8 @@ export const NewTeamModal: React.FC<{ onSwitchSingle?: () => void }> = ({ onSwit
     closeNewTeamModal,
     settings,
     sessions,
+    infoCache,
+    storeInfo,
     upsertTeam,
     refreshSessions,
     selectSessionByKey,
@@ -47,10 +167,15 @@ export const NewTeamModal: React.FC<{ onSwitchSingle?: () => void }> = ({ onSwit
 
   const [host, setHost] = useState(defaultHost)
   const [leadAgent, setLeadAgent] = useState<string>('DeepSeek Harness')
+  const [leadSel, setLeadSel] = useState<ModelSelection>(EMPTY_SEL)
   const [leadProject, setLeadProject] = useState('')
   const [title, setTitle] = useState('')
   const [workerMode, setWorkerMode] = useState<'auto' | 'manual'>('auto')
   const [allowedAgents, setAllowedAgents] = useState<string[]>(['Codex', 'DeepSeek Harness', 'Claude Code'])
+  const [workerDefaults, setWorkerDefaults] = useState<Record<string, ModelSelection>>({
+    Codex: EMPTY_SEL,
+    'DeepSeek Harness': EMPTY_SEL
+  })
   const [workers, setWorkers] = useState<WorkerDraft[]>([])
   const [task, setTask] = useState('')
   const [maxTurns, setMaxTurns] = useState<number | null>(30)
@@ -59,11 +184,49 @@ export const NewTeamModal: React.FC<{ onSwitchSingle?: () => void }> = ({ onSwit
   const [maxNodes, setMaxNodes] = useState(8)
   const [questionPolicy, setQuestionPolicy] = useState<'parent_first' | 'ask_human'>('parent_first')
 
+  const [catalogs, setCatalogs] = useState<Record<string, NativeInfo | null>>({})
   const [pickingExisting, setPickingExisting] = useState(false)
   const [existingQuery, setExistingQuery] = useState('')
   const [pickingFolder, setPickingFolder] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState('')
+
+  // Fetch model catalogs for both DeepSeek Harness and Codex on the selected host
+  useEffect(() => {
+    if (!newTeamOpen) return
+    let alive = true
+    const agentsToLoad = ['DeepSeek Harness', 'Codex']
+    const initial: Record<string, NativeInfo | null> = {}
+    const toFetch: Array<{ agent: string; sample: Session }> = []
+    for (const ag of agentsToLoad) {
+      const matching = sessions.filter((s) => s.host === host && s.agent === ag)
+      let hit: NativeInfo | null = null
+      for (const s of matching) {
+        const cached = infoCache[sessionKey(s)]
+        if (cached && cached.models.length > 0) {
+          hit = cached
+          break
+        }
+      }
+      initial[ag] = hit
+      if (!hit && matching[0]) toFetch.push({ agent: ag, sample: matching[0] })
+    }
+    setCatalogs(initial)
+    if (toFetch.length) {
+      void Promise.all(
+        toFetch.map(async ({ agent, sample }) => {
+          try {
+            const inf = await window.onecode.getInfo({ host: sample.host, agent: sample.agent, id: sample.id })
+            storeInfo(sessionKey(sample), inf)
+            if (alive) setCatalogs((prev) => ({ ...prev, [agent]: inf }))
+          } catch {}
+        })
+      )
+    }
+    return () => {
+      alive = false
+    }
+  }, [newTeamOpen, host])
 
   // Initialize defaults whenever modal opens
   useEffect(() => {
@@ -71,6 +234,8 @@ export const NewTeamModal: React.FC<{ onSwitchSingle?: () => void }> = ({ onSwit
     setError('')
     setPickingExisting(false)
     setExistingQuery('')
+    setLeadSel(EMPTY_SEL)
+    setWorkerDefaults({ Codex: EMPTY_SEL, 'DeepSeek Harness': EMPTY_SEL })
     if (newTeamPresetWorkerKey) {
       const hit = sessions.find((s) => sessionKey(s) === newTeamPresetWorkerKey)
       if (hit) {
@@ -86,7 +251,8 @@ export const NewTeamModal: React.FC<{ onSwitchSingle?: () => void }> = ({ onSwit
             agent: hit.agent,
             project: hit.project,
             sessionId: hit.id,
-            sessionTitle: shortTitle(hit)
+            sessionTitle: shortTitle(hit),
+            sel: EMPTY_SEL
           }
         ])
         return
@@ -99,7 +265,6 @@ export const NewTeamModal: React.FC<{ onSwitchSingle?: () => void }> = ({ onSwit
     setWorkers([])
   }, [newTeamOpen, newTeamPresetWorkerKey])
 
-  // Update suggested project when host switches
   useEffect(() => {
     if (!newTeamOpen) return
     if (!leadProject) {
@@ -136,7 +301,8 @@ export const NewTeamModal: React.FC<{ onSwitchSingle?: () => void }> = ({ onSwit
         agent: s.agent,
         project: s.project,
         sessionId: s.id,
-        sessionTitle: shortTitle(s)
+        sessionTitle: shortTitle(s),
+        sel: EMPTY_SEL
       }
     ])
     setPickingExisting(false)
@@ -152,7 +318,8 @@ export const NewTeamModal: React.FC<{ onSwitchSingle?: () => void }> = ({ onSwit
         alias: idx === 1 ? 'code-impl' : idx === 2 ? 'bench' : `worker-${idx}`,
         host,
         agent: 'Codex',
-        project: leadProject
+        project: leadProject,
+        sel: EMPTY_SEL
       }
     ])
   }
@@ -179,21 +346,29 @@ export const NewTeamModal: React.FC<{ onSwitchSingle?: () => void }> = ({ onSwit
     setSubmitting(true)
     setError('')
     try {
+      const defaultsMap: Record<string, Record<string, string>> = {}
+      for (const ag of allowedAgents) {
+        const opts = selectionToOptions(workerDefaults[ag] || EMPTY_SEL)
+        if (opts) defaultsMap[ag] = opts
+      }
       const input: TeamCreateInput = {
         title: title.trim() || undefined,
         host,
         workerMode,
         allowedAgents,
+        workerModelDefaults: Object.keys(defaultsMap).length ? defaultsMap : undefined,
         lead: {
           agent: leadAgent,
-          project: leadProject.trim()
+          project: leadProject.trim(),
+          options: selectionToOptions(leadSel)
         },
         workers: workers.map((w) => ({
           alias: w.alias.trim() || w.agent,
           host: w.host,
           agent: w.agent,
           project: w.project || leadProject.trim(),
-          sessionId: w.sessionId
+          sessionId: w.sessionId,
+          options: w.kind === 'new' ? selectionToOptions(w.sel) : undefined
         })),
         task: task.trim(),
         maxTurns,
@@ -223,7 +398,7 @@ export const NewTeamModal: React.FC<{ onSwitchSingle?: () => void }> = ({ onSwit
       onClick={closeNewTeamModal}
     >
       <div
-        className="w-[700px] max-w-[96vw] max-h-[88vh] rounded-[15px] border flex flex-col overflow-hidden"
+        className="w-[720px] max-w-[96vw] max-h-[88vh] rounded-[15px] border flex flex-col overflow-hidden"
         style={{
           background: 'var(--raised)',
           borderColor: 'var(--border-strong)',
@@ -281,6 +456,7 @@ export const NewTeamModal: React.FC<{ onSwitchSingle?: () => void }> = ({ onSwit
                   onChange={(e) => {
                     setHost(e.target.value)
                     setWorkers([])
+                    setLeadSel(EMPTY_SEL)
                   }}
                   className="w-full bg-transparent font-medium outline-none text-[12.5px] mt-0.5"
                 >
@@ -295,7 +471,10 @@ export const NewTeamModal: React.FC<{ onSwitchSingle?: () => void }> = ({ onSwit
                 <div className="text-[10px]" style={{ color: 'var(--text-3)' }}>Lead Agent</div>
                 <select
                   value={leadAgent}
-                  onChange={(e) => setLeadAgent(e.target.value)}
+                  onChange={(e) => {
+                    setLeadAgent(e.target.value)
+                    setLeadSel(EMPTY_SEL)
+                  }}
                   className="w-full bg-transparent font-medium outline-none text-[12.5px] mt-0.5"
                 >
                   {LEAD_AGENTS.map((ag) => (
@@ -315,6 +494,15 @@ export const NewTeamModal: React.FC<{ onSwitchSingle?: () => void }> = ({ onSwit
                 />
               </div>
             </div>
+
+            {/* Lead model / effort / speed tier picker */}
+            {catalogs[leadAgent] && (
+              <div className="flex items-center gap-2 flex-wrap pt-0.5">
+                <span className="text-[11.5px]" style={{ color: 'var(--text-3)' }}>Lead 模型：</span>
+                <InlineModelPickers catalog={catalogs[leadAgent]} sel={leadSel} onChange={setLeadSel} />
+              </div>
+            )}
+
             <div className="flex items-center gap-2">
               <input
                 value={leadProject}
@@ -366,93 +554,123 @@ export const NewTeamModal: React.FC<{ onSwitchSingle?: () => void }> = ({ onSwit
               </div>
             </div>
 
-            {workerMode === 'auto' ? (
+            {workerMode === 'auto' && (
               <div
-                className="p-3 rounded-[10px] border space-y-2"
-                style={{ background: 'color-mix(in srgb, var(--accent-soft) 45%, var(--subtle))', borderColor: 'color-mix(in srgb, var(--accent) 30%, var(--border))' }}
+                className="p-3 rounded-[10px] border space-y-2.5"
+                style={{
+                  background: 'color-mix(in srgb, var(--accent-soft) 45%, var(--subtle))',
+                  borderColor: 'color-mix(in srgb, var(--accent) 30%, var(--border))'
+                }}
               >
                 <div className="text-[12px] leading-relaxed" style={{ color: 'var(--text-1)' }}>
-                  Lead 启动后将先自行调研任务，再按需动态调用 <code className="font-mono text-[11px]">onecode-orch spawn</code> 创建专职 Worker 并行推进；右侧分屏栏会在首个 Worker 创建时自动点亮。
+                  Lead 启动后将先调研任务，再按需动态调用 <code className="font-mono text-[11px]">onecode-orch spawn</code> 创建专职 Worker；右侧分屏栏会在首个 Worker 创建时自动点亮。
                 </div>
-                <div className="flex items-center gap-2 flex-wrap">
-                  <span className="text-[11px]" style={{ color: 'var(--text-3)' }}>允许 Lead 选用：</span>
+                <div className="space-y-1.5">
+                  <div className="text-[11px]" style={{ color: 'var(--text-3)' }}>允许 Lead 选用的 Worker 类型与默认模型：</div>
                   {LEAD_AGENTS.map((ag) => {
                     const on = allowedAgents.includes(ag)
+                    const cat = catalogs[ag] || null
                     return (
-                      <button
-                        key={ag}
-                        type="button"
-                        onClick={() => toggleAllowed(ag)}
-                        className="px-2 py-0.5 rounded-full text-[11px] font-medium border inline-flex items-center gap-1.5"
-                        style={{
-                          background: on ? 'var(--raised)' : 'transparent',
-                          borderColor: on ? 'var(--accent)' : 'var(--border-strong)',
-                          color: on ? 'var(--text-1)' : 'var(--text-3)'
-                        }}
-                      >
-                        <AgentMark agent={ag} size={12} />
-                        <span>{ag}</span>
-                      </button>
+                      <div key={ag} className="flex items-center gap-2 flex-wrap">
+                        <button
+                          type="button"
+                          onClick={() => toggleAllowed(ag)}
+                          className="px-2 py-0.5 rounded-full text-[11px] font-medium border inline-flex items-center gap-1.5 shrink-0"
+                          style={{
+                            background: on ? 'var(--raised)' : 'transparent',
+                            borderColor: on ? 'var(--accent)' : 'var(--border-strong)',
+                            color: on ? 'var(--text-1)' : 'var(--text-3)'
+                          }}
+                        >
+                          <AgentMark agent={ag} size={12} />
+                          <span>{ag}</span>
+                        </button>
+                        {on && cat && (
+                          <InlineModelPickers
+                            compact
+                            catalog={cat}
+                            sel={workerDefaults[ag] || EMPTY_SEL}
+                            onChange={(next) => setWorkerDefaults((prev) => ({ ...prev, [ag]: next }))}
+                          />
+                        )}
+                      </div>
                     )
                   })}
                 </div>
               </div>
-            ) : null}
+            )}
 
-            {/* Existing / Preset Workers list (always shown if any added, plus buttons in Manual or optional in Auto) */}
+            {/* Existing / Preset Workers list */}
             {workers.length > 0 && (
               <div className="space-y-1.5">
                 {workers.map((w) => (
                   <div
                     key={w.id}
-                    className="px-3 py-2 rounded-[9px] border flex items-center gap-2 text-[12px]"
+                    className="px-3 py-2 rounded-[9px] border space-y-1.5 text-[12px]"
                     style={{ background: 'var(--subtle)', borderColor: 'var(--border)' }}
                   >
-                    <span
-                      className="px-1.5 py-0.5 rounded-[4px] text-[10px] font-semibold shrink-0"
-                      style={{
-                        background: w.kind === 'bind' ? 'var(--ok-soft)' : 'var(--accent-soft)',
-                        color: w.kind === 'bind' ? 'var(--ok)' : 'var(--accent)'
-                      }}
-                    >
-                      {w.kind === 'bind' ? '绑定已有' : '预设新建'}
-                    </span>
-                    <AgentMark agent={w.agent} size={14} />
-                    {w.kind === 'new' ? (
-                      <select
-                        value={w.agent}
-                        onChange={(e) =>
-                          setWorkers((prev) => prev.map((x) => (x.id === w.id ? { ...x, agent: e.target.value } : x)))
-                        }
-                        className="bg-transparent font-medium outline-none text-[12px]"
+                    <div className="flex items-center gap-2">
+                      <span
+                        className="px-1.5 py-0.5 rounded-[4px] text-[10px] font-semibold shrink-0"
+                        style={{
+                          background: w.kind === 'bind' ? 'var(--ok-soft)' : 'var(--accent-soft)',
+                          color: w.kind === 'bind' ? 'var(--ok)' : 'var(--accent)'
+                        }}
                       >
-                        {LEAD_AGENTS.map((ag) => (
-                          <option key={ag} value={ag}>
-                            {ag}
-                          </option>
-                        ))}
-                      </select>
-                    ) : (
-                      <span className="truncate flex-1 font-medium">{w.sessionTitle}</span>
+                        {w.kind === 'bind' ? '绑定已有' : '预设新建'}
+                      </span>
+                      <AgentMark agent={w.agent} size={14} />
+                      {w.kind === 'new' ? (
+                        <select
+                          value={w.agent}
+                          onChange={(e) =>
+                            setWorkers((prev) =>
+                              prev.map((x) => (x.id === w.id ? { ...x, agent: e.target.value, sel: EMPTY_SEL } : x))
+                            )
+                          }
+                          className="bg-transparent font-medium outline-none text-[12px]"
+                        >
+                          {LEAD_AGENTS.map((ag) => (
+                            <option key={ag} value={ag}>
+                              {ag}
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <span className="truncate flex-1 font-medium">{w.sessionTitle}</span>
+                      )}
+                      {w.kind === 'new' && <div className="flex-1" />}
+                      <span className="text-[11px] shrink-0" style={{ color: 'var(--text-3)' }}>角色</span>
+                      <input
+                        value={w.alias}
+                        onChange={(e) =>
+                          setWorkers((prev) => prev.map((x) => (x.id === w.id ? { ...x, alias: e.target.value } : x)))
+                        }
+                        className="w-24 h-6 px-2 rounded-[5px] border bg-transparent text-[11.5px] outline-none"
+                        style={{ background: 'var(--raised)', borderColor: 'var(--border-strong)' }}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setWorkers((prev) => prev.filter((x) => x.id !== w.id))}
+                        className="w-6 h-6 rounded-[5px] flex items-center justify-center hover:bg-[var(--hover)]"
+                        style={{ color: 'var(--text-3)' }}
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    </div>
+                    {w.kind === 'new' && catalogs[w.agent] && (
+                      <div className="pl-1 flex items-center gap-2">
+                        <span className="text-[10.5px]" style={{ color: 'var(--text-3)' }}>模型：</span>
+                        <InlineModelPickers
+                          compact
+                          catalog={catalogs[w.agent]}
+                          sel={w.sel}
+                          onChange={(next) =>
+                            setWorkers((prev) => prev.map((x) => (x.id === w.id ? { ...x, sel: next } : x)))
+                          }
+                        />
+                      </div>
                     )}
-                    {w.kind === 'new' && <div className="flex-1" />}
-                    <span className="text-[11px] shrink-0" style={{ color: 'var(--text-3)' }}>角色</span>
-                    <input
-                      value={w.alias}
-                      onChange={(e) =>
-                        setWorkers((prev) => prev.map((x) => (x.id === w.id ? { ...x, alias: e.target.value } : x)))
-                      }
-                      className="w-24 h-6 px-2 rounded-[5px] border bg-transparent text-[11.5px] outline-none"
-                      style={{ background: 'var(--raised)', borderColor: 'var(--border-strong)' }}
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setWorkers((prev) => prev.filter((x) => x.id !== w.id))}
-                      className="w-6 h-6 rounded-[5px] flex items-center justify-center hover:bg-[var(--hover)]"
-                      style={{ color: 'var(--text-3)' }}
-                    >
-                      <Trash2 size={12} />
-                    </button>
                   </div>
                 ))}
               </div>
@@ -521,7 +739,7 @@ export const NewTeamModal: React.FC<{ onSwitchSingle?: () => void }> = ({ onSwit
           <div className="space-y-1.5 pt-2 border-t" style={{ borderColor: 'var(--border)' }}>
             <div className="flex items-center justify-between">
               <span className="font-semibold">3. 给 Lead 的任务目标</span>
-              <span className="text-[11px]" style={{ color: 'var(--text-3)' }}>OneCode 会自动注入 onecode-orch 协调工具与作用域凭证</span>
+              <span className="text-[11px]" style={{ color: 'var(--text-3)' }}>默认以完全权限创建各节点，自动注入 onecode-orch 工具</span>
             </div>
             <textarea
               rows={3}

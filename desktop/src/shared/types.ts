@@ -390,6 +390,7 @@ export interface TeamCreateInput {
   host: string
   workerMode: 'auto' | 'manual'
   allowedAgents?: string[]
+  workerModelDefaults?: Record<string, Record<string, string>>
   lead: {
     agent: string
     project: string
