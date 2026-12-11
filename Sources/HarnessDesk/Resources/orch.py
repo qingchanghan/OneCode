@@ -335,7 +335,7 @@ def build_agent_briefing(team, node, cli_path, token_file, user_task=""):
         default_proj = team.get("defaultProject") or node.get("project") or ""
         next_role = "Worker" if depth == 0 else "Sub-agent"
         lines.append(
-            f"- 按需动态派生新的 {next_role}（可用 Agent: {allowed}；默认目录: {default_proj or '当前目录'}）:\n"
+            f"- 按需动态派生新的 {next_role}（可用 Agent: {allowed}；默认目录: {default_proj or '当前目录'}；请务必用此命令而不是在终端裸跑 claude/codex CLI，这样所有 {next_role} 才会出现在用户的 OneCode 协作树与分屏面板中）:\n"
             f"  `{cmd} spawn --alias <英文或中文角色名> --agent \"Codex\" --project \"{default_proj}\" --brief \"首轮任务\" --wait`"
         )
     if depth == 0:
@@ -813,11 +813,18 @@ class TeamEngine:
             opts["effort"] = body["effort"]
         create_opts = {**opts, "permission": "danger-full-access"}
 
+        brief = (body.get("brief") or "").strip()
+        needs_initial_text = agent in ("Claude Code", "Antigravity")
+        init_text = ""
+        if needs_initial_text:
+            header = f"[OneCode Team · From「{node['alias']}」]"
+            init_text = f"{header}\n{brief}" if brief else f"{header}\n你已作为 Worker「{alias}」加入 Agent Team「{team['title']}」，请简要回复 READY 待命。"
+
         created = await self.runtime.live_call({
             "op": "create",
             "agent": agent,
             "project": project,
-            "text": "",
+            "text": init_text,
             "options": create_opts,
             "localDesktop": team["host"] == "local",
         })
@@ -841,6 +848,8 @@ class TeamEngine:
                 allow_subspawn=team.get("allowSubspawn", True),
                 default_options=opts,
             )
+            if needs_initial_text and brief:
+                team["usedTurns"] += 1
             self._persist()
 
         res = {
@@ -851,8 +860,7 @@ class TeamEngine:
             "depth": child["depth"],
             "project": child["project"],
         }
-        brief = (body.get("brief") or "").strip()
-        if brief:
+        if brief and not needs_initial_text:
             send_res = await self.node_send(token, {
                 "alias": child["alias"],
                 "text": brief,
@@ -861,6 +869,9 @@ class TeamEngine:
                 "timeout": int(body.get("timeout") or 1800),
             })
             res["initialSend"] = send_res
+        elif needs_initial_text and brief:
+            reply = await self._fetch_last_reply(child)
+            res["initialSend"] = {"ok": True, "status": "completed", "alias": child["alias"], "replyText": reply[:12000]}
         return res
 
     async def node_status(self, token, body):
