@@ -269,11 +269,20 @@ export function registerIpcHandlers(
     return pool.liveChannel(params.host).call({ op: 'rename', agent: params.agent, id: params.id, title: params.title }, 25_000)
   })
 
-  ipcMain.handle('live:create', async (_e, params: { host: string; agent: string; project: string; text: string }) => {
-    return pool
-      .liveChannel(params.host)
-      .call({ op: 'create', agent: params.agent, project: params.project, text: params.text, localDesktop: false }, 200_000)
-  })
+  ipcMain.handle(
+    'live:create',
+    async (_e, params: { host: string; agent: string; project: string; text: string; options?: Record<string, string> }) => {
+      const req: Record<string, unknown> = {
+        op: 'create',
+        agent: params.agent,
+        project: params.project,
+        text: params.text,
+        localDesktop: false
+      }
+      if (params.options && Object.keys(params.options).length) req.options = params.options
+      return pool.liveChannel(params.host).call(req, 200_000)
+    }
+  )
 
   ipcMain.handle(
     'live:updateQueue',

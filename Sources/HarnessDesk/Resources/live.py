@@ -144,7 +144,7 @@ async def stdio_codex(req):
         await write({"method":"initialized"})
         if req["op"] == "info": return await codex_info(rpc,req)
         if req["op"] == "create":
-            return await new_codex_thread(rpc, req["project"])
+            return await new_codex_thread(rpc, req["project"], req.get("options"))
         client_id = str(uuid.uuid4())
         result = await rpc("thread/queue/add", {"threadId":req["id"],"clientUserMessageId":client_id,
             "input":[{"type":"text","text":req["text"]}]})
@@ -168,8 +168,14 @@ def created_thread_marker(sid):
     home = Path(os.getenv("CODEX_HOME") or Path.home()/".codex")
     return home/"harnessdesk-created"/key
 
-async def new_codex_thread(rpc, cwd):
-    reply = await rpc("thread/start", {"cwd":cwd})
+async def new_codex_thread(rpc, cwd, options=None):
+    params = {"cwd": cwd}
+    if isinstance(options, dict):
+        if options.get("model"):
+            params["model"] = options["model"]
+        if "serviceTier" in options:
+            params["serviceTier"] = None if options["serviceTier"] == "__standard" else options["serviceTier"]
+    reply = await rpc("thread/start", params)
     sid = reply["thread"]["id"]
     try:
         await rpc("thread/name/set", {"threadId":sid, "name":Path(cwd).name + " · 新会话"})
@@ -308,7 +314,7 @@ async def connected_codex(req):
             await rpc("initialize", {"clientInfo":{"name":"harnessdesk","version":"0.4.0"},"capabilities":{"experimentalApi":True}})
             await ws.send_json({"method":"initialized"})
             if req["op"] == "create":
-                result = await new_codex_thread(rpc, req["project"])
+                result = await new_codex_thread(rpc, req["project"], req.get("options"))
                 marker = created_thread_marker(result["id"])
                 try:
                     marker.parent.mkdir(mode=0o700, exist_ok=True)

@@ -1,7 +1,7 @@
-import React, { useMemo, useState } from 'react'
-import { CheckCircle2, Clock, Folder, PanelLeft, Target, Trash2, X } from 'lucide-react'
-import { SUPPORTED_AGENTS, folderName, machineLabel, sessionKey } from '@shared/types'
-import { shortProjectPath } from '@shared/format'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
+import { CheckCircle2, Clock, Folder, Gauge, PanelLeft, Target, Trash2, X, Zap } from 'lucide-react'
+import { SUPPORTED_AGENTS, folderName, machineLabel, sessionKey, type NativeInfo, type TurnOptions } from '@shared/types'
+import { effortLabel, shortProjectPath } from '@shared/format'
 import { useWorkspaceStore } from '../stores/workspace'
 import { AccentSpinner, AgentMark } from './AgentMark'
 import { RemoteFolderModal } from './RemoteFolderModal'
@@ -14,6 +14,8 @@ export const NewChatPage: React.FC<{ mobile?: boolean }> = ({ mobile = false }) 
     selectedKey,
     sidebarVisible,
     inheritedNewFrom,
+    infoCache,
+    storeInfo,
     updateSettings,
     setSidebarVisible,
     closeNewChat,
@@ -21,16 +23,130 @@ export const NewChatPage: React.FC<{ mobile?: boolean }> = ({ mobile = false }) 
   } = useWorkspaceStore()
 
   const draft = settings.newDraft
+  // Keep synchronous local state for inputs so Chinese IME composition is never interrupted by async settings IPC
+  const [localProject, setLocalProject] = useState(draft.project)
+  const [localMessage, setLocalMessage] = useState(draft.message)
+  const composingRef = useRef(false)
+  const persistTimerRef = useRef<number | null>(null)
+  const draftRef = useRef(draft)
+  draftRef.current = draft
+
+  useEffect(() => {
+    if (!composingRef.current && draft.project !== localProject) setLocalProject(draft.project)
+  }, [draft.project])
+
+  useEffect(() => {
+    if (!composingRef.current && draft.message !== localMessage) setLocalMessage(draft.message)
+  }, [draft.message])
+
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [browsingRemote, setBrowsingRemote] = useState(false)
 
-  const needsMessage = draft.agent === 'Claude Code' || draft.agent === 'Antigravity'
-  const hasMessage = Boolean(draft.message.trim())
-  const canCreate = !busy && Boolean(draft.project.trim()) && (!needsMessage || hasMessage)
+  // Live model / effort / Codex speed tier catalog for (host, agent)
+  const [catalog, setCatalog] = useState<NativeInfo | null>(null)
+  const [loadingCatalog, setLoadingCatalog] = useState(false)
+  const [selectedModel, setSelectedModel] = useState('')
+  const [selectedProvider, setSelectedProvider] = useState('')
+  const [selectedEffort, setSelectedEffort] = useState('')
+  const [selectedTier, setSelectedTier] = useState('')
 
-  const setField = (patch: Partial<typeof draft>): void => {
-    void updateSettings({ newDraft: { ...draft, ...patch } })
+  const needsMessage = draft.agent === 'Claude Code' || draft.agent === 'Antigravity'
+  const supportsModelOptions = draft.agent === 'Codex' || draft.agent === 'DeepSeek Harness'
+  const hasMessage = Boolean(localMessage.trim())
+  const canCreate = !busy && Boolean(localProject.trim()) && (!needsMessage || hasMessage)
+
+  const persistDraftNow = (patch: Partial<typeof draft>): void => {
+    if (persistTimerRef.current) {
+      window.clearTimeout(persistTimerRef.current)
+      persistTimerRef.current = null
+    }
+    void updateSettings({ newDraft: { ...draftRef.current, ...patch } })
+  }
+
+  const schedulePersistDraft = (patch: Partial<typeof draft>): void => {
+    if (persistTimerRef.current) window.clearTimeout(persistTimerRef.current)
+    persistTimerRef.current = window.setTimeout(() => {
+      persistTimerRef.current = null
+      void updateSettings({ newDraft: { ...draftRef.current, ...patch } })
+    }, 260)
+  }
+
+  // Load real model catalog + defaults for the chosen (host, agent)
+  useEffect(() => {
+    setSelectedModel('')
+    setSelectedProvider('')
+    setSelectedEffort('')
+    setSelectedTier('')
+    if (!supportsModelOptions) {
+      setCatalog(null)
+      setLoadingCatalog(false)
+      return
+    }
+    // 1. Check existing infoCache for any session on the same (host, agent)
+    const matching = sessions.filter((s) => s.host === draft.host && s.agent === draft.agent)
+    for (const s of matching) {
+      const hit = infoCache[sessionKey(s)]
+      if (hit && hit.models.length > 0) {
+        setCatalog(hit)
+        setLoadingCatalog(false)
+        return
+      }
+    }
+    // 2. Otherwise probe one recent session on (host, agent) to fetch the live model catalog
+    const sample = matching[0]
+    if (!sample) {
+      setCatalog(null)
+      setLoadingCatalog(false)
+      return
+    }
+    let alive = true
+    setLoadingCatalog(true)
+    void window.onecode
+      .getInfo({ host: sample.host, agent: sample.agent, id: sample.id })
+      .then((inf) => {
+        if (!alive) return
+        storeInfo(sessionKey(sample), inf)
+        setCatalog(inf)
+      })
+      .catch(() => {
+        if (alive) setCatalog(null)
+      })
+      .finally(() => {
+        if (alive) setLoadingCatalog(false)
+      })
+    return () => {
+      alive = false
+    }
+  }, [draft.host, draft.agent, supportsModelOptions])
+
+  const activeModel = useMemo(() => {
+    if (!catalog?.models.length) return null
+    if (selectedModel) {
+      const hit = catalog.models.find(
+        (m) => m.model === selectedModel && (!selectedProvider || m.provider === selectedProvider)
+      )
+      if (hit) return hit
+    }
+    return (
+      catalog.models.find((m) => m.model === catalog.model && (!catalog.provider || m.provider === catalog.provider)) ||
+      catalog.models.find((m) => m.isDefault) ||
+      catalog.models[0]
+    )
+  }, [catalog, selectedModel, selectedProvider])
+
+  const effectiveEffort = selectedEffort || catalog?.effort || activeModel?.defaultEffort || ''
+  const availableTiers = activeModel?.tiers || []
+  const effectiveTier = selectedTier || catalog?.serviceTier || '__standard'
+
+  const tierLabel = (id: string): string => {
+    if (id === '__standard') return '标准（默认）'
+    if (id === 'priority' || id === 'fast') {
+      const desc = activeModel?.tierDetails?.find((t) => t.id === id)?.description || ''
+      return desc.includes('2x') ? '快速（2x）' : desc.includes('1.5x') ? '快速（1.5x）' : '快速'
+    }
+    if (id === 'ultrafast') return '超快'
+    return activeModel?.tierDetails?.find((t) => t.id === id)?.name || id
   }
 
   const recentProjects = useMemo(() => {
@@ -54,23 +170,40 @@ export const NewChatPage: React.FC<{ mobile?: boolean }> = ({ mobile = false }) 
 
   const switchHost = (nextHost: string): void => {
     const active = sessions.find((s) => sessionKey(s) === selectedKey)
-    let nextProject = draft.project
+    let nextProject = localProject
     if (active && active.host === nextHost && active.project) {
       nextProject = active.project
     } else {
       const candidate = sessions.find((s) => s.host === nextHost && s.project)
       nextProject = candidate?.project || ''
     }
-    setField({ host: nextHost, project: nextProject })
+    setLocalProject(nextProject)
+    persistDraftNow({ host: nextHost, project: nextProject })
   }
 
   const chooseFolder = async (): Promise<void> => {
     if (draft.host === 'local') {
-      const picked = await window.onecode.pickDirectory(draft.project)
-      if (picked) setField({ project: picked })
+      const picked = await window.onecode.pickDirectory(localProject)
+      if (picked) {
+        setLocalProject(picked)
+        persistDraftNow({ project: picked })
+      }
     } else {
       setBrowsingRemote(true)
     }
+  }
+
+  const buildChosenOptions = (): Record<string, string> | undefined => {
+    if (!supportsModelOptions) return undefined
+    const opts: TurnOptions = {}
+    if (selectedModel) {
+      opts.model = selectedModel
+      if (selectedProvider) opts.provider = selectedProvider
+    }
+    if (selectedEffort) opts.effort = selectedEffort
+    if (selectedTier) opts.serviceTier = selectedTier
+    const entries = Object.entries(opts).filter(([, v]) => Boolean(v)) as Array<[string, string]>
+    return entries.length ? Object.fromEntries(entries) : undefined
   }
 
   const create = async (): Promise<void> => {
@@ -78,13 +211,15 @@ export const NewChatPage: React.FC<{ mobile?: boolean }> = ({ mobile = false }) 
     setBusy(true)
     setError('')
     try {
-      const cleanPath = draft.project.trim()
-      const text = draft.message.trim()
+      const cleanPath = localProject.trim()
+      const text = localMessage.trim()
+      const chosenOptions = buildChosenOptions()
       const created = await window.onecode.createSession({
         host: draft.host,
         agent: draft.agent,
         project: cleanPath,
-        text: needsMessage ? text : ''
+        text: needsMessage ? text : '',
+        options: chosenOptions
       })
       if (!needsMessage && text) {
         await window.onecode.sendTurn({
@@ -92,10 +227,12 @@ export const NewChatPage: React.FC<{ mobile?: boolean }> = ({ mobile = false }) 
           agent: draft.agent,
           id: created.id,
           op: 'send',
-          text
+          text,
+          options: chosenOptions
         })
       }
-      setField({ message: '' })
+      setLocalMessage('')
+      persistDraftNow({ project: cleanPath, message: '' })
       openCreatedSession({
         host: draft.host,
         agent: draft.agent,
@@ -111,7 +248,7 @@ export const NewChatPage: React.FC<{ mobile?: boolean }> = ({ mobile = false }) 
     }
   }
 
-  const targetSummary = `${draft.agent} · ${machineLabel(draft.host)} · ${shortProjectPath(draft.project)}`
+  const targetSummary = `${draft.agent} · ${machineLabel(draft.host)} · ${shortProjectPath(localProject)}`
 
   return (
     <div className="flex-1 h-full flex flex-col">
@@ -160,7 +297,10 @@ export const NewChatPage: React.FC<{ mobile?: boolean }> = ({ mobile = false }) 
               )}
               {hasMessage && (
                 <button
-                  onClick={() => setField({ message: '' })}
+                  onClick={() => {
+                    setLocalMessage('')
+                    persistDraftNow({ message: '' })
+                  }}
                   className="ml-auto inline-flex items-center gap-1 text-[12px] hover:underline"
                   style={{ color: 'var(--text-3)' }}
                 >
@@ -174,31 +314,28 @@ export const NewChatPage: React.FC<{ mobile?: boolean }> = ({ mobile = false }) 
             </p>
           </div>
 
-          {/* Agent cards */}
+          {/* Agent picker */}
           <div className="space-y-2">
             <div className="text-[12px] font-semibold" style={{ color: 'var(--text-2)' }}>
               Agent
             </div>
-            <div className={`grid gap-2.5 ${mobile ? 'grid-cols-2' : 'grid-cols-4'}`}>
-              {SUPPORTED_AGENTS.map((name) => {
-                const on = draft.agent === name
-                const hint = name === 'Codex' || name === 'DeepSeek Harness' ? '可发送与引导' : '通过 CLI 发送'
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+              {SUPPORTED_AGENTS.map((ag) => {
+                const selected = draft.agent === ag
                 return (
                   <button
-                    key={name}
-                    onClick={() => setField({ agent: name })}
-                    className="p-3 rounded-[11px] border text-left space-y-2 transition-all"
+                    key={ag}
+                    onClick={() => persistDraftNow({ agent: ag })}
+                    className="p-2.5 rounded-[10px] border text-left transition-all"
                     style={{
-                      background: on ? 'var(--accent-soft)' : 'var(--raised)',
-                      borderColor: on ? 'var(--accent)' : 'var(--border)'
+                      background: selected ? 'var(--selected)' : 'var(--raised)',
+                      borderColor: selected ? 'var(--accent)' : 'var(--border)'
                     }}
                   >
-                    <AgentMark agent={name} size={24} />
-                    <div>
-                      <div className="text-[13px] font-semibold truncate">{name}</div>
-                      <div className="text-[11px]" style={{ color: 'var(--text-3)' }}>
-                        {hint}
-                      </div>
+                    <AgentMark agent={ag} size={18} />
+                    <div className="mt-2 text-[12.5px] font-semibold">{ag}</div>
+                    <div className="text-[10.5px]" style={{ color: 'var(--text-3)' }}>
+                      {ag === 'Codex' || ag === 'DeepSeek Harness' ? '可发送与引导' : '通过 CLI 发送'}
                     </div>
                   </button>
                 )
@@ -206,27 +343,26 @@ export const NewChatPage: React.FC<{ mobile?: boolean }> = ({ mobile = false }) 
             </div>
           </div>
 
-          {/* Host pills */}
+          {/* Machine picker */}
           <div className="space-y-2">
             <div className="text-[12px] font-semibold" style={{ color: 'var(--text-2)' }}>
               机器
             </div>
             <div className="flex flex-wrap gap-2">
               {settings.hosts.map((h) => {
-                const on = draft.host === h
-                const isOn = online.includes(h)
+                const selected = draft.host === h
+                const isUp = online.includes(h)
                 return (
                   <button
                     key={h}
                     onClick={() => switchHost(h)}
-                    className="px-3 h-8 rounded-full border inline-flex items-center gap-1.5 text-[12.5px] font-medium"
+                    className="h-8 px-3 rounded-full border inline-flex items-center gap-1.5 text-[12.5px] transition-all"
                     style={{
-                      background: on ? 'var(--accent-soft)' : 'var(--raised)',
-                      borderColor: on ? 'var(--accent)' : 'var(--border)',
-                      color: on ? 'var(--accent)' : 'var(--text-1)'
+                      background: selected ? 'var(--selected)' : 'var(--raised)',
+                      borderColor: selected ? 'var(--accent)' : 'var(--border)'
                     }}
                   >
-                    <span className="w-2 h-2 rounded-full" style={{ background: isOn ? 'var(--ok)' : 'var(--text-3)' }} />
+                    <span className="w-1.5 h-1.5 rounded-full" style={{ background: isUp ? 'var(--ok)' : 'var(--text-3)' }} />
                     <span>{machineLabel(h)}</span>
                   </button>
                 )
@@ -234,19 +370,122 @@ export const NewChatPage: React.FC<{ mobile?: boolean }> = ({ mobile = false }) 
             </div>
           </div>
 
+          {/* Model, Reasoning Effort & Codex Speed Tier */}
+          {supportsModelOptions && (
+            <div className="space-y-2">
+              <div className="flex items-center gap-2 text-[12px] font-semibold" style={{ color: 'var(--text-2)' }}>
+                <span>模型与参数</span>
+                {loadingCatalog && <AccentSpinner size={10} />}
+              </div>
+              {catalog && catalog.models.length > 0 ? (
+                <div className="flex flex-wrap items-center gap-2">
+                  {/* Model */}
+                  <div
+                    className="h-8 px-2.5 rounded-[8px] border inline-flex items-center gap-1.5 text-[12.5px]"
+                    style={{ background: 'var(--raised)', borderColor: 'var(--border-strong)' }}
+                  >
+                    <span className="text-[11px]" style={{ color: 'var(--text-3)' }}>模型</span>
+                    <select
+                      value={activeModel ? `${activeModel.provider || ''}\u001f${activeModel.model}` : ''}
+                      onChange={(e) => {
+                        const [prov, mod] = e.target.value.split('\u001f')
+                        setSelectedProvider(prov)
+                        setSelectedModel(mod)
+                        const m = catalog.models.find((x) => x.model === mod && (x.provider || '') === prov)
+                        if (m && selectedEffort && !m.efforts.includes(selectedEffort)) setSelectedEffort('')
+                        if (m && selectedTier && selectedTier !== '__standard' && !m.tiers.includes(selectedTier)) setSelectedTier('')
+                      }}
+                      className="bg-transparent font-medium outline-none max-w-[200px]"
+                    >
+                      {catalog.models.map((m) => (
+                        <option key={`${m.provider || ''}/${m.model}`} value={`${m.provider || ''}\u001f${m.model}`}>
+                          {m.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  {/* Reasoning Effort */}
+                  {activeModel && activeModel.efforts.length > 0 && (
+                    <div
+                      className="h-8 px-2.5 rounded-[8px] border inline-flex items-center gap-1.5 text-[12.5px]"
+                      style={{ background: 'var(--raised)', borderColor: 'var(--border-strong)' }}
+                    >
+                      <Gauge size={12} style={{ color: 'var(--text-3)' }} />
+                      <select
+                        value={effectiveEffort}
+                        onChange={(e) => setSelectedEffort(e.target.value)}
+                        className="bg-transparent font-medium outline-none"
+                      >
+                        {activeModel.efforts.map((eff) => (
+                          <option key={eff} value={eff}>
+                            {effortLabel(eff)}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+
+                  {/* Codex Speed Tier (标准 / 快速 / 超快) */}
+                  {availableTiers.length > 0 && (
+                    <div
+                      className="h-8 px-2.5 rounded-[8px] border inline-flex items-center gap-1.5 text-[12.5px]"
+                      style={{
+                        background: effectiveTier !== '__standard' ? 'var(--accent-soft)' : 'var(--raised)',
+                        borderColor: effectiveTier !== '__standard' ? 'var(--accent)' : 'var(--border-strong)',
+                        color: effectiveTier !== '__standard' ? 'var(--accent)' : 'var(--text-1)'
+                      }}
+                    >
+                      <Zap size={12} fill={effectiveTier !== '__standard' ? 'currentColor' : 'none'} />
+                      <select
+                        value={effectiveTier}
+                        onChange={(e) => setSelectedTier(e.target.value)}
+                        className="bg-transparent font-medium outline-none"
+                      >
+                        {['__standard', ...availableTiers].map((tid) => (
+                          <option key={tid} value={tid}>
+                            {tierLabel(tid)}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="text-[12px]" style={{ color: 'var(--text-3)' }}>
+                  {loadingCatalog ? '正在读取该主机可用的模型目录…' : '创建后将使用该主机默认模型，进入会话后也可随时调整'}
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Project directory */}
           <div className="space-y-2">
             <div className="text-[12px] font-semibold" style={{ color: 'var(--text-2)' }}>
               项目目录
             </div>
             <div
-              className="h-10 px-3 rounded-[9px] border flex items-center gap-2"
+              className="h-9 px-3 rounded-[9px] border flex items-center gap-2"
               style={{ background: 'var(--raised)', borderColor: 'var(--border-strong)' }}
             >
               <Folder size={14} style={{ color: 'var(--text-3)' }} />
               <input
-                value={draft.project}
-                onChange={(e) => setField({ project: e.target.value })}
+                value={localProject}
+                onCompositionStart={() => {
+                  composingRef.current = true
+                }}
+                onCompositionEnd={(e) => {
+                  composingRef.current = false
+                  const val = e.currentTarget.value
+                  setLocalProject(val)
+                  schedulePersistDraft({ project: val })
+                }}
+                onChange={(e) => {
+                  const val = e.target.value
+                  setLocalProject(val)
+                  if (!composingRef.current) schedulePersistDraft({ project: val })
+                }}
+                onBlur={() => persistDraftNow({ project: localProject })}
                 placeholder="绝对路径，或 ~/ 开头的路径"
                 className="flex-1 bg-transparent outline-none font-mono text-[12.5px]"
               />
@@ -264,11 +503,14 @@ export const NewChatPage: React.FC<{ mobile?: boolean }> = ({ mobile = false }) 
                   最近使用
                 </div>
                 {recentProjects.map((p) => {
-                  const sel = draft.project === p
+                  const sel = localProject === p
                   return (
                     <button
                       key={p}
-                      onClick={() => setField({ project: p })}
+                      onClick={() => {
+                        setLocalProject(p)
+                        persistDraftNow({ project: p })
+                      }}
                       className="w-full px-2.5 py-1.5 rounded-[7px] flex items-center gap-2 text-left text-[12.5px] hover:bg-[var(--hover)]"
                     >
                       {sel ? (
@@ -287,15 +529,30 @@ export const NewChatPage: React.FC<{ mobile?: boolean }> = ({ mobile = false }) 
             )}
           </div>
 
-          {/* First message */}
+          {/* First message (Chinese IME safe!) */}
           <div className="space-y-2">
             <div className="text-[12px] font-semibold" style={{ color: 'var(--text-2)' }}>
               {needsMessage ? '首条消息' : '首条消息（可选）'}
             </div>
             <textarea
-              value={draft.message}
-              onChange={(e) => setField({ message: e.target.value })}
+              value={localMessage}
+              onCompositionStart={() => {
+                composingRef.current = true
+              }}
+              onCompositionEnd={(e) => {
+                composingRef.current = false
+                const val = e.currentTarget.value
+                setLocalMessage(val)
+                schedulePersistDraft({ message: val })
+              }}
+              onChange={(e) => {
+                const val = e.target.value
+                setLocalMessage(val)
+                if (!composingRef.current) schedulePersistDraft({ message: val })
+              }}
+              onBlur={() => persistDraftNow({ message: localMessage })}
               onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || composingRef.current) return
                 if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && canCreate) {
                   e.preventDefault()
                   void create()
@@ -320,7 +577,7 @@ export const NewChatPage: React.FC<{ mobile?: boolean }> = ({ mobile = false }) 
 
           {/* Full target summary + submit */}
           <div className="pt-1 flex items-center gap-3">
-            <div className="flex-1 min-w-0 flex items-center gap-1.5 text-[11.5px] font-mono truncate" style={{ color: 'var(--text-3)' }} title={draft.project}>
+            <div className="flex-1 min-w-0 flex items-center gap-1.5 text-[11.5px] font-mono truncate" style={{ color: 'var(--text-3)' }} title={localProject}>
               <Target size={12} className="shrink-0" />
               <span className="truncate">执行目标：{targetSummary}</span>
             </div>
@@ -343,10 +600,11 @@ export const NewChatPage: React.FC<{ mobile?: boolean }> = ({ mobile = false }) 
       {browsingRemote && (
         <RemoteFolderModal
           host={draft.host}
-          initialPath={draft.project}
+          initialPath={localProject}
           onSelect={(p) => {
             setBrowsingRemote(false)
-            setField({ project: p })
+            setLocalProject(p)
+            persistDraftNow({ project: p })
           }}
           onClose={() => setBrowsingRemote(false)}
         />

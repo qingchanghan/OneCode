@@ -62,7 +62,13 @@ export interface OneCodeAPI {
   }) => Promise<{ accepted: boolean; turn?: string; mode?: string }>
   interruptTurn: (params: { host: string; agent: string; id: string; expectedTurnId?: string | null }) => Promise<{ accepted: boolean }>
   renameSession: (params: { host: string; agent: string; id: string; title: string }) => Promise<{ accepted: boolean; title: string }>
-  createSession: (params: { host: string; agent: string; project: string; text: string }) => Promise<{ id: string; project: string; notice?: string }>
+  createSession: (params: {
+    host: string
+    agent: string
+    project: string
+    text: string
+    options?: Record<string, string>
+  }) => Promise<{ id: string; project: string; notice?: string }>
   updateQueue: (params: { host: string; agent: string; id: string; itemId: string; queueAction: 'edit' | 'remove' | 'steer'; text?: string }) => Promise<{ accepted: boolean }>
   answerQuestion: (params: {
     host: string
