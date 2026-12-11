@@ -59,6 +59,7 @@ async def codex_info(rpc, req):
     sid = req["id"]
     info = {"models":[], "notes":[]}
     for method, params in (("thread/read", {"threadId":sid,"includeTurns":False}),
+                           ("config/read", {}),
                            ("thread/goal/get", {"threadId":sid}),
                            ("account/rateLimits/read", {}), ("model/list", {"limit":100})):
         try:
@@ -66,6 +67,10 @@ async def codex_info(rpc, req):
             if method=="thread/read":
                 thread=result["thread"]
                 info.update(model=thread.get("model"),effort=thread.get("reasoningEffort"),serviceTier=(thread["serviceTier"] or "__standard") if "serviceTier" in thread else None)
+            elif method=="config/read":
+                cfg=result.get("config") or {}
+                if info.get("serviceTier") is None and "service_tier" in cfg:
+                    info["serviceTier"] = cfg.get("service_tier") or "__standard"
             elif method=="thread/goal/get":
                 goal=result.get("goal")
                 if goal: info["goal"] = {k:goal.get(k) for k in ("objective","status","tokensUsed","tokenBudget")}
@@ -78,14 +83,20 @@ async def codex_info(rpc, req):
                 while True:
                     for model in result["data"]:
                         if model.get("hidden"): continue
+                        raw_tiers = model.get("serviceTiers") or []
+                        tier_ids = [t["id"] for t in raw_tiers if isinstance(t, dict) and t.get("id")]
+                        if not tier_ids:
+                            tier_ids = ["priority" if x == "fast" else x for x in (model.get("additionalSpeedTiers") or [])]
                         info["models"].append({"model":model["model"],"label":model.get("displayName") or model["model"],
                             "efforts":[x["reasoningEffort"] for x in model["supportedReasoningEfforts"]],
-                            "tiers":[t["id"] for t in model.get("serviceTiers",[])] or model.get("additionalSpeedTiers",[]),
+                            "tiers":tier_ids,
+                            "tierDetails":[{"id":t.get("id",""),"name":t.get("name",""),"description":t.get("description","")} for t in raw_tiers if isinstance(t,dict) and t.get("id")],
                             "defaultEffort":model.get("defaultReasoningEffort"),"isDefault":bool(model.get("isDefault"))})
                     if not result.get("nextCursor"): break
                     result=await rpc(method, {"limit":100,"cursor":result["nextCursor"]})
         except (NativeError,KeyError,TypeError):
-            info["notes"].append({"thread/read":"会话设置","thread/goal/get":"目标","account/rateLimits/read":"订阅额度","model/list":"模型目录"}[method]+"未返回")
+            label = {"thread/read":"会话设置","config/read":"默认配置","thread/goal/get":"目标","account/rateLimits/read":"订阅额度","model/list":"模型目录"}.get(method, method)
+            info["notes"].append(label+"未返回")
     return info
 
 async def offline_status(detail, probe_queue=False):

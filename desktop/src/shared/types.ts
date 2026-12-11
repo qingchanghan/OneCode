@@ -111,6 +111,7 @@ export interface ModelChoice {
   provider?: string | null
   efforts: string[]
   tiers: string[]
+  tierDetails?: Array<{ id: string; name?: string; description?: string }>
   defaultEffort?: string | null
   isDefault?: boolean | null
 }

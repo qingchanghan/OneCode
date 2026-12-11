@@ -8,7 +8,8 @@ import {
   Pencil,
   Plus,
   Square,
-  X
+  X,
+  Zap
 } from 'lucide-react'
 import {
   canControlSession,
@@ -108,6 +109,7 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
   const [options, setOptions] = useState<TurnOptions>({})
   const [modelOpen, setModelOpen] = useState(false)
   const [effortOpen, setEffortOpen] = useState(false)
+  const [tierOpen, setTierOpen] = useState(false)
   const [mdMenuOpen, setMdMenuOpen] = useState(false)
   const [zoomedImg, setZoomedImg] = useState<DraftImage | null>(null)
   const [dismissedQIds, setDismissedQIds] = useState<Set<string>>(new Set())
@@ -121,6 +123,7 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
       if (popRef.current && !popRef.current.contains(e.target as Node)) {
         setModelOpen(false)
         setEffortOpen(false)
+        setTierOpen(false)
         setMdMenuOpen(false)
       }
     }
@@ -137,6 +140,8 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
         setHasText(Boolean(text.trim()))
       } else if (cmd === 'previewDraft') {
         setPreviewing((v) => !v)
+      } else if (cmd === 'speedMenu') {
+        setTierOpen(true)
       } else if (cmd === 'demoQuestion') {
         setTourQuestion({
           source: 'codex',
@@ -337,6 +342,26 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
     info?.models.find((m) => m.isDefault) ||
     info?.models[0]
   const currentEffort = options.effort || info?.effort || activeModel?.defaultEffort || ''
+  const availableTiers = activeModel?.tiers || []
+  const currentTier = options.serviceTier || info?.serviceTier || '__standard'
+  const isFastTier = currentTier !== '__standard' && availableTiers.includes(currentTier)
+  const speedTierMeta = (id: string): { label: string; desc: string } => {
+    if (id === '__standard') return { label: '标准', desc: '默认速度' }
+    const detail = activeModel?.tierDetails?.find((t) => t.id === id)
+    if (id === 'priority' || id === 'fast') {
+      const raw = detail?.description || ''
+      const desc = raw.includes('2x')
+        ? '2 倍速度，用量更多'
+        : raw.includes('1.5x')
+          ? '1.5 倍速度，用量更多'
+          : raw || '更快速度，用量更多'
+      return { label: '快速', desc }
+    }
+    if (id === 'ultrafast') {
+      return { label: '超快', desc: detail?.description || '最快响应，适合低延迟任务' }
+    }
+    return { label: detail?.name || id, desc: detail?.description || '' }
+  }
   const placeholder = owner?.running
     ? canSteerSession(session)
       ? '补充或纠正当前轮（发送将引导当前轮）'
@@ -490,6 +515,7 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
                         onClick={() => {
                           setModelOpen((v) => !v)
                           setEffortOpen(false)
+                          setTierOpen(false)
                         }}
                         className="h-7 px-2 rounded-[7px] inline-flex items-center gap-1 text-[12px] hover:bg-[var(--hover)] disabled:opacity-50"
                         style={{ color: 'var(--text-2)' }}
@@ -512,7 +538,13 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
                               <button
                                 key={`${m.provider || ''}/${m.model}`}
                                 onClick={() => {
-                                  setOptions({ ...options, provider: m.provider || undefined, model: m.model })
+                                  const nextTier =
+                                    options.serviceTier &&
+                                    options.serviceTier !== '__standard' &&
+                                    !m.tiers.includes(options.serviceTier)
+                                      ? undefined
+                                      : options.serviceTier
+                                  setOptions({ ...options, provider: m.provider || undefined, model: m.model, serviceTier: nextTier })
                                   setModelOpen(false)
                                 }}
                                 className="w-full px-2.5 py-1.5 rounded-[7px] flex items-center justify-between text-left hover:bg-[var(--hover)]"
@@ -541,6 +573,7 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
                         onClick={() => {
                           setEffortOpen((v) => !v)
                           setModelOpen(false)
+                          setTierOpen(false)
                         }}
                         className="h-7 px-2 rounded-[7px] inline-flex items-center gap-1 text-[12px] hover:bg-[var(--hover)] disabled:opacity-50"
                         style={{ color: 'var(--text-2)' }}
@@ -571,6 +604,70 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
                               {currentEffort === eff && <span style={{ color: 'var(--accent)' }}>✓</span>}
                             </button>
                           ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Codex Speed / Service Tier picker (标准 / 快速 / 超快) */}
+                  {availableTiers.length > 0 && (
+                    <div className="relative">
+                      <button
+                        disabled={owner.running}
+                        onClick={() => {
+                          setTierOpen((v) => !v)
+                          setModelOpen(false)
+                          setEffortOpen(false)
+                        }}
+                        title="切换模型响应速度（标准 / 快速 / 超快）"
+                        className="h-7 px-2 rounded-[7px] inline-flex items-center gap-1 text-[12px] font-medium hover:bg-[var(--hover)] disabled:opacity-50 transition-colors"
+                        style={{
+                          color: isFastTier ? 'var(--accent)' : 'var(--text-2)',
+                          background: isFastTier ? 'var(--accent-soft)' : undefined
+                        }}
+                      >
+                        <Zap size={12} fill={isFastTier ? 'currentColor' : 'none'} />
+                        <span>{speedTierMeta(currentTier).label}</span>
+                        <ChevronDown size={11} />
+                      </button>
+                      {tierOpen && (
+                        <div
+                          className="absolute left-0 bottom-9 w-[248px] rounded-[11px] p-1.5 border z-50 text-[12px]"
+                          style={{
+                            background: 'var(--raised)',
+                            borderColor: 'var(--border-strong)',
+                            boxShadow: 'var(--shadow-float)'
+                          }}
+                        >
+                          {['__standard', ...availableTiers].map((tierId) => {
+                            const meta = speedTierMeta(tierId)
+                            const selected = currentTier === tierId
+                            return (
+                              <button
+                                key={tierId}
+                                onClick={() => {
+                                  setOptions({ ...options, serviceTier: tierId })
+                                  setTierOpen(false)
+                                }}
+                                className="w-full px-2.5 py-2 rounded-[8px] flex items-center justify-between gap-2 text-left hover:bg-[var(--hover)]"
+                                style={{ background: selected ? 'var(--selected)' : undefined }}
+                              >
+                                <div className="min-w-0">
+                                  <div className="font-medium leading-tight">{meta.label}</div>
+                                  {meta.desc && (
+                                    <div className="text-[11px] leading-snug mt-0.5" style={{ color: 'var(--text-3)' }}>
+                                      {meta.desc}
+                                    </div>
+                                  )}
+                                </div>
+                                {selected && (
+                                  <span className="shrink-0 font-semibold" style={{ color: 'var(--accent)' }}>
+                                    ✓
+                                  </span>
+                                )}
+                              </button>
+                            )
+                          })}
                         </div>
                       )}
                     </div>
