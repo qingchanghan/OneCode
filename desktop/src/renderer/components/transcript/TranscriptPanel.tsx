@@ -139,7 +139,9 @@ const UserBubble: React.FC<{
                   color: 'var(--accent)'
                 }}
               >
-                <span>From {parsedTeam.source.fromAlias}</span>
+                <span>
+                  {parsedTeam.source.isLeadBrief ? parsedTeam.source.fromAlias : `From ${parsedTeam.source.fromAlias}`}
+                </span>
                 {parsedTeam.source.turn != null && <span className="tabular-nums opacity-80">第 {parsedTeam.source.turn} 轮</span>}
               </div>
             )}

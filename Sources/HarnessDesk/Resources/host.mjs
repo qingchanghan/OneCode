@@ -523,9 +523,10 @@ function deepseekProjection(id,seq,lastPrompt,emptyAttempt) {
   const hasTodos=seq>=0 && rows?.todos && rows.todos.seq===seq
   const todos=hasTodos ? normalizeTodos(rows.todos.val) : undefined
   const rawUq=rows?.userQuestions?.val
-  const hasQuestions=Boolean(rawUq && Array.isArray(rawUq.active))
+  const uqActive=Array.isArray(rawUq?.questions?.active) ? rawUq.questions.active : (Array.isArray(rawUq?.active) ? rawUq.active : null)
+  const hasQuestions=Boolean(uqActive && (rawUq?.timed === true || uqActive.length > 0))
   const pendingQuestions=hasQuestions
-    ? rawUq.active.map(q => normalizeQuestionBatch('dsh', q?.callId, q?.questions, q?.state, 'ask_user_question')).filter(Boolean)
+    ? uqActive.map(q => normalizeQuestionBatch('dsh', q?.callId, q?.questions, q?.state, 'ask_user_question')).filter(Boolean)
     : undefined
   return {activity,context,usage:atHead('tokenUsage')?.totals,hasTodos,todos,hasQuestions,pendingQuestions}
 }
@@ -596,7 +597,7 @@ function firstToken(stream) {
 
 // Latest-page reads of large append-only transcripts resume from a checkpoint saved at the
 // end of the previous read, instead of parsing the whole file again.
-const HISTORY_CACHE_VERSION = 8
+const HISTORY_CACHE_VERSION = 9
 // Primary user/assistant messages allow long reports (up to 120K chars); raw tool logs stay capped at 12K.
 const messageTextLimit = (kind, activityType) =>
   ((kind === 'assistant' || kind === 'user') && (!activityType || activityType === 'commentary')) ? 120000 : 12000
@@ -1423,6 +1424,9 @@ async function handle(request) {
         }
         activeTurn=undefined
       }
+      if (r.type==='turn/end') {
+        pendingQuestions = pendingQuestions.filter(q => q.state === 'continued')
+      }
     } else if (request.agent==='Claude Code') {
       const content=r.message?.content
       if (r.type==='user' && !r.isMeta && (typeof content==='string' || Array.isArray(content) && content.some(b=>b?.type==='text' || b?.type==='image'))) { activeTurn=r.uuid; if (r.uuid) turns.add(r.uuid) }
@@ -1499,10 +1503,16 @@ async function handle(request) {
     for (const item of publicItems(request.agent,r)) {
       if (Array.isArray(item.todos)) { latestTodos=item.todos; todosTurn=latestTurn; delete item.todos }
       if (item.questionBatch) {
-        if (request.agent==='Codex') {
+        if (request.agent==='Codex' || request.agent==='DeepSeek Harness') {
           pendingQuestions = [...pendingQuestions.filter(q => q.callId !== item.questionBatch.callId), item.questionBatch]
         }
         delete item.questionBatch
+      }
+      if (request.agent==='DeepSeek Harness' && item.kind==='tool' && item.activityType==='result' && item.callID && pendingQuestions.length) {
+        const resTxt = String(item.text || '')
+        if (!resTxt.includes('TOOL_OUTCOME_UNKNOWN') && !resTxt.includes('"pending"')) {
+          pendingQuestions = pendingQuestions.filter(q => q.callId !== item.callID)
+        }
       }
       if (item.kind==='user' && !item.activityType && request.agent!=='DeepSeek Harness') {
         latestTurn++

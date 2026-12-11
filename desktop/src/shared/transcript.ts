@@ -39,6 +39,7 @@ export function isContextWrapper(e: Event): boolean {
   return (
     t.startsWith('Current runtime context.') ||
     t.startsWith('Time sampled while preparing') ||
+    t.startsWith('The approval policy changed') ||
     t.startsWith('This is an automatically generated checkpoint') ||
     t.startsWith('<compacted-summary>') ||
     t === '</compacted-summary>' ||
@@ -94,17 +95,26 @@ export function parseBackgroundNotice(e: Event): BackgroundNotice | null {
 export interface TeamSourceTag {
   fromAlias: string
   turn?: number
+  isLeadBrief?: boolean
 }
 
 export function parseTeamMessageSource(text: string): { source: TeamSourceTag | null; body: string } {
   const m = text.match(/^\[OneCode Team · From「([^」]+)」(?: · 第 (\d+) 轮)?\]\s*\n?([\s\S]*)$/)
-  if (!m) return { source: null, body: text }
-  // Strip any injected sub-agent briefing appendix so the child transcript stays clean for the human
-  const cleanBody = m[3].replace(/\n{1,2}\[OneCode Agent Team · 角色:[\s\S]*$/, '').trim()
-  return {
-    source: { fromAlias: m[1], turn: m[2] ? Number(m[2]) : undefined },
-    body: cleanBody || m[3].trim()
+  if (m) {
+    const cleanBody = m[3].replace(/\n{1,2}\[OneCode Agent Team · 角色:[\s\S]*$/, '').trim()
+    return {
+      source: { fromAlias: m[1], turn: m[2] ? Number(m[2]) : undefined },
+      body: cleanBody || m[3].trim()
+    }
   }
+  const leadBrief = text.match(/^\[OneCode Agent Team · 角色: ([^\]]+)\][\s\S]*?## 任务目标\s*\n([\s\S]+)$/)
+  if (leadBrief) {
+    return {
+      source: { fromAlias: `Agent Team · ${leadBrief[1]}`, isLeadBrief: true },
+      body: leadBrief[2].trim()
+    }
+  }
+  return { source: null, body: text }
 }
 
 export function userDisplayText(e: Event): string {

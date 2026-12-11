@@ -435,9 +435,10 @@ def dsh_recently_written(sid, seconds=120):
     return False
 
 def _parse_dsh_questions(raw):
-    """Parse DSH's `userQuestions` projection (`active` array) into OneCode's PendingQuestionBatch list."""
+    """Parse DSH's `userQuestions` projection (`questions.active` or top-level `active`) into PendingQuestionBatch list."""
     if not isinstance(raw, dict): return []
-    active = raw.get("active")
+    nested = raw.get("questions")
+    active = nested.get("active") if isinstance(nested, dict) and isinstance(nested.get("active"), list) else raw.get("active")
     if not isinstance(active, list): return []
     out = []
     for entry in active:
@@ -466,6 +467,55 @@ def _parse_dsh_questions(raw):
             out.append({"source": "dsh", "callId": call_id, "toolName": "ask_user_question",
                         "state": str(entry.get("state") or "open"), "questions": qs})
     return out
+
+
+def dsh_jsonl_pending_questions(sid):
+    """Fast (<1 ms) tail scan of DSH session JSONL for unanswered synchronous `ask_user_question` tool calls (when `timed: false`)."""
+    home = Path(os.getenv("DSH_HOME") or Path.home() / ".dsh") / "sessions"
+    target = None
+    for f in home.glob("*/" + sid + "/session*.jsonl"):
+        if not f.name.endswith(".zstd"):
+            target = f
+            break
+    if not target or not target.is_file():
+        return []
+    try:
+        size = target.stat().st_size
+        with target.open("rb") as fh:
+            if size > 98304:
+                fh.seek(size - 98304)
+                fh.readline()
+            tail = fh.read().decode("utf-8", errors="ignore")
+    except OSError:
+        return []
+    pending = {}
+    for line in tail.splitlines():
+        if "ask_user_question" not in line and '"tool/result"' not in line and '"turn/end"' not in line:
+            continue
+        try:
+            rec = json.loads(line)
+        except Exception:
+            continue
+        rtype = rec.get("type")
+        data = rec.get("data") or {}
+        if rtype == "tool/call" and data.get("name") == "ask_user_question":
+            cid = str(data.get("callId") or "").strip()
+            args = data.get("arguments") or data.get("args") or {}
+            if isinstance(args, str):
+                try: args = json.loads(args)
+                except Exception: args = {}
+            raw_qs = args.get("questions") if isinstance(args, dict) else None
+            if cid and isinstance(raw_qs, list) and raw_qs:
+                parsed = _parse_dsh_questions({"active": [{"callId": cid, "questions": raw_qs, "state": "open"}]})
+                if parsed:
+                    pending[cid] = parsed[0]
+        elif rtype == "tool/result":
+            cid = str((data.get("message") or {}).get("source", {}).get("callId") or (data.get("message") or {}).get("toolCallId") or data.get("callId") or "").strip()
+            if cid and cid in pending:
+                pending.pop(cid, None)
+        elif rtype == "turn/end":
+            pending.clear()
+    return list(pending.values())
 
 
 def _parse_dsh_inbox(inbox):
@@ -617,6 +667,8 @@ async def deepseek(req, reuse_http=False):
             if req["op"]=="status":
                 queued=_parse_dsh_inbox(values.get("inbox"))
                 pending_qs=_parse_dsh_questions(values.get("userQuestions"))
+                if not pending_qs and running:
+                    pending_qs=dsh_jsonl_pending_questions(sid)
                 return {"connected":True,"running":running,"queued":queued,"pendingQuestions":pending_qs}
             if req["op"]=="answerQuestion":
                 call_id = str(req.get("callId") or "").strip()
