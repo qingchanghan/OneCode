@@ -597,7 +597,7 @@ function firstToken(stream) {
 
 // Latest-page reads of large append-only transcripts resume from a checkpoint saved at the
 // end of the previous read, instead of parsing the whole file again.
-const HISTORY_CACHE_VERSION = 9
+const HISTORY_CACHE_VERSION = 10
 // Primary user/assistant messages allow long reports (up to 120K chars); raw tool logs stay capped at 12K.
 const messageTextLimit = (kind, activityType) =>
   ((kind === 'assistant' || kind === 'user') && (!activityType || activityType === 'commentary')) ? 120000 : 12000
@@ -817,7 +817,10 @@ function publicItems(agent,r) {
       blocks('assistant',content,doingWork ? 'commentary' : undefined)
     }
     if (r.type==='tool/call') push('tool',r.data?.name,undefined,toolMeta(r.data?.name,r.data?.args ?? r.data?.arguments,r.data?.callId))
-    if (r.type==='tool/result') push('tool',visibleText(r.data?.message?.content),'result',{callID:r.data?.message?.source?.callId,toolStatus:r.data?.isError===true?'failed':undefined})
+    if (r.type==='tool/result') {
+      const cid = r.data?.message?.toolCallId ?? r.data?.message?.source?.callId ?? r.data?.callId
+      push('tool',visibleText(r.data?.message?.content),'result',{callID:cid,toolStatus:r.data?.isError===true?'failed':undefined})
+    }
   } else {
     if (r.type==='USER_INPUT') push('user',r.content?.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/)?.[1] || r.content)
     if (r.type==='PLANNER_RESPONSE') { push('assistant',r.content); for (const call of r.tool_calls || []) push('tool',call.name,undefined,toolMeta(call.name,call.args ?? call.arguments ?? call.input,call.id)) }
@@ -1504,14 +1507,15 @@ async function handle(request) {
       if (Array.isArray(item.todos)) { latestTodos=item.todos; todosTurn=latestTurn; delete item.todos }
       if (item.questionBatch) {
         if (request.agent==='Codex' || request.agent==='DeepSeek Harness') {
-          pendingQuestions = [...pendingQuestions.filter(q => q.callId !== item.questionBatch.callId), item.questionBatch]
+          const batch = { ...item.questionBatch, matchId: item.callID || item.questionBatch.callId }
+          pendingQuestions = [...pendingQuestions.filter(q => q.callId !== batch.callId && q.matchId !== batch.matchId), batch]
         }
         delete item.questionBatch
       }
       if (request.agent==='DeepSeek Harness' && item.kind==='tool' && item.activityType==='result' && item.callID && pendingQuestions.length) {
         const resTxt = String(item.text || '')
         if (!resTxt.includes('TOOL_OUTCOME_UNKNOWN') && !resTxt.includes('"pending"')) {
-          pendingQuestions = pendingQuestions.filter(q => q.callId !== item.callID)
+          pendingQuestions = pendingQuestions.filter(q => q.callId !== item.callID && q.matchId !== item.callID)
         }
       }
       if (item.kind==='user' && !item.activityType && request.agent!=='DeepSeek Harness') {

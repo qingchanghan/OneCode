@@ -414,7 +414,76 @@ class TeamEngine:
         nodes = [{k: v for k, v in n.items() if k != "token"} for n in team.get("nodes", [])]
         return {**team, "nodes": nodes}
 
+    def _sync_dsh_subagents(self, team):
+        """Auto-discover native DSH subagent/workflow child sessions spawned by any DSH node in the team."""
+        dsh_home = Path(os.getenv("DSH_HOME") or (Path.home() / ".dsh"))
+        proj_dir = dsh_home / "storages" / "session_projcache" / "sessions"
+        if not proj_dir.is_dir():
+            return False
+        changed = False
+        existing_keys = {n["sessionKey"] for n in team.get("nodes", [])}
+        # Walk iteratively so nested DSH subagents (Lead -> Subagent -> Sub-subagent) are also discovered
+        idx = 0
+        while idx < len(team.get("nodes", [])):
+            node = team["nodes"][idx]
+            idx += 1
+            if node.get("agent") != "DeepSeek Harness" or len(team["nodes"]) >= 24:
+                continue
+            pfile = proj_dir / (node["sessionId"] + ".json")
+            if not pfile.is_file():
+                continue
+            try:
+                rows = json.loads(pfile.read_text(encoding="utf-8")).get("record", {}).get("rows", {})
+                vals = ((rows.get("subagentCatalog") or {}).get("val") or {}).get("head", {}).get("values") or []
+            except Exception:
+                continue
+            for entry in vals:
+                if not isinstance(entry, dict):
+                    continue
+                cid = str(entry.get("childId") or "").strip()
+                if not cid:
+                    continue
+                sk = session_key(team["host"], "DeepSeek Harness", cid)
+                if sk in existing_keys:
+                    continue
+                # Verify session exists on disk before adding
+                if not (proj_dir / (cid + ".json")).is_file() and not list((dsh_home / "sessions").glob("*/" + cid)):
+                    continue
+                label = str(entry.get("label") or cid[:10]).strip()[:32]
+                # Ensure unique alias among siblings
+                base_alias = label
+                final_alias = base_alias
+                n_idx = 2
+                sib_aliases = {n["alias"].lower() for n in team["nodes"] if n.get("parentKey") == node["sessionKey"]}
+                while final_alias.lower() in sib_aliases:
+                    final_alias = f"{base_alias}-{n_idx}"
+                    n_idx += 1
+                new_node = {
+                    "sessionKey": sk,
+                    "host": team["host"],
+                    "agent": "DeepSeek Harness",
+                    "sessionId": cid,
+                    "alias": final_alias,
+                    "parentKey": node["sessionKey"],
+                    "depth": node["depth"] + 1,
+                    "project": node.get("project") or team.get("defaultProject") or "",
+                    "allowSubspawn": False,
+                    "nativeSubagent": True,
+                    "addedAt": int(entry.get("childCreatedAt") or now_ms()),
+                }
+                team["nodes"].append(new_node)
+                existing_keys.add(sk)
+                team["updatedAt"] = now_ms()
+                changed = True
+        return changed
+
     def list_teams(self):
+        dirty = False
+        for t in self.state.get("teams", {}).values():
+            if t.get("status") == "active" and self._sync_dsh_subagents(t):
+                dirty = True
+        if dirty:
+            self._persist()
         teams = list(self.state.get("teams", {}).values())
         teams.sort(key=lambda t: t.get("updatedAt", 0), reverse=True)
         return [self._public_team(t) for t in teams]
