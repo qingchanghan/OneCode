@@ -93,7 +93,8 @@ def call(url, token, path, payload=None, timeout=1900):
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             print(raw)
     except urllib.error.HTTPError as e:
@@ -1229,7 +1230,8 @@ def read_running_daemon():
         if pid <= 0 or port <= 0:
             return None
         os.kill(pid, 0)
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as resp:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(f"http://127.0.0.1:{port}/health", timeout=2) as resp:
             if resp.status == 200:
                 return info
     except Exception:
@@ -1337,7 +1339,8 @@ def admin_cli_call(op, payload, host_label, port):
             "Authorization": f"Bearer {info['adminToken']}",
         },
     )
-    with urllib.request.urlopen(req, timeout=180) as resp:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=180) as resp:
         return json.loads(resp.read().decode("utf-8", errors="replace"))
 
 
