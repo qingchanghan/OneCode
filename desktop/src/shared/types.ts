@@ -233,6 +233,7 @@ export interface TurnOptions {
   model?: string
   effort?: string
   serviceTier?: string
+  permission?: 'danger-full-access' | 'workspace-write' | 'read-only' | 'auto'
 }
 
 export interface GlobalSearchHit {

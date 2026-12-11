@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
-import { CheckCircle2, Clock, Folder, Gauge, PanelLeft, Target, Trash2, X, Zap } from 'lucide-react'
+import { CheckCircle2, Clock, Folder, Gauge, PanelLeft, Shield, Target, Trash2, X, Zap } from 'lucide-react'
 import { SUPPORTED_AGENTS, folderName, machineLabel, sessionKey, type NativeInfo, type TurnOptions } from '@shared/types'
 import { effortLabel, shortProjectPath } from '@shared/format'
 import { useWorkspaceStore } from '../stores/workspace'
@@ -50,6 +50,7 @@ export const NewChatPage: React.FC<{ mobile?: boolean }> = ({ mobile = false }) 
   const [selectedProvider, setSelectedProvider] = useState('')
   const [selectedEffort, setSelectedEffort] = useState('')
   const [selectedTier, setSelectedTier] = useState('')
+  const [selectedPermission, setSelectedPermission] = useState<'danger-full-access' | 'workspace-write' | 'read-only' | 'auto'>('danger-full-access')
 
   const needsMessage = draft.agent === 'Claude Code' || draft.agent === 'Antigravity'
   const supportsModelOptions = draft.agent === 'Codex' || draft.agent === 'DeepSeek Harness'
@@ -78,6 +79,7 @@ export const NewChatPage: React.FC<{ mobile?: boolean }> = ({ mobile = false }) 
     setSelectedProvider('')
     setSelectedEffort('')
     setSelectedTier('')
+    setSelectedPermission((prev) => (draft.agent !== 'DeepSeek Harness' && prev === 'auto' ? 'danger-full-access' : prev))
     if (!supportsModelOptions) {
       setCatalog(null)
       setLoadingCatalog(false)
@@ -195,6 +197,20 @@ export const NewChatPage: React.FC<{ mobile?: boolean }> = ({ mobile = false }) 
 
   const buildChosenOptions = (): Record<string, string> | undefined => {
     if (!supportsModelOptions) return undefined
+    const opts: Record<string, string> = {
+      permission: selectedPermission
+    }
+    if (selectedModel) {
+      opts.model = selectedModel
+      if (selectedProvider) opts.provider = selectedProvider
+    }
+    if (selectedEffort) opts.effort = selectedEffort
+    if (selectedTier) opts.serviceTier = selectedTier
+    return opts
+  }
+
+  const buildTurnOptions = (): Record<string, string> | undefined => {
+    if (!supportsModelOptions) return undefined
     const opts: TurnOptions = {}
     if (selectedModel) {
       opts.model = selectedModel
@@ -213,13 +229,14 @@ export const NewChatPage: React.FC<{ mobile?: boolean }> = ({ mobile = false }) 
     try {
       const cleanPath = localProject.trim()
       const text = localMessage.trim()
-      const chosenOptions = buildChosenOptions()
+      const createOptions = buildChosenOptions()
+      const turnOptions = buildTurnOptions()
       const created = await window.onecode.createSession({
         host: draft.host,
         agent: draft.agent,
         project: cleanPath,
         text: needsMessage ? text : '',
-        options: chosenOptions
+        options: createOptions
       })
       if (!needsMessage && text) {
         await window.onecode.sendTurn({
@@ -228,7 +245,7 @@ export const NewChatPage: React.FC<{ mobile?: boolean }> = ({ mobile = false }) 
           id: created.id,
           op: 'send',
           text,
-          options: chosenOptions
+          options: turnOptions
         })
       }
       setLocalMessage('')
@@ -370,92 +387,114 @@ export const NewChatPage: React.FC<{ mobile?: boolean }> = ({ mobile = false }) 
             </div>
           </div>
 
-          {/* Model, Reasoning Effort & Codex Speed Tier */}
+          {/* Model, Reasoning Effort, Codex Speed Tier & Permission Mode */}
           {supportsModelOptions && (
             <div className="space-y-2">
               <div className="flex items-center gap-2 text-[12px] font-semibold" style={{ color: 'var(--text-2)' }}>
-                <span>模型与参数</span>
+                <span>模型、权限与参数</span>
                 {loadingCatalog && <AccentSpinner size={10} />}
               </div>
-              {catalog && catalog.models.length > 0 ? (
-                <div className="flex flex-wrap items-center gap-2">
-                  {/* Model */}
-                  <div
-                    className="h-8 px-2.5 rounded-[8px] border inline-flex items-center gap-1.5 text-[12.5px]"
-                    style={{ background: 'var(--raised)', borderColor: 'var(--border-strong)' }}
+              <div className="flex flex-wrap items-center gap-2">
+                {/* Permission Mode (defaults to Full Access / 完全权限) */}
+                <div
+                  className="h-8 px-2.5 rounded-[8px] border inline-flex items-center gap-1.5 text-[12.5px]"
+                  style={{
+                    background: selectedPermission === 'danger-full-access' ? 'var(--warn-soft, rgba(233,163,76,0.14))' : 'var(--raised)',
+                    borderColor: selectedPermission === 'danger-full-access' ? 'color-mix(in srgb, var(--warn) 45%, transparent)' : 'var(--border-strong)',
+                    color: selectedPermission === 'danger-full-access' ? 'var(--warn)' : 'var(--text-1)'
+                  }}
+                >
+                  <Shield size={12} />
+                  <select
+                    value={selectedPermission}
+                    onChange={(e) => setSelectedPermission(e.target.value as typeof selectedPermission)}
+                    className="bg-transparent font-medium outline-none"
                   >
-                    <span className="text-[11px]" style={{ color: 'var(--text-3)' }}>模型</span>
-                    <select
-                      value={activeModel ? `${activeModel.provider || ''}\u001f${activeModel.model}` : ''}
-                      onChange={(e) => {
-                        const [prov, mod] = e.target.value.split('\u001f')
-                        setSelectedProvider(prov)
-                        setSelectedModel(mod)
-                        const m = catalog.models.find((x) => x.model === mod && (x.provider || '') === prov)
-                        if (m && selectedEffort && !m.efforts.includes(selectedEffort)) setSelectedEffort('')
-                        if (m && selectedTier && selectedTier !== '__standard' && !m.tiers.includes(selectedTier)) setSelectedTier('')
-                      }}
-                      className="bg-transparent font-medium outline-none max-w-[200px]"
-                    >
-                      {catalog.models.map((m) => (
-                        <option key={`${m.provider || ''}/${m.model}`} value={`${m.provider || ''}\u001f${m.model}`}>
-                          {m.label}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
+                    <option value="danger-full-access">
+                      {draft.agent === 'Codex' ? '完全访问（默认）' : '完全权限（默认）'}
+                    </option>
+                    <option value="workspace-write">工作区内修改</option>
+                    <option value="read-only">仅可查看</option>
+                    {draft.agent === 'DeepSeek Harness' && <option value="auto">自动审查（实验）</option>}
+                  </select>
+                </div>
 
-                  {/* Reasoning Effort */}
-                  {activeModel && activeModel.efforts.length > 0 && (
+                {catalog && catalog.models.length > 0 && (
+                  <>
+                    {/* Model */}
                     <div
                       className="h-8 px-2.5 rounded-[8px] border inline-flex items-center gap-1.5 text-[12.5px]"
                       style={{ background: 'var(--raised)', borderColor: 'var(--border-strong)' }}
                     >
-                      <Gauge size={12} style={{ color: 'var(--text-3)' }} />
+                      <span className="text-[11px]" style={{ color: 'var(--text-3)' }}>模型</span>
                       <select
-                        value={effectiveEffort}
-                        onChange={(e) => setSelectedEffort(e.target.value)}
-                        className="bg-transparent font-medium outline-none"
+                        value={activeModel ? `${activeModel.provider || ''}\u001f${activeModel.model}` : ''}
+                        onChange={(e) => {
+                          const [prov, mod] = e.target.value.split('\u001f')
+                          setSelectedProvider(prov)
+                          setSelectedModel(mod)
+                          const m = catalog.models.find((x) => x.model === mod && (x.provider || '') === prov)
+                          if (m && selectedEffort && !m.efforts.includes(selectedEffort)) setSelectedEffort('')
+                          if (m && selectedTier && selectedTier !== '__standard' && !m.tiers.includes(selectedTier)) setSelectedTier('')
+                        }}
+                        className="bg-transparent font-medium outline-none max-w-[200px]"
                       >
-                        {activeModel.efforts.map((eff) => (
-                          <option key={eff} value={eff}>
-                            {effortLabel(eff)}
+                        {catalog.models.map((m) => (
+                          <option key={`${m.provider || ''}/${m.model}`} value={`${m.provider || ''}\u001f${m.model}`}>
+                            {m.label}
                           </option>
                         ))}
                       </select>
                     </div>
-                  )}
 
-                  {/* Codex Speed Tier (标准 / 快速 / 超快) */}
-                  {availableTiers.length > 0 && (
-                    <div
-                      className="h-8 px-2.5 rounded-[8px] border inline-flex items-center gap-1.5 text-[12.5px]"
-                      style={{
-                        background: effectiveTier !== '__standard' ? 'var(--accent-soft)' : 'var(--raised)',
-                        borderColor: effectiveTier !== '__standard' ? 'var(--accent)' : 'var(--border-strong)',
-                        color: effectiveTier !== '__standard' ? 'var(--accent)' : 'var(--text-1)'
-                      }}
-                    >
-                      <Zap size={12} fill={effectiveTier !== '__standard' ? 'currentColor' : 'none'} />
-                      <select
-                        value={effectiveTier}
-                        onChange={(e) => setSelectedTier(e.target.value)}
-                        className="bg-transparent font-medium outline-none"
+                    {/* Reasoning Effort */}
+                    {activeModel && activeModel.efforts.length > 0 && (
+                      <div
+                        className="h-8 px-2.5 rounded-[8px] border inline-flex items-center gap-1.5 text-[12.5px]"
+                        style={{ background: 'var(--raised)', borderColor: 'var(--border-strong)' }}
                       >
-                        {['__standard', ...availableTiers].map((tid) => (
-                          <option key={tid} value={tid}>
-                            {tierLabel(tid)}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                  )}
-                </div>
-              ) : (
-                <div className="text-[12px]" style={{ color: 'var(--text-3)' }}>
-                  {loadingCatalog ? '正在读取该主机可用的模型目录…' : '创建后将使用该主机默认模型，进入会话后也可随时调整'}
-                </div>
-              )}
+                        <Gauge size={12} style={{ color: 'var(--text-3)' }} />
+                        <select
+                          value={effectiveEffort}
+                          onChange={(e) => setSelectedEffort(e.target.value)}
+                          className="bg-transparent font-medium outline-none"
+                        >
+                          {activeModel.efforts.map((eff) => (
+                            <option key={eff} value={eff}>
+                              {effortLabel(eff)}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+
+                    {/* Codex Speed Tier (标准 / 快速 / 超快) */}
+                    {availableTiers.length > 0 && (
+                      <div
+                        className="h-8 px-2.5 rounded-[8px] border inline-flex items-center gap-1.5 text-[12.5px]"
+                        style={{
+                          background: effectiveTier !== '__standard' ? 'var(--accent-soft)' : 'var(--raised)',
+                          borderColor: effectiveTier !== '__standard' ? 'var(--accent)' : 'var(--border-strong)',
+                          color: effectiveTier !== '__standard' ? 'var(--accent)' : 'var(--text-1)'
+                        }}
+                      >
+                        <Zap size={12} fill={effectiveTier !== '__standard' ? 'currentColor' : 'none'} />
+                        <select
+                          value={effectiveTier}
+                          onChange={(e) => setSelectedTier(e.target.value)}
+                          className="bg-transparent font-medium outline-none"
+                        >
+                          {['__standard', ...availableTiers].map((tid) => (
+                            <option key={tid} value={tid}>
+                              {tierLabel(tid)}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
             </div>
           )}
 

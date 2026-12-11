@@ -170,11 +170,21 @@ def created_thread_marker(sid):
 
 async def new_codex_thread(rpc, cwd, options=None):
     params = {"cwd": cwd}
-    if isinstance(options, dict):
-        if options.get("model"):
-            params["model"] = options["model"]
-        if "serviceTier" in options:
-            params["serviceTier"] = None if options["serviceTier"] == "__standard" else options["serviceTier"]
+    opts = options if isinstance(options, dict) else {}
+    if opts.get("model"):
+        params["model"] = opts["model"]
+    if "serviceTier" in opts:
+        params["serviceTier"] = None if opts["serviceTier"] == "__standard" else opts["serviceTier"]
+    perm = opts.get("permission") or "danger-full-access"
+    if perm == "danger-full-access":
+        params["sandbox"] = "danger-full-access"
+        params["approvalPolicy"] = "never"
+    elif perm == "workspace-write":
+        params["sandbox"] = "workspace-write"
+        params["approvalPolicy"] = "on-request"
+    elif perm == "read-only":
+        params["sandbox"] = "read-only"
+        params["approvalPolicy"] = "on-request"
     reply = await rpc("thread/start", params)
     sid = reply["thread"]["id"]
     try:
@@ -558,7 +568,18 @@ async def deepseek(req, reuse_http=False):
                 return result.get("value")
             if req["op"] == "create":
                 result = await rpc("session/create", {"request":{"cwd":req["project"]}})
-                return {"id":result["sessionId"]}
+                sid_new = result["sessionId"]
+                perm = (req.get("options") or {}).get("permission") or "danger-full-access"
+                if perm in ("danger-full-access", "workspace-write", "read-only", "auto"):
+                    try:
+                        await rpc("commands/execute", {
+                            "agentId": sid_new,
+                            "line": "/permission " + perm,
+                            "submittedAttachments": []
+                        })
+                    except NativeError:
+                        pass
+                return {"id": sid_new}
             if req["op"]=="rename":
                 try:
                     value=await rpc("session/rename",{"request":{"sessionId":sid,"title":req["title"]}})
