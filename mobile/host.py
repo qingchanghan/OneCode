@@ -165,8 +165,11 @@ class Host:
             agent=data.get("agent")
             if agent not in AGENTS: raise ValueError("请选择 Agent")
             self.register_write(rid)
-            result=await asyncio.wait_for(dispatch(dict(op=op,agent=agent,project=data.get("project"),
-                text=data.get("text") or "",localDesktop=sys.platform=="darwin")),180)
+            req_create=dict(op=op,agent=agent,project=data.get("project"),
+                text=data.get("text") or "",localDesktop=sys.platform=="darwin")
+            if isinstance(data.get("options"), dict) and data["options"]:
+                req_create["options"] = data["options"]
+            result=await asyncio.wait_for(dispatch(req_create),180)
             self.index=None
             return result
         agent, sid = data.get("agent"), data.get("id")

@@ -12,6 +12,7 @@ from pathlib import Path
 from aiohttp import web, WSMsgType
 
 ASSETS = Path(__file__).with_name("web")
+PWA_ASSETS = Path(__file__).with_name("pwa")
 REQUEST_ID = re.compile(r"[0-9a-f]{32}\Z")
 MAX_PACKET = 13 * 1024 * 1024
 
@@ -23,7 +24,7 @@ async def headers(request, handler):
         "Cache-Control": "no-store",
         "X-Content-Type-Options": "nosniff",
         "Referrer-Policy": "no-referrer",
-        "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; frame-src 'self'; connect-src 'self'; manifest-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+        "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob:; frame-src 'self'; connect-src 'self'; manifest-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
         "Strict-Transport-Security": "max-age=86400",
     })
     return response
@@ -107,9 +108,16 @@ def make_app(config):
         name = req.match_info.get("name") or "index.html"
         if name == "mark.svg":
             raise web.HTTPFound("/onecode-192.png")
-        if name not in {"index.html","app.js","transport.mjs","conversation.mjs","markdown.mjs","style.css","manifest.webmanifest","onecode-192.png","onecode-512.png","agent-marks.png"}:
+        if name == "apple-touch-icon.png":
+            name = "onecode-192.png"
+        use_pwa = (PWA_ASSETS / "index.html").is_file()
+        allowed_pwa = {"index.html", "mobile.js", "mobile.css", "manifest.webmanifest", "onecode-192.png", "onecode-512.png"}
+        allowed_web = {"index.html", "app.js", "transport.mjs", "conversation.mjs", "markdown.mjs", "style.css", "manifest.webmanifest", "onecode-192.png", "onecode-512.png", "agent-marks.png"}
+        if use_pwa and name in allowed_pwa and (PWA_ASSETS / name).is_file():
+            return web.FileResponse(PWA_ASSETS / name)
+        if name not in allowed_web:
             raise web.HTTPNotFound()
-        return web.FileResponse(ASSETS/name)
+        return web.FileResponse(ASSETS / name)
     app.router.add_get("/", static)
     app.router.add_get("/{name}", static)
     return app

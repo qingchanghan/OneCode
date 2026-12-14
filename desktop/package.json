@@ -10,6 +10,7 @@
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
     "start": "electron-vite preview",
     "build:ios-web": "vite build --config vite.mobile.config.ts",
+    "build:pwa": "vite build --config vite.pwa.config.ts && cp ../mobile/web/manifest.webmanifest ../mobile/web/onecode-192.png ../mobile/web/onecode-512.png ../mobile/pwa/",
     "pack:mac": "electron-vite build && electron-builder --mac dir && sh build/sign-mac.sh"
   },
   "dependencies": {

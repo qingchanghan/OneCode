@@ -1,3 +1,5 @@
+import { installPwaBridge } from './pwa-bridge'
+
 interface WebKitHost {
   messageHandlers?: {
     onecode?: {
@@ -153,4 +155,6 @@ if (!window.onecode && window.webkit?.messageHandlers?.onecode) {
   }
 
   window.onecode = mobileApi
+} else if (!window.onecode) {
+  installPwaBridge()
 }

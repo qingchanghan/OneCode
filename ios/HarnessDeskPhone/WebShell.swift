@@ -511,9 +511,11 @@ final class MobileWebBridge: NSObject, ObservableObject, WKScriptMessageHandler,
         case "live:create":
             let p = args.first as? [String: Any] ?? [:]
             let host = p["host"] as? String ?? ""
-            return try await relayForHost(host).callRaw([
+            var cmd: [String: Any] = [
                 "op": "create", "agent": p["agent"] ?? "", "project": p["project"] ?? "", "text": p["text"] ?? ""
-            ])
+            ]
+            if let opts = p["options"] as? [String: Any] { cmd["options"] = opts }
+            return try await relayForHost(host).callRaw(cmd)
 
         case "live:updateQueue":
             let p = args.first as? [String: Any] ?? [:]
