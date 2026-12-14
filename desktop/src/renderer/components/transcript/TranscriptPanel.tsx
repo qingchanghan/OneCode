@@ -81,12 +81,18 @@ const UserBubble: React.FC<{
 }> = ({ block, session, callbacks }) => {
   const [expanded, setExpanded] = useState(false)
   const [ctxOpen, setCtxOpen] = useState(false)
+  const [copied, setCopied] = useState(false)
   const parsedTeam = parseTeamMessageSource(block.displayText)
   const text = parsedTeam.body
   const lines = text.split('\n')
   const isLong = lines.length > 10 || text.length > 650
   const shown = expanded || !isLong ? text : lines.slice(0, 6).join('\n').slice(0, 420) + ' …'
   const renderMd = hasMarkdownSyntax(shown)
+  const copyUserText = (): void => {
+    void window.onecode.copyText(text)
+    setCopied(true)
+    setTimeout(() => setCopied(false), 1400)
+  }
 
   return (
     <div className="space-y-2.5">
@@ -113,7 +119,7 @@ const UserBubble: React.FC<{
         </div>
       )}
 
-      <div className="flex flex-col items-end gap-1.5">
+      <div className="group/user flex flex-col items-end gap-1">
         {block.images.length > 0 && (
           <div className="flex flex-wrap justify-end gap-2 max-w-[82%]">
             {block.images.map((img, i) => (
@@ -161,6 +167,25 @@ const UserBubble: React.FC<{
                 </button>
               )}
             </div>
+          </div>
+        )}
+        {shown && (
+          <div
+            className={`h-[22px] flex items-center justify-end gap-2 text-[11.5px] transition-opacity ${
+              copied ? 'opacity-100' : 'opacity-50 sm:opacity-0 sm:group-hover/user:opacity-100'
+            }`}
+            style={{ color: 'var(--text-3)' }}
+          >
+            {block.event.at && <span>{relativeStamp(block.event.at)}</span>}
+            <button
+              onClick={copyUserText}
+              title="复制消息内容"
+              className="inline-flex items-center gap-1 px-1.5 h-[22px] rounded-[5px] hover:bg-[var(--hover)]"
+              style={{ color: copied ? 'var(--ok)' : 'var(--text-2)' }}
+            >
+              {copied ? <Check size={11} /> : <Copy size={11} />}
+              <span>{copied ? '已复制' : '复制'}</span>
+            </button>
           </div>
         )}
         {block.attachments.length > 0 && (
