@@ -314,7 +314,8 @@ async function scanDsh() {
     }
   }
 }
-function scanAntigravity() {
+async function scanAntigravity() {
+  const seenIds = new Set()
   for (const product of ['antigravity','antigravity-cli','antigravity-ide']) {
     const dir = path.join(gemini,product)
     for (const r of rows(path.join(dir,'conversation_summaries.db'),'SELECT * FROM conversation_summaries')) {
@@ -322,8 +323,29 @@ function scanAntigravity() {
       try { const uri = JSON.parse(r.workspace_uris || '[]').find(u => typeof u==='string' && u.startsWith('file:')); if (uri) project = decodeURIComponent(new URL(uri).pathname) } catch {}
       // A CLI and desktop installation can have different content under the same ID.
       const id = product+':'+r.conversation_id
+      seenIds.add(id)
       const file = path.join(dir,'brain',r.conversation_id,'.system_generated','logs','transcript_full.jsonl')
       add('Antigravity',id,r.title,project,safeTime(r.last_modified_time ? r.last_modified_time.replace(' ','T').slice(0,23)+'Z' : ''),file,{subagent:Boolean(r.parent_conversation_id)})
+    }
+  }
+  // Merge live language_server trajectories not yet flushed into conversation_summaries.db (e.g. freshly created sessions)
+  const live = await antigravityLiveRpc('GetAllCascadeTrajectories', {})
+  const trajs = live?.trajectorySummaries
+  if (trajs && typeof trajs === 'object') {
+    const dir = path.join(gemini, 'antigravity')
+    for (const [cid, t] of Object.entries(trajs)) {
+      const id = 'antigravity:' + cid
+      if (seenIds.has(id) || !t || typeof t !== 'object') continue
+      let project = ''
+      const ws0 = Array.isArray(t.workspaces) ? t.workspaces[0] : null
+      const uri = ws0?.workspaceFolderAbsoluteUri || ws0?.gitRootAbsoluteUri
+      if (typeof uri === 'string' && uri.startsWith('file:')) {
+        try { project = decodeURIComponent(new URL(uri).pathname) } catch {}
+      }
+      const title = t.annotations?.title || t.summary || '新会话'
+      const updated = safeTime(t.lastModifiedTime || t.createdTime) || Date.now()
+      const file = path.join(dir, 'brain', cid, '.system_generated', 'logs', 'transcript_full.jsonl')
+      add('Antigravity', id, title, project, updated, file)
     }
   }
 }

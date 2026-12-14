@@ -141,6 +141,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   newDraft: { host: 'local', agent: 'DeepSeek Harness', project: '', message: '' }
 }
 
+const recentCreated = new Map<string, { session: Session; at: number }>()
+
 export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   bootstrapped: false,
   dark: true,
@@ -225,19 +227,30 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       const prevUpdated = new Map(prevSessions.map((s) => [sessionKey(s), s.updated]))
       const hosts = get().settings.hosts
       const idx = await window.onecode.listSessions(hosts)
+      const nowMs = Date.now()
+      const idxKeys = new Set(idx.sessions.map((s) => sessionKey(s)))
+      const retained: Session[] = []
+      for (const [k, entry] of recentCreated.entries()) {
+        if (idxKeys.has(k) || nowMs - entry.at > 60_000) {
+          recentCreated.delete(k)
+        } else {
+          retained.push(entry.session)
+        }
+      }
+      const mergedSessions = retained.length ? [...retained, ...idx.sessions] : idx.sessions
       const currentSelected = get().selectedKey
       const creating = get().creating
       const nextSelected =
-        currentSelected && idx.sessions.some((s) => sessionKey(s) === currentSelected)
+        currentSelected && mergedSessions.some((s) => sessionKey(s) === currentSelected)
           ? currentSelected
-          : idx.sessions[0]
-            ? sessionKey(idx.sessions[0])
+          : mergedSessions[0]
+            ? sessionKey(mergedSessions[0])
             : null
       // Independent OneCode-only unread tracking: mark background sessions unread if updated while not currently open.
       if (prevSessions.length > 0) {
         const unreadSet = new Set(get().settings.unread || [])
         let unreadChanged = false
-        for (const s of idx.sessions) {
+        for (const s of mergedSessions) {
           const k = sessionKey(s)
           if (!creating && k === currentSelected) continue
           const before = prevUpdated.get(k)
@@ -253,7 +266,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       set((st) => {
         const mergedHosts = Array.from(new Set([...st.settings.hosts, ...idx.online]))
         return {
-          sessions: idx.sessions,
+          sessions: mergedSessions,
           online: idx.online,
           warnings: idx.warnings,
           loadingSessions: false,
@@ -461,6 +474,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
   openCreatedSession: (session) => {
     const key = sessionKey(session)
+    recentCreated.set(key, { session, at: Date.now() })
     set((st) => ({
       sessions: [session, ...st.sessions.filter((s) => sessionKey(s) !== key)],
       selectedKey: key,
