@@ -228,6 +228,31 @@ export interface DraftImage {
   data: string
 }
 
+export interface QuotaWindow {
+  label: string
+  detail?: string | null
+  usedPercent: number
+  remainingPercent: number
+  windowDurationMins?: number | null
+  resetsAt?: number | null
+}
+
+export interface AgentQuota {
+  agent: 'Codex' | 'Antigravity' | 'Claude Code' | string
+  host?: string
+  plan?: string | null
+  status: 'ok' | 'pending' | 'empty'
+  windows: QuotaWindow[]
+  resetCredits?: number | null
+  note?: string | null
+  fetchedAt?: number
+}
+
+export interface QuotaSnapshot {
+  fetchedAt: number
+  items: AgentQuota[]
+}
+
 export interface TurnOptions {
   provider?: string
   model?: string

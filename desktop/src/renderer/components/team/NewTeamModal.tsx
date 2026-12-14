@@ -46,7 +46,7 @@ function selectionToOptions(sel: ModelSelection): Record<string, string> | undef
 }
 
 function tierShortLabel(id: string): string {
-  if (id === '__standard') return '标准'
+  if (id === '__standard' || id === 'default') return '标准'
   if (id === 'priority' || id === 'fast') return '快速'
   if (id === 'ultrafast') return '超快'
   return id

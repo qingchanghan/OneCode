@@ -1268,9 +1268,301 @@ def cli_failed(agent, log_path):
         return agent + " 在这台机器上未登录或登录已失效，请先在终端里登录后再发送"
     return ""
 
+def _format_window_label(mins):
+    if not isinstance(mins, (int, float)) or mins <= 0:
+        return "周期额度"
+    m = int(round(mins))
+    if m < 90:
+        return f"{m} 分钟"
+    if m < 1440:
+        h = m / 60.0
+        return f"{int(h) if h.is_integer() else round(h, 1)} 小时"
+    if m == 1440:
+        return "24 小时"
+    d = m / 1440.0
+    return f"{int(d) if d.is_integer() else round(d, 1)} 天"
+
+def _friendly_plan(raw):
+    if not raw or not isinstance(raw, str):
+        return None
+    low = raw.strip().lower()
+    mapping = {
+        "prolite": "Pro Lite",
+        "pro": "Pro",
+        "plus": "Plus",
+        "team": "Team",
+        "enterprise": "Enterprise",
+        "free": "Free",
+        "max": "Max",
+        "default_claude_max_20x": "Max 20x",
+        "default_claude_max_5x": "Max 5x",
+    }
+    if low in mapping:
+        return mapping[low]
+    if "max_20x" in low:
+        return "Max 20x"
+    if "max_5x" in low:
+        return "Max 5x"
+    return raw.strip()
+
+def _parse_iso_ts(val):
+    if isinstance(val, (int, float)) and val > 1_000_000_000:
+        return int(val)
+    if not isinstance(val, str) or not val.strip():
+        return None
+    try:
+        from datetime import datetime
+        return int(datetime.fromisoformat(val.strip().replace("Z", "+00:00")).timestamp())
+    except Exception:
+        return None
+
+async def _collect_codex_quota():
+    home = Path(os.getenv("CODEX_HOME") or (Path.home() / ".codex"))
+    sock = (home / "app-server-control/app-server-control.sock").resolve()
+    if not sock.exists():
+        return None
+    try:
+        async with aiohttp.ClientSession(connector=aiohttp.UnixConnector(path=str(sock))) as session:
+            async with session.ws_connect("http://localhost/", max_msg_size=8 * 1024 * 1024) as ws:
+                seq = 0
+                async def rpc(method, params):
+                    nonlocal seq
+                    seq += 1
+                    await ws.send_json({"id": seq, "method": method, "params": params})
+                    while True:
+                        d = await ws.receive_json(timeout=6)
+                        if d.get("id") != seq or "method" in d:
+                            continue
+                        if "error" in d:
+                            raise NativeError(d["error"].get("message", "error"))
+                        return d["result"]
+                await rpc("initialize", {"clientInfo": {"name": "onecode-quota", "version": "1"}, "capabilities": {"experimentalApi": True}})
+                await ws.send_json({"method": "initialized"})
+                res = await rpc("account/rateLimits/read", {})
+    except Exception:
+        return None
+    bucket = res.get("rateLimits") or {}
+    windows = []
+    for slot in ("primary", "secondary"):
+        v = bucket.get(slot)
+        if not isinstance(v, dict):
+            continue
+        used = v.get("usedPercent")
+        if not isinstance(used, (int, float)):
+            continue
+        used_f = max(0.0, min(100.0, float(used)))
+        mins = v.get("windowDurationMins")
+        windows.append({
+            "label": _format_window_label(mins),
+            "usedPercent": round(used_f, 1),
+            "remainingPercent": round(max(0.0, 100.0 - used_f), 1),
+            "windowDurationMins": mins,
+            "resetsAt": v.get("resetsAt"),
+        })
+    reset_credits = int(((res.get("rateLimitResetCredits") or {}).get("availableCount") or 0))
+    return {
+        "agent": "Codex",
+        "plan": _friendly_plan(bucket.get("planType")),
+        "status": "ok" if windows else "empty",
+        "windows": windows,
+        "resetCredits": reset_credits if reset_credits > 0 else None,
+        "fetchedAt": int(time.time()),
+    }
+
+async def _collect_antigravity_quota(reuse_http=False):
+    rpc, session, close_after = await _agy_rpc_client(reuse_http=reuse_http)
+    if rpc is None:
+        return None
+    try:
+        us = (await rpc("GetUserStatus", {}, timeout=6)).get("userStatus") or {}
+    except Exception:
+        return None
+    finally:
+        if close_after and session:
+            await session.close()
+    plan = (((us.get("planStatus") or {}).get("planInfo") or {}).get("planName"))
+    configs = ((us.get("cascadeModelConfigData") or {}).get("clientModelConfigs")) or []
+    buckets = {}
+    order = []
+    for mc in configs:
+        if not isinstance(mc, dict):
+            continue
+        qi = mc.get("quotaInfo") or {}
+        rem = qi.get("remainingFraction")
+        rtime = qi.get("resetTime")
+        if not isinstance(rem, (int, float)):
+            continue
+        key = (round(float(rem), 4), str(rtime or ""))
+        if key not in buckets:
+            buckets[key] = {"rem": float(rem), "reset": rtime, "labels": []}
+            order.append(key)
+        lbl = str(mc.get("label") or "").strip()
+        if lbl:
+            buckets[key]["labels"].append(lbl)
+    windows = []
+    for k in order:
+        b = buckets[k]
+        labels = b["labels"]
+        low_join = " ".join(labels).lower()
+        if "gemini" in low_join and "claude" not in low_join:
+            name = "Gemini 4"
+        elif "claude" in low_join and "gemini" not in low_join:
+            name = "Claude 5.5"
+        else:
+            name = labels[0].split("(")[0].strip() if labels else "模型额度"
+        rem_pct = round(max(0.0, min(100.0, b["rem"] * 100.0)), 1)
+        used_pct = round(max(0.0, 100.0 - rem_pct), 1)
+        windows.append({
+            "label": name,
+            "detail": f"{len(labels)} 个模型共享" if len(labels) > 1 else None,
+            "usedPercent": used_pct,
+            "remainingPercent": rem_pct,
+            "resetsAt": _parse_iso_ts(b["reset"]),
+        })
+    return {
+        "agent": "Antigravity",
+        "plan": _friendly_plan(plan),
+        "status": "ok" if windows else "empty",
+        "windows": windows,
+        "fetchedAt": int(time.time()),
+    }
+
+def _read_claude_credentials():
+    cdir = Path(os.environ.get("CLAUDE_CONFIG_DIR") or (Path.home() / ".claude"))
+    p = cdir / ".credentials.json"
+    if p.is_file():
+        try:
+            return json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    if sys.platform == "darwin":
+        try:
+            raw = subprocess.check_output(
+                ["security", "find-generic-password", "-s", "Claude Code-credentials", "-w"],
+                stderr=subprocess.DEVNULL, text=True, timeout=2
+            ).strip()
+            if raw:
+                return json.loads(raw)
+        except Exception:
+            pass
+    return {}
+
+async def _collect_claude_quota():
+    now = int(time.time())
+    creds = _read_claude_credentials()
+    oa = creds.get("claudeAiOauth") or {}
+    plan = _friendly_plan(oa.get("rateLimitTier") or oa.get("subscriptionType"))
+    has_claude = bool(cli_exe("Claude Code") or creds or (Path.home() / ".claude").is_dir())
+    if not has_claude:
+        return None
+
+    # 1. Check live status-line meter snapshot (`claude-quota.json`)
+    candidates = []
+    if os.environ.get("HARNESSDESK_HOME"):
+        candidates.append(Path(os.environ["HARNESSDESK_HOME"]) / "claude-quota.json")
+    candidates.append(Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local/state")) / "harnessdesk/claude-quota.json")
+    candidates.append(Path.home() / "Library/Application Support/HarnessDeskHost/claude-quota.json")
+    candidates.append(Path.home() / ".config/harnessdesk/claude-quota.json")
+    best_snap = None
+    for cand in candidates:
+        if not cand.is_file():
+            continue
+        try:
+            snap = json.loads(cand.read_text(encoding="utf-8"))
+            ft = snap.get("fetchedAt")
+            if isinstance(ft, (int, float)) and isinstance(snap.get("limits"), list):
+                if best_snap is None or ft > best_snap.get("fetchedAt", 0):
+                    best_snap = snap
+        except Exception:
+            continue
+
+    if best_snap and (now - best_snap["fetchedAt"]) < 24 * 3600:
+        windows = []
+        for row in best_snap["limits"]:
+            if not isinstance(row, dict):
+                continue
+            used = row.get("usedPercent")
+            if not isinstance(used, (int, float)):
+                continue
+            r_at = row.get("resetsAt")
+            if isinstance(r_at, (int, float)) and r_at <= now:
+                continue
+            used_f = max(0.0, min(100.0, float(used)))
+            windows.append({
+                "label": str(row.get("label") or _format_window_label(row.get("windowDurationMins"))),
+                "usedPercent": round(used_f, 1),
+                "remainingPercent": round(max(0.0, 100.0 - used_f), 1),
+                "windowDurationMins": row.get("windowDurationMins"),
+                "resetsAt": int(r_at) if isinstance(r_at, (int, float)) else None,
+            })
+        if windows:
+            return {
+                "agent": "Claude Code",
+                "plan": plan,
+                "status": "ok",
+                "windows": windows,
+                "fetchedAt": int(best_snap["fetchedAt"]),
+            }
+
+    # 2. Try Anthropic OAuth usage API when a live OAuth accessToken is available
+    tok = oa.get("accessToken")
+    if isinstance(tok, str) and tok.strip():
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.get(
+                    "https://api.anthropic.com/api/oauth/usage",
+                    headers={"Authorization": "Bearer " + tok.strip(), "anthropic-beta": "oauth-2025-04-20", "User-Agent": "claude-code/2.1"},
+                    timeout=aiohttp.ClientTimeout(total=5),
+                ) as r:
+                    if r.status == 200:
+                        data = await r.json()
+                        windows = []
+                        for k, lbl, mins in (
+                            ("five_hour", "5 小时", 300),
+                            ("seven_day", "7 天", 10080),
+                            ("seven_day_sonnet", "7 天 · Sonnet", 10080),
+                            ("seven_day_opus", "7 天 · Opus", 10080),
+                        ):
+                            row = data.get(k) or {}
+                            u = row.get("utilization")
+                            if isinstance(u, (int, float)):
+                                uf = max(0.0, min(100.0, float(u)))
+                                windows.append({
+                                    "label": lbl,
+                                    "usedPercent": round(uf, 1),
+                                    "remainingPercent": round(max(0.0, 100.0 - uf), 1),
+                                    "windowDurationMins": mins,
+                                    "resetsAt": _parse_iso_ts(row.get("resets_at")),
+                                })
+                        if windows:
+                            return {"agent": "Claude Code", "plan": plan, "status": "ok", "windows": windows, "fetchedAt": now}
+        except Exception:
+            pass
+
+    return {
+        "agent": "Claude Code",
+        "plan": plan,
+        "status": "pending",
+        "windows": [],
+        "note": "下次运行 Claude Code 对话后自动同步 5 小时 / 7 天余量",
+        "fetchedAt": now,
+    }
+
+async def collect_quotas(reuse_http=False):
+    c_q, a_q, cl_q = await asyncio.gather(
+        _collect_codex_quota(),
+        _collect_antigravity_quota(reuse_http=reuse_http),
+        _collect_claude_quota(),
+    )
+    items = [x for x in (c_q, a_q, cl_q) if x is not None]
+    return {"fetchedAt": int(time.time()), "items": items}
+
+
 async def dispatch(req, reuse_http=False):
     if req.get("op") == "ping":
         return {"pong": True}
+    if req.get("op") == "quotas":
+        return await collect_quotas(reuse_http=reuse_http)
     if req.get("op") == "batchStatus":
         # Fast multi-session status + pending-question check over one persistent connection.
         items = req.get("sessions") or []

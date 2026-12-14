@@ -50,6 +50,7 @@ export interface OneCodeAPI {
 
   getStatus: (params: { session: Session; lastReply?: string }) => Promise<Owner>
   getInfo: (params: { host: string; agent: string; id: string }) => Promise<NativeInfo>
+  getQuotas: (hosts?: string[]) => Promise<import('../shared/types').QuotaSnapshot>
   sendTurn: (params: {
     host: string
     agent: string
@@ -147,6 +148,7 @@ const api: OneCodeAPI = {
 
   getStatus: (p) => ipcRenderer.invoke('live:status', p),
   getInfo: (p) => ipcRenderer.invoke('live:info', p),
+  getQuotas: (h) => ipcRenderer.invoke('live:quotas', h),
   sendTurn: (p) => ipcRenderer.invoke('live:send', p),
   interruptTurn: (p) => ipcRenderer.invoke('live:interrupt', p),
   renameSession: (p) => ipcRenderer.invoke('live:rename', p),

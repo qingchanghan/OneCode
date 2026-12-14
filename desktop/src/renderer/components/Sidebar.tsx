@@ -6,6 +6,7 @@ import {
   FileSearch,
   Filter,
   Folder,
+  Gauge,
   Laptop,
   PanelLeft,
   Pencil,
@@ -27,6 +28,7 @@ import {
   machineLabel,
   sessionKey,
   type GlobalSearchHit,
+  type QuotaSnapshot,
   type Session
 } from '@shared/types'
 import {
@@ -43,6 +45,7 @@ import {
 import { useWorkspaceStore } from '../stores/workspace'
 import { openNativePairing, triggerHaptic } from '../mobile-bridge'
 import { AccentSpinner, AgentMark } from './AgentMark'
+import { QuotaPopover, lowestQuotaRemaining } from './QuotaPopover'
 
 interface SidebarProps {
   searchInputRef: React.RefObject<HTMLInputElement | null>
@@ -107,6 +110,9 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef, mobile = false
   const [hostsOpen, setHostsOpen] = useState(false)
   const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(new Set())
   const [recentLimit, setRecentLimit] = useState(120)
+  const [quotasOpen, setQuotasOpen] = useState(false)
+  const [quotaSnap, setQuotaSnap] = useState<QuotaSnapshot | null>(null)
+  const [quotaLoading, setQuotaLoading] = useState(false)
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; session: Session } | null>(null)
   const [renaming, setRenaming] = useState<Session | null>(null)
   const [renameText, setRenameText] = useState('')
@@ -127,10 +133,41 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef, mobile = false
     setBodySearching(false)
   }, [search])
 
+  const fetchQuotas = async (): Promise<void> => {
+    setQuotaLoading(true)
+    try {
+      const snap = await window.onecode.getQuotas(settings.hosts)
+      setQuotaSnap(snap)
+    } catch {}
+    setQuotaLoading(false)
+  }
+
+  useEffect(() => {
+    if (!online.length) return
+    void fetchQuotas()
+    const timer = window.setInterval(() => void fetchQuotas(), 5 * 60 * 1000)
+    return () => window.clearInterval(timer)
+  }, [online.join(',')])
+
+  useEffect(() => {
+    return window.onecode.onTourCommand(({ cmd }) => {
+      if (cmd === 'quotas') {
+        setHostsOpen(false)
+        setQuotasOpen(true)
+        void fetchQuotas()
+      }
+    })
+  }, [settings.hosts.join(',')])
+
+  const minQuota = lowestQuotaRemaining(quotaSnap)
+
   useEffect(() => {
     const close = (e: MouseEvent): void => {
       if (filterRef.current && !filterRef.current.contains(e.target as Node)) setFilterOpen(false)
-      if (hostsRef.current && !hostsRef.current.contains(e.target as Node)) setHostsOpen(false)
+      if (hostsRef.current && !hostsRef.current.contains(e.target as Node)) {
+        setHostsOpen(false)
+        setQuotasOpen(false)
+      }
       setCtxMenu(null)
     }
     window.addEventListener('mousedown', close)
@@ -957,24 +994,58 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef, mobile = false
         <div className="flex items-center gap-0.5">
           <button
             onClick={() => {
+              const next = !quotasOpen
+              setQuotasOpen(next)
+              setHostsOpen(false)
+              if (next) void fetchQuotas()
+            }}
+            onMouseDown={(e) => e.stopPropagation()}
+            title="订阅余量（Codex / Antigravity / Claude Code）"
+            className="px-2 h-7 rounded-[7px] flex items-center gap-1 text-[12px] hover:bg-[var(--hover)]"
+            style={{
+              color: quotasOpen ? 'var(--accent)' : 'var(--text-2)',
+              background: quotasOpen ? 'var(--accent-soft)' : undefined
+            }}
+          >
+            <Gauge size={13.5} />
+            <span>余量</span>
+            {minQuota !== null && minQuota <= 35 && (
+              <span
+                className="w-1.5 h-1.5 rounded-full"
+                style={{ background: minQuota <= 15 ? 'var(--error)' : 'var(--warn)' }}
+              />
+            )}
+          </button>
+          <button
+            onClick={() => {
               if (!openNativePairing()) setPairingOpen(true)
             }}
             title="连接与配对"
-            className="w-8 h-8 rounded-[7px] flex items-center justify-center hover:bg-[var(--hover)]"
+            className="w-7 h-7 rounded-[7px] flex items-center justify-center hover:bg-[var(--hover)]"
             style={{ color: 'var(--text-2)' }}
           >
-            <Smartphone size={15} />
+            <Smartphone size={14} />
           </button>
           <button
             onClick={() => setSettingsOpen(true)}
             title="设置（⌘,）"
-            className="px-2 h-7 rounded-[7px] flex items-center gap-1 text-[12px] hover:bg-[var(--hover)]"
+            className="px-1.5 h-7 rounded-[7px] flex items-center gap-1 text-[12px] hover:bg-[var(--hover)]"
             style={{ color: 'var(--text-2)' }}
           >
             <Settings size={14} />
             <span>设置</span>
           </button>
         </div>
+
+        {/* Subscription quotas popover */}
+        {quotasOpen && (
+          <QuotaPopover
+            snapshot={quotaSnap}
+            loading={quotaLoading}
+            onRefresh={() => void fetchQuotas()}
+            onClose={() => setQuotasOpen(false)}
+          />
+        )}
 
         {/* Hosts popover */}
         {hostsOpen && (

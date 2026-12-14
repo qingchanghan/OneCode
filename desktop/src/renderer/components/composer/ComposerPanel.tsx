@@ -345,9 +345,9 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
   const currentEffort = options.effort || info?.effort || activeModel?.defaultEffort || ''
   const availableTiers = activeModel?.tiers || []
   const currentTier = options.serviceTier || info?.serviceTier || '__standard'
-  const isFastTier = currentTier !== '__standard' && availableTiers.includes(currentTier)
+  const isFastTier = currentTier !== '__standard' && currentTier !== 'default' && availableTiers.includes(currentTier)
   const speedTierMeta = (id: string): { label: string; desc: string } => {
-    if (id === '__standard') return { label: '标准', desc: '默认速度' }
+    if (id === '__standard' || id === 'default') return { label: '标准', desc: '默认速度' }
     const detail = activeModel?.tierDetails?.find((t) => t.id === id)
     if (id === 'priority' || id === 'fast') {
       const raw = detail?.description || ''

@@ -568,6 +568,35 @@ export function installPwaBridge(): void {
 
     getInfo: (p) => callRelay(p.host, { op: 'info', agent: p.agent, id: p.id }),
 
+    getQuotas: async () => {
+      const routes = (await fetchMachines()).filter((r) => r.online)
+      const byAgent = new Map<string, Record<string, unknown>>()
+      await Promise.all(
+        routes.map(async (r) => {
+          try {
+            const res = await callRelay<{ items?: Array<Record<string, unknown>> }>(r.name, { op: 'quotas' })
+            for (const item of res?.items || []) {
+              const ag = String(item.agent || '')
+              if (!ag) continue
+              const prev = byAgent.get(ag)
+              const cw = Array.isArray(item.windows) ? item.windows.length : 0
+              const pw = prev && Array.isArray(prev.windows) ? prev.windows.length : 0
+              if (!prev || cw > pw || (cw === pw && Number(item.fetchedAt || 0) > Number(prev.fetchedAt || 0))) {
+                byAgent.set(ag, { ...item, host: r.name })
+              }
+            }
+          } catch {}
+        })
+      )
+      const order = ['Codex', 'Antigravity', 'Claude Code']
+      const items = [...byAgent.values()].sort(
+        (a, b) =>
+          (order.indexOf(String(a.agent)) === -1 ? 99 : order.indexOf(String(a.agent))) -
+          (order.indexOf(String(b.agent)) === -1 ? 99 : order.indexOf(String(b.agent)))
+      )
+      return { fetchedAt: Math.floor(Date.now() / 1000), items } as never
+    },
+
     sendTurn: (p) =>
       callRelay(p.host, {
         op: p.op,
@@ -712,7 +741,7 @@ export function installPwaBridge(): void {
       await Promise.all(
         routes.map(async (r) => {
           try {
-            const res = await callRelay<{ teams?: unknown[] }>(r.name, { op: 'orch', action: 'list', payload: {} })
+            const res = await callRelay<{ teams?: unknown[] }>(r.name, { op: 'team', action: 'list', payload: {} })
             if (Array.isArray(res?.teams)) all.push(...res.teams)
           } catch {}
         })
@@ -722,7 +751,7 @@ export function installPwaBridge(): void {
 
     createTeam: async (input) => {
       const res = await callRelay<{ team?: unknown }>(input.host, {
-        op: 'orch',
+        op: 'team',
         action: 'create',
         payload: input as unknown as Record<string, unknown>
       })
@@ -731,8 +760,8 @@ export function installPwaBridge(): void {
 
     addTeamMember: async (p) => {
       const res = await callRelay<{ team?: unknown }>(p.host, {
-        op: 'orch',
-        action: 'add_member',
+        op: 'team',
+        action: 'addMember',
         payload: { teamId: p.teamId, ...p.member }
       })
       return (res.team || res) as never
@@ -740,8 +769,8 @@ export function installPwaBridge(): void {
 
     removeTeamMember: async (p) => {
       const res = await callRelay<{ team?: unknown }>(p.host, {
-        op: 'orch',
-        action: 'remove_member',
+        op: 'team',
+        action: 'removeMember',
         payload: { teamId: p.teamId, sessionKey: p.sessionKey }
       })
       return (res.team || res) as never
@@ -749,7 +778,7 @@ export function installPwaBridge(): void {
 
     pauseTeam: async (p) => {
       const res = await callRelay<{ team?: unknown }>(p.host, {
-        op: 'orch',
+        op: 'team',
         action: 'pause',
         payload: { teamId: p.teamId }
       })
@@ -758,7 +787,7 @@ export function installPwaBridge(): void {
 
     resumeTeam: async (p) => {
       const res = await callRelay<{ team?: unknown }>(p.host, {
-        op: 'orch',
+        op: 'team',
         action: 'resume',
         payload: { teamId: p.teamId }
       })
@@ -767,7 +796,7 @@ export function installPwaBridge(): void {
 
     extendTeamTurns: async (p) => {
       const res = await callRelay<{ team?: unknown }>(p.host, {
-        op: 'orch',
+        op: 'team',
         action: 'extend',
         payload: { teamId: p.teamId, addTurns: p.delta ?? 20 }
       })
@@ -775,7 +804,7 @@ export function installPwaBridge(): void {
     },
 
     deleteTeam: async (p) => {
-      await callRelay(p.host, { op: 'orch', action: 'delete', payload: { teamId: p.teamId } })
+      await callRelay(p.host, { op: 'team', action: 'delete', payload: { teamId: p.teamId } })
       return true
     },
 

@@ -223,6 +223,39 @@ export function registerIpcHandlers(
     return owner
   })
 
+  ipcMain.handle('live:quotas', async (_e, hosts?: string[]) => {
+    const targets: string[] = hosts && hosts.length ? hosts : store.getSettings().hosts
+    const byAgent = new Map<string, Record<string, unknown>>()
+    await Promise.all(
+      targets.map(async (host) => {
+        try {
+          const res = (await pool.liveChannel(host).call({ op: 'quotas' }, 15_000)) as {
+            items?: Array<Record<string, unknown>>
+          }
+          for (const item of res?.items || []) {
+            const ag = String(item.agent || '')
+            if (!ag) continue
+            const prev = byAgent.get(ag)
+            const curWins = Array.isArray(item.windows) ? item.windows.length : 0
+            const prevWins = prev && Array.isArray(prev.windows) ? prev.windows.length : 0
+            const curTs = Number(item.fetchedAt || 0)
+            const prevTs = Number(prev?.fetchedAt || 0)
+            if (!prev || curWins > prevWins || (curWins === prevWins && curTs > prevTs)) {
+              byAgent.set(ag, { ...item, host })
+            }
+          }
+        } catch {}
+      })
+    )
+    const order = ['Codex', 'Antigravity', 'Claude Code']
+    const items = [...byAgent.values()].sort(
+      (a, b) =>
+        (order.indexOf(String(a.agent)) === -1 ? 99 : order.indexOf(String(a.agent))) -
+        (order.indexOf(String(b.agent)) === -1 ? 99 : order.indexOf(String(b.agent)))
+    )
+    return { fetchedAt: Math.floor(Date.now() / 1000), items }
+  })
+
   ipcMain.handle('live:info', async (_e, params: { host: string; agent: string; id: string }) => {
     if (params.agent === 'Claude Code') {
       return pool.queryChannel(params.host).call({ op: 'quota', agent: params.agent }, 20_000)

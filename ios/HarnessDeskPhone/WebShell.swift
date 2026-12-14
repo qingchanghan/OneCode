@@ -480,6 +480,31 @@ final class MobileWebBridge: NSObject, ObservableObject, WKScriptMessageHandler,
             let host = p["host"] as? String ?? ""
             return try await relayForHost(host).callRaw(["op": "info", "agent": p["agent"] ?? "", "id": p["id"] ?? ""])
 
+        case "live:quotas":
+            let routes = (try? await base.machines().filter(\.online)) ?? []
+            var byAgent: [String: [String: Any]] = [:]
+            for route in routes {
+                if let raw = try? await base.routed(route.id).callRaw(["op": "quotas"]) as? [String: Any],
+                   let items = raw["items"] as? [[String: Any]] {
+                    for var item in items {
+                        guard let ag = item["agent"] as? String, !ag.isEmpty else { continue }
+                        item["host"] = route.name
+                        let cw = (item["windows"] as? [[String: Any]])?.count ?? 0
+                        let pw = (byAgent[ag]?["windows"] as? [[String: Any]])?.count ?? -1
+                        if byAgent[ag] == nil || cw > pw {
+                            byAgent[ag] = item
+                        }
+                    }
+                }
+            }
+            let order = ["Codex", "Antigravity", "Claude Code"]
+            let sorted = byAgent.values.sorted {
+                let a = order.firstIndex(of: ($0["agent"] as? String) ?? "") ?? 99
+                let b = order.firstIndex(of: ($1["agent"] as? String) ?? "") ?? 99
+                return a < b
+            }
+            return ["fetchedAt": Int(Date().timeIntervalSince1970), "items": sorted]
+
         case "live:send":
             let p = args.first as? [String: Any] ?? [:]
             let host = p["host"] as? String ?? ""

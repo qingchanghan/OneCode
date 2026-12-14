@@ -113,6 +113,7 @@ if (!window.onecode && window.webkit?.messageHandlers?.onecode) {
 
     getStatus: (p) => invoke('live:status', p),
     getInfo: (p) => invoke('live:info', p),
+    getQuotas: (h) => invoke('live:quotas', h || []),
     sendTurn: (p) => invoke('live:send', p),
     interruptTurn: (p) => invoke('live:interrupt', p),
     renameSession: (p) => invoke('live:rename', p),

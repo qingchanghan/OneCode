@@ -149,6 +149,8 @@ class Host:
             if data.get("file"): req_c["file"] = str(data["file"])
             if isinstance(data.get("context"), int): req_c["context"] = data["context"]
             return await asyncio.to_thread(query, "local", req_c)
+        if op=="quotas":
+            return await asyncio.wait_for(dispatch({"op":"quotas"}, reuse_http=True), 15)
         if op=="team":
             action = str(data.get("action") or "list")
             if action not in ("ensure", "list", "create", "addMember", "removeMember", "pause", "resume", "extend", "delete", "webhooks"):

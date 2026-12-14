@@ -144,7 +144,7 @@ export const NewChatPage: React.FC<{ mobile?: boolean }> = ({ mobile = false }) 
   const effectiveTier = selectedTier || catalog?.serviceTier || '__standard'
 
   const tierLabel = (id: string): string => {
-    if (id === '__standard') return '标准（默认）'
+    if (id === '__standard' || id === 'default') return '标准（默认）'
     if (id === 'priority' || id === 'fast') {
       const desc = activeModel?.tierDetails?.find((t) => t.id === id)?.description || ''
       return desc.includes('2x') ? '快速（2x）' : desc.includes('1.5x') ? '快速（1.5x）' : '快速'
