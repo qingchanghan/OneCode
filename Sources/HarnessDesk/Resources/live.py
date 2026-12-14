@@ -733,13 +733,24 @@ async def deepseek(req, reuse_http=False):
             mode="steer" if req["op"]=="steer" else "queue"
             parts=message_parts(req)
             options=req.get("options") or {}
-            if options:
+            if options and any(options.get(k) for k in ("provider","model","effort")):
                 if running: raise NativeError("请在会话空闲时修改下一轮模型")
-                selection={"sessionId":sid,"provider":options["provider"],"model":options["model"]}
-                if options.get("effort"): selection["reasoningEffort"]=options["effort"]
-                value=await rpc("session/selectModel",{"request":selection})
-                if any(value.get("selected",{}).get(k)!=v for k,v in selection.items() if k!="sessionId"):
-                    raise NativeError("原生模型选择与请求不一致，请核对模型")
+                prov = options.get("provider")
+                mod = options.get("model")
+                if not prov or not mod:
+                    msel = (values.get("modelSelection") or {})
+                    cur = msel.get("next") or msel.get("lastUsed") or {}
+                    if not prov or not mod:
+                        cat = await rpc("session/modelCatalog", {})
+                        dflt = (cat or {}).get("default") or {}
+                        prov = prov or cur.get("provider") or dflt.get("provider")
+                        mod = mod or cur.get("model") or dflt.get("model")
+                if prov and mod:
+                    selection={"sessionId":sid,"provider":prov,"model":mod}
+                    if options.get("effort"): selection["reasoningEffort"]=options["effort"]
+                    value=await rpc("session/selectModel",{"request":selection})
+                    if any(value.get("selected",{}).get(k)!=v for k,v in selection.items() if k!="sessionId"):
+                        raise NativeError("原生模型选择与请求不一致，请核对模型")
             await rpc("session/prompt",{"request":{"sessionId":sid,"requestId":str(uuid.uuid4()),
                 "mode":mode,"content":parts}})
             return {"accepted":True,"mode":mode}
@@ -997,7 +1008,11 @@ async def antigravity(req, reuse_http=False):
             _, pair_to_id, _, _, _ = _agy_parse_models(us.get("userStatus"))
             default_id = (((us.get("userStatus") or {}).get("cascadeModelConfigData") or {}).get("defaultOverrideModelConfig") or {}).get("modelOrAlias", {}).get("model", "")
             placeholder = _agy_resolve_placeholder(opts, pair_to_id, default_id)
-            start_body = {"workspaceUris": ["file://" + cwd]}
+            start_body = {
+                "source": "CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT",
+                "trajectoryType": "CORTEX_TRAJECTORY_TYPE_CASCADE",
+                "workspaceUris": ["file://" + cwd],
+            }
             if placeholder:
                 start_body["requestedModel"] = placeholder
             res = await rpc("StartCascade", start_body, timeout=20)

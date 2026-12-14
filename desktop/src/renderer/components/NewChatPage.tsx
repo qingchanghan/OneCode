@@ -217,9 +217,13 @@ export const NewChatPage: React.FC<{ mobile?: boolean }> = ({ mobile = false }) 
     if (selectedModel) {
       opts.model = selectedModel
       if (selectedProvider) opts.provider = selectedProvider
+    } else if (selectedEffort && activeModel) {
+      opts.model = activeModel.model
+      if (activeModel.provider) opts.provider = activeModel.provider
     }
     if (selectedEffort) opts.effort = selectedEffort
     if (selectedTier) opts.serviceTier = selectedTier
+    if (draft.agent === 'Antigravity') opts.permission = selectedPermission
     const entries = Object.entries(opts).filter(([, v]) => Boolean(v)) as Array<[string, string]>
     return entries.length ? Object.fromEntries(entries) : undefined
   }
