@@ -948,7 +948,44 @@ export const App: React.FC = () => {
 
   const activeSession = sessions.find((s) => sessionKey(s) === selectedKey) || null
   const mobileRightPane = useWorkspaceStore((s) => s.rightPane)
+  const setRightPane = useWorkspaceStore((s) => s.setRightPane)
   const closeNewChat = useWorkspaceStore((s) => s.closeNewChat)
+
+  // Native Android system Back gesture / button integration
+  useEffect(() => {
+    if (!isMobile) return
+    window.__onecodeBack = () => {
+      const st = useWorkspaceStore.getState()
+      if (st.settingsOpen) {
+        st.setSettingsOpen(false)
+        return 'handled'
+      }
+      if (st.pairingOpen) {
+        st.setPairingOpen(false)
+        return 'handled'
+      }
+      if (st.newTeamOpen) {
+        st.closeNewTeamModal()
+        return 'handled'
+      }
+      if (st.rightPane) {
+        setRightPane(null)
+        return 'handled'
+      }
+      if (st.creating) {
+        closeNewChat()
+        return 'handled'
+      }
+      if (mobileScreen === 'chat') {
+        setMobileScreen('list')
+        return 'handled'
+      }
+      return 'exit'
+    }
+    return () => {
+      delete window.__onecodeBack
+    }
+  }, [isMobile, mobileScreen, setRightPane, closeNewChat])
 
   if (isMobile) {
     const showDetail = creating || (mobileScreen === 'chat' && Boolean(activeSession))

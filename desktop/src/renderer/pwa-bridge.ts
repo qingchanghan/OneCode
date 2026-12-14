@@ -171,6 +171,18 @@ function saveDrafts(d: Record<string, string>): void {
   } catch {}
 }
 
+declare global {
+  interface Window {
+    OneCodeNative?: {
+      unpair?: () => void
+      haptic?: () => void
+      copyText?: (text: string) => void
+      openExternal?: (url: string) => void
+    }
+    __onecodeBack?: () => 'handled' | 'exit'
+  }
+}
+
 export function installPwaBridge(): void {
   window.__ONECODE_MOBILE__ = true
 
@@ -252,6 +264,10 @@ export function installPwaBridge(): void {
       localStorage.removeItem(LEGACY_PAIR_STORAGE)
       currentPair = null
       pairPromise = null
+      if (window.OneCodeNative?.unpair) {
+        window.OneCodeNative.unpair()
+        return
+      }
       location.reload()
     })
     btn.addEventListener('click', async () => {
@@ -428,7 +444,11 @@ export function installPwaBridge(): void {
   })
 
   window.__onecodeNative = {
-    haptic: () => {},
+    haptic: () => {
+      try {
+        window.OneCodeNative?.haptic?.()
+      } catch {}
+    },
     openPairing: () => showPairingOverlay()
   }
 
@@ -668,6 +688,10 @@ export function installPwaBridge(): void {
     syncPhoneHost: () => Promise.resolve({ running: true, updated: [] }),
 
     openExternal: async (url) => {
+      if (window.OneCodeNative?.openExternal) {
+        window.OneCodeNative.openExternal(url)
+        return
+      }
       window.open(url, '_blank', 'noopener,noreferrer')
     },
     openFinder: () => Promise.resolve(),
@@ -710,6 +734,10 @@ export function installPwaBridge(): void {
 
     copyText: async (text) => {
       try {
+        if (window.OneCodeNative?.copyText) {
+          window.OneCodeNative.copyText(text)
+          return true
+        }
         await navigator.clipboard.writeText(text)
         return true
       } catch {

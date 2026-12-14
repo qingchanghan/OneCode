@@ -1,13 +1,27 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
+if [ -z "${JAVA_HOME:-}" ]; then
+    for cand in /opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home \
+                /opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home \
+                /opt/homebrew/opt/openjdk/libexec/openjdk.jdk/Contents/Home; do
+        if [ -x "$cand/bin/javac" ]; then
+            export JAVA_HOME="$cand"
+            export PATH="$JAVA_HOME/bin:$PATH"
+            break
+        fi
+    done
+fi
 sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-"$HOME/Library/Android/sdk"}}
 bt="$sdk/build-tools/${ANDROID_BUILD_TOOLS:-34.0.0}"
 platform="$sdk/platforms/android-34/android.jar"
 out=".build/android"
-mkdir -p "$out/classes" "$out/dex" "$out/res/mipmap-xxxhdpi"
-mkdir -p "$out/assets"
-cp mobile/web/* "$out/assets/"
+rm -rf "$out"
+mkdir -p "$out/classes" "$out/dex" "$out/res/mipmap-xxxhdpi" "$out/assets"
+if [ ! -f mobile/pwa/index.html ]; then
+    (cd desktop && npm run build:pwa)
+fi
+cp mobile/pwa/index.html mobile/pwa/mobile.js mobile/pwa/mobile.css mobile/pwa/manifest.webmanifest mobile/pwa/onecode-192.png mobile/pwa/onecode-512.png "$out/assets/"
 cp Sources/HarnessDesk/Resources/AgentIcons/LICENSE.txt "$out/assets/agent-icons-license.txt"
 cp mobile/web/onecode-192.png "$out/res/mipmap-xxxhdpi/onecode.png"
 cp -R android/res/. "$out/res/"
