@@ -34,6 +34,7 @@ import { ChangesPane } from './components/rightpane/ChangesPane'
 import { FilePreviewPane } from './components/rightpane/FilePreviewPane'
 import { InspectorPane } from './components/rightpane/InspectorPane'
 import { NewChatPage } from './components/NewChatPage'
+import { MobileNavStack, MobileSwipeBackSheet } from './components/MobileNavStack'
 import { AddHostModal, PairingModal, QuickSwitcherModal, SettingsModal } from './components/Modals'
 import { NewTeamModal } from './components/team/NewTeamModal'
 import { findTeamForSession, MobileTeamStrip, TeamControlBar } from './components/team/TeamWorkspace'
@@ -686,76 +687,91 @@ const ConversationWorkspace: React.FC<{ session: Session; mobile?: boolean; onBa
         </div>
       )}
 
-      {/* Docked Right Pane: Changes / File Preview / Inspector (full-screen sheet on mobile, drag-resizable on desktop) */}
-      {showRight && (
-        <div
-          style={{
-            width: rightWidth,
-            paddingTop: mobile ? 'env(safe-area-inset-top)' : undefined,
-            paddingBottom: mobile ? 'env(safe-area-inset-bottom)' : undefined
-          }}
-          className="h-full shrink-0 min-w-0 relative flex"
-        >
-          {!rightPaneExpanded && !mobile && (
-            <div
-              onMouseDown={startRightResize}
-              onDoubleClick={() => {
-                if (isInspector) setInspectorWidth(320)
-                else setRightPaneWidth(500, true)
-              }}
-              title="左右拖动调节宽度（双击恢复默认）"
-              className="absolute left-0 top-0 bottom-0 w-[6px] -ml-[3px] z-30 cursor-col-resize group flex justify-center"
-            >
+      {/* Docked Right Pane: Changes / File Preview / Inspector (interactive swipe-back sheet on mobile, drag-resizable on desktop) */}
+      {showRight && (() => {
+        const inner = (
+          <>
+            {!rightPaneExpanded && !mobile && (
               <div
-                className="w-[2px] h-full transition-colors group-hover:bg-[var(--accent)]/50"
-                style={{
-                  background: resizingRight ? 'var(--accent)' : undefined
+                onMouseDown={startRightResize}
+                onDoubleClick={() => {
+                  if (isInspector) setInspectorWidth(320)
+                  else setRightPaneWidth(500, true)
                 }}
-              />
+                title="左右拖动调节宽度（双击恢复默认）"
+                className="absolute left-0 top-0 bottom-0 w-[6px] -ml-[3px] z-30 cursor-col-resize group flex justify-center"
+              >
+                <div
+                  className="w-[2px] h-full transition-colors group-hover:bg-[var(--accent)]/50"
+                  style={{
+                    background: resizingRight ? 'var(--accent)' : undefined
+                  }}
+                />
+              </div>
+            )}
+            <div className="flex-1 min-w-0 h-full">
+              {rightPane.kind === 'changes' ? (
+                <ChangesPane
+                  session={session}
+                  expanded={rightPaneExpanded}
+                  onToggleExpand={() => setRightPaneExpanded(!rightPaneExpanded)}
+                  onSendCodeComment={sendCodeComment}
+                  onClose={() => setRightPane(null)}
+                />
+              ) : rightPane.kind === 'file' ? (
+                <FilePreviewPane
+                  target={rightPane.target}
+                  expanded={rightPaneExpanded}
+                  onToggleExpand={() => setRightPaneExpanded(!rightPaneExpanded)}
+                  onSwitchChanges={() => setRightPane({ kind: 'changes' })}
+                  onSelectComment={(nextIdx) => {
+                    const comments = rightPane.target.comments
+                    if (!comments || !comments[nextIdx]) return
+                    const c = comments[nextIdx]
+                    openFilePreview({
+                      ...rightPane.target,
+                      path: c.file,
+                      line: c.start,
+                      endLine: c.end,
+                      activeCommentIndex: nextIdx
+                    })
+                  }}
+                  onSendCodeComment={sendCodeComment}
+                  onClose={() => setRightPane(null)}
+                />
+              ) : (
+                <InspectorPane
+                  session={session}
+                  owner={owner}
+                  info={info}
+                  metrics={cachedHistory?.metrics}
+                  onClose={() => setRightPane(null)}
+                />
+              )}
             </div>
-          )}
-          <div className="flex-1 min-w-0 h-full">
-          {rightPane.kind === 'changes' ? (
-            <ChangesPane
-              session={session}
-              expanded={rightPaneExpanded}
-              onToggleExpand={() => setRightPaneExpanded(!rightPaneExpanded)}
-              onSendCodeComment={sendCodeComment}
+          </>
+        )
+        if (mobile) {
+          return (
+            <MobileSwipeBackSheet
               onClose={() => setRightPane(null)}
-            />
-          ) : rightPane.kind === 'file' ? (
-            <FilePreviewPane
-              target={rightPane.target}
-              expanded={rightPaneExpanded}
-              onToggleExpand={() => setRightPaneExpanded(!rightPaneExpanded)}
-              onSwitchChanges={() => setRightPane({ kind: 'changes' })}
-              onSelectComment={(nextIdx) => {
-                const comments = rightPane.target.comments
-                if (!comments || !comments[nextIdx]) return
-                const c = comments[nextIdx]
-                openFilePreview({
-                  ...rightPane.target,
-                  path: c.file,
-                  line: c.start,
-                  endLine: c.end,
-                  activeCommentIndex: nextIdx
-                })
+              style={{
+                background: 'var(--canvas)',
+                paddingTop: 'env(safe-area-inset-top)',
+                paddingBottom: 'env(safe-area-inset-bottom)'
               }}
-              onSendCodeComment={sendCodeComment}
-              onClose={() => setRightPane(null)}
-            />
-          ) : (
-            <InspectorPane
-              session={session}
-              owner={owner}
-              info={info}
-              metrics={cachedHistory?.metrics}
-              onClose={() => setRightPane(null)}
-            />
-          )}
+              className="fixed inset-0 z-40 min-w-0 flex"
+            >
+              {inner}
+            </MobileSwipeBackSheet>
+          )
+        }
+        return (
+          <div style={{ width: rightWidth }} className="h-full shrink-0 min-w-0 relative flex">
+            {inner}
           </div>
-        </div>
-      )}
+        )
+      })()}
     </div>
   )
 }
@@ -931,24 +947,49 @@ export const App: React.FC = () => {
   }, [])
 
   const activeSession = sessions.find((s) => sessionKey(s) === selectedKey) || null
+  const mobileRightPane = useWorkspaceStore((s) => s.rightPane)
+  const closeNewChat = useWorkspaceStore((s) => s.closeNewChat)
 
   if (isMobile) {
+    const showDetail = creating || (mobileScreen === 'chat' && Boolean(activeSession))
+    const handlePop = (): void => {
+      if (creating) {
+        closeNewChat()
+      } else {
+        setMobileScreen('list')
+      }
+    }
     return (
       <div className="w-full h-full flex overflow-hidden" style={{ background: 'var(--canvas)', color: 'var(--text-1)' }}>
-        {creating ? (
-          <NewChatPage mobile />
-        ) : mobileScreen === 'chat' && activeSession ? (
-          <ConversationWorkspace
-            key={sessionKey(activeSession)}
-            session={activeSession}
-            mobile
-            onBackMobile={() => setMobileScreen('list')}
-          />
-        ) : (
-          <div className="w-full h-full">
-            <Sidebar searchInputRef={searchInputRef} mobile onSelectMobile={() => setMobileScreen('chat')} />
-          </div>
-        )}
+        <MobileNavStack
+          showDetail={showDetail}
+          blockEdgeBack={Boolean(mobileRightPane)}
+          onPop={handlePop}
+          root={
+            <div className="w-full h-full">
+              <Sidebar
+                searchInputRef={searchInputRef}
+                mobile
+                onSelectMobile={() => {
+                  if (creating) closeNewChat()
+                  setMobileScreen('chat')
+                }}
+              />
+            </div>
+          }
+          detail={
+            creating ? (
+              <NewChatPage mobile />
+            ) : activeSession ? (
+              <ConversationWorkspace
+                key={sessionKey(activeSession)}
+                session={activeSession}
+                mobile
+                onBackMobile={() => setMobileScreen('list')}
+              />
+            ) : null
+          }
+        />
         <SettingsModal />
         <PairingModal />
         <NewTeamModal onSwitchSingle={openGlobalNewChat} />

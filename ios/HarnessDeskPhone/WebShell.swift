@@ -808,6 +808,7 @@ private struct OneCodeWebView: UIViewRepresentable {
 
         let wv = WKWebView(frame: .zero, configuration: config)
         wv.isOpaque = false
+        wv.allowsBackForwardNavigationGestures = false
         wv.backgroundColor = dark ? UIColor(red: 0.047, green: 0.051, blue: 0.067, alpha: 1) : .systemBackground
         wv.scrollView.isScrollEnabled = false
         wv.scrollView.bounces = false
