@@ -803,7 +803,25 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
           </div>
         )}
 
-        <StatusBar metrics={metrics} agent={session.agent} />
+        <StatusBar
+          metrics={
+            info?.activity
+              ? {
+                  ...(metrics || {}),
+                  activity: {
+                    ...info.activity,
+                    ...(metrics?.activity || {}),
+                    decodeMs: metrics?.activity?.decodeMs ?? info.activity.decodeMs,
+                    decodeTokens: metrics?.activity?.decodeTokens ?? info.activity.decodeTokens,
+                    ttftMs: metrics?.activity?.ttftMs ?? info.activity.ttftMs,
+                    ttftSteps: metrics?.activity?.ttftSteps ?? info.activity.ttftSteps,
+                    llmMs: metrics?.activity?.llmMs ?? info.activity.llmMs
+                  }
+                }
+              : metrics
+          }
+          agent={session.agent}
+        />
       </div>
 
       {/* Pasted draft image full-size lightbox */}

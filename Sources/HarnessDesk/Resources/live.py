@@ -1020,11 +1020,45 @@ async def antigravity(req, reuse_http=False):
         if op == "info":
             us = await rpc("GetUserStatus", {})
             models, _, id_to_pair, plan, limits = _agy_parse_models(us.get("userStatus"))
-            cur_model, cur_effort, context = None, None, None
+            cur_model, cur_effort, context, activity = None, None, None, None
             if sid:
                 try:
                     tr = (await rpc("GetCascadeTrajectory", {"cascadeId": sid}, timeout=8)).get("trajectory") or {}
                     gms = tr.get("generatorMetadata") or []
+                    def _dur_ms(val):
+                        if isinstance(val, str) and val.endswith("s"):
+                            try: return float(val[:-1]) * 1000.0
+                            except ValueError: return 0.0
+                        return 0.0
+                    decode_ms = 0.0
+                    decode_tokens = 0
+                    ttft_ms = 0.0
+                    ttft_steps = 0
+                    llm_ms = 0.0
+                    for gm in gms:
+                        cm = gm.get("chatModel") or {}
+                        u = cm.get("usage") or {}
+                        out_tok = int(u.get("outputTokens") or 0)
+                        st_ms = _dur_ms(cm.get("streamingDuration"))
+                        tf_ms = _dur_ms(cm.get("timeToFirstToken"))
+                        if st_ms > 0 and out_tok > 0:
+                            decode_ms += st_ms
+                            decode_tokens += out_tok
+                        if tf_ms > 0:
+                            ttft_ms += tf_ms
+                            ttft_steps += 1
+                        if st_ms > 0 or tf_ms > 0:
+                            llm_ms += st_ms + tf_ms
+                    if decode_tokens > 0 and decode_ms > 0:
+                        activity = {
+                            "decodeMs": round(decode_ms),
+                            "decodeTokens": decode_tokens,
+                            "llmMs": round(llm_ms),
+                            "steps": len(gms),
+                        }
+                        if ttft_steps > 0:
+                            activity["ttftMs"] = round(ttft_ms)
+                            activity["ttftSteps"] = ttft_steps
                     for gm in reversed(gms):
                         cm = gm.get("chatModel") or {}
                         mid = cm.get("model") or (cm.get("usage") or {}).get("model")
@@ -1051,6 +1085,7 @@ async def antigravity(req, reuse_http=False):
                 "plan": plan,
                 "limits": limits,
                 "context": context,
+                "activity": activity,
                 "notes": [],
             }
 

@@ -131,6 +131,7 @@ export interface NativeInfo {
   plan?: string | null
   serviceTier?: string | null
   limits?: LimitWindow[] | null
+  activity?: SessionMetrics['activity']
   goal?: NativeGoal | null
   notes?: string[] | null
 }

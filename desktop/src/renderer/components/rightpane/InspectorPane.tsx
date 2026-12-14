@@ -16,7 +16,17 @@ interface InspectorPaneProps {
 export const InspectorPane: React.FC<InspectorPaneProps> = ({ session, owner, info, metrics, onClose }) => {
   const ctx = metrics?.context
   const tokens = metrics?.tokens
-  const act = metrics?.activity
+  const act = info?.activity
+    ? {
+        ...info.activity,
+        ...(metrics?.activity || {}),
+        decodeMs: metrics?.activity?.decodeMs ?? info.activity.decodeMs,
+        decodeTokens: metrics?.activity?.decodeTokens ?? info.activity.decodeTokens,
+        ttftMs: metrics?.activity?.ttftMs ?? info.activity.ttftMs,
+        ttftSteps: metrics?.activity?.ttftSteps ?? info.activity.ttftSteps,
+        llmMs: metrics?.activity?.llmMs ?? info.activity.llmMs
+      }
+    : metrics?.activity
   const ratio = ctx?.ratio ?? (ctx?.used && ctx?.window ? ctx.used / ctx.window : null)
 
   const Section: React.FC<{ title: string; children: React.ReactNode }> = ({ title, children }) => (
