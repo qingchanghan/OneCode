@@ -1,4 +1,5 @@
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { execFile } from 'node:child_process'
 import { app, BrowserWindow, clipboard, ipcMain, nativeImage, nativeTheme } from 'electron'
@@ -364,6 +365,20 @@ export function registerIpcHandlers(
   ipcMain.handle('native:pickDirectory', (_e, defaultPath?: string) => pickLocalDirectory(getWindow(), defaultPath))
   ipcMain.handle('native:pickImages', () => pickLocalImages(getWindow()))
   ipcMain.handle('native:exportMarkdown', (_e, name: string, content: string) => saveMarkdownExport(getWindow(), name, content))
+  ipcMain.handle('native:getPairUrl', async () => {
+    const dir = path.join(os.homedir(), 'Library', 'Application Support', 'HarnessDeskHost')
+    for (const name of ['pwa-pair.url', 'phone.url']) {
+      const p = path.join(dir, name)
+      try {
+        if (fs.existsSync(p)) {
+          const url = fs.readFileSync(p, 'utf8').trim()
+          if (url) return { url }
+        }
+      } catch {}
+    }
+    return { url: null }
+  })
+
   ipcMain.handle('native:copyText', (_e, text: string) => {
     clipboard.writeText(text)
     return true

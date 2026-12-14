@@ -93,6 +93,7 @@ export interface OneCodeAPI {
   exportMarkdown: (name: string, content: string) => Promise<boolean>
   copyText: (text: string) => Promise<boolean>
   copyImage: (dataUrlOrHttpUrl: string) => Promise<boolean>
+  getPairUrl: () => Promise<{ url: string | null }>
 
   listTeams: (hosts?: string[]) => Promise<AgentTeam[]>
   createTeam: (input: TeamCreateInput) => Promise<AgentTeam>
@@ -166,6 +167,7 @@ const api: OneCodeAPI = {
   exportMarkdown: (n, c) => ipcRenderer.invoke('native:exportMarkdown', n, c),
   copyText: (t) => ipcRenderer.invoke('native:copyText', t),
   copyImage: (src) => ipcRenderer.invoke('native:copyImage', src),
+  getPairUrl: () => ipcRenderer.invoke('native:getPairUrl'),
 
   listTeams: (hosts) => ipcRenderer.invoke('team:list', hosts),
   createTeam: (input) => ipcRenderer.invoke('team:create', input),

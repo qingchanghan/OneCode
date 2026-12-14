@@ -700,6 +700,12 @@ export function installPwaBridge(): void {
       }
     },
 
+    getPairUrl: async () => ({
+      url: currentPair
+        ? `${currentPair.relay}/#${new URLSearchParams({ token: currentPair.token, key: currentPair.key }).toString()}`
+        : null
+    }),
+
     listTeams: async () => {
       const routes = (await fetchMachines()).filter((r) => r.online)
       const all: unknown[] = []

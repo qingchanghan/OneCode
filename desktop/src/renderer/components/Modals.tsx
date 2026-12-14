@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
-import { Bell, Plus, RefreshCw, Search, Server, Trash2, X } from 'lucide-react'
+import QRCode from 'qrcode'
+import { Bell, Check, Copy, Plus, RefreshCw, Search, Server, Trash2, X } from 'lucide-react'
 import { folderName, machineLabel, sessionKey } from '@shared/types'
 import { matchesSessionQuery, relativeStamp, shortTitle } from '@shared/format'
 import { isMobileShell } from '../mobile-bridge'
@@ -452,30 +453,77 @@ export const AddHostModal: React.FC = () => {
 
 export const PairingModal: React.FC = () => {
   const { pairingOpen, setPairingOpen } = useWorkspaceStore()
+  const [pairUrl, setPairUrl] = useState<string | null>(null)
+  const [qrDataUrl, setQrDataUrl] = useState<string | null>(null)
+  const [copied, setCopied] = useState(false)
+
+  useEffect(() => {
+    if (!pairingOpen) return
+    setCopied(false)
+    void window.onecode
+      .getPairUrl()
+      .then(async (res) => {
+        setPairUrl(res.url)
+        if (res.url) {
+          const dataUrl = await QRCode.toDataURL(res.url, { width: 220, margin: 2 })
+          setQrDataUrl(dataUrl)
+        } else {
+          setQrDataUrl(null)
+        }
+      })
+      .catch(() => {
+        setPairUrl(null)
+        setQrDataUrl(null)
+      })
+  }, [pairingOpen])
+
   if (!pairingOpen) return null
   return (
     <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-6" onClick={() => setPairingOpen(false)}>
       <div
-        className="w-[440px] rounded-[14px] border p-5 space-y-3"
+        className="w-[460px] rounded-[14px] border p-5 space-y-3.5"
         style={{ background: 'var(--raised)', borderColor: 'var(--border-strong)', boxShadow: 'var(--shadow-float)' }}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between">
-          <span className="text-[14.5px] font-semibold">连接 iPhone / Android 手机端</span>
+          <span className="text-[14.5px] font-semibold">连接 iPhone / PWA 手机端</span>
           <button onClick={() => setPairingOpen(false)} style={{ color: 'var(--text-3)' }}>
             <X size={15} />
           </button>
         </div>
         <p className="text-[12.5px] leading-relaxed" style={{ color: 'var(--text-2)' }}>
-          OneCode 手机端（iOS / Android / 网页端）通过端到端加密中继与开发机通信，兼容现有 <code className="font-mono">mobile/host.py</code> 与已配对设备。如需同步更新远端开发机的手机服务，请在「设置 → 开发机与远程主机」中点击「同步手机服务」。
+          使用 iPhone 相机扫码即可在 Safari 打开端到端加密网页版（点击「分享 → 添加到主屏幕」即可像原生 App 一样永久使用），也可复制到原生 iOS App 配对。
         </p>
+        {qrDataUrl && pairUrl ? (
+          <div className="flex flex-col items-center gap-3 py-2">
+            <div className="p-2.5 rounded-[12px] bg-white border" style={{ borderColor: 'var(--border)' }}>
+              <img src={qrDataUrl} alt="OneCode 手机配对二维码" className="w-[200px] h-[200px] block" />
+            </div>
+            <button
+              onClick={() => {
+                void window.onecode.copyText(pairUrl)
+                setCopied(true)
+                setTimeout(() => setCopied(false), 2000)
+              }}
+              className="h-8 px-3.5 rounded-[8px] border inline-flex items-center gap-1.5 text-[12.5px] font-medium hover:bg-[var(--hover)]"
+              style={{ borderColor: 'var(--border-strong)', color: copied ? 'var(--ok)' : 'var(--text-1)' }}
+            >
+              {copied ? <Check size={13} /> : <Copy size={13} />}
+              <span>{copied ? '已复制配对链接（含 token 与 key）' : '复制完整配对链接'}</span>
+            </button>
+          </div>
+        ) : (
+          <p className="text-[12px] px-3 py-2 rounded-[8px]" style={{ background: 'var(--subtle)', color: 'var(--text-3)' }}>
+            本机未检测到保存的配对链接文件（~/Library/Application Support/HarnessDeskHost/pwa-pair.url）。如需同步远端开发机的手机服务，请在「设置 → 开发机与远程主机」点击「同步手机服务」。
+          </p>
+        )}
         <div className="flex justify-end">
           <button
             onClick={() => setPairingOpen(false)}
             className="px-4 h-8 rounded-[8px] text-[12.5px] font-medium"
             style={{ background: 'var(--accent)', color: 'var(--accent-fg)' }}
           >
-            知道了
+            完成
           </button>
         </div>
       </div>

@@ -133,6 +133,7 @@ if (!window.onecode && window.webkit?.messageHandlers?.onecode) {
     exportMarkdown: (n, c) => invoke('native:exportMarkdown', n, c),
     copyText: (t) => invoke('native:copyText', t),
     copyImage: (src) => invoke('native:copyImage', src),
+    getPairUrl: () => Promise.resolve({ url: null }),
 
     listTeams: (hosts) => invoke('team:list', hosts),
     createTeam: (input) => invoke('team:create', input),

@@ -42,8 +42,18 @@ class Relay:
         value = req.headers.get("Authorization", "")
         scheme, _, token = value.partition(" ")
         digest = hashlib.sha256(token.encode()).hexdigest()
-        if scheme != "Bearer" or not hmac.compare_digest(digest, expected):
+        allowed = [expected] if isinstance(expected, str) else list(expected)
+        if scheme != "Bearer" or not any(hmac.compare_digest(digest, item) for item in allowed if isinstance(item, str)):
             raise web.HTTPUnauthorized()
+
+    def phone_digests(self):
+        items = []
+        if isinstance(self.keys.get("phone"), str):
+            items.append(self.keys["phone"])
+        for extra in (self.keys.get("phones") or []):
+            if isinstance(extra, str):
+                items.append(extra)
+        return items
 
     async def connect(self, req):
         target=req.query.get("target","default")
@@ -72,12 +82,12 @@ class Relay:
         return ws
 
     async def machines(self,req):
-        self.authorize(req,self.keys["phone"])
+        self.authorize(req,self.phone_digests())
         return web.json_response({"hosts":[{"id":k,"name":v.get("name",k),"online":k in self.hosts}
             for k,v in self.routes.items()]})
 
     async def exchange(self, req):
-        self.authorize(req, self.keys["phone"])
+        self.authorize(req, self.phone_digests())
         ws = self.hosts.get(req.query.get("target","default"))
         if ws is None or ws.closed:
             raise web.HTTPServiceUnavailable(text="开发机离线")
