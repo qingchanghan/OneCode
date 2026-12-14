@@ -108,7 +108,24 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef, mobile = false
 
   const [filterOpen, setFilterOpen] = useState(false)
   const [hostsOpen, setHostsOpen] = useState(false)
-  const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(new Set())
+  const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem('onecode.collapsedGroups.v1') || '[]')
+      if (Array.isArray(saved)) return new Set(saved.filter((x): x is string => typeof x === 'string'))
+    } catch {}
+    return new Set()
+  })
+  const toggleCollapsedGroup = (id: string): void => {
+    setCollapsedGroups((prev) => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      try {
+        localStorage.setItem('onecode.collapsedGroups.v1', JSON.stringify(Array.from(next)))
+      } catch {}
+      return next
+    })
+  }
   const [recentLimit, setRecentLimit] = useState(120)
   const [quotasOpen, setQuotasOpen] = useState(false)
   const [quotaSnap, setQuotaSnap] = useState<QuotaSnapshot | null>(null)
@@ -319,14 +336,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef, mobile = false
 
   const renderGroupNode = (node: SessionGroupNode, depth: number): React.ReactNode => {
     const collapsed = collapsedGroups.has(node.id)
-    const toggle = (): void => {
-      setCollapsedGroups((prev) => {
-        const next = new Set(prev)
-        if (next.has(node.id)) next.delete(node.id)
-        else next.add(node.id)
-        return next
-      })
-    }
+    const toggle = (): void => toggleCollapsedGroup(node.id)
     return (
       <div key={node.id} className="mb-0.5">
         <button
@@ -720,21 +730,26 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef, mobile = false
         {/* Agent Teams collapsible Lead -> Worker -> Sub-agent tree cards */}
         {teams.length > 0 && !search.trim() && (
           <div className="mb-2.5 space-y-1.5">
-            <div className="px-2.5 py-1 flex items-center gap-1.5 text-[11px] font-semibold" style={{ color: 'var(--accent)' }}>
+            <button
+              type="button"
+              onClick={() => toggleCollapsedGroup('section:teams')}
+              className="w-full px-2 py-1 rounded-[6px] flex items-center gap-1.5 text-[11px] font-semibold hover:bg-[var(--hover)]"
+              style={{ color: 'var(--accent)' }}
+            >
+              <ChevronRight
+                size={11}
+                style={{
+                  transform: collapsedGroups.has('section:teams') ? undefined : 'rotate(90deg)',
+                  transition: 'transform 120ms ease'
+                }}
+              />
               <Users size={11} />
               <span>Agent Teams ({teams.length})</span>
-            </div>
-            {teams.map((team) => {
-              const collapsed = collapsedGroups.has(`team:${team.id}`)
-              const toggleTeam = (): void => {
-                setCollapsedGroups((prev) => {
-                  const next = new Set(prev)
-                  const tid = `team:${team.id}`
-                  if (next.has(tid)) next.delete(tid)
-                  else next.add(tid)
-                  return next
-                })
-              }
+            </button>
+            {!collapsedGroups.has('section:teams') &&
+              teams.map((team) => {
+                const collapsed = collapsedGroups.has(`team:${team.id}`)
+                const toggleTeam = (): void => toggleCollapsedGroup(`team:${team.id}`)
               const leadNode = team.nodes.find((n) => n.depth === 0)
               const childrenByParent = new Map<string, typeof team.nodes>()
               for (const n of team.nodes) {
@@ -794,6 +809,14 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef, mobile = false
                       >
                         {isLead ? team.title : node.alias}
                       </span>
+                      {isLead && collapsed && team.nodes.length > 1 && (
+                        <span
+                          className="px-1.5 py-0.5 rounded-full text-[9.5px] tabular-nums shrink-0"
+                          style={{ background: 'var(--subtle)', color: 'var(--text-3)' }}
+                        >
+                          +{team.nodes.length - 1}
+                        </span>
+                      )}
                       {isLead ? (
                         <span
                           className="px-1.5 py-0.5 rounded-[4px] text-[9.5px] font-semibold shrink-0"
