@@ -481,6 +481,9 @@ final class MobileWebBridge: NSObject, ObservableObject, WKScriptMessageHandler,
             return try await relayForHost(host).callRaw(["op": "info", "agent": p["agent"] ?? "", "id": p["id"] ?? ""])
 
         case "live:quotas":
+            guard let base = model.relay else {
+                return ["fetchedAt": Int(Date().timeIntervalSince1970), "items": []]
+            }
             let routes = (try? await base.machines().filter(\.online)) ?? []
             var byAgent: [String: [String: Any]] = [:]
             for route in routes {
