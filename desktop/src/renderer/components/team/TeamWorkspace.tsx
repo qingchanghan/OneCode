@@ -306,6 +306,7 @@ export const MobileTeamStrip: React.FC<{
   const { runningKeys, pendingQuestionKeys } = useWorkspaceStore()
   return (
     <div
+      data-no-swipe-back="true"
       className="px-3 py-1.5 border-b flex items-center gap-1.5 overflow-x-auto shrink-0"
       style={{ borderColor: 'var(--border)', background: 'var(--shelf)' }}
     >

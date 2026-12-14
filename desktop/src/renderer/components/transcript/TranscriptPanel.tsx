@@ -740,6 +740,7 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
       {/* Image Lightbox Modal */}
       {lightbox && (
         <div
+          data-no-swipe-back="true"
           className="fixed inset-0 z-50 bg-black/75 flex flex-col items-center justify-center p-8"
           onClick={() => setLightbox(null)}
         >

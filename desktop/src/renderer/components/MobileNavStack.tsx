@@ -6,6 +6,39 @@ const PARALLAX_PCT = 26
 const MAX_SCRIM = 0.28
 const SPRING_CURVE = 'cubic-bezier(0.32, 0.72, 0, 1)'
 
+/**
+ * Determine whether a touch starting at `target` may trigger full-screen swipe-back.
+ * Respects interactive inputs, text selections, Lightboxes / explicit opt-out regions,
+ * and horizontally scrolled code blocks / tables / diffs (`scrollLeft > 2`).
+ */
+function canStartSwipeFromTarget(target: EventTarget | null, isEdge: boolean, stopAt: HTMLElement): boolean {
+  if (!(target instanceof Element)) return isEdge
+
+  // Never hijack while the user is actively manipulating a text selection
+  try {
+    const sel = window.getSelection()
+    if (sel && !sel.isCollapsed && sel.toString().length > 0) return false
+  } catch {}
+
+  let el: Element | null = target
+  while (el && el !== stopAt) {
+    if (el.hasAttribute('data-no-swipe-back')) return false
+    if (!isEdge) {
+      const tag = el.tagName
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'OPTION') return false
+      if (el instanceof HTMLElement && (el.isContentEditable || el.classList.contains('cm-editor'))) return false
+      // If inside a horizontally scrolled container (code block / table / diff / tab strip),
+      // yield to horizontal scroll until it has returned to the left edge (`scrollLeft <= 2`).
+      if (el.scrollWidth > el.clientWidth + 4 && el.scrollLeft > 2) {
+        const ox = window.getComputedStyle(el).overflowX
+        if (ox === 'auto' || ox === 'scroll') return false
+      }
+    }
+    el = el.parentElement
+  }
+  return true
+}
+
 interface MobileNavStackProps {
   /** Whether the detail screen (chat / new-chat) is currently pushed on top of the root list. */
   showDetail: boolean
@@ -17,10 +50,12 @@ interface MobileNavStackProps {
 }
 
 /**
- * Apple UINavigationController-style 2-layer interactive navigation stack for iOS & PWA:
+ * Apple UINavigationController + Telegram-style full-screen interactive navigation stack for iOS & PWA:
  * - Keeps the root Sidebar permanently mounted underneath (preserves exact scroll position).
  * - Smooth GPU-composited parallax push/pop transitions (`cubic-bezier(0.32, 0.72, 0, 1)`).
- * - 120Hz finger-tracking left-edge swipe-back (`x <= 38px`) with velocity flick + haptic feedback.
+ * - 120Hz finger-tracking swipe-back from BOTH the left edge (`<= 38px`, sensitive) AND anywhere
+ *   across the screen (stricter horizontal lock + automatic yield to scrolled code blocks, tables,
+ *   text selection, composer inputs, and full-screen Lightboxes).
  */
 export const MobileNavStack: React.FC<MobileNavStackProps> = ({
   showDetail,
@@ -65,13 +100,14 @@ export const MobileNavStack: React.FC<MobileNavStackProps> = ({
     }
   }, [showDetail])
 
-  // Native non-passive touch listeners so edge drag runs at 120Hz with zero React re-renders
+  // Native non-passive touch listeners so drag runs at 120Hz with zero React re-renders
   useEffect(() => {
     const el = containerRef.current
     if (!el) return
 
     let tracking = false
     let engaged = false
+    let isEdge = false
     let startX = 0
     let startY = 0
     let lastX = 0
@@ -83,9 +119,11 @@ export const MobileNavStack: React.FC<MobileNavStackProps> = ({
       const { showDetail: active, blockEdgeBack: blocked } = propsRef.current
       if (!active || blocked || poppingRef.current || e.touches.length !== 1) return
       const t = e.touches[0]
-      if (t.clientX > EDGE_ZONE_PX) return
+      const edge = t.clientX <= EDGE_ZONE_PX
+      if (!canStartSwipeFromTarget(e.target, edge, el)) return
       tracking = true
       engaged = false
+      isEdge = edge
       startX = lastX = t.clientX
       startY = t.clientY
       lastTime = performance.now()
@@ -100,8 +138,10 @@ export const MobileNavStack: React.FC<MobileNavStackProps> = ({
       const dy = t.clientY - startY
 
       if (!engaged) {
-        if (Math.hypot(dx, dy) < 8) return
-        if (dx > 0 && dx > Math.abs(dy) * 1.15) {
+        const minDist = isEdge ? 8 : 14
+        const ratio = isEdge ? 1.15 : 1.85
+        if (Math.hypot(dx, dy) < minDist) return
+        if (dx > 0 && dx > Math.abs(dy) * ratio) {
           engaged = true
           // Dismiss iOS software keyboard smoothly when starting back swipe
           const active = document.activeElement as HTMLElement | null
@@ -139,7 +179,7 @@ export const MobileNavStack: React.FC<MobileNavStackProps> = ({
       if (!wasEngaged) return
 
       const dx = Math.max(0, lastX - startX)
-      const shouldPop = dx > width * 0.28 || (vx > 0.35 && dx > 38)
+      const shouldPop = dx > width * 0.28 || (vx > 0.35 && dx > 42)
 
       const dur = shouldPop ? 220 : 240
       const trans = `transform ${dur}ms ${SPRING_CURVE}`
@@ -218,8 +258,8 @@ export const MobileNavStack: React.FC<MobileNavStackProps> = ({
 }
 
 /**
- * Interactive left-edge swipe-back wrapper for nested full-screen mobile sheets
- * (e.g. Git Changes / File Preview / Session Inspector pushed over a mobile conversation).
+ * Interactive full-screen swipe-back wrapper for nested mobile sheets
+ * (Git Changes / File Preview / Session Inspector pushed over a mobile conversation).
  */
 export const MobileSwipeBackSheet: React.FC<{
   onClose: () => void
@@ -244,6 +284,7 @@ export const MobileSwipeBackSheet: React.FC<{
 
     let tracking = false
     let engaged = false
+    let isEdge = false
     let startX = 0
     let startY = 0
     let lastX = 0
@@ -254,9 +295,11 @@ export const MobileSwipeBackSheet: React.FC<{
     const onStart = (e: TouchEvent): void => {
       if (e.touches.length !== 1) return
       const t = e.touches[0]
-      if (t.clientX > EDGE_ZONE_PX) return
+      const edge = t.clientX <= EDGE_ZONE_PX
+      if (!canStartSwipeFromTarget(e.target, edge, el)) return
       tracking = true
       engaged = false
+      isEdge = edge
       startX = lastX = t.clientX
       startY = t.clientY
       lastTime = performance.now()
@@ -270,8 +313,10 @@ export const MobileSwipeBackSheet: React.FC<{
       const dx = t.clientX - startX
       const dy = t.clientY - startY
       if (!engaged) {
-        if (Math.hypot(dx, dy) < 8) return
-        if (dx > 0 && dx > Math.abs(dy) * 1.15) {
+        const minDist = isEdge ? 8 : 14
+        const ratio = isEdge ? 1.15 : 1.85
+        if (Math.hypot(dx, dy) < minDist) return
+        if (dx > 0 && dx > Math.abs(dy) * ratio) {
           engaged = true
           el.style.transition = 'none'
         } else {
@@ -296,7 +341,7 @@ export const MobileSwipeBackSheet: React.FC<{
       engaged = false
       if (!wasEngaged) return
       const dx = Math.max(0, lastX - startX)
-      const shouldClose = dx > width * 0.28 || (vx > 0.35 && dx > 38)
+      const shouldClose = dx > width * 0.28 || (vx > 0.35 && dx > 42)
       el.style.transition = `transform 220ms ${SPRING_CURVE}`
       if (shouldClose) {
         triggerHaptic('light')
