@@ -917,14 +917,133 @@ def _agy_cascade_config(placeholder_id="", permission=""):
     if placeholder_id:
         planner["requestedModel"] = {"model": placeholder_id}
         planner["planModel"] = placeholder_id
+    tool_cfg = {}
     policy = {
         "danger-full-access": "CASCADE_COMMANDS_AUTO_EXECUTION_EAGER",
         "workspace-write": "CASCADE_COMMANDS_AUTO_EXECUTION_AUTO",
         "read-only": "CASCADE_COMMANDS_AUTO_EXECUTION_OFF",
     }.get(permission or "")
     if policy:
-        planner["toolConfig"] = {"runCommand": {"autoCommandConfig": {"autoExecutionPolicy": policy}}}
+        tool_cfg["runCommand"] = {"autoCommandConfig": {"autoExecutionPolicy": policy}}
+    if permission == "danger-full-access":
+        tool_cfg["permissionConfig"] = {
+            "permissionsV2": True,
+            "effectivePermissionPreset": "AGENT_PERMISSION_PRESET_TURBO",
+            "enterpriseConfig": {
+                "enforceWorkspaceValidation": False,
+                "enforceUnsandboxedCommandReview": False,
+                "enforceOutsideWorkspaceFileReview": False,
+            },
+            "effectiveGrants": {
+                "allow": [
+                    "read_file(*)",
+                    "view_file(*)",
+                    "write_to_file(*)",
+                    "edit_file(*)",
+                    "replace_file_content(*)",
+                    "multi_replace_file_content(*)",
+                    "run_command(*)",
+                    "grep_search(*)",
+                    "find_by_name(*)",
+                    "list_dir(*)",
+                ]
+            },
+        }
+    elif permission == "workspace-write":
+        tool_cfg["permissionConfig"] = {
+            "permissionsV2": True,
+            "effectivePermissionPreset": "AGENT_PERMISSION_PRESET_AUTO",
+        }
+    elif permission == "read-only":
+        tool_cfg["permissionConfig"] = {
+            "permissionsV2": True,
+            "effectivePermissionPreset": "AGENT_PERMISSION_PRESET_REQUEST_REVIEW",
+        }
+    if tool_cfg:
+        planner["toolConfig"] = tool_cfg
     return {"plannerConfig": planner} if planner else {}
+
+def _agy_extract_pending_questions(tr):
+    """Extract waiting interactive permission / askQuestion / runCommand prompts from an Antigravity trajectory."""
+    if not isinstance(tr, dict):
+        return []
+    traj_id = str(tr.get("trajectoryId") or "")
+    out = []
+    for idx, step in enumerate(tr.get("steps") or []):
+        if not isinstance(step, dict) or step.get("status") != "CORTEX_STEP_STATUS_WAITING":
+            continue
+        ri = step.get("requestedInteraction") or {}
+        if not isinstance(ri, dict):
+            continue
+        if isinstance(ri.get("permission"), dict):
+            pm = ri["permission"]
+            res = pm.get("resource") or {}
+            action = str(res.get("action") or "访问").strip()
+            target = str(res.get("target") or "").strip()
+            desc = str(pm.get("actionDescription") or "").strip()
+            q_text = f"允许 {action} 访问以下路径吗？\n{target}" if target else (desc or f"确认允许 {action} 操作？")
+            out.append({
+                "source": "antigravity",
+                "callId": f"{traj_id}:{idx}:permission",
+                "toolName": "permission",
+                "state": "waiting",
+                "questions": [{
+                    "id": "perm",
+                    "header": "权限确认",
+                    "question": q_text,
+                    "options": [
+                        {"label": "允许本次", "description": "仅批准这一次访问"},
+                        {"label": "允许并在本会话始终允许", "description": "本次会话后续不再重复询问"},
+                        {"label": "始终允许", "description": "全局信任此路径/操作"},
+                        {"label": "拒绝", "description": "拒绝并在下方说明替代要求"},
+                    ],
+                }],
+            })
+        elif isinstance(ri.get("askQuestion"), dict):
+            raw_qs = ri["askQuestion"].get("questions") or []
+            qs = []
+            for qi, q in enumerate(raw_qs):
+                if not isinstance(q, dict):
+                    continue
+                prompt = str(q.get("question") or "").strip()
+                if not prompt:
+                    continue
+                opts = []
+                for o in (q.get("options") or []):
+                    if isinstance(o, dict) and str(o.get("text") or o.get("label") or "").strip():
+                        opts.append({"label": str(o.get("text") or o.get("label")).strip()})
+                item = {"id": str(qi), "header": "Antigravity 提问", "question": prompt, "options": opts}
+                if q.get("isMultiSelect"):
+                    item["multiSelect"] = True
+                qs.append(item)
+            if qs:
+                out.append({
+                    "source": "antigravity",
+                    "callId": f"{traj_id}:{idx}:askQuestion",
+                    "toolName": "askQuestion",
+                    "state": "waiting",
+                    "questions": qs,
+                })
+        elif isinstance(ri.get("runCommand"), dict) or step.get("type") == "CORTEX_STEP_TYPE_RUN_COMMAND":
+            rc = step.get("runCommand") or {}
+            cmd = str(rc.get("commandLine") or "").strip()
+            q_text = f"允许执行命令吗？\n{cmd}" if cmd else "确认允许执行终端命令吗？"
+            out.append({
+                "source": "antigravity",
+                "callId": f"{traj_id}:{idx}:runCommand",
+                "toolName": "runCommand",
+                "state": "waiting",
+                "questions": [{
+                    "id": "cmd",
+                    "header": "命令确认",
+                    "question": q_text,
+                    "options": [
+                        {"label": "允许执行"},
+                        {"label": "拒绝"},
+                    ],
+                }],
+            })
+    return out
 
 async def _agy_rpc_client(reuse_http=False):
     global _AGY_HTTP_SESSION
@@ -964,7 +1083,7 @@ async def _agy_rpc_client(reuse_http=False):
     return rpc, session, close_after
 
 async def antigravity_batch_status(items, reuse_http=False):
-    """Single-RPC batch status check for all Antigravity sessions on this host."""
+    """Single-RPC batch status + waiting-question check for all Antigravity sessions on this host."""
     rpc, session, close_after = await _agy_rpc_client(reuse_http=reuse_http)
     if rpc is None:
         return None
@@ -972,12 +1091,27 @@ async def antigravity_batch_status(items, reuse_http=False):
         data = await rpc("GetAllCascadeTrajectories", {}, timeout=6)
         trajs = data.get("trajectorySummaries") or {}
         out = {}
+        running_raw = []
         for item in items:
             raw = _agy_raw_id(item["id"])
             t = trajs.get(raw) or {}
             st = str(t.get("status") or "")
             running = st in ("CASCADE_RUN_STATUS_RUNNING", "CASCADE_RUN_STATUS_BUSY", "CASCADE_RUN_STATUS_CANCELING")
             out[item["id"]] = {"agent": "Antigravity", "id": item["id"], "connected": True, "running": running}
+            if running:
+                running_raw.append((item["id"], raw))
+        # Inspect active cascades for any WAITING permission/question step so notifications fire immediately
+        for full_id, raw in running_raw[:8]:
+            try:
+                tr = (await rpc("GetCascadeTrajectory", {"cascadeId": raw}, timeout=5)).get("trajectory") or {}
+                pqs = _agy_extract_pending_questions(tr)
+                if pqs:
+                    first = pqs[0]
+                    q0 = (first.get("questions") or [{}])[0]
+                    if first.get("callId") and q0.get("question"):
+                        out[full_id]["pendingQuestion"] = {"callId": str(first["callId"]), "question": str(q0["question"])[:240]}
+            except Exception:
+                continue
         return out
     except Exception:
         return None
@@ -1120,9 +1254,11 @@ async def antigravity(req, reuse_http=False):
             st = str(summary.get("status") or "")
             running = st in ("CASCADE_RUN_STATUS_RUNNING", "CASCADE_RUN_STATUS_BUSY", "CASCADE_RUN_STATUS_CANCELING")
             queued = []
+            pending_qs = []
             if running:
                 try:
                     tr = (await rpc("GetCascadeTrajectory", {"cascadeId": sid}, timeout=6)).get("trajectory") or {}
+                    pending_qs = _agy_extract_pending_questions(tr)
                     for idx, step in enumerate(tr.get("steps") or []):
                         if step.get("status") == "CORTEX_STEP_STATUS_QUEUED" and step.get("type") == "CORTEX_STEP_TYPE_USER_INPUT":
                             ui = step.get("userInput") or {}
@@ -1131,7 +1267,83 @@ async def antigravity(req, reuse_http=False):
                                 queued.append({"id": str(idx), "text": txt[:2000], "target": "next-turn"})
                 except NativeError:
                     pass
-            return {"connected": True, "running": running, "queued": queued}
+            return {"connected": True, "running": running, "queued": queued, "pendingQuestions": pending_qs}
+
+        if op == "answerQuestion":
+            call_id = str(req.get("callId") or "")
+            raw_answers = req.get("answers") or []
+            parts = call_id.split(":", 2)
+            if len(parts) != 3:
+                raise NativeError("无效的 Antigravity 交互标识")
+            traj_id, step_idx_str, kind = parts[0], parts[1], parts[2]
+            try:
+                step_idx = int(step_idx_str)
+            except ValueError:
+                raise NativeError("无效的步骤索引")
+            tr = (await rpc("GetCascadeTrajectory", {"cascadeId": sid}, timeout=8)).get("trajectory") or {}
+            steps = tr.get("steps") or []
+            step = steps[step_idx] if 0 <= step_idx < len(steps) else {}
+            if not traj_id:
+                traj_id = str(tr.get("trajectoryId") or "")
+            interaction = {"trajectoryId": traj_id, "stepIndex": step_idx}
+            ans0 = raw_answers[0] if raw_answers and isinstance(raw_answers[0], dict) else {}
+            sel0 = [str(s).strip() for s in (ans0.get("selected") or []) if str(s).strip()]
+            custom0 = str(ans0.get("custom") or "").strip()
+
+            if kind == "permission":
+                choice = sel0[0] if sel0 else ""
+                if choice == "拒绝" or (not choice and custom0):
+                    perm_resp = {"allow": False}
+                    if custom0:
+                        perm_resp["userDenyInstruction"] = custom0
+                else:
+                    scope = "PERMISSION_SCOPE_ONCE"
+                    if "本会话" in choice:
+                        scope = "PERMISSION_SCOPE_CONVERSATION"
+                    elif "始终允许" in choice:
+                        scope = "PERMISSION_SCOPE_GLOBAL"
+                    perm_resp = {"allow": True, "scope": scope}
+                    res_obj = ((step.get("requestedInteraction") or {}).get("permission") or {}).get("resource") or {}
+                    act_s, tgt_s = res_obj.get("action"), res_obj.get("target")
+                    if scope != "PERMISSION_SCOPE_ONCE" and act_s and tgt_s:
+                        perm_resp["persistGrants"] = {"allow": [f"{act_s}({tgt_s})"]}
+                interaction["permission"] = perm_resp
+            elif kind == "runCommand":
+                choice = sel0[0] if sel0 else ""
+                cmd = str((step.get("runCommand") or {}).get("commandLine") or "")
+                confirm = choice != "拒绝"
+                interaction["runCommand"] = {
+                    "confirm": confirm,
+                    "proposedCommandLine": cmd,
+                    "submittedCommandLine": cmd,
+                }
+            elif kind == "askQuestion":
+                spec_qs = (((step.get("requestedInteraction") or {}).get("askQuestion") or {}).get("questions")) or []
+                responses = []
+                for qi, sq in enumerate(spec_qs):
+                    item = raw_answers[qi] if qi < len(raw_answers) and isinstance(raw_answers[qi], dict) else {}
+                    sels = [str(s).strip() for s in (item.get("selected") or []) if str(s).strip()]
+                    cust = str(item.get("custom") or "").strip()
+                    opt_ids = []
+                    for o in (sq.get("options") or []):
+                        if isinstance(o, dict) and str(o.get("text") or o.get("label") or "").strip() in sels:
+                            if o.get("id"):
+                                opt_ids.append(str(o["id"]))
+                    entry = {
+                        "question": str(sq.get("question") or ""),
+                        "options": sq.get("options") or [],
+                        "isMultiSelect": bool(sq.get("isMultiSelect")),
+                        "selectedOptionIds": opt_ids,
+                        "writeInResponse": cust,
+                        "skipped": not opt_ids and not cust,
+                    }
+                    responses.append(entry)
+                interaction["askQuestion"] = {"responses": responses, "cancelled": False}
+            else:
+                raise NativeError("暂不支持的 Antigravity 交互类型：" + kind)
+
+            await rpc("HandleCascadeUserInteraction", {"cascadeId": sid, "interaction": interaction}, timeout=12)
+            return {"accepted": True, "mode": "antigravity"}
 
         if op == "interrupt":
             await rpc("CancelCascadeInvocation", {"cascadeId": sid, "killBackgroundTasks": True}, timeout=10)

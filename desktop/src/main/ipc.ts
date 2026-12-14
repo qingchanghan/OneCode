@@ -289,7 +289,20 @@ export function registerIpcHandlers(
       }
       if (params.options && Object.values(params.options).some(Boolean)) req.options = params.options
       if (params.expectedTurnId) req.expectedTurnId = params.expectedTurnId
-      return pool.liveChannel(params.host).call(req, 45_000)
+      const res = await pool.liveChannel(params.host).call(req, 45_000)
+      const cached = store.getCachedSessions().find((s) => s.host === params.host && s.agent === params.agent && s.id === params.id)
+      watcher.observe(
+        cached || {
+          host: params.host,
+          agent: params.agent,
+          id: params.id,
+          title: params.text.slice(0, 80) || params.agent,
+          project: '',
+          updated: Date.now()
+        },
+        true
+      )
+      return res
     }
   )
 

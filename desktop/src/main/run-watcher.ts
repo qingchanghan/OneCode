@@ -335,22 +335,26 @@ export class RunWatcher extends EventEmitter {
     const key = sessionKey(session)
     const cfg = this.settings.getSettings()
     if (cfg.notifyQuestions === false) return
-    if (this.isActivelyViewing(key)) return
+    const viewingNow = this.isActivelyViewing(key)
 
     const showPreview = cfg.notifyPreview !== false
     const title = `❓ ${shortTitle(session)}`
     const subtitle = `${session.agent} · ${machineLabel(session.host)} 等待你的回答`
     const body = showPreview ? cleanSummary(question) || 'Agent 正在等待你的确认' : '收到一条新的 Agent 提问，点击回答'
 
-    this.showDesktopNotification({
-      title,
-      subtitle,
-      body,
-      silent: cfg.notifySound === false,
-      sessionKey: key,
-      critical: true
-    })
+    // Show Mac banner + sound whenever user isn't staring at this exact session
+    if (!viewingNow) {
+      this.showDesktopNotification({
+        title,
+        subtitle,
+        body,
+        silent: cfg.notifySound === false,
+        sessionKey: key,
+        critical: true
+      })
+    }
 
+    // Always push question alerts to configured remote Webhooks (Bark / WeChat) so stepping away from Mac still notifies iPhone!
     if (cfg.notifyWebhooks?.length) {
       void dispatchWebhooks(cfg.notifyWebhooks, {
         event: 'question_asked',
