@@ -1155,17 +1155,31 @@ async def antigravity(req, reuse_http=False):
                 raise NativeError("请输入消息或图片")
             opts = req.get("options") or {}
             placeholder = ""
-            if opts.get("model") or opts.get("effort"):
+            perm = opts.get("permission") or ""
+            if opts.get("model") or opts.get("effort") or perm:
                 try:
                     us = await rpc("GetUserStatus", {})
                     _, pair_to_id, _, _, _ = _agy_parse_models(us.get("userStatus"))
-                    placeholder = _agy_resolve_placeholder(opts, pair_to_id)
+                    default_id = (((us.get("userStatus") or {}).get("cascadeModelConfigData") or {}).get("defaultOverrideModelConfig") or {}).get("modelOrAlias", {}).get("model", "")
+                    fallback_id = default_id
+                    if not opts.get("model") and not opts.get("effort"):
+                        try:
+                            tr = (await rpc("GetCascadeTrajectory", {"cascadeId": sid}, timeout=6)).get("trajectory") or {}
+                            for gm in reversed(tr.get("generatorMetadata") or []):
+                                mid = (gm.get("chatModel") or {}).get("model")
+                                if mid:
+                                    fallback_id = mid
+                                    break
+                        except NativeError:
+                            pass
+                    placeholder = _agy_resolve_placeholder(opts, pair_to_id, fallback_id)
                 except NativeError:
                     pass
             send_body = {"cascadeId": sid, "items": items}
             if img_payload:
                 send_body["images"] = img_payload
-            cc = _agy_cascade_config(placeholder, opts.get("permission") or "")
+            # Never emit plannerConfig without a valid planModel/requestedModel (otherwise language_server rejects it)
+            cc = _agy_cascade_config(placeholder, perm) if placeholder else {}
             if cc:
                 send_body["cascadeConfig"] = cc
             await rpc("SendUserCascadeMessage", send_body, timeout=20)

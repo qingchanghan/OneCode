@@ -1,5 +1,7 @@
 // This file also runs on SSH hosts through stdin. Keep it self-contained.
 import fs from 'node:fs'
+import http from 'node:http'
+import https from 'node:https'
 import { createRequire } from 'node:module'
 import { spawnSync } from 'node:child_process'
 import {createHash,randomUUID} from 'node:crypto'
@@ -325,6 +327,108 @@ function scanAntigravity() {
     }
   }
 }
+function antigravityLiveRpc(method, body = {}) {
+  const daemonDir = path.join(gemini, 'antigravity', 'daemon')
+  const files = entries(daemonDir).filter(e => e.name.endsWith('.json'))
+    .map(e => { const p = path.join(daemonDir, e.name); try { return { p, m: fs.statSync(p).mtimeMs } } catch { return null } })
+    .filter(Boolean).sort((a, b) => b.m - a.m)
+  let picked = null
+  for (const f of files) {
+    const d = readJSON(f.p)
+    if (!d || !d.csrfToken || (!d.httpsPort && !d.httpPort)) continue
+    if (Number.isInteger(d.pid) && d.pid > 0) {
+      try { process.kill(d.pid, 0) } catch { continue }
+    }
+    picked = d; break
+  }
+  if (!picked) return Promise.resolve(null)
+  const payload = JSON.stringify(body)
+  const isHttps = Boolean(picked.httpsPort)
+  const mod = isHttps ? https : http
+  const opts = {
+    hostname: '127.0.0.1',
+    port: picked.httpsPort || picked.httpPort,
+    path: '/exa.language_server_pb.LanguageServerService/' + method,
+    method: 'POST',
+    timeout: 6000,
+    ...(isHttps ? { rejectUnauthorized: false } : {}),
+    headers: {
+      'Content-Type': 'application/json',
+      'Content-Length': Buffer.byteLength(payload),
+      'X-Codeium-Csrf-Token': picked.csrfToken,
+      'Connect-Protocol-Version': '1'
+    }
+  }
+  return new Promise(resolve => {
+    const req = mod.request(opts, res => {
+      const chunks = []
+      res.on('data', c => chunks.push(c))
+      res.on('end', () => {
+        if (res.statusCode !== 200) return resolve(null)
+        try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))) } catch { resolve(null) }
+      })
+    })
+    req.on('error', () => resolve(null))
+    req.on('timeout', () => { req.destroy(); resolve(null) })
+    req.end(payload)
+  })
+}
+
+async function antigravityLiveHistory(id, limit, before) {
+  const rawId = id.replace(/^antigravity(?:-(?:cli|ide))?:/, '')
+  const res = await antigravityLiveRpc('GetCascadeTrajectory', { cascadeId: rawId })
+  const tr = res?.trajectory
+  if (!tr || !Array.isArray(tr.steps)) return null
+  const all = []
+  let turns = 0
+  const push = (kind, txt, activityType, meta = {}, at) => {
+    if (typeof txt !== 'string' || !txt.trim()) return
+    all.push({ kind, text: txt.slice(0, 65536), truncated: txt.length > 65536, ...meta, ...(activityType ? { activityType } : {}), ...(at ? { at } : {}) })
+  }
+  for (const s of tr.steps) {
+    const t = s?.type
+    const at = safeTime(s?.metadata?.createdAt) || undefined
+    if (t === 'CORTEX_STEP_TYPE_USER_INPUT') {
+      turns++
+      const ui = s.userInput || {}
+      const txt = ui.userResponse || (Array.isArray(ui.items) ? ui.items.map(x => x?.text || '').join('\n') : '')
+      push('user', txt.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/)?.[1] || txt, undefined, {}, at)
+    } else if (t === 'CORTEX_STEP_TYPE_PLANNER_RESPONSE') {
+      const pr = s.plannerResponse || {}
+      if (typeof pr.thinking === 'string' && pr.thinking.trim()) push('summary', pr.thinking, 'reasoning', {}, at)
+      const calls = Array.isArray(pr.toolCalls) ? pr.toolCalls : []
+      const reply = pr.response || pr.modifiedResponse || ''
+      if (typeof reply === 'string' && reply.trim()) push('assistant', reply, calls.length ? 'commentary' : undefined, {}, at)
+      for (const c of calls) {
+        const nm = c?.name || 'tool'
+        push('tool', nm, undefined, toolMeta(nm, c?.argumentsJson ?? c?.args ?? c?.arguments, c?.id), at)
+      }
+    } else if (t === 'CORTEX_STEP_TYPE_RUN_COMMAND') {
+      const rc = s.runCommand || {}
+      if (rc.commandLine) push('tool', 'run_command', undefined, toolMeta('run_command', { CommandLine: rc.commandLine, Cwd: rc.cwd }), at)
+      const out = rc.combinedOutput?.full || rc.output || ''
+      if (typeof out === 'string' && out.trim()) push('tool', out, 'result', { toolStatus: s.status === 'CORTEX_STEP_STATUS_ERROR' ? 'failed' : undefined }, at)
+    } else if (t === 'CORTEX_STEP_TYPE_VIEW_FILE') {
+      const vf = s.viewFile || {}
+      if (vf.absolutePathUri || vf.path) push('tool', 'read_file', undefined, toolMeta('read_file', { Path: String(vf.absolutePathUri || vf.path).replace(/^file:\/\//, '') }), at)
+    } else if (t === 'CORTEX_STEP_TYPE_CODE_ACTION') {
+      const ca = s.codeAction || {}
+      const f = String(ca.actionSpec?.targetFile || ca.targetFile || '').replace(/^file:\/\//, '')
+      if (f) push('tool', 'edit', undefined, toolMeta('edit', { TargetFile: f }), at)
+    } else if (t === 'CORTEX_STEP_TYPE_ERROR_MESSAGE') {
+      const em = s.errorMessage?.error || {}
+      const msg = [em.userErrorMessage, em.modelErrorMessage].filter(Boolean).join('\n')
+      if (msg) push('assistant', `⚠️ Antigravity 错误：${msg}`, undefined, {}, at)
+    }
+  }
+  const total = all.length
+  const end = Math.min(total, before)
+  const start = Math.max(0, end - limit)
+  const items = all.slice(start, end)
+  const rev = createHash('sha256').update(JSON.stringify([res.status, total, items.at(-1)?.text?.slice(-120) || ''])).digest('hex')
+  return { items, total, start, revision: rev, warnings: [], todos: [], pendingQuestions: [], metrics: { activity: turns ? { turns } : {} } }
+}
+
 const scanners = {'Codex':scanCodex,'Claude Code':scanClaude,'DeepSeek Harness':scanDsh,'Antigravity':scanAntigravity}
 
 function reportedUsage(agent, record) {
@@ -1335,7 +1439,16 @@ async function handle(request) {
     await scanAgents([request.agent], true)
     file = locations.get(request.agent+'/'+request.id)
   }
-  if (!locations.has(request.agent+'/'+request.id)) throw new Error('会话不在这台主机的索引中')
+  if (!locations.has(request.agent+'/'+request.id)) {
+    if (request.agent === 'Antigravity' && request.op === 'history') {
+      const liveHist = await antigravityLiveHistory(request.id, Number.isInteger(request.limit) ? Math.max(1, Math.min(request.limit, 300)) : 300, Number.isSafeInteger(request.before) && request.before >= 0 ? request.before : Infinity)
+      if (liveHist) {
+        if (request.after && liveHist.revision === request.after) return { unchanged: true, revision: liveHist.revision }
+        return liveHist
+      }
+    }
+    throw new Error('会话不在这台主机的索引中')
+  }
   const daemonMode = process.argv.includes('--daemon') || process.env.ONECODE_DAEMON === '1'
   const revision=request.op==='history'?await sourceRevision(file,request.agent,request.after,daemonMode):undefined
   // Keep the newest page; only public display fields leave the host.
@@ -1343,6 +1456,13 @@ async function handle(request) {
   const items = []
   const before = Number.isSafeInteger(request.before) && request.before >= 0 ? request.before : Infinity
   if (!file || !fs.existsSync(file)) {
+    if (request.agent === 'Antigravity' && request.op === 'history') {
+      const liveHist = await antigravityLiveHistory(request.id, limit, before)
+      if (liveHist) {
+        if (request.after && liveHist.revision === request.after) return { unchanged: true, revision: liveHist.revision }
+        return liveHist
+      }
+    }
     if (request.agent === 'Codex') {
       if (request.op==='search') {
         const found = codexStoredSearch(request.id, request.query.trim().toLowerCase())
