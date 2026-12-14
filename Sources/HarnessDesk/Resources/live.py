@@ -59,6 +59,30 @@ def message_parts(req):
 async def codex_info(rpc, req):
     sid = req["id"]
     info = {"models":[], "notes":[]}
+    # If this thread is already loaded in app-server, `thread/resume` (excludeTurns=True) exposes
+    # its exact live `model`, `reasoningEffort`, and `serviceTier` (which `thread/read` omits!).
+    if sid:
+        try:
+            loaded = set()
+            cursor = None
+            while True:
+                page = await rpc("thread/loaded/list", {"cursor": cursor} if cursor else {})
+                loaded.update(page.get("data") or [])
+                cursor = page.get("nextCursor")
+                if not cursor:
+                    break
+            if sid in loaded:
+                resumed = await rpc("thread/resume", {"threadId": sid, "excludeTurns": True})
+                if isinstance(resumed, dict):
+                    st = resumed.get("serviceTier")
+                    info.update(
+                        model=resumed.get("model"),
+                        effort=resumed.get("reasoningEffort"),
+                        serviceTier=("__standard" if st in (None, "", "default") else st),
+                    )
+        except (NativeError, KeyError, TypeError):
+            pass
+
     for method, params in (("thread/read", {"threadId":sid,"includeTurns":False}),
                            ("config/read", {}),
                            ("thread/goal/get", {"threadId":sid}),
@@ -73,11 +97,16 @@ async def codex_info(rpc, req):
                     raise
             if method=="thread/read":
                 thread=result["thread"]
-                info.update(model=thread.get("model"),effort=thread.get("reasoningEffort"),serviceTier=(thread["serviceTier"] or "__standard") if "serviceTier" in thread else None)
+                if not info.get("model"): info["model"] = thread.get("model")
+                if not info.get("effort"): info["effort"] = thread.get("reasoningEffort")
+                if info.get("serviceTier") is None and "serviceTier" in thread:
+                    st = thread.get("serviceTier")
+                    info["serviceTier"] = "__standard" if st in (None, "", "default") else st
             elif method=="config/read":
                 cfg=result.get("config") or {}
                 if info.get("serviceTier") is None and "service_tier" in cfg:
-                    info["serviceTier"] = cfg.get("service_tier") or "__standard"
+                    st = cfg.get("service_tier")
+                    info["serviceTier"] = "__standard" if st in (None, "", "default") else st
             elif method=="thread/goal/get":
                 goal=result.get("goal")
                 if goal: info["goal"] = {k:goal.get(k) for k in ("objective","status","tokensUsed","tokenBudget")}
@@ -181,7 +210,12 @@ async def new_codex_thread(rpc, cwd, options=None):
     if opts.get("model"):
         params["model"] = opts["model"]
     if "serviceTier" in opts:
-        params["serviceTier"] = None if opts["serviceTier"] == "__standard" else opts["serviceTier"]
+        tier_val = None if opts["serviceTier"] in ("__standard", "default", None, "") else opts["serviceTier"]
+        params["serviceTier"] = tier_val
+        try:
+            await rpc("config/value/write", {"keyPath": "service_tier", "value": tier_val or "default", "mergeStrategy": "replace"})
+        except NativeError:
+            pass
     perm = opts.get("permission") or "danger-full-access"
     if perm == "danger-full-access":
         params["sandbox"] = "danger-full-access"
@@ -428,7 +462,17 @@ async def connected_codex(req):
             if running:raise NativeError("当前轮正在运行，可选择引导当前轮")
             options = req.get("options") or {}
             for field in ("model","effort","serviceTier"):
-                if field in options: args[field]=None if field=="serviceTier" and options[field]=="__standard" else options[field]
+                if field in options:
+                    args[field]=None if field=="serviceTier" and options[field] in ("__standard","default","",None) else options[field]
+            if "serviceTier" in options:
+                try:
+                    await rpc("config/value/write", {
+                        "keyPath": "service_tier",
+                        "value": args["serviceTier"] or "default",
+                        "mergeStrategy": "replace",
+                    })
+                except NativeError:
+                    pass
             result=await rpc("turn/start",args)
             return {"accepted":True,"turn":result["turn"]["id"]}
 
