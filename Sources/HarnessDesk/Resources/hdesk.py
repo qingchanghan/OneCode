@@ -231,7 +231,7 @@ def main():
             request["queueAction"]=args.queue_action
         if getattr(args, "turn_id", None):
             request["expectedTurnId"] = args.turn_id
-        if args.op=="info" and args.agent in ("Claude Code","Antigravity"):
+        if args.op=="info" and args.agent == "Claude Code":
             print(json.dumps(query(hosts[0],dict(op="quota",agent=args.agent)),ensure_ascii=False))
         else:
             print(json.dumps(live(hosts[0],request),ensure_ascii=False))

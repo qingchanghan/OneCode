@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import stat
 import shutil
+import ssl
 import sys
 import time
 import uuid
@@ -61,9 +62,15 @@ async def codex_info(rpc, req):
     for method, params in (("thread/read", {"threadId":sid,"includeTurns":False}),
                            ("config/read", {}),
                            ("thread/goal/get", {"threadId":sid}),
-                           ("account/rateLimits/read", {}), ("model/list", {"limit":100})):
+                           ("account/rateLimits/read", {}), ("model/list", {"limit":100,"forceRefresh":True})):
         try:
-            result = await rpc(method, params)
+            try:
+                result = await rpc(method, params)
+            except NativeError:
+                if method == "model/list" and "forceRefresh" in params:
+                    result = await rpc(method, {"limit": 100})
+                else:
+                    raise
             if method=="thread/read":
                 thread=result["thread"]
                 info.update(model=thread.get("model"),effort=thread.get("reasoningEffort"),serviceTier=(thread["serviceTier"] or "__standard") if "serviceTier" in thread else None)
@@ -752,6 +759,374 @@ def project_directory(value):
         raise NativeError("所选机器上没有这个可访问的绝对目录")
     return str(path.resolve())
 
+_AGY_HTTP_SESSION = None
+
+def _agy_raw_id(sid):
+    if not isinstance(sid, str):
+        return ""
+    for prefix in ("antigravity:", "antigravity-cli:", "antigravity-ide:"):
+        if sid.startswith(prefix):
+            return sid[len(prefix):]
+    return sid
+
+def antigravity_daemons():
+    """Discover live Antigravity language_server daemons (`ls_*.json`, `hub_*.json`) on this host."""
+    root = Path(os.getenv("GEMINI_HOME") or (Path.home() / ".gemini")) / "antigravity" / "daemon"
+    if not root.is_dir():
+        return []
+    found = []
+    for p in sorted(root.glob("*.json"), key=lambda x: x.stat().st_mtime, reverse=True):
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        pid = d.get("pid")
+        https_port = d.get("httpsPort")
+        http_port = d.get("httpPort") or d.get("port")
+        token = d.get("csrfToken") or ""
+        if not token or not (https_port or http_port):
+            continue
+        if isinstance(pid, int) and pid > 0:
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                continue
+        found.append({
+            "pid": pid,
+            "httpsPort": https_port,
+            "httpPort": http_port,
+            "csrfToken": token,
+            "version": d.get("lsVersion") or "",
+            "file": str(p),
+        })
+    return found
+
+def _agy_parse_models(user_status):
+    """Build grouped OneCode ModelChoice list + (base, effort) -> placeholder map from Antigravity GetUserStatus."""
+    cmcd = (user_status or {}).get("cascadeModelConfigData") or {}
+    configs = cmcd.get("clientModelConfigs") or []
+    default_id = ((cmcd.get("defaultOverrideModelConfig") or {}).get("modelOrAlias") or {}).get("model") or ""
+    effort_order = ("low", "medium", "high", "xhigh", "max")
+    effort_re = re.compile(r"^(.*?)\s*\((Low|Medium|High|XHigh|Max)\)\s*$", re.I)
+
+    groups = {}
+    order = []
+    id_to_pair = {}
+    pair_to_id = {}
+    limits = []
+    seen_quota = set()
+
+    for mc in configs:
+        if not isinstance(mc, dict):
+            continue
+        label = str(mc.get("label") or "").strip()
+        mid = str(((mc.get("modelOrAlias") or {}).get("model") or mc.get("model") or "")).strip()
+        if not label or not mid:
+            continue
+        qi = mc.get("quotaInfo") or {}
+        rem = qi.get("remainingFraction")
+        rtime = qi.get("resetTime")
+        if isinstance(rem, (int, float)) and rtime and rtime not in seen_quota:
+            seen_quota.add(rtime)
+            used_pct = max(0, min(100, round((1.0 - float(rem)) * 100)))
+            resets_at = None
+            try:
+                from datetime import datetime
+                resets_at = int(datetime.fromisoformat(str(rtime).replace("Z", "+00:00")).timestamp())
+            except Exception:
+                resets_at = None
+            limits.append({"usedPercent": used_pct, "windowDurationMins": 300, "resetsAt": resets_at})
+
+        m = effort_re.match(label)
+        if m:
+            base = m.group(1).strip()
+            eff = m.group(2).lower()
+            key = base.lower().replace(" ", "-")
+        else:
+            base = label
+            eff = ""
+            key = mid
+
+        if key not in groups:
+            groups[key] = {
+                "model": key,
+                "label": base,
+                "efforts": [],
+                "tiers": [],
+                "defaultEffort": None,
+                "isDefault": False,
+                "_placeholder": mid,
+            }
+            order.append(key)
+        g = groups[key]
+        if eff:
+            if eff not in g["efforts"]:
+                g["efforts"].append(eff)
+            pair_to_id[(key, eff)] = mid
+            id_to_pair[mid] = (key, eff)
+            if mid == default_id:
+                g["isDefault"] = True
+                g["defaultEffort"] = eff
+        else:
+            pair_to_id[(key, "")] = mid
+            id_to_pair[mid] = (key, "")
+            if mid == default_id:
+                g["isDefault"] = True
+
+    models = []
+    for k in order:
+        g = groups[k]
+        if g["efforts"]:
+            g["efforts"].sort(key=lambda x: effort_order.index(x) if x in effort_order else 99)
+            if not g["defaultEffort"]:
+                g["defaultEffort"] = "high" if "high" in g["efforts"] else g["efforts"][-1]
+        g.pop("_placeholder", None)
+        models.append(g)
+
+    plan = (((user_status or {}).get("planStatus") or {}).get("planInfo") or {}).get("planName")
+    return models, pair_to_id, id_to_pair, plan, limits
+
+def _agy_resolve_placeholder(options, pair_to_id, default_placeholder=""):
+    if not isinstance(options, dict):
+        return default_placeholder
+    mod = str(options.get("model") or "").strip()
+    eff = str(options.get("effort") or "").strip().lower()
+    if mod.startswith("MODEL_"):
+        return mod
+    if (mod, eff) in pair_to_id:
+        return pair_to_id[(mod, eff)]
+    if mod:
+        for cand_eff in (eff, "high", "xhigh", "medium", "low", ""):
+            if (mod, cand_eff) in pair_to_id:
+                return pair_to_id[(mod, cand_eff)]
+    return default_placeholder
+
+def _agy_cascade_config(placeholder_id="", permission=""):
+    planner = {}
+    if placeholder_id:
+        planner["requestedModel"] = {"model": placeholder_id}
+        planner["planModel"] = placeholder_id
+    policy = {
+        "danger-full-access": "CASCADE_COMMANDS_AUTO_EXECUTION_EAGER",
+        "workspace-write": "CASCADE_COMMANDS_AUTO_EXECUTION_AUTO",
+        "read-only": "CASCADE_COMMANDS_AUTO_EXECUTION_OFF",
+    }.get(permission or "")
+    if policy:
+        planner["toolConfig"] = {"runCommand": {"autoCommandConfig": {"autoExecutionPolicy": policy}}}
+    return {"plannerConfig": planner} if planner else {}
+
+async def _agy_rpc_client(reuse_http=False):
+    global _AGY_HTTP_SESSION
+    daemons = antigravity_daemons()
+    if not daemons:
+        return None, None, None
+    d = daemons[0]
+    ssl_ctx = ssl._create_unverified_context()
+    if reuse_http:
+        if _AGY_HTTP_SESSION is None or _AGY_HTTP_SESSION.closed:
+            _AGY_HTTP_SESSION = aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=ssl_ctx), trust_env=False)
+        session, close_after = _AGY_HTTP_SESSION, False
+    else:
+        session, close_after = aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=ssl_ctx), trust_env=False), True
+
+    base = f"https://127.0.0.1:{d['httpsPort']}" if d.get("httpsPort") else f"http://127.0.0.1:{d['httpPort']}"
+    headers = {
+        "Content-Type": "application/json",
+        "X-Codeium-Csrf-Token": d["csrfToken"],
+        "Connect-Protocol-Version": "1",
+    }
+
+    async def rpc(method, body=None, timeout=15):
+        url = f"{base}/exa.language_server_pb.LanguageServerService/{method}"
+        async with session.post(url, json=body if body is not None else {}, headers=headers, timeout=aiohttp.ClientTimeout(total=timeout)) as r:
+            raw = await r.text()
+            if r.status != 200:
+                msg = raw[:300]
+                try:
+                    j = json.loads(raw)
+                    msg = j.get("message") or msg
+                except Exception:
+                    pass
+                raise NativeError(f"Antigravity {method} 失败（HTTP {r.status}）：{msg}")
+            return json.loads(raw) if raw.strip() else {}
+
+    return rpc, session, close_after
+
+async def antigravity_batch_status(items, reuse_http=False):
+    """Single-RPC batch status check for all Antigravity sessions on this host."""
+    rpc, session, close_after = await _agy_rpc_client(reuse_http=reuse_http)
+    if rpc is None:
+        return None
+    try:
+        data = await rpc("GetAllCascadeTrajectories", {}, timeout=6)
+        trajs = data.get("trajectorySummaries") or {}
+        out = {}
+        for item in items:
+            raw = _agy_raw_id(item["id"])
+            t = trajs.get(raw) or {}
+            st = str(t.get("status") or "")
+            running = st in ("CASCADE_RUN_STATUS_RUNNING", "CASCADE_RUN_STATUS_BUSY", "CASCADE_RUN_STATUS_CANCELING")
+            out[item["id"]] = {"agent": "Antigravity", "id": item["id"], "connected": True, "running": running}
+        return out
+    except Exception:
+        return None
+    finally:
+        if close_after and session:
+            await session.close()
+
+async def antigravity(req, reuse_http=False):
+    """Full native Antigravity integration via its running local language_server Connect-RPC daemon."""
+    rpc, session, close_after = await _agy_rpc_client(reuse_http=reuse_http)
+    if rpc is None:
+        # Fallback cleanly to agy CLI when language_server is not running on this host
+        if req["op"] == "create":
+            return await new_cli_session(req)
+        if req["op"] in ("status", "send", "steer", "interrupt"):
+            return await cli_session(req)
+        if req["op"] == "info":
+            return {"models": [], "notes": ["Antigravity 本地服务未运行"]}
+        raise NativeError("这台机器上没有运行中的 Antigravity 服务")
+
+    try:
+        op = req["op"]
+        if op == "create":
+            cwd = req["project"]
+            opts = req.get("options") or {}
+            text = (req.get("text") or "").strip()
+            us = await rpc("GetUserStatus", {})
+            _, pair_to_id, _, _, _ = _agy_parse_models(us.get("userStatus"))
+            default_id = (((us.get("userStatus") or {}).get("cascadeModelConfigData") or {}).get("defaultOverrideModelConfig") or {}).get("modelOrAlias", {}).get("model", "")
+            placeholder = _agy_resolve_placeholder(opts, pair_to_id, default_id)
+            start_body = {"workspaceUris": ["file://" + cwd]}
+            if placeholder:
+                start_body["requestedModel"] = placeholder
+            res = await rpc("StartCascade", start_body, timeout=20)
+            cid = res.get("cascadeId") or ""
+            if not cid:
+                raise NativeError("Antigravity 未返回新会话 ID")
+            if text:
+                perm = opts.get("permission") or "danger-full-access"
+                send_body = {
+                    "cascadeId": cid,
+                    "items": [{"text": text}],
+                }
+                cc = _agy_cascade_config(placeholder, perm)
+                if cc:
+                    send_body["cascadeConfig"] = cc
+                await rpc("SendUserCascadeMessage", send_body, timeout=20)
+            return {"id": "antigravity:" + cid}
+
+        sid = _agy_raw_id(req.get("id") or "")
+        if op == "info":
+            us = await rpc("GetUserStatus", {})
+            models, _, id_to_pair, plan, limits = _agy_parse_models(us.get("userStatus"))
+            cur_model, cur_effort, context = None, None, None
+            if sid:
+                try:
+                    tr = (await rpc("GetCascadeTrajectory", {"cascadeId": sid}, timeout=8)).get("trajectory") or {}
+                    gms = tr.get("generatorMetadata") or []
+                    for gm in reversed(gms):
+                        cm = gm.get("chatModel") or {}
+                        mid = cm.get("model") or (cm.get("usage") or {}).get("model")
+                        if mid and mid in id_to_pair:
+                            cur_model, cur_effort = id_to_pair[mid]
+                        u = cm.get("usage") or {}
+                        in_tok = int(u.get("inputTokens") or 0) + int(u.get("cacheReadTokens") or 0)
+                        if in_tok > 0:
+                            win = 200_000 if (cur_model and "claude" in cur_model) else 1_000_000
+                            context = {"contextWindow": win, "pressureTokens": in_tok, "projectedTokens": in_tok}
+                        if cur_model or context:
+                            break
+                except NativeError:
+                    pass
+            if not cur_model:
+                d_mod = next((m for m in models if m.get("isDefault")), models[0] if models else None)
+                if d_mod:
+                    cur_model = d_mod["model"]
+                    cur_effort = d_mod.get("defaultEffort")
+            return {
+                "models": models,
+                "model": cur_model,
+                "effort": cur_effort,
+                "plan": plan,
+                "limits": limits,
+                "context": context,
+                "notes": [],
+            }
+
+        if op == "rename":
+            await rpc("UpdateConversationAnnotations", {
+                "cascadeId": sid,
+                "annotations": {"title": req["title"]},
+                "mergeAnnotations": True,
+            })
+            return {"accepted": True, "title": req["title"]}
+
+        if op == "status":
+            trajs = (await rpc("GetAllCascadeTrajectories", {}, timeout=6)).get("trajectorySummaries") or {}
+            summary = trajs.get(sid)
+            if not summary:
+                return {"connected": True, "running": False, "detail": "已连接 Antigravity 服务"}
+            st = str(summary.get("status") or "")
+            running = st in ("CASCADE_RUN_STATUS_RUNNING", "CASCADE_RUN_STATUS_BUSY", "CASCADE_RUN_STATUS_CANCELING")
+            queued = []
+            if running:
+                try:
+                    tr = (await rpc("GetCascadeTrajectory", {"cascadeId": sid}, timeout=6)).get("trajectory") or {}
+                    for idx, step in enumerate(tr.get("steps") or []):
+                        if step.get("status") == "CORTEX_STEP_STATUS_QUEUED" and step.get("type") == "CORTEX_STEP_TYPE_USER_INPUT":
+                            ui = step.get("userInput") or {}
+                            txt = ui.get("userResponse") or " ".join(str(x.get("text") or "") for x in (ui.get("items") or []) if isinstance(x, dict)).strip()
+                            if txt:
+                                queued.append({"id": str(idx), "text": txt[:2000], "target": "next-turn"})
+                except NativeError:
+                    pass
+            return {"connected": True, "running": running, "queued": queued}
+
+        if op == "interrupt":
+            await rpc("CancelCascadeInvocation", {"cascadeId": sid, "killBackgroundTasks": True}, timeout=10)
+            return {"accepted": True}
+
+        if op == "updateQueue":
+            if req.get("queueAction") == "remove":
+                await rpc("DeleteQueuedUserInputStep", {"cascadeId": sid, "stepIndex": int(req.get("itemId") or 0)})
+                return {"accepted": True}
+            raise NativeError("Antigravity 暂仅支持撤回排队消息")
+
+        if op in ("send", "steer"):
+            text = (req.get("text") or "").strip()
+            images = req.get("images") or []
+            items = [{"text": text}] if text else []
+            img_payload = []
+            for img in images:
+                if isinstance(img, dict) and img.get("data") and img.get("mediaType"):
+                    img_payload.append({"base64Data": img["data"], "mimeType": img["mediaType"]})
+            if not items and not img_payload:
+                raise NativeError("请输入消息或图片")
+            opts = req.get("options") or {}
+            placeholder = ""
+            if opts.get("model") or opts.get("effort"):
+                try:
+                    us = await rpc("GetUserStatus", {})
+                    _, pair_to_id, _, _, _ = _agy_parse_models(us.get("userStatus"))
+                    placeholder = _agy_resolve_placeholder(opts, pair_to_id)
+                except NativeError:
+                    pass
+            send_body = {"cascadeId": sid, "items": items}
+            if img_payload:
+                send_body["images"] = img_payload
+            cc = _agy_cascade_config(placeholder, opts.get("permission") or "")
+            if cc:
+                send_body["cascadeConfig"] = cc
+            await rpc("SendUserCascadeMessage", send_body, timeout=20)
+            return {"accepted": True}
+
+        raise NativeError("Antigravity 暂不支持该操作：" + op)
+    finally:
+        if close_after and session:
+            await session.close()
+
+
 async def new_cli_session(req):
     agent, cwd, text = req["agent"], req["project"], req.get("text", "")
     if not isinstance(text,str) or not text.strip(): raise NativeError("这个 Agent 需要首条消息来创建会话")
@@ -899,7 +1274,11 @@ async def dispatch(req, reuse_http=False):
     if req.get("op") == "batchStatus":
         # Fast multi-session status + pending-question check over one persistent connection.
         items = req.get("sessions") or []
+        agy_items = [x for x in items[:30] if x.get("agent") == "Antigravity"]
+        agy_map = await antigravity_batch_status(agy_items, reuse_http=reuse_http) if agy_items else None
         async def one(item):
+            if agy_map is not None and item["agent"] == "Antigravity" and item["id"] in agy_map:
+                return agy_map[item["id"]]
             try:
                 r = await asyncio.wait_for(dispatch({"op": "status", "agent": item["agent"], "id": item["id"]}, reuse_http=reuse_http), 6)
                 pq = None
@@ -923,7 +1302,8 @@ async def dispatch(req, reuse_http=False):
         if req["agent"] == "Codex":
             result = await stdio_codex(req) if req.get("localDesktop") else await codex(req)
         elif req["agent"] == "DeepSeek Harness": result = await deepseek(req, reuse_http=reuse_http)
-        elif req["agent"] in ("Claude Code","Antigravity"): result = await new_cli_session(req)
+        elif req["agent"] == "Antigravity": result = await antigravity(req, reuse_http=reuse_http)
+        elif req["agent"] == "Claude Code": result = await new_cli_session(req)
         else: raise NativeError("未知 Agent")
         return dict(result, project=req["project"])
     if req.get("op") not in ("status","send","steer","queue","info","attachment","interrupt","rename","updateQueue","answerQuestion"):raise NativeError("未知操作")
@@ -935,14 +1315,16 @@ async def dispatch(req, reuse_http=False):
     if req["op"]=="steer" and req.get("options"): raise NativeError("当前轮不能修改模型设置")
     if req["op"]=="attachment" and req["agent"]!="DeepSeek Harness": raise NativeError("此来源没有原生附件读取接口")
     if req["op"]=="updateQueue":
-        if req["agent"]!="DeepSeek Harness": raise NativeError("仅 DeepSeek Harness 支持编辑/引导排队消息")
-        return await deepseek(req, reuse_http=reuse_http)
+        if req["agent"]=="DeepSeek Harness": return await deepseek(req, reuse_http=reuse_http)
+        if req["agent"]=="Antigravity": return await antigravity(req, reuse_http=reuse_http)
+        raise NativeError("此 Agent 不支持排队消息操作")
     if req["op"]=="queue":
         if req["agent"]!="Codex":raise NativeError("仅 Codex 支持此队列")
         return await stdio_codex(req)
     if req["agent"]=="Codex":return await codex(req)
     if req["agent"]=="DeepSeek Harness":return await deepseek(req, reuse_http=reuse_http)
-    if req["agent"] in ("Claude Code","Antigravity") and req["op"] in ("status","send","steer","interrupt"): return await cli_session(req)
+    if req["agent"]=="Antigravity":return await antigravity(req, reuse_http=reuse_http)
+    if req["agent"]=="Claude Code" and req["op"] in ("status","send","steer","interrupt"): return await cli_session(req)
     return {"connected":False,"running":False,"detail":"当前只支持历史阅读"}
 
 def _extract_stream_snapshot(stream_val):

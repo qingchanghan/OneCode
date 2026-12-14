@@ -321,7 +321,7 @@ function scanAntigravity() {
       // A CLI and desktop installation can have different content under the same ID.
       const id = product+':'+r.conversation_id
       const file = path.join(dir,'brain',r.conversation_id,'.system_generated','logs','transcript_full.jsonl')
-      add('Antigravity',id,r.title,project,safeTime(r.last_modified_time ? r.last_modified_time.replace(' ','T').slice(0,23)+'Z' : ''),file)
+      add('Antigravity',id,r.title,project,safeTime(r.last_modified_time ? r.last_modified_time.replace(' ','T').slice(0,23)+'Z' : ''),file,{subagent:Boolean(r.parent_conversation_id)})
     }
   }
 }
@@ -352,6 +352,15 @@ function reportedUsage(agent, record) {
       if (total !== undefined && output !== undefined && total >= output) prompt = total-output
       else if (fresh!=null && (cached!=null || u.cacheReadTokens==null) && (write!=null || u.cacheWriteTokens==null)) prompt = fresh+(cached ?? 0)+(write ?? 0)
       return {prompt, output, cached, fresh}
+    }
+  }
+  if (agent === 'Antigravity' && record.type === 'PLANNER_RESPONSE') {
+    const fresh = count(record.input_tokens), cached = count(record.cache_read_tokens), output = count(record.output_tokens)
+    if (fresh !== undefined || cached !== undefined || output !== undefined) {
+      const prompt = (fresh ?? 0) + (cached ?? 0)
+      const mod = String(record.model || '').toLowerCase()
+      const window = mod.includes('claude') ? 200_000 : 1_000_000
+      return {prompt, output, cached: cached ?? 0, fresh: fresh ?? 0, window}
     }
   }
 }
@@ -597,7 +606,7 @@ function firstToken(stream) {
 
 // Latest-page reads of large append-only transcripts resume from a checkpoint saved at the
 // end of the previous read, instead of parsing the whole file again.
-const HISTORY_CACHE_VERSION = 10
+const HISTORY_CACHE_VERSION = 11
 // Primary user/assistant messages allow long reports (up to 120K chars); raw tool logs stay capped at 12K.
 const messageTextLimit = (kind, activityType) =>
   ((kind === 'assistant' || kind === 'user') && (!activityType || activityType === 'commentary')) ? 120000 : 12000
@@ -693,7 +702,7 @@ function toolMeta(name,args,id) {
   if (args==null || typeof args!=='object' || Array.isArray(args)) args={}
   const text=v=>typeof v==='string' && v.trim() ? v : undefined
   const lower = String(name || '').toLowerCase()
-  let command=args.cmd ?? args.command ?? args.script
+  let command=args.cmd ?? args.command ?? args.CommandLine ?? args.script
   if (Array.isArray(command)) {
     const argv=command.filter(v=>typeof v==='string')
     command=argv.length>=3 && /(^|\/)(ba|z|da|k)?sh$/.test(argv[0]) && /^-\w*c$/.test(argv[1]) ? argv.slice(2).join(' ') : argv.join(' ')
@@ -701,9 +710,10 @@ function toolMeta(name,args,id) {
   command=text(command)
   if (!command && typeof raw==='string' && text(raw) && !Object.keys(args).length && !/^\s*[{[]/.test(raw)) command=raw
   const list=v=>Array.isArray(v) ? text(v.filter(x=>typeof x==='string').join(' · ')) : undefined
-  let subject=[args.file_path,args.filePath,args.path,args.pattern,args.query,list(args.queries),args.url,args.uri,
-    args.cd,args.skill,args.objective,args.prompt].map(text).find(Boolean) ?? (name==='skill' ? text(args.name) : undefined)
-  let summary=text(args.description) ?? text(args.title)
+  let subject=[args.file_path,args.filePath,args.path,args.Path,args.TargetFile,args.AbsolutePath,args.DirectoryPath,
+    args.SearchPath,args.SearchDirectory,args.pattern,args.Pattern,args.query,args.Query,list(args.queries),
+    args.url,args.Url,args.uri,args.cd,args.Cwd,args.skill,args.objective,args.focus,args.prompt].map(text).find(Boolean) ?? (name==='skill' ? text(args.name) : undefined)
+  let summary=text(args.toolSummary) ?? text(args.description) ?? text(args.title)
   let diff, added, removed, todos, questionBatch
   // Todo / plan updates: show "更新待办 · x/y 完成" + formatted checklist instead of generic edit.
   const todoItems = Array.isArray(args.todos) ? args.todos : Array.isArray(args.plan) ? args.plan : null
@@ -726,6 +736,13 @@ function toolMeta(name,args,id) {
   } else if (typeof args.old_string === 'string' || typeof args.new_string === 'string') {
     const d = buildEditDiff(args.old_string ?? '', args.new_string ?? '')
     diff = d.diff; added = d.added; removed = d.removed
+  } else if (typeof args.TargetContent === 'string' || typeof args.ReplacementContent === 'string') {
+    const d = buildEditDiff(args.TargetContent ?? '', args.ReplacementContent ?? '')
+    diff = d.diff; added = d.added; removed = d.removed
+  } else if (typeof args.CodeContent === 'string' && args.TargetFile) {
+    const lines = args.CodeContent.split('\n')
+    added = lines.length; removed = 0
+    diff = lines.slice(0, 120).map(l => '+' + l).join('\n').slice(0, 8000)
   } else if (typeof args.content === 'string' && (args.file_path || args.filePath || args.path) && (lower === 'write' || lower.includes('write_file'))) {
     const lines = args.content.split('\n')
     added = lines.length; removed = 0
@@ -756,8 +773,8 @@ function toolMeta(name,args,id) {
 }
 function publicItems(agent,r) {
   const items = []
-  // When the record was written (DeepSeek Harness: ms in `time`; Codex/Claude: ISO `timestamp`).
-  const at = Number.isFinite(r.time) && r.time > 0 ? r.time : (safeTime(r.timestamp) || undefined)
+  // When the record was written (DeepSeek Harness: ms in `time`; Codex/Claude: ISO `timestamp`; Antigravity: `created_at`).
+  const at = Number.isFinite(r.time) && r.time > 0 ? r.time : (safeTime(r.timestamp) || safeTime(r.created_at) || undefined)
   const push = (kind,text,activityType,meta={}) => {
     if (typeof text !== 'string' || !text.trim()) return
     if (agent === 'Codex' && kind === 'user') activityType = codexContextKind(text) || activityType
@@ -823,8 +840,19 @@ function publicItems(agent,r) {
     }
   } else {
     if (r.type==='USER_INPUT') push('user',r.content?.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/)?.[1] || r.content)
-    if (r.type==='PLANNER_RESPONSE') { push('assistant',r.content); for (const call of r.tool_calls || []) push('tool',call.name,undefined,toolMeta(call.name,call.args ?? call.arguments ?? call.input,call.id)) }
-    if (r.type==='GENERIC' && ['DONE','ERROR'].includes(r.status)) push('tool',r.error || r.content)
+    if (r.type==='PLANNER_RESPONSE') {
+      if (typeof r.thinking === 'string' && r.thinking.trim()) push('summary', r.thinking, 'reasoning')
+      const calls = Array.isArray(r.tool_calls) ? r.tool_calls : []
+      if (typeof r.content === 'string' && r.content.trim()) {
+        push('assistant', r.content, calls.length ? 'commentary' : undefined)
+      }
+      for (const call of calls) {
+        push('tool', call.name, undefined, toolMeta(call.name, call.args ?? call.arguments ?? call.input, call.id))
+      }
+    }
+    if (r.type==='GENERIC' && ['DONE','ERROR'].includes(r.status)) {
+      push('tool', r.error || r.content, 'result', {toolStatus: r.status==='ERROR' ? 'failed' : undefined})
+    }
   }
   return items
 }
@@ -1443,14 +1471,19 @@ async function handle(request) {
     if (request.agent==='Claude Code' && sample && (r.message?.id || r.uuid)) {
       claudeUsage.set(r.message?.id || r.uuid,r.message.usage)
     }
+    if (request.agent==='Antigravity' && sample && r.type==='PLANNER_RESPONSE') {
+      const k = r.step_index != null ? 'agy:' + r.step_index : 'agy:' + claudeUsage.size
+      claudeUsage.set(k, { input_tokens: sample.fresh ?? 0, cache_read_input_tokens: sample.cached ?? 0, output_tokens: sample.output ?? 0 })
+    }
     if (r.type==='request/context') dshWindow=Number.isSafeInteger(r.data?.contextWindow) && r.data.contextWindow>0?r.data.contextWindow:undefined
     if (r.type==='step/start') timing={turn:r.data?.turn,step:r.data?.step,start:r.time}
     if (r.type==='session') ownedFrom=r.inheritedEventCount ?? 0
     if (r.type==='request/header') route=r.data?.header?.config ?? r.data?.config
-    // The model behind each reply: DSH request headers, Codex turn contexts, Claude assistant records.
+    // The model behind each reply: DSH request headers, Codex turn contexts, Claude assistant records, Antigravity planner responses.
     if (route?.model) replyModel=route.model
     if (r.type==='turn_context' && typeof r.payload?.model==='string') replyModel=r.payload.model
     if (r.type==='assistant' && typeof r.message?.model==='string' && !r.message.model.startsWith('<')) replyModel=r.message.model
+    if (request.agent==='Antigravity' && r.type==='PLANNER_RESPONSE' && typeof r.model==='string' && r.model) replyModel=r.model
     if (r.type==='llm/retry-started' && lastStep?.step===JSON.stringify([r.data?.turn,r.data?.step])) lastStep=null
     if (r.type==='assistant/attempt' && timing && timing.turn===r.data?.turn && timing.step===r.data?.step)
       timing.first ??= firstToken(r.data?.stream)

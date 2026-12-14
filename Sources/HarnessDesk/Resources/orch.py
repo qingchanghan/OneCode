@@ -884,7 +884,7 @@ class TeamEngine:
         create_opts = {**opts, "permission": "danger-full-access"}
 
         brief = (body.get("brief") or "").strip()
-        needs_initial_text = agent in ("Claude Code", "Antigravity")
+        needs_initial_text = agent == "Claude Code"
         init_text = ""
         if needs_initial_text:
             header = f"[OneCode Team · From「{node['alias']}」]"

@@ -25,7 +25,7 @@ interface WorkerDraft {
   sel: ModelSelection
 }
 
-const LEAD_AGENTS = ['DeepSeek Harness', 'Codex', 'Claude Code'] as const
+const LEAD_AGENTS = ['DeepSeek Harness', 'Codex', 'Antigravity', 'Claude Code'] as const
 const EMPTY_SEL: ModelSelection = { provider: '', model: '', effort: '', serviceTier: '' }
 const TURN_PRESETS: Array<{ label: string; value: number | null }> = [
   { label: '15 轮', value: 15 },
@@ -171,10 +171,11 @@ export const NewTeamModal: React.FC<{ onSwitchSingle?: () => void }> = ({ onSwit
   const [leadProject, setLeadProject] = useState('')
   const [title, setTitle] = useState('')
   const [workerMode, setWorkerMode] = useState<'auto' | 'manual'>('auto')
-  const [allowedAgents, setAllowedAgents] = useState<string[]>(['Codex', 'DeepSeek Harness', 'Claude Code'])
+  const [allowedAgents, setAllowedAgents] = useState<string[]>(['Codex', 'DeepSeek Harness', 'Antigravity', 'Claude Code'])
   const [workerDefaults, setWorkerDefaults] = useState<Record<string, ModelSelection>>({
     Codex: EMPTY_SEL,
-    'DeepSeek Harness': EMPTY_SEL
+    'DeepSeek Harness': EMPTY_SEL,
+    Antigravity: EMPTY_SEL
   })
   const [workers, setWorkers] = useState<WorkerDraft[]>([])
   const [task, setTask] = useState('')
@@ -191,13 +192,13 @@ export const NewTeamModal: React.FC<{ onSwitchSingle?: () => void }> = ({ onSwit
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState('')
 
-  // Fetch model catalogs for both DeepSeek Harness and Codex on the selected host
+  // Fetch model catalogs for DeepSeek Harness, Codex, and Antigravity on the selected host (stale-while-revalidate)
   useEffect(() => {
     if (!newTeamOpen) return
     let alive = true
-    const agentsToLoad = ['DeepSeek Harness', 'Codex']
+    const agentsToLoad = ['DeepSeek Harness', 'Codex', 'Antigravity']
     const initial: Record<string, NativeInfo | null> = {}
-    const toFetch: Array<{ agent: string; sample: Session }> = []
+    const toFetch: Array<{ agent: string; sample: Session | null }> = []
     for (const ag of agentsToLoad) {
       const matching = sessions.filter((s) => s.host === host && s.agent === ag)
       let hit: NativeInfo | null = null
@@ -209,15 +210,15 @@ export const NewTeamModal: React.FC<{ onSwitchSingle?: () => void }> = ({ onSwit
         }
       }
       initial[ag] = hit
-      if (!hit && matching[0]) toFetch.push({ agent: ag, sample: matching[0] })
+      if (matching[0] || ag === 'Antigravity') toFetch.push({ agent: ag, sample: matching[0] || null })
     }
     setCatalogs(initial)
     if (toFetch.length) {
       void Promise.all(
         toFetch.map(async ({ agent, sample }) => {
           try {
-            const inf = await window.onecode.getInfo({ host: sample.host, agent: sample.agent, id: sample.id })
-            storeInfo(sessionKey(sample), inf)
+            const inf = await window.onecode.getInfo({ host, agent, id: sample?.id || '' })
+            if (sample) storeInfo(sessionKey(sample), inf)
             if (alive) setCatalogs((prev) => ({ ...prev, [agent]: inf }))
           } catch {}
         })
@@ -235,7 +236,7 @@ export const NewTeamModal: React.FC<{ onSwitchSingle?: () => void }> = ({ onSwit
     setPickingExisting(false)
     setExistingQuery('')
     setLeadSel(EMPTY_SEL)
-    setWorkerDefaults({ Codex: EMPTY_SEL, 'DeepSeek Harness': EMPTY_SEL })
+    setWorkerDefaults({ Codex: EMPTY_SEL, 'DeepSeek Harness': EMPTY_SEL, Antigravity: EMPTY_SEL })
     if (newTeamPresetWorkerKey) {
       const hit = sessions.find((s) => sessionKey(s) === newTeamPresetWorkerKey)
       if (hit) {

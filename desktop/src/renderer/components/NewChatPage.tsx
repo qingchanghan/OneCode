@@ -52,8 +52,9 @@ export const NewChatPage: React.FC<{ mobile?: boolean }> = ({ mobile = false }) 
   const [selectedTier, setSelectedTier] = useState('')
   const [selectedPermission, setSelectedPermission] = useState<'danger-full-access' | 'workspace-write' | 'read-only' | 'auto'>('danger-full-access')
 
-  const needsMessage = draft.agent === 'Claude Code' || draft.agent === 'Antigravity'
-  const supportsModelOptions = draft.agent === 'Codex' || draft.agent === 'DeepSeek Harness'
+  const needsMessage = draft.agent === 'Claude Code'
+  const supportsModelOptions =
+    draft.agent === 'Codex' || draft.agent === 'DeepSeek Harness' || draft.agent === 'Antigravity'
   const hasMessage = Boolean(localMessage.trim())
   const canCreate = !busy && Boolean(localProject.trim()) && (!needsMessage || hasMessage)
 
@@ -85,34 +86,35 @@ export const NewChatPage: React.FC<{ mobile?: boolean }> = ({ mobile = false }) 
       setLoadingCatalog(false)
       return
     }
-    // 1. Check existing infoCache for any session on the same (host, agent)
+    // 1. Show cached catalog immediately if available, then always refresh in background (stale-while-revalidate)
+    //    so newly released models (e.g. GPT-6.3-Astra) appear without restarting OneCode.
     const matching = sessions.filter((s) => s.host === draft.host && s.agent === draft.agent)
+    let cachedHit: NativeInfo | null = null
     for (const s of matching) {
       const hit = infoCache[sessionKey(s)]
       if (hit && hit.models.length > 0) {
-        setCatalog(hit)
-        setLoadingCatalog(false)
-        return
+        cachedHit = hit
+        break
       }
     }
-    // 2. Otherwise probe one recent session on (host, agent) to fetch the live model catalog
+    if (cachedHit) setCatalog(cachedHit)
     const sample = matching[0]
-    if (!sample) {
-      setCatalog(null)
+    if (!sample && draft.agent !== 'Antigravity') {
+      if (!cachedHit) setCatalog(null)
       setLoadingCatalog(false)
       return
     }
     let alive = true
-    setLoadingCatalog(true)
+    if (!cachedHit) setLoadingCatalog(true)
     void window.onecode
-      .getInfo({ host: sample.host, agent: sample.agent, id: sample.id })
+      .getInfo({ host: draft.host, agent: draft.agent, id: sample?.id || '' })
       .then((inf) => {
         if (!alive) return
-        storeInfo(sessionKey(sample), inf)
+        if (sample) storeInfo(sessionKey(sample), inf)
         setCatalog(inf)
       })
       .catch(() => {
-        if (alive) setCatalog(null)
+        if (alive && !cachedHit) setCatalog(null)
       })
       .finally(() => {
         if (alive) setLoadingCatalog(false)
@@ -352,7 +354,7 @@ export const NewChatPage: React.FC<{ mobile?: boolean }> = ({ mobile = false }) 
                     <AgentMark agent={ag} size={18} />
                     <div className="mt-2 text-[12.5px] font-semibold">{ag}</div>
                     <div className="text-[10.5px]" style={{ color: 'var(--text-3)' }}>
-                      {ag === 'Codex' || ag === 'DeepSeek Harness' ? '可发送与引导' : '通过 CLI 发送'}
+                      {ag === 'Codex' || ag === 'DeepSeek Harness' || ag === 'Antigravity' ? '可发送与引导' : '通过 CLI 发送'}
                     </div>
                   </button>
                 )
@@ -411,7 +413,7 @@ export const NewChatPage: React.FC<{ mobile?: boolean }> = ({ mobile = false }) 
                     className="bg-transparent font-medium outline-none"
                   >
                     <option value="danger-full-access">
-                      {draft.agent === 'Codex' ? '完全访问（默认）' : '完全权限（默认）'}
+                      {draft.agent === 'DeepSeek Harness' ? '完全权限（默认）' : '完全访问（默认）'}
                     </option>
                     <option value="workspace-write">工作区内修改</option>
                     <option value="read-only">仅可查看</option>

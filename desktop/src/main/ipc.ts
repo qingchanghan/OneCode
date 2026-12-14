@@ -223,7 +223,7 @@ export function registerIpcHandlers(
   })
 
   ipcMain.handle('live:info', async (_e, params: { host: string; agent: string; id: string }) => {
-    if (params.agent === 'Claude Code' || params.agent === 'Antigravity') {
+    if (params.agent === 'Claude Code') {
       return pool.queryChannel(params.host).call({ op: 'quota', agent: params.agent }, 20_000)
     }
     return pool

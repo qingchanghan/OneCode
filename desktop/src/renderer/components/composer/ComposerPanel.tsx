@@ -97,6 +97,7 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
   const images = useWorkspaceStore((s) => s.draftImages[key] ?? EMPTY_IMAGES)
   const setDraftText = useWorkspaceStore((s) => s.setDraftText)
   const setDraftImages = useWorkspaceStore((s) => s.setDraftImages)
+  const storeInfo = useWorkspaceStore((s) => s.storeInfo)
 
   const editorRef = useRef<MarkdownInputHandle>(null)
   const [hasText, setHasText] = useState(Boolean(initialDraft.trim()))
@@ -513,9 +514,16 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
                       <button
                         disabled={owner.running}
                         onClick={() => {
-                          setModelOpen((v) => !v)
+                          const opening = !modelOpen
+                          setModelOpen(opening)
                           setEffortOpen(false)
                           setTierOpen(false)
+                          if (opening) {
+                            void window.onecode
+                              .getInfo({ host: session.host, agent: session.agent, id: session.id })
+                              .then((fresh) => storeInfo(key, fresh))
+                              .catch(() => {})
+                          }
                         }}
                         className="h-7 px-2 rounded-[7px] inline-flex items-center gap-1 text-[12px] hover:bg-[var(--hover)] disabled:opacity-50"
                         style={{ color: 'var(--text-2)' }}

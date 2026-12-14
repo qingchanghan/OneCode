@@ -458,7 +458,7 @@ export function canControlSession(s: Session): boolean {
 }
 
 export function canSteerSession(s: Session): boolean {
-  return s.agent === 'Codex' || s.agent === 'DeepSeek Harness'
+  return s.agent === 'Codex' || s.agent === 'DeepSeek Harness' || s.agent === 'Antigravity'
 }
 
 export function isEmptySession(s: Session): boolean {

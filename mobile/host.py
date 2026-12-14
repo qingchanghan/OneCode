@@ -187,12 +187,12 @@ class Host:
             request["attachmentId"]=data.get("attachmentId")
             return await asyncio.wait_for(dispatch(request),25)
         if op=="info":
-            if agent in ("Claude Code","Antigravity"):
+            if agent == "Claude Code":
                 return await asyncio.to_thread(query,"local",dict(op="quota",agent=agent))
             request["localDesktop"]=sys.platform=="darwin"
             return await asyncio.wait_for(dispatch(request),30)
-        cli = agent in ("Claude Code","Antigravity") and op in ("status","send","interrupt")
-        if not cli and agent not in ("Codex","DeepSeek Harness"):
+        cli = agent == "Claude Code" and op in ("status","send","interrupt")
+        if not cli and agent not in ("Codex","DeepSeek Harness","Antigravity"):
             if op=="status": return {"connected":False,"running":False,"detail":"仅查看历史"}
             raise ValueError("这条会话仅支持阅读")
         if op == "status":
