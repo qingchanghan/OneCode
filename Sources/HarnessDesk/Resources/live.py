@@ -1014,16 +1014,14 @@ def _agy_cascade_config(placeholder_id="", permission=""):
             },
             "effectiveGrants": {
                 "allow": [
+                    "command(*)",
                     "read_file(*)",
-                    "view_file(*)",
-                    "write_to_file(*)",
-                    "edit_file(*)",
-                    "replace_file_content(*)",
-                    "multi_replace_file_content(*)",
-                    "run_command(*)",
-                    "grep_search(*)",
-                    "find_by_name(*)",
-                    "list_dir(*)",
+                    "write_file(*)",
+                    "mcp(*)",
+                    "read_url(*)",
+                    "download_url(*)",
+                    "execute_url(*)",
+                    "unsandboxed(*)",
                 ]
             },
         }
@@ -1059,7 +1057,14 @@ def _agy_extract_pending_questions(tr):
             action = str(res.get("action") or "访问").strip()
             target = str(res.get("target") or "").strip()
             desc = str(pm.get("actionDescription") or "").strip()
-            q_text = f"允许 {action} 访问以下路径吗？\n{target}" if target else (desc or f"确认允许 {action} 操作？")
+            if action == "command" and target:
+                q_text = f"允许执行以下命令吗？\n{target}"
+            elif action == "read_file" and target:
+                q_text = f"允许读取以下路径吗？\n{target}"
+            elif action == "write_file" and target:
+                q_text = f"允许写入以下路径吗？\n{target}"
+            else:
+                q_text = f"允许 {action} 访问以下目标吗？\n{target}" if target else (desc or f"确认允许 {action} 操作？")
             out.append({
                 "source": "antigravity",
                 "callId": f"{traj_id}:{idx}:permission",
