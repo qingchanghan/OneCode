@@ -520,24 +520,58 @@ def _parse_dsh_questions(raw):
     return out
 
 
-def dsh_jsonl_pending_questions(sid):
-    """Fast (<1 ms) tail scan of DSH session JSONL for unanswered synchronous `ask_user_question` tool calls (when `timed: false`)."""
-    home = Path(os.getenv("DSH_HOME") or Path.home() / ".dsh") / "sessions"
-    target = None
-    for f in home.glob("*/" + sid + "/session*.jsonl"):
-        if not f.name.endswith(".zstd"):
-            target = f
-            break
-    if not target or not target.is_file():
-        return []
+def _read_dsh_tail_text(target, max_bytes=131072):
+    """Read tail JSONL lines from either plain `.jsonl` or multi-frame `.zstd` DSH session logs."""
     try:
         size = target.stat().st_size
         with target.open("rb") as fh:
-            if size > 98304:
-                fh.seek(size - 98304)
-                fh.readline()
-            tail = fh.read().decode("utf-8", errors="ignore")
+            if size > max_bytes:
+                fh.seek(size - max_bytes)
+            raw = fh.read()
     except OSError:
+        return ""
+    if not target.name.endswith(".zstd"):
+        if size > max_bytes:
+            nl = raw.find(b"\n")
+            if nl >= 0: raw = raw[nl + 1:]
+        return raw.decode("utf-8", errors="ignore")
+    # Multi-frame zstd (DSH v4 logs): slice from the first ZSTD magic (28 B5 2F FD) in the tail
+    magic = b"\x28\xb5\x2f\xfd"
+    starts = []
+    pos = raw.find(magic)
+    while pos != -1:
+        starts.append(pos)
+        pos = raw.find(magic, pos + 4)
+    if not starts:
+        return ""
+    # Try Node 22 built-in zlib.zstdDecompressSync on the tail frames
+    node_exe = shutil.which("node") or "/opt/homebrew/bin/node"
+    if not (node_exe and os.access(node_exe, os.X_OK)):
+        return ""
+    js = (
+        "const z=require('node:zlib'),b=require('node:fs').readFileSync(0),m=Buffer.from([0x28,0xb5,0x2f,0xfd]);"
+        "const s=[];for(let i=b.indexOf(m);i>=0;i=b.indexOf(m,i+4))s.push(i);"
+        "for(let k=0;k<s.length;k++){try{process.stdout.write(z.zstdDecompressSync(b.subarray(s[k],s[k+1]||b.length)))}catch{}}"
+    )
+    try:
+        res = subprocess.run([node_exe, "-e", js], input=raw[starts[0]:], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=2)
+        return res.stdout.decode("utf-8", errors="ignore")
+    except Exception:
+        return ""
+
+
+def dsh_jsonl_pending_questions(sid):
+    """Fast tail scan of DSH session log (`.jsonl` or `.v4.jsonl.zstd`) for unanswered synchronous `ask_user_question` tool calls."""
+    home = Path(os.getenv("DSH_HOME") or Path.home() / ".dsh") / "sessions"
+    target = None
+    for f in sorted(home.glob("*/" + sid + "/session*.jsonl*"), key=lambda x: x.stat().st_mtime, reverse=True):
+        if f.is_file():
+            target = f
+            break
+    if not target:
+        return []
+    tail = _read_dsh_tail_text(target)
+    if not tail:
         return []
     pending = {}
     for line in tail.splitlines():

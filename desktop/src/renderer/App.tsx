@@ -61,6 +61,7 @@ const ConversationWorkspace: React.FC<{ session: Session; mobile?: boolean; onBa
     historyCache,
     ownerCache,
     infoCache,
+    pendingQuestionKeys,
     liveDeltas,
     setSidebarVisible,
     openNewInProject,
@@ -416,13 +417,32 @@ const ConversationWorkspace: React.FC<{ session: Session; mobile?: boolean; onBa
                     {folderName(session.project)}
                   </span>
                 )}
-                <span className="inline-flex items-center gap-1 pl-0.5 shrink-0">
-                  <span
-                    className="w-1.5 h-1.5 rounded-full"
-                    style={{ background: owner?.connected ? 'var(--ok)' : 'var(--text-3)' }}
-                  />
-                  <span>{owner?.running ? '执行中' : owner?.connected ? '已连接' : '检查中'}</span>
-                </span>
+                {(() => {
+                  const hasPendingQ =
+                    Boolean(owner?.pendingQuestions?.length) ||
+                    Boolean(cachedHistory?.pendingQuestions?.length) ||
+                    pendingQuestionKeys.has(key)
+                  if (hasPendingQ) {
+                    return (
+                      <span
+                        className="inline-flex items-center gap-1 px-1.5 py-[1px] rounded-[5px] font-medium shrink-0"
+                        style={{ background: 'rgba(233,163,76,0.18)', color: 'var(--warn)' }}
+                      >
+                        <span className="w-1.5 h-1.5 rounded-full" style={{ background: 'var(--warn)' }} />
+                        <span>等待回答</span>
+                      </span>
+                    )
+                  }
+                  return (
+                    <span className="inline-flex items-center gap-1 pl-0.5 shrink-0">
+                      <span
+                        className="w-1.5 h-1.5 rounded-full"
+                        style={{ background: owner?.connected ? 'var(--ok)' : 'var(--text-3)' }}
+                      />
+                      <span>{owner?.running ? '执行中' : owner?.connected ? '已连接' : '检查中'}</span>
+                    </span>
+                  )
+                })()}
               </div>
             </div>
 

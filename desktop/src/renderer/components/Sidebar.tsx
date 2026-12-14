@@ -684,9 +684,31 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef, mobile = false
           </div>
         )}
 
-        {/* Quick 1-click "回复中 (N)" & independent "未读 (N)" filter pills */}
-        {(runningKeys.size > 0 || runningOnly || unreadCount > 0 || unreadOnly) && (
+        {/* Quick 1-click "? 待回答 (N)", "回复中 (N)" & "未读 (N)" status pills */}
+        {(pendingQuestionKeys.size > 0 || runningKeys.size > 0 || runningOnly || unreadCount > 0 || unreadOnly) && (
           <div className="pt-0.5 pb-0.5 flex items-center gap-1.5 flex-wrap">
+            {pendingQuestionKeys.size > 0 && (
+              <button
+                onClick={() => {
+                  const firstKey = Array.from(pendingQuestionKeys)[0]
+                  if (firstKey) {
+                    selectSessionByKey(firstKey)
+                    onSelectMobile?.()
+                  }
+                }}
+                title="点击直达正在等待你回答的会话"
+                className="inline-flex items-center gap-1.5 px-2.5 h-[24px] rounded-full text-[11.5px] font-semibold border transition-colors"
+                style={{
+                  background: 'rgba(233,163,76,0.18)',
+                  color: 'var(--warn)',
+                  borderColor: 'color-mix(in srgb, var(--warn) 45%, transparent)'
+                }}
+              >
+                <span className="w-1.5 h-1.5 rounded-full" style={{ background: 'var(--warn)' }} />
+                <span>待回答</span>
+                <span className="tabular-nums">{pendingQuestionKeys.size}</span>
+              </button>
+            )}
             {(runningKeys.size > 0 || runningOnly) && (
               <button
                 onClick={() => setRunningOnly(!runningOnly)}
