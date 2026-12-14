@@ -20,8 +20,9 @@ MAX_PACKET = 13 * 1024 * 1024
 @web.middleware
 async def headers(request, handler):
     response = await handler(request)
+    is_static_asset = request.path.endswith((".js", ".css", ".png", ".webmanifest"))
     response.headers.update({
-        "Cache-Control": "no-store",
+        "Cache-Control": "public, max-age=600" if is_static_asset else "no-store",
         "X-Content-Type-Options": "nosniff",
         "Referrer-Policy": "no-referrer",
         "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob:; frame-src 'self'; connect-src 'self'; manifest-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
@@ -113,11 +114,21 @@ def make_app(config):
         use_pwa = (PWA_ASSETS / "index.html").is_file()
         allowed_pwa = {"index.html", "mobile.js", "mobile.css", "manifest.webmanifest", "onecode-192.png", "onecode-512.png"}
         allowed_web = {"index.html", "app.js", "transport.mjs", "conversation.mjs", "markdown.mjs", "style.css", "manifest.webmanifest", "onecode-192.png", "onecode-512.png", "agent-marks.png"}
+        target = None
         if use_pwa and name in allowed_pwa and (PWA_ASSETS / name).is_file():
-            return web.FileResponse(PWA_ASSETS / name)
-        if name not in allowed_web:
+            target = PWA_ASSETS / name
+        elif name in allowed_web:
+            target = ASSETS / name
+        if target is None:
             raise web.HTTPNotFound()
-        return web.FileResponse(ASSETS / name)
+        # Serve pre-compressed .gz for large JS/CSS bundles when client supports gzip
+        gz = target.with_name(target.name + ".gz")
+        if name.endswith((".js", ".css")) and gz.is_file() and "gzip" in req.headers.get("Accept-Encoding", ""):
+            ct = "application/javascript; charset=utf-8" if name.endswith(".js") else "text/css; charset=utf-8"
+            resp = web.FileResponse(gz, headers={"Content-Encoding": "gzip", "Content-Type": ct, "Vary": "Accept-Encoding"})
+        else:
+            resp = web.FileResponse(target)
+        return resp
     app.router.add_get("/", static)
     app.router.add_get("/{name}", static)
     return app
