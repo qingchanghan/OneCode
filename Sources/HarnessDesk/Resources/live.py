@@ -972,8 +972,9 @@ def _agy_parse_models(user_status):
         g.pop("_placeholder", None)
         models.append(g)
 
-    plan = (((user_status or {}).get("planStatus") or {}).get("planInfo") or {}).get("planName")
-    return models, pair_to_id, id_to_pair, plan, limits
+    ut = (user_status or {}).get("userTier") or {}
+    plan = ut.get("name") or (((user_status or {}).get("planStatus") or {}).get("planInfo") or {}).get("planName")
+    return models, pair_to_id, id_to_pair, _friendly_plan(plan), limits
 
 def _agy_resolve_placeholder(options, pair_to_id, default_placeholder=""):
     if not isinstance(options, dict):
@@ -1653,6 +1654,8 @@ def _friendly_plan(raw):
         "enterprise": "Enterprise",
         "free": "Free",
         "max": "Max",
+        "google ai ultra": "AI Ultra",
+        "google ai pro": "AI Pro",
         "default_claude_max_20x": "Max 20x",
         "default_claude_max_5x": "Max 5x",
     }
@@ -1675,7 +1678,7 @@ def _parse_iso_ts(val):
     except Exception:
         return None
 
-async def _collect_codex_quota():
+async def _collect_codex_quota(force_refresh=False):
     home = Path(os.getenv("CODEX_HOME") or (Path.home() / ".codex"))
     sock = (home / "app-server-control/app-server-control.sock").resolve()
     if not sock.exists():
@@ -1697,7 +1700,17 @@ async def _collect_codex_quota():
                         return d["result"]
                 await rpc("initialize", {"clientInfo": {"name": "onecode-quota", "version": "1"}, "capabilities": {"experimentalApi": True}})
                 await ws.send_json({"method": "initialized"})
-                res = await rpc("account/rateLimits/read", {})
+                if force_refresh:
+                    try:
+                        await rpc("account/read", {"refreshToken": True})
+                    except NativeError:
+                        pass
+                try:
+                    res = await rpc("account/rateLimits/read", {})
+                except NativeError:
+                    # Token may have gone stale after a plan upgrade; refresh once and retry
+                    await rpc("account/read", {"refreshToken": True})
+                    res = await rpc("account/rateLimits/read", {})
     except Exception:
         return None
     bucket = res.get("rateLimits") or {}
@@ -1739,7 +1752,8 @@ async def _collect_antigravity_quota(reuse_http=False):
     finally:
         if close_after and session:
             await session.close()
-    plan = (((us.get("planStatus") or {}).get("planInfo") or {}).get("planName"))
+    ut = us.get("userTier") or {}
+    plan = ut.get("name") or (((us.get("planStatus") or {}).get("planInfo") or {}).get("planName"))
     configs = ((us.get("cascadeModelConfigData") or {}).get("clientModelConfigs")) or []
     buckets = {}
     order = []
@@ -1907,9 +1921,9 @@ async def _collect_claude_quota():
         "fetchedAt": now,
     }
 
-async def collect_quotas(reuse_http=False):
+async def collect_quotas(reuse_http=False, force_refresh=False):
     c_q, a_q, cl_q = await asyncio.gather(
-        _collect_codex_quota(),
+        _collect_codex_quota(force_refresh=force_refresh),
         _collect_antigravity_quota(reuse_http=reuse_http),
         _collect_claude_quota(),
     )
@@ -1921,7 +1935,7 @@ async def dispatch(req, reuse_http=False):
     if req.get("op") == "ping":
         return {"pong": True}
     if req.get("op") == "quotas":
-        return await collect_quotas(reuse_http=reuse_http)
+        return await collect_quotas(reuse_http=reuse_http, force_refresh=bool(req.get("forceRefresh")))
     if req.get("op") == "batchStatus":
         # Fast multi-session status + pending-question check over one persistent connection.
         items = req.get("sessions") or []
