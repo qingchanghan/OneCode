@@ -7,6 +7,7 @@ import {
   Gauge,
   Pencil,
   Plus,
+  Shield,
   Square,
   X,
   Zap
@@ -111,6 +112,7 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
   const [modelOpen, setModelOpen] = useState(false)
   const [effortOpen, setEffortOpen] = useState(false)
   const [tierOpen, setTierOpen] = useState(false)
+  const [permOpen, setPermOpen] = useState(false)
   const [mdMenuOpen, setMdMenuOpen] = useState(false)
   const [zoomedImg, setZoomedImg] = useState<DraftImage | null>(null)
   const [dismissedQIds, setDismissedQIds] = useState<Set<string>>(new Set())
@@ -125,6 +127,7 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
         setModelOpen(false)
         setEffortOpen(false)
         setTierOpen(false)
+        setPermOpen(false)
         setMdMenuOpen(false)
       }
     }
@@ -143,6 +146,8 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
         setPreviewing((v) => !v)
       } else if (cmd === 'speedMenu') {
         setTierOpen(true)
+      } else if (cmd === 'permMenu') {
+        setPermOpen(true)
       } else if (cmd === 'demoQuestion') {
         setTourQuestion({
           source: 'codex',
@@ -363,6 +368,50 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
     }
     return { label: detail?.name || id, desc: detail?.description || '' }
   }
+  const supportsPermissionPicker =
+    session.agent === 'Codex' || session.agent === 'DeepSeek Harness' || session.agent === 'Antigravity'
+  const currentPermission = (options.permission || info?.permission || '') as
+    | 'danger-full-access'
+    | 'workspace-write'
+    | 'read-only'
+    | 'auto'
+    | ''
+  const permissionItems: Array<{
+    id: 'danger-full-access' | 'workspace-write' | 'read-only' | 'auto'
+    label: string
+    short: string
+    desc: string
+  }> = [
+    {
+      id: 'danger-full-access',
+      label: session.agent === 'DeepSeek Harness' ? '完全权限' : '完全访问',
+      short: session.agent === 'DeepSeek Harness' ? '完全权限' : '完全访问',
+      desc: '放行文件读写与终端命令，减少审批打断'
+    },
+    {
+      id: 'workspace-write',
+      label: '工作区内修改',
+      short: '工作区内',
+      desc: '允许修改当前项目目录，越界或敏感操作需确认'
+    },
+    {
+      id: 'read-only',
+      label: session.agent === 'Antigravity' ? '审查模式' : '仅可查看',
+      short: session.agent === 'Antigravity' ? '审查模式' : '仅可查看',
+      desc: '写入文件或执行命令前均需人工确认'
+    },
+    ...(session.agent === 'DeepSeek Harness'
+      ? [
+          {
+            id: 'auto' as const,
+            label: '自动审查',
+            short: '自动审查',
+            desc: '无沙箱运行，每次工具调用由同模型自动审查'
+          }
+        ]
+      : [])
+  ]
+  const activePermMeta = permissionItems.find((x) => x.id === currentPermission) || null
   const placeholder = owner?.running
     ? canSteerSession(session)
       ? '补充或纠正当前轮（发送将引导当前轮）'
@@ -518,6 +567,7 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
                           setModelOpen(opening)
                           setEffortOpen(false)
                           setTierOpen(false)
+                          setPermOpen(false)
                           if (opening) {
                             void window.onecode
                               .getInfo({ host: session.host, agent: session.agent, id: session.id })
@@ -582,6 +632,7 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
                           setEffortOpen((v) => !v)
                           setModelOpen(false)
                           setTierOpen(false)
+                          setPermOpen(false)
                         }}
                         className="h-7 px-2 rounded-[7px] inline-flex items-center gap-1 text-[12px] hover:bg-[var(--hover)] disabled:opacity-50"
                         style={{ color: 'var(--text-2)' }}
@@ -626,6 +677,7 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
                           setTierOpen((v) => !v)
                           setModelOpen(false)
                           setEffortOpen(false)
+                          setPermOpen(false)
                         }}
                         title="切换模型响应速度（标准 / 快速 / 超快）"
                         className="h-7 px-2 rounded-[7px] inline-flex items-center gap-1 text-[12px] font-medium hover:bg-[var(--hover)] disabled:opacity-50 transition-colors"
@@ -667,6 +719,85 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
                                       {meta.desc}
                                     </div>
                                   )}
+                                </div>
+                                {selected && (
+                                  <span className="shrink-0 font-semibold" style={{ color: 'var(--accent)' }}>
+                                    ✓
+                                  </span>
+                                )}
+                              </button>
+                            )
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Session Permission Mode picker (完全访问 / 工作区内修改 / 仅可查看 / 自动审查) */}
+                  {supportsPermissionPicker && info && (
+                    <div className="relative">
+                      <button
+                        disabled={owner.running}
+                        onClick={() => {
+                          setPermOpen((v) => !v)
+                          setModelOpen(false)
+                          setEffortOpen(false)
+                          setTierOpen(false)
+                        }}
+                        title="查看或切换当前会话的权限模式（下条消息生效）"
+                        className="h-7 px-2 rounded-[7px] inline-flex items-center gap-1 text-[12px] font-medium hover:bg-[var(--hover)] disabled:opacity-50 transition-colors"
+                        style={{
+                          color:
+                            currentPermission === 'danger-full-access'
+                              ? 'var(--warn)'
+                              : currentPermission === 'auto'
+                                ? 'var(--accent)'
+                                : 'var(--text-2)',
+                          background:
+                            currentPermission === 'danger-full-access'
+                              ? 'rgba(233,163,76,0.14)'
+                              : currentPermission === 'auto'
+                                ? 'var(--accent-soft)'
+                                : undefined
+                        }}
+                      >
+                        <Shield size={12} />
+                        <span>{activePermMeta?.short || '权限'}</span>
+                        <ChevronDown size={11} />
+                      </button>
+                      {permOpen && (
+                        <div
+                          className="absolute left-0 bottom-9 w-[248px] rounded-[11px] p-1.5 border z-50 text-[12px]"
+                          style={{
+                            background: 'var(--raised)',
+                            borderColor: 'var(--border-strong)',
+                            boxShadow: 'var(--shadow-float)'
+                          }}
+                        >
+                          {permissionItems.map((item) => {
+                            const selected = currentPermission === item.id
+                            return (
+                              <button
+                                key={item.id}
+                                onClick={() => {
+                                  setOptions({ ...options, permission: item.id })
+                                  setPermOpen(false)
+                                }}
+                                className="w-full px-2.5 py-2 rounded-[8px] flex items-center justify-between gap-2 text-left hover:bg-[var(--hover)]"
+                                style={{ background: selected ? 'var(--selected)' : undefined }}
+                              >
+                                <div className="min-w-0">
+                                  <div
+                                    className="font-medium leading-tight"
+                                    style={{
+                                      color: item.id === 'danger-full-access' ? 'var(--warn)' : 'var(--text-1)'
+                                    }}
+                                  >
+                                    {item.label}
+                                  </div>
+                                  <div className="text-[11px] leading-snug mt-0.5" style={{ color: 'var(--text-3)' }}>
+                                    {item.desc}
+                                  </div>
                                 </div>
                                 {selected && (
                                   <span className="shrink-0 font-semibold" style={{ color: 'var(--accent)' }}>

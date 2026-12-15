@@ -57,11 +57,22 @@ def message_parts(req):
     if not parts: raise NativeError("请输入消息或选择图片")
     return parts
 
+def _codex_norm_permission(sandbox_obj, approval=None):
+    st = sandbox_obj.get("type") if isinstance(sandbox_obj, dict) else (sandbox_obj if isinstance(sandbox_obj, str) else "")
+    low = str(st or "").lower().replace("-", "").replace("_", "")
+    if "dangerfullaccess" in low or approval == "never":
+        return "danger-full-access"
+    if "workspacewrite" in low:
+        return "workspace-write"
+    if "readonly" in low:
+        return "read-only"
+    return None
+
 async def codex_info(rpc, req):
     sid = req["id"]
     info = {"models":[], "notes":[]}
     # If this thread is already loaded in app-server, `thread/resume` (excludeTurns=True) exposes
-    # its exact live `model`, `reasoningEffort`, and `serviceTier` (which `thread/read` omits!).
+    # its exact live `model`, `reasoningEffort`, `serviceTier`, and `sandbox`/`approvalPolicy` (which `thread/read` omits!).
     if sid:
         try:
             loaded = set()
@@ -76,11 +87,14 @@ async def codex_info(rpc, req):
                 resumed = await rpc("thread/resume", {"threadId": sid, "excludeTurns": True})
                 if isinstance(resumed, dict):
                     st = resumed.get("serviceTier")
+                    perm = _codex_norm_permission(resumed.get("sandbox"), resumed.get("approvalPolicy"))
                     info.update(
                         model=resumed.get("model"),
                         effort=resumed.get("reasoningEffort"),
                         serviceTier=("__standard" if st in (None, "", "default") else st),
                     )
+                    if perm:
+                        info["permission"] = perm
         except (NativeError, KeyError, TypeError):
             pass
 
@@ -108,6 +122,10 @@ async def codex_info(rpc, req):
                 if info.get("serviceTier") is None and "service_tier" in cfg:
                     st = cfg.get("service_tier")
                     info["serviceTier"] = "__standard" if st in (None, "", "default") else st
+                if not info.get("permission"):
+                    perm = _codex_norm_permission(cfg.get("sandbox_mode"), cfg.get("approval_policy"))
+                    if perm:
+                        info["permission"] = perm
             elif method=="thread/goal/get":
                 goal=result.get("goal")
                 if goal: info["goal"] = {k:goal.get(k) for k in ("objective","status","tokensUsed","tokenBudget")}
@@ -544,6 +562,23 @@ async def connected_codex(req):
                     })
                 except NativeError:
                     pass
+            perm_opt = options.get("permission")
+            if perm_opt == "danger-full-access":
+                args["approvalPolicy"] = "never"
+                args["sandboxPolicy"] = {"type": "dangerFullAccess"}
+            elif perm_opt == "workspace-write":
+                args["approvalPolicy"] = "on-request"
+                cwd_root = thread.get("cwd")
+                args["sandboxPolicy"] = {
+                    "type": "workspaceWrite",
+                    "writableRoots": [cwd_root] if isinstance(cwd_root, str) and cwd_root else [],
+                    "networkAccess": True,
+                    "excludeTmpdirEnvVar": False,
+                    "excludeSlashTmp": False,
+                }
+            elif perm_opt == "read-only":
+                args["approvalPolicy"] = "on-request"
+                args["sandboxPolicy"] = {"type": "readOnly", "networkAccess": False}
             result=await rpc("turn/start",args)
             return {"accepted":True,"turn":result["turn"]["id"]}
 
@@ -816,8 +851,11 @@ async def deepseek(req, reuse_http=False):
                 models=[{"model":m["id"],"provider":g["id"],"label":m.get("name") or m["id"],
                          "efforts":[e["id"] for e in (m.get("reasoning") or {}).get("efforts",[])],"tiers":[]}
                         for g in catalog["groups"] for m in g["models"]]
+                perms = projections.get("permissions") or {}
+                cur_perm = perms.get("preset") or perms.get("sandbox") or perms.get("currentValue")
                 return {"models":models, "model":selected.get("model"),"provider":selected.get("provider"),
                         "effort":selected.get("reasoningEffort"),
+                        "permission":cur_perm if isinstance(cur_perm, str) else None,
                         "context":{k:pressure[k] for k in ("contextWindow","pressureTokens","projectedTokens")
                                    if type(pressure.get(k)) is int and pressure[k]>=0}}
             if req["op"]=="status":
@@ -882,6 +920,17 @@ async def deepseek(req, reuse_http=False):
             mode="steer" if req["op"]=="steer" else "queue"
             parts=message_parts(req)
             options=req.get("options") or {}
+            perm_opt = options.get("permission")
+            if perm_opt in ("danger-full-access", "workspace-write", "read-only", "auto"):
+                if running: raise NativeError("请在会话空闲时修改权限模式")
+                try:
+                    await rpc("commands/execute", {
+                        "agentId": sid,
+                        "line": "/permission " + perm_opt,
+                        "submittedAttachments": [],
+                    })
+                except NativeError:
+                    pass
             if options and any(options.get(k) for k in ("provider","model","effort")):
                 if running: raise NativeError("请在会话空闲时修改下一轮模型")
                 prov = options.get("provider")
@@ -1324,10 +1373,27 @@ async def antigravity(req, reuse_http=False):
         if op == "info":
             us = await rpc("GetUserStatus", {})
             models, _, id_to_pair, plan, limits = _agy_parse_models(us.get("userStatus"))
-            cur_model, cur_effort, context, activity = None, None, None, None
+            cur_model, cur_effort, cur_perm, context, activity = None, None, None, None, None
             if sid:
                 try:
                     tr = (await rpc("GetCascadeTrajectory", {"cascadeId": sid}, timeout=8)).get("trajectory") or {}
+                    for step in reversed(tr.get("steps") or []):
+                        if step.get("type") != "CORTEX_STEP_TYPE_USER_INPUT":
+                            continue
+                        tc = (((step.get("userInput") or {}).get("userConfig") or {}).get("plannerConfig") or {}).get("toolConfig") or {}
+                        preset = (tc.get("permissionConfig") or {}).get("effectivePermissionPreset")
+                        e_pol = ((tc.get("runCommand") or {}).get("autoCommandConfig") or {}).get("autoExecutionPolicy")
+                        if preset == "AGENT_PERMISSION_PRESET_TURBO" or e_pol == "CASCADE_COMMANDS_AUTO_EXECUTION_EAGER":
+                            cur_perm = "danger-full-access"
+                            break
+                        if preset == "AGENT_PERMISSION_PRESET_AUTO" or e_pol == "CASCADE_COMMANDS_AUTO_EXECUTION_AUTO":
+                            cur_perm = "workspace-write"
+                            break
+                        if preset == "AGENT_PERMISSION_PRESET_REQUEST_REVIEW" or e_pol == "CASCADE_COMMANDS_AUTO_EXECUTION_OFF":
+                            cur_perm = "read-only"
+                            break
+                    if cur_perm is None:
+                        cur_perm = "read-only"
                     gms = tr.get("generatorMetadata") or []
                     def _dur_ms(val):
                         if isinstance(val, str) and val.endswith("s"):
@@ -1386,6 +1452,7 @@ async def antigravity(req, reuse_http=False):
                 "models": models,
                 "model": cur_model,
                 "effort": cur_effort,
+                "permission": cur_perm,
                 "plan": plan,
                 "limits": limits,
                 "context": context,

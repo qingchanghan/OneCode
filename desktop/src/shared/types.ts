@@ -128,6 +128,7 @@ export interface NativeInfo {
   model?: string | null
   provider?: string | null
   effort?: string | null
+  permission?: 'danger-full-access' | 'workspace-write' | 'read-only' | 'auto' | string | null
   plan?: string | null
   serviceTier?: string | null
   limits?: LimitWindow[] | null
