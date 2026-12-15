@@ -920,6 +920,19 @@ class TeamEngine:
             self._persist()
             return self._public_team(team)
 
+    async def rename_team(self, team_id, title):
+        clean = (title or "").strip()
+        if not clean:
+            raise ValueError("名称不能为空")
+        async with self._lock:
+            team = self.state["teams"].get(team_id)
+            if not team:
+                raise ValueError("协作树不存在")
+            team["title"] = clean[:80]
+            team["updatedAt"] = now_ms()
+            self._persist()
+            return self._public_team(team)
+
     async def delete_team(self, team_id):
         async with self._lock:
             team = self.state["teams"].pop(team_id, None)
@@ -1385,6 +1398,7 @@ def build_web_app(engine, admin_token):
     async def admin_pause(r): check_admin(r); b = await read_json(r); return await wrap(engine.pause_team(b["teamId"]))
     async def admin_resume(r): check_admin(r); b = await read_json(r); return await wrap(engine.resume_team(b["teamId"]))
     async def admin_extend(r): check_admin(r); b = await read_json(r); return await wrap(engine.extend_turns(b["teamId"], b.get("delta", 20)))
+    async def admin_rename(r): check_admin(r); b = await read_json(r); return await wrap(engine.rename_team(b["teamId"], b.get("title", "")))
     async def admin_delete(r): check_admin(r); b = await read_json(r); return await wrap(engine.delete_team(b["teamId"]))
     async def admin_webhooks(r): check_admin(r); b = await read_json(r); return web.json_response(engine.set_webhooks(b.get("webhooks") or []))
 
@@ -1395,6 +1409,7 @@ def build_web_app(engine, admin_token):
     app.router.add_post("/admin/pause", admin_pause)
     app.router.add_post("/admin/resume", admin_resume)
     app.router.add_post("/admin/extend", admin_extend)
+    app.router.add_post("/admin/rename", admin_rename)
     app.router.add_post("/admin/delete", admin_delete)
     app.router.add_post("/admin/webhooks", admin_webhooks)
 

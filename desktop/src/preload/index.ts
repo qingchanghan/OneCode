@@ -108,6 +108,7 @@ export interface OneCodeAPI {
   pauseTeam: (params: { host: string; teamId: string }) => Promise<{ team: AgentTeam; interrupted: string[] }>
   resumeTeam: (params: { host: string; teamId: string }) => Promise<AgentTeam>
   extendTeamTurns: (params: { host: string; teamId: string; delta?: number }) => Promise<AgentTeam>
+  renameTeam?: (params: { host: string; teamId: string; title: string }) => Promise<AgentTeam>
   deleteTeam: (params: { host: string; teamId: string }) => Promise<boolean>
 
   onHistoryPush: (cb: (ev: { host: string; agent: string; id: string; data: History }) => void) => () => void
@@ -178,6 +179,7 @@ const api: OneCodeAPI = {
   pauseTeam: (p) => ipcRenderer.invoke('team:pause', p),
   resumeTeam: (p) => ipcRenderer.invoke('team:resume', p),
   extendTeamTurns: (p) => ipcRenderer.invoke('team:extend', p),
+  renameTeam: (p) => ipcRenderer.invoke('team:rename', p),
   deleteTeam: (p) => ipcRenderer.invoke('team:delete', p),
 
   onHistoryPush: (cb) => listen('stream:history', cb),

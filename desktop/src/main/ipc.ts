@@ -120,6 +120,9 @@ export function registerIpcHandlers(
   ipcMain.handle('team:extend', (_e, p: { host: string; teamId: string; delta?: number }) =>
     teams.extendTurns(p.host, p.teamId, p.delta ?? 20)
   )
+  ipcMain.handle('team:rename', (_e, p: { host: string; teamId: string; title: string }) =>
+    teams.renameTeam(p.host, p.teamId, p.title)
+  )
   ipcMain.handle('team:delete', (_e, p: { host: string; teamId: string }) => teams.deleteTeam(p.host, p.teamId))
 
   ipcMain.handle('drafts:set', (_e, key: string, text: string) => {

@@ -773,6 +773,8 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef, mobile = false
                 const collapsed = collapsedGroups.has(`team:${team.id}`)
                 const toggleTeam = (): void => toggleCollapsedGroup(`team:${team.id}`)
               const leadNode = team.nodes.find((n) => n.depth === 0)
+              const leadSession = sessions.find((s) => sessionKey(s) === team.rootKey)
+              const teamDisplayName = leadSession ? shortTitle(leadSession) : team.title
               const childrenByParent = new Map<string, typeof team.nodes>()
               for (const n of team.nodes) {
                 if (n.parentKey) {
@@ -790,6 +792,15 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef, mobile = false
                 return (
                   <div key={node.sessionKey}>
                     <button
+                      onContextMenu={(e) => {
+                        const targetSess = isLead
+                          ? leadSession
+                          : sessions.find((s) => sessionKey(s) === node.sessionKey)
+                        if (targetSess) {
+                          e.preventDefault()
+                          setCtxMenu({ x: e.clientX, y: e.clientY, session: targetSess })
+                        }
+                      }}
                       onClick={() => {
                         if (mobile) {
                           selectSessionByKey(node.sessionKey)
@@ -829,7 +840,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef, mobile = false
                           fontWeight: isLead || isSelected ? 600 : 400
                         }}
                       >
-                        {isLead ? team.title : node.alias}
+                        {isLead ? teamDisplayName : node.alias}
                       </span>
                       {isLead && collapsed && team.nodes.length > 1 && (
                         <span

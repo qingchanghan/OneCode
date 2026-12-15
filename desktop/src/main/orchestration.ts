@@ -199,6 +199,10 @@ export class TeamManager {
     return this.callHostAdmin<AgentTeam>(host, 'extend', { teamId, delta }, 20_000)
   }
 
+  async renameTeam(host: string, teamId: string, title: string): Promise<AgentTeam> {
+    return this.callHostAdmin<AgentTeam>(host, 'rename', { teamId, title }, 20_000)
+  }
+
   async deleteTeam(host: string, teamId: string): Promise<boolean> {
     await this.callHostAdmin(host, 'delete', { teamId }, 20_000)
     return true

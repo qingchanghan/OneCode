@@ -467,9 +467,14 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     if (!clean || clean === session.title) return
     await window.onecode.renameSession({ host: session.host, agent: session.agent, id: session.id, title: clean })
     const key = sessionKey(session)
+    const matchingTeams = get().teams.filter((t) => t.rootKey === key)
     set((st) => ({
-      sessions: st.sessions.map((s) => (sessionKey(s) === key ? { ...s, title: clean } : s))
+      sessions: st.sessions.map((s) => (sessionKey(s) === key ? { ...s, title: clean } : s)),
+      teams: st.teams.map((t) => (t.rootKey === key ? { ...t, title: clean } : t))
     }))
+    for (const t of matchingTeams) {
+      void window.onecode.renameTeam?.({ host: t.host, teamId: t.id, title: clean }).catch(() => {})
+    }
   },
 
   openCreatedSession: (session) => {
