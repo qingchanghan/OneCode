@@ -973,7 +973,7 @@ class TeamEngine:
         alias = (body.get("alias") or "").strip()
         if not alias:
             return {"ok": False, "error": "missing_alias", "message": "请提供 --alias 角色别名"}
-        allowed = team.get("allowedAgents") or ["Codex", "DeepSeek Harness", "Claude Code"]
+        allowed = team.get("allowedAgents") or ["Codex", "DeepSeek Harness", "Antigravity", "Claude Code"]
         agent = (body.get("agent") or allowed[0]).strip()
         if agent not in allowed:
             agent = allowed[0]
@@ -983,6 +983,8 @@ class TeamEngine:
             opts["model"] = body["model"]
         if body.get("effort"):
             opts["effort"] = body["effort"]
+        if body.get("serviceTier"):
+            opts["serviceTier"] = body["serviceTier"]
         create_opts = {**opts, "permission": "danger-full-access"}
 
         brief = (body.get("brief") or "").strip()
@@ -1377,20 +1379,25 @@ def build_web_app(engine, admin_token):
     app.router.add_post("/admin/webhooks", admin_webhooks)
 
     # Scoped Agent Node routes (used by onecode-orch CLI)
-    async def node_route(r, fn):
-        tok = get_bearer(r)
-        body = await read_json(r)
-        return await wrap(fn(tok, body))
+    def make_node_handler(fn):
+        async def handler(r):
+            tok = get_bearer(r)
+            body = await read_json(r)
+            return await wrap(fn(tok, body))
+        return handler
 
-    app.router.add_post("/node/list", lambda r: wrap(engine.node_list(get_bearer(r))))
-    app.router.add_post("/node/spawn", lambda r: node_route(r, engine.node_spawn))
-    app.router.add_post("/node/status", lambda r: node_route(r, engine.node_status))
-    app.router.add_post("/node/send", lambda r: node_route(r, engine.node_send))
-    app.router.add_post("/node/read", lambda r: node_route(r, engine.node_read))
-    app.router.add_post("/node/diff", lambda r: node_route(r, engine.node_diff))
-    app.router.add_post("/node/answer", lambda r: node_route(r, engine.node_answer))
-    app.router.add_post("/node/interrupt", lambda r: node_route(r, engine.node_interrupt))
-    app.router.add_post("/node/done", lambda r: node_route(r, engine.node_done))
+    async def node_list_handler(r):
+        return await wrap(engine.node_list(get_bearer(r)))
+
+    app.router.add_post("/node/list", node_list_handler)
+    app.router.add_post("/node/spawn", make_node_handler(engine.node_spawn))
+    app.router.add_post("/node/status", make_node_handler(engine.node_status))
+    app.router.add_post("/node/send", make_node_handler(engine.node_send))
+    app.router.add_post("/node/read", make_node_handler(engine.node_read))
+    app.router.add_post("/node/diff", make_node_handler(engine.node_diff))
+    app.router.add_post("/node/answer", make_node_handler(engine.node_answer))
+    app.router.add_post("/node/interrupt", make_node_handler(engine.node_interrupt))
+    app.router.add_post("/node/done", make_node_handler(engine.node_done))
     return app
 
 

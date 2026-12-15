@@ -127,6 +127,126 @@ class AgentTeamEngineTest(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_http_node_spawn_send_read_e2e(self):
+        """Regression test for P0: duplicate /node/spawn registration causing missing_alias under aiohttp 3.x."""
+        from aiohttp.test_utils import TestClient, TestServer
+
+        async def run():
+            rt = MockRuntime()
+            eng = self.orch.TeamEngine(rt, "http://127.0.0.1:18477", host_label="H20-demo", state={"version": 1, "webhooks": [], "teams": {}})
+            team = await eng.create_team({
+                "title": "HTTP E2E Team",
+                "host": "H20-demo",
+                "workerMode": "auto",
+                "lead": {"agent": "DeepSeek Harness", "project": "/tmp/repo"},
+                "task": "Verify real HTTP spawn",
+            })
+            raw_team = eng.state["teams"][team["id"]]
+            lead_tok = raw_team["nodes"][0]["token"]
+            app = self.orch.build_web_app(eng, admin_token="adm-secret")
+
+            async with TestClient(TestServer(app)) as client:
+                headers = {"Authorization": f"Bearer {lead_tok}"}
+                resp = await client.post("/node/spawn", headers=headers, json={
+                    "alias": "Astra",
+                    "agent": "Codex",
+                    "model": "gpt-6.3-astra",
+                    "effort": "max",
+                    "serviceTier": "priority",
+                    "brief": "请回复已就绪",
+                    "wait": True,
+                    "timeout": 10,
+                })
+                self.assertEqual(resp.status, 200)
+                data = await resp.json()
+                self.assertTrue(data["ok"], msg=f"spawn failed: {data}")
+                self.assertEqual(data["alias"], "Astra")
+                self.assertEqual(data["agent"], "Codex")
+                self.assertTrue(data["initialSend"]["ok"])
+                self.assertEqual(data["initialSend"]["status"], "completed")
+                self.assertIn("Done from", data["initialSend"]["replyText"])
+
+                create_calls = [c for c in rt.calls if c.get("op") == "create" and c.get("agent") == "Codex"]
+                self.assertTrue(create_calls)
+                self.assertEqual(create_calls[-1]["options"]["model"], "gpt-6.3-astra")
+                self.assertEqual(create_calls[-1]["options"]["effort"], "max")
+                self.assertEqual(create_calls[-1]["options"]["serviceTier"], "priority")
+
+                r_read = await client.post("/node/read", headers=headers, json={"alias": "Astra", "last": 4})
+                self.assertEqual(r_read.status, 200)
+                d_read = await r_read.json()
+                self.assertTrue(d_read["ok"])
+                self.assertTrue(len(d_read["messages"]) >= 1)
+
+                r_list = await client.post("/node/list", headers=headers, json={})
+                self.assertEqual(r_list.status, 200)
+                d_list = await r_list.json()
+                self.assertTrue(d_list["ok"])
+                self.assertEqual([w["alias"] for w in d_list["children"]], ["Astra"])
+
+        asyncio.run(run())
+
+    def test_cli_python36_compat_and_install(self):
+        """Regression test for P1: CLI_SCRIPT must not use Python 3.7+ add_subparsers(required=True)."""
+        import subprocess
+        self.assertNotIn("required=True", self.orch.CLI_SCRIPT.split("add_subparsers")[1].split("\n")[0])
+        compile(self.orch.CLI_SCRIPT, "onecode-orch", "exec")
+        self.orch.install_cli()
+        cli_file = Path(os.environ["ONECODE_ORCH_BIN"])
+        self.assertTrue(cli_file.exists())
+        first_line = cli_file.read_text(encoding="utf-8").splitlines()[0]
+        self.assertTrue(first_line.startswith("#!"))
+        res = subprocess.run([sys.executable, str(cli_file)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertEqual(res.returncode, 2)
+
+    def test_resolve_node_bin_skips_incompatible_and_fetch_reply_reports_error(self):
+        """Regression test for P1: resolve_node_bin skips Node without node:sqlite; _fetch_last_reply surfaces errors."""
+        td = Path(self.tmp.name) / "nodes"
+        td.mkdir()
+        bad_node = td / "node18"
+        bad_node.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        os.chmod(bad_node, 0o755)
+        good_node = td / "node22"
+        good_node.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        os.chmod(good_node, 0o755)
+
+        prev_env = os.environ.pop("ONECODE_NODE_BIN", None)
+        try:
+            picked = self.orch.resolve_node_bin(extra_candidates=[str(bad_node), str(good_node)])
+            self.assertEqual(picked, str(good_node))
+        finally:
+            if prev_env is not None:
+                os.environ["ONECODE_NODE_BIN"] = prev_env
+
+        class FailingHistoryRuntime(MockRuntime):
+            async def host_query(self, req):
+                if req.get("op") == "history":
+                    raise RuntimeError("ERR_UNKNOWN_BUILTIN_MODULE: No such built-in module: node:sqlite")
+                return await super().host_query(req)
+
+        async def run():
+            eng = self.orch.TeamEngine(
+                FailingHistoryRuntime(),
+                "http://127.0.0.1:18477",
+                host_label="H20-demo",
+                state={"version": 1, "webhooks": [], "teams": {}},
+            )
+            team = await eng.create_team({
+                "title": "Error Surface Team",
+                "host": "H20-demo",
+                "workerMode": "auto",
+                "lead": {"agent": "DeepSeek Harness", "project": "/tmp/repo"},
+                "task": "Verify replyError",
+            })
+            lead_tok = eng.state["teams"][team["id"]]["nodes"][0]["token"]
+            sp = await eng.node_spawn(lead_tok, {"alias": "W1", "agent": "Codex", "brief": "hi", "wait": True, "timeout": 10})
+            self.assertTrue(sp["ok"])
+            self.assertEqual(sp["initialSend"]["status"], "completed")
+            self.assertEqual(sp["initialSend"]["replyText"], "")
+            self.assertIn("node:sqlite", sp["initialSend"].get("replyError", ""))
+
+        asyncio.run(run())
+
 
 if __name__ == "__main__":
     unittest.main()
