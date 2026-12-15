@@ -124,6 +124,7 @@ def main():
     sp.add_argument("--model", default="", help="Optional model override")
     sp.add_argument("--effort", default="", help="Optional reasoning effort")
     sp.add_argument("--service-tier", dest="service_tier", default="", help="Optional Codex speed tier (priority / ultrafast / __standard)")
+    sp.add_argument("--permission", default="", help="Optional permission preset (danger-full-access / workspace-write / read-only)")
     sp.add_argument("--brief", default="", help="Optional initial task prompt sent right away")
     sp.add_argument("--wait", action="store_true", help="Wait for initial brief completion")
     sp.add_argument("--timeout", type=int, default=1800)
@@ -178,6 +179,8 @@ def main():
         }
         if args.service_tier:
             payload["serviceTier"] = args.service_tier
+        if args.permission:
+            payload["permission"] = args.permission
         call(url, token, "/node/spawn", payload, timeout=max(60, args.timeout + 30))
     elif args.cmd == "status":
         call(url, token, "/node/status", {"alias": args.alias})
@@ -624,7 +627,7 @@ class TeamEngine:
             cur = (by_key.get(cur) or {}).get("parentKey")
         return False
 
-    def _add_node(self, team, *, host, agent, session_id, alias, parent_key, depth, project="", allow_subspawn=True, default_options=None):
+    def _add_node(self, team, *, host, agent, session_id, alias, parent_key, depth, project="", allow_subspawn=True, default_options=None, new_session=False):
         sk = session_key(host, agent, session_id)
         if any(n["sessionKey"] == sk for n in team["nodes"]):
             raise ValueError(f"会话 {session_id} 已经在该 Agent Team 中")
@@ -656,8 +659,13 @@ class TeamEngine:
             "token": tok,
             "addedAt": now_ms(),
         }
-        if isinstance(default_options, dict) and default_options:
-            node["defaultOptions"] = {k: v for k, v in default_options.items() if k in ("provider", "model", "effort", "serviceTier") and v}
+        options = default_options if isinstance(default_options, dict) else {}
+        turn_options = {k: options[k] for k in ("provider", "model", "effort", "serviceTier") if options.get(k)}
+        # Antigravity StartCascade creates an empty cascade and applies permissionConfig on the first user message.
+        if agent == "Antigravity" and new_session:
+            turn_options["permission"] = options.get("permission") or "danger-full-access"
+        if turn_options:
+            node["defaultOptions"] = turn_options
         tf = write_node_token_file(team["id"], sk, self.base_url, tok, final_alias)
         node["tokenFile"] = tf
         team["nodes"].append(node)
@@ -673,7 +681,6 @@ class TeamEngine:
         lead_project = lead_cfg.get("project") or ""
         lead_options = dict(lead_cfg.get("options") or {})
         lead_create_opts = {**lead_options, "permission": lead_options.get("permission") or "danger-full-access"}
-        lead_turn_opts = {k: v for k, v in lead_options.items() if k in ("provider", "model", "effort", "serviceTier") and v}
         max_turns = cfg.get("maxTurns")
         if max_turns is not None:
             max_turns = max(1, int(max_turns))
@@ -736,7 +743,8 @@ class TeamEngine:
             depth=0,
             project=lead_project,
             allow_subspawn=True,
-            default_options=lead_turn_opts,
+            default_options=lead_options,
+            new_session=not lead_cfg.get("sessionId"),
         )
 
         # 2. Bind existing or pre-create initial Workers
@@ -774,6 +782,7 @@ class TeamEngine:
                 project=w_proj,
                 allow_subspawn=allow_subspawn,
                 default_options=w_opts if not w.get("sessionId") else None,
+                new_session=not w.get("sessionId"),
             )
 
         async with self._lock:
@@ -789,8 +798,11 @@ class TeamEngine:
                 "agent": lead_agent,
                 "id": lead_sid,
                 "text": brief,
-                "options": lead_turn_opts if lead_turn_opts else None,
+                "options": lead_node.get("defaultOptions"),
             })
+            if lead_node.get("defaultOptions"):
+                lead_node["optionsApplied"] = True
+                self._persist()
 
         return self._public_team(team)
 
@@ -803,18 +815,21 @@ class TeamEngine:
             if not parent:
                 parent = next((n for n in team["nodes"] if n["sessionKey"] == team["rootKey"]), None)
             depth = parent["depth"] + 1
+            defaults = dict((team.get("workerModelDefaults") or {}).get(w.get("agent") or "Codex") or {})
         w_host = w.get("host") or team["host"]
         w_agent = w.get("agent") or "Codex"
         w_proj = w.get("project") or team.get("defaultProject") or ""
         w_alias = w.get("alias") or w_agent
         w_sid = w.get("sessionId")
+        w_opts = {**defaults, **(w.get("options") or {})}
         if not w_sid:
+            w_create_opts = {**w_opts, "permission": w_opts.get("permission") or "danger-full-access"}
             w_created = await self.runtime.live_call({
                 "op": "create",
                 "agent": w_agent,
                 "project": w_proj,
                 "text": "",
-                "options": w.get("options") or {},
+                "options": w_create_opts,
                 "localDesktop": w_host == "local",
             })
             w_sid = w_created["id"]
@@ -830,6 +845,8 @@ class TeamEngine:
                 depth=depth,
                 project=w_proj,
                 allow_subspawn=team.get("allowSubspawn", True),
+                default_options=w_opts if not w.get("sessionId") else None,
+                new_session=not w.get("sessionId"),
             )
             self._persist()
             return self._public_team(team)
@@ -985,7 +1002,9 @@ class TeamEngine:
             opts["effort"] = body["effort"]
         if body.get("serviceTier"):
             opts["serviceTier"] = body["serviceTier"]
-        create_opts = {**opts, "permission": "danger-full-access"}
+        if body.get("permission"):
+            opts["permission"] = body["permission"]
+        create_opts = {**opts, "permission": opts.get("permission") or "danger-full-access"}
 
         brief = (body.get("brief") or "").strip()
         needs_initial_text = agent == "Claude Code"
@@ -1021,6 +1040,7 @@ class TeamEngine:
                 project=proj,
                 allow_subspawn=team.get("allowSubspawn", True),
                 default_options=opts,
+                new_session=True,
             )
             if needs_initial_text and brief:
                 team["usedTurns"] += 1

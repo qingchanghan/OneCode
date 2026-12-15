@@ -1111,6 +1111,59 @@ def _agy_resolve_placeholder(options, pair_to_id, default_placeholder=""):
                 return pair_to_id[(mod, cand_eff)]
     return default_placeholder
 
+def _agy_pending_perm_path():
+    home = Path.home()
+    for base in (home / ".onecode", home / ".local" / "share" / "onecode", Path(f"/tmp/onecode-{os.getuid()}")):
+        try:
+            base.mkdir(parents=True, exist_ok=True)
+            if os.access(base, os.W_OK):
+                return base / "agy-pending-perms.json"
+        except OSError:
+            continue
+    return Path(f"/tmp/onecode-{os.getuid()}-agy-pending-perms.json")
+
+
+def _agy_pending_perm(cid, *, set_val=None, pop=False):
+    """Remember deferred first-turn permission for empty Antigravity cascades created via StartCascade."""
+    if not cid:
+        return ""
+    p = _agy_pending_perm_path()
+    data = {}
+    try:
+        if p.is_file():
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                data = raw
+    except Exception:
+        data = {}
+    if set_val is not None:
+        if set_val:
+            data[cid] = str(set_val)
+            # Prune oldest entries to keep file tiny
+            if len(data) > 64:
+                for k in list(data.keys())[:-64]:
+                    data.pop(k, None)
+        else:
+            data.pop(cid, None)
+        try:
+            tmp = p.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, p)
+        except OSError:
+            pass
+        return str(set_val or "")
+    val = str(data.get(cid) or "")
+    if pop and cid in data:
+        data.pop(cid, None)
+        try:
+            tmp = p.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, p)
+        except OSError:
+            pass
+    return val
+
+
 def _agy_cascade_config(placeholder_id="", permission=""):
     planner = {}
     if placeholder_id:
@@ -1367,6 +1420,8 @@ async def antigravity(req, reuse_http=False):
                 if cc:
                     send_body["cascadeConfig"] = cc
                 await rpc("SendUserCascadeMessage", send_body, timeout=20)
+            elif opts.get("permission"):
+                _agy_pending_perm(cid, set_val=opts["permission"])
             return {"id": "antigravity:" + cid}
 
         sid = _agy_raw_id(req.get("id") or "")
@@ -1393,7 +1448,7 @@ async def antigravity(req, reuse_http=False):
                             cur_perm = "read-only"
                             break
                     if cur_perm is None:
-                        cur_perm = "read-only"
+                        cur_perm = _agy_pending_perm(sid) or "read-only"
                     gms = tr.get("generatorMetadata") or []
                     def _dur_ms(val):
                         if isinstance(val, str) and val.endswith("s"):
@@ -1621,6 +1676,12 @@ async def antigravity(req, reuse_http=False):
                 pass
             if not perm and inherited_perm:
                 perm = inherited_perm
+            if not perm:
+                pending_p = _agy_pending_perm(sid, pop=True)
+                if pending_p:
+                    perm = pending_p
+            else:
+                _agy_pending_perm(sid, pop=True)
             if opts.get("model") or opts.get("effort") or perm:
                 try:
                     us = await rpc("GetUserStatus", {})

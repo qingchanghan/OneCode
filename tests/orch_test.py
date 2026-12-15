@@ -247,6 +247,168 @@ class AgentTeamEngineTest(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_antigravity_permissions_all_team_paths_and_empty_normal_session(self):
+        """Regression test for P1 (#4): Antigravity deferred first-turn permissions across Team spawn/create/add_member AND normal empty sessions."""
+        from unittest.mock import patch
+        from uuid import uuid4
+        from aiohttp.test_utils import TestClient, TestServer
+        import live
+
+        AGY = "Antigravity"
+        FULL = "danger-full-access"
+        REVIEW = "read-only"
+        AUTO = "workspace-write"
+        MODEL = {"model": "gemini-4-neon", "effort": "xhigh"}
+        PRESETS = {FULL: "TURBO", REVIEW: "REQUEST_REVIEW", AUTO: "AUTO"}
+
+        class FakeAgyTransport:
+            def __init__(self):
+                self.turns = []
+                self.requests = []
+                self.histories = {}
+
+            async def connect(self, **kwargs):
+                return self.rpc, None, False
+
+            async def rpc(self, method, body, **kwargs):
+                if method == "GetUserStatus":
+                    model = {"label": "Gemini 4 Neon (XHigh)", "modelOrAlias": {"model": "MODEL_TEST"}}
+                    catalog = {"defaultOverrideModelConfig": model, "clientModelConfigs": [model]}
+                    return {"userStatus": {"cascadeModelConfigData": catalog}}
+                if method == "StartCascade":
+                    return {"cascadeId": str(uuid4())}
+                if method in ("UpdateConversationAnnotations", "GetAllCascadeTrajectories"):
+                    return {}
+                sid = body["cascadeId"]
+                steps = self.histories.setdefault(sid, [])
+                if method == "GetCascadeTrajectory":
+                    return {"trajectory": {"steps": steps}}
+                if method == "SendUserCascadeMessage":
+                    config = body.get("cascadeConfig", {})
+                    self.requests.append(config)
+                    steps.append({"type": "CORTEX_STEP_TYPE_USER_INPUT", "userInput": {"userConfig": config}})
+                    return {}
+                raise AssertionError(method)
+
+            async def live_call(self, req):
+                if req["op"] == "send":
+                    self.turns.append(req.get("options") or {})
+                if req["agent"] == AGY:
+                    return await live.antigravity(req)
+                if req["op"] == "create":
+                    return {"id": str(uuid4())}
+                return {"accepted": True, "running": False}
+
+            def check(self, permission):
+                cfg = self.requests[-1].get("plannerConfig", {})
+                preset = cfg.get("toolConfig", {}).get("permissionConfig", {}).get("effectivePermissionPreset")
+                expected = "AGENT_PERMISSION_PRESET_" + PRESETS[permission] if permission else None
+                assert preset == expected, (preset, expected)
+                if permission:
+                    assert cfg["planModel"] == "MODEL_TEST"
+
+        async def run():
+            transport = FakeAgyTransport()
+            perm_file = Path(self.tmp.name) / "agy-pending-perms.json"
+            with (
+                patch.object(live, "_agy_rpc_client", transport.connect),
+                patch.object(live, "_agy_pending_perm_path", lambda: perm_file),
+            ):
+                # 1. Normal empty-created Antigravity session (NewChatPage with empty initial text)
+                created = await live.antigravity({
+                    "op": "create", "agent": AGY, "project": "/tmp/repo", "text": "",
+                    "options": {**MODEL, "permission": FULL},
+                })
+                inf_before = await live.antigravity({"op": "info", "agent": AGY, "id": created["id"]})
+                self.assertEqual(inf_before["permission"], FULL)
+                await live.antigravity({"op": "send", "agent": AGY, "id": created["id"], "text": "turn 1"})
+                transport.check(FULL)
+                await live.antigravity({"op": "send", "agent": AGY, "id": created["id"], "text": "turn 2"})
+                transport.check(FULL)
+
+                # 2. Full Agent Team matrix: dynamic spawn, preset worker, bound existing, add_member, delayed, Lead
+                eng = self.orch.TeamEngine(transport, "http://localhost", state={"version": 1, "webhooks": [], "teams": {}})
+                tid = (await eng.create_team({
+                    "title": "AGY Perm Matrix",
+                    "lead": {"agent": "Codex", "sessionId": "fixture-lead"},
+                    "allowedAgents": [AGY, "Codex", "DeepSeek Harness"],
+                    "maxNodes": 16,
+                    "workerModelDefaults": {AGY: MODEL},
+                    "workers": [
+                        {"agent": AGY, "alias": "preset"},
+                        {"agent": AGY, "alias": "bound", "sessionId": "antigravity:existing"},
+                    ],
+                }))["id"]
+                team = eng.state["teams"][tid]
+                lead = team["nodes"][0]
+                headers = {"Authorization": "Bearer " + lead["token"]}
+
+                async with TestClient(TestServer(self.orch.build_web_app(eng, "adm")), headers=headers) as client:
+                    async def post(ep, **body):
+                        r = await client.post("/node/" + ep, json=body)
+                        d = await r.json()
+                        self.assertTrue(d.get("ok"), msg=str(d))
+                        return d
+
+                    # Dynamic spawn + Turn 2 inheritance
+                    await post("spawn", alias="spawned", agent=AGY, brief="hello", **MODEL)
+                    transport.check(FULL)
+                    self.assertEqual(transport.turns[-1], {**MODEL, "permission": FULL})
+                    await post("send", alias="spawned", text="turn 2")
+                    self.assertEqual(transport.turns[-1], {})
+                    transport.check(FULL)
+
+                    # Preset worker vs bound existing worker
+                    await post("send", alias="preset", text="go")
+                    transport.check(FULL)
+                    await post("send", alias="bound", text="go")
+                    transport.check(None)
+
+                    # add_member: default TURBO, explicit REVIEW, explicit AUTO, and bound existing
+                    for perm in (FULL, REVIEW, AUTO):
+                        alias = "added-" + perm
+                        await eng.add_member(tid, lead["sessionKey"], {
+                            "agent": AGY,
+                            "alias": alias,
+                            "options": {} if perm == FULL else {"permission": perm},
+                        })
+                        await post("send", alias=alias, text="t1")
+                        transport.check(perm)
+                        await post("send", alias=alias, text="t2")
+                        transport.check(perm)
+
+                    await eng.add_member(tid, lead["sessionKey"], {
+                        "agent": AGY, "alias": "attached", "sessionId": "antigravity:attached",
+                    })
+                    await post("send", alias="attached", text="go")
+                    transport.check(None)
+
+                    # Delayed dispatch with explicit team default vs empty default
+                    team["workerModelDefaults"][AGY] = {"permission": REVIEW}
+                    await post("spawn", alias="delayed", agent=AGY)
+                    await post("send", alias="delayed", text="go")
+                    transport.check(REVIEW)
+
+                    team["workerModelDefaults"][AGY] = {}
+                    await post("spawn", alias="no-opts", agent=AGY)
+                    await post("send", alias="no-opts", text="go")
+                    transport.check(FULL)
+
+                    # Non-Antigravity agents must not get extra permission injected in turn options
+                    for ag in ("Codex", "DeepSeek Harness"):
+                        await post("spawn", alias=ag, agent=ag, brief="hi", model="test-m")
+                        self.assertEqual(transport.turns[-1], {"model": "test-m"})
+
+                # New vs reused Antigravity Lead
+                for exists, perm in ((False, None), (False, REVIEW), (False, AUTO), (True, None)):
+                    lead_spec = {"agent": AGY, "options": {**MODEL, **({"permission": perm} if perm else {})}}
+                    if exists:
+                        lead_spec["sessionId"] = "antigravity:attached-lead"
+                    await eng.create_team({"title": "lead-check", "lead": lead_spec, "task": "go"})
+                    transport.check(None if exists else (perm or FULL))
+
+        asyncio.run(run())
+
 
 if __name__ == "__main__":
     unittest.main()
