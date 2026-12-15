@@ -1523,25 +1523,46 @@ async def antigravity(req, reuse_http=False):
             opts = req.get("options") or {}
             placeholder = ""
             perm = opts.get("permission") or ""
+            # Antigravity does NOT persist `permissionConfig` across turns automatically:
+            # inherit the conversation's existing permission preset (e.g. TURBO from Turn 1) and active model on every turn!
+            inherited_model = ""
+            inherited_perm = ""
+            try:
+                tr = (await rpc("GetCascadeTrajectory", {"cascadeId": sid}, timeout=6)).get("trajectory") or {}
+                for gm in reversed(tr.get("generatorMetadata") or []):
+                    mid = (gm.get("chatModel") or {}).get("model")
+                    if mid:
+                        inherited_model = mid
+                        break
+                if not perm:
+                    for step in reversed(tr.get("steps") or []):
+                        if step.get("type") != "CORTEX_STEP_TYPE_USER_INPUT":
+                            continue
+                        tc = (((step.get("userInput") or {}).get("userConfig") or {}).get("plannerConfig") or {}).get("toolConfig") or {}
+                        preset = (tc.get("permissionConfig") or {}).get("effectivePermissionPreset")
+                        e_pol = ((tc.get("runCommand") or {}).get("autoCommandConfig") or {}).get("autoExecutionPolicy")
+                        if preset == "AGENT_PERMISSION_PRESET_TURBO" or e_pol == "CASCADE_COMMANDS_AUTO_EXECUTION_EAGER":
+                            inherited_perm = "danger-full-access"
+                            break
+                        if preset == "AGENT_PERMISSION_PRESET_AUTO":
+                            inherited_perm = "workspace-write"
+                            break
+                        if preset == "AGENT_PERMISSION_PRESET_REQUEST_REVIEW":
+                            inherited_perm = "read-only"
+                            break
+            except NativeError:
+                pass
+            if not perm and inherited_perm:
+                perm = inherited_perm
             if opts.get("model") or opts.get("effort") or perm:
                 try:
                     us = await rpc("GetUserStatus", {})
                     _, pair_to_id, _, _, _ = _agy_parse_models(us.get("userStatus"))
                     default_id = (((us.get("userStatus") or {}).get("cascadeModelConfigData") or {}).get("defaultOverrideModelConfig") or {}).get("modelOrAlias", {}).get("model", "")
-                    fallback_id = default_id
-                    if not opts.get("model") and not opts.get("effort"):
-                        try:
-                            tr = (await rpc("GetCascadeTrajectory", {"cascadeId": sid}, timeout=6)).get("trajectory") or {}
-                            for gm in reversed(tr.get("generatorMetadata") or []):
-                                mid = (gm.get("chatModel") or {}).get("model")
-                                if mid:
-                                    fallback_id = mid
-                                    break
-                        except NativeError:
-                            pass
+                    fallback_id = inherited_model or default_id
                     placeholder = _agy_resolve_placeholder(opts, pair_to_id, fallback_id)
                 except NativeError:
-                    pass
+                    placeholder = inherited_model
             send_body = {"cascadeId": sid, "items": items}
             if img_payload:
                 send_body["images"] = img_payload
