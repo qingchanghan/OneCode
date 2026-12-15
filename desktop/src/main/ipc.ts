@@ -146,7 +146,31 @@ export function registerIpcHandlers(
       const req: Record<string, unknown> = { op: 'history', agent: params.agent, id: params.id }
       if (typeof params.before === 'number') req.before = params.before
       if (typeof params.limit === 'number') req.limit = params.limit
-      return pool.queryChannel(params.host).call(req, 45_000)
+      const hist = await pool.queryChannel(params.host).call<
+        Record<string, unknown> & {
+          pendingQuestions?: Array<{ callId: string; questions: Array<{ question: string }> }>
+        }
+      >(req, 45_000)
+      if (params.before == null) {
+        const firstQ = hist?.pendingQuestions?.[0]
+        if (firstQ?.callId && firstQ.questions?.[0]?.question) {
+          const cached = store
+            .getCachedSessions()
+            .find((s) => s.host === params.host && s.agent === params.agent && s.id === params.id)
+          watcher.syncQuestion(
+            cached || {
+              host: params.host,
+              agent: params.agent,
+              id: params.id,
+              title: params.agent,
+              project: '',
+              updated: Date.now()
+            },
+            { callId: firstQ.callId, question: firstQ.questions[0].question }
+          )
+        }
+      }
+      return hist
     }
   )
 

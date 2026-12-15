@@ -118,6 +118,16 @@ export class RunWatcher extends EventEmitter {
     return this.visibleKey === key && this.isWindowFocused()
   }
 
+  syncQuestion(session: Session, pendingQuestion: { callId: string; question: string } | null): void {
+    const key = sessionKey(session)
+    this.tracked.set(key, session)
+    if (pendingQuestion) {
+      this.observeQuestion(session, pendingQuestion)
+    } else if (this.pendingQuestions.delete(key)) {
+      this.emitQuestions()
+    }
+  }
+
   observe(
     session: Session,
     isRunning: boolean,

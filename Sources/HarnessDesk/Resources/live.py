@@ -235,8 +235,8 @@ async def new_codex_thread(rpc, cwd, options=None):
         pass
     return {"id":sid}
 
-def codex_pending_question(sid):
-    """Fast (<1 ms) tail check of a Codex thread's rollout JSONL for an unanswered request_user_input* call."""
+def codex_pending_questions(sid, max_bytes=4 * 1024 * 1024):
+    """Fast (~3 ms) tail check of a Codex thread's rollout JSONL (up to 4 MiB) for unanswered request_user_input* calls."""
     home = Path(os.getenv("CODEX_HOME") or Path.home() / ".codex")
     rollout = None
     for db_path in sorted(home.glob("state_*.sqlite"), reverse=True):
@@ -250,22 +250,24 @@ def codex_pending_question(sid):
         except Exception:
             continue
     if not rollout or not rollout.is_file():
-        return None
+        return []
     try:
         size = rollout.stat().st_size
         with rollout.open("rb") as f:
-            if size > 65536:
-                f.seek(size - 65536)
+            if size > max_bytes:
+                f.seek(size - max_bytes)
                 f.readline()
-            tail = f.read().decode("utf-8", errors="ignore")
+            raw_tail = f.read()
     except OSError:
-        return None
-    pending = None
-    for line in tail.splitlines():
-        if "request_user_input" not in line and "send_user_message_question_reply" not in line and '"role":"user"' not in line:
+        return []
+    if b"request_user_input" not in raw_tail:
+        return []
+    pending = {}
+    for raw_line in raw_tail.splitlines():
+        if b"request_user_input" not in raw_line and b"send_user_message_question_reply" not in raw_line and b'"role":"user"' not in raw_line:
             continue
         try:
-            rec = json.loads(line)
+            rec = json.loads(raw_line.decode("utf-8", errors="ignore"))
         except Exception:
             continue
         p = rec.get("payload") or {}
@@ -276,20 +278,80 @@ def codex_pending_question(sid):
                     args = json.loads(p.get("arguments") or p.get("input") or "{}")
                 except Exception:
                     args = {}
-                qs = args.get("questions") or []
-                if isinstance(qs, list) and qs and isinstance(qs[0], dict):
-                    prompt = str(qs[0].get("question") or qs[0].get("title") or "").strip()
-                    if prompt and p.get("call_id"):
-                        pending = {"callId": str(p["call_id"]), "question": prompt[:240]}
-        elif rec.get("type") == "response_item" and p.get("type") == "message" and p.get("role") == "user":
+                raw_qs = args.get("questions") or []
+                cid = str(p.get("call_id") or "").strip()
+                if not cid or not isinstance(raw_qs, list) or not raw_qs:
+                    continue
+                qs = []
+                for idx, q in enumerate(raw_qs):
+                    if not isinstance(q, dict):
+                        continue
+                    prompt = str(q.get("question") or q.get("title") or "").strip()
+                    if not prompt:
+                        continue
+                    opts = []
+                    for o in (q.get("options") or []):
+                        if isinstance(o, str) and o.strip():
+                            opts.append({"label": o.strip()})
+                        elif isinstance(o, dict) and str(o.get("label") or "").strip():
+                            item = {"label": str(o["label"]).strip()}
+                            if o.get("description"):
+                                item["description"] = str(o["description"]).strip()
+                            opts.append(item)
+                    q_obj = {"id": str(q.get("id") or f"q{idx}"), "question": prompt, "options": opts}
+                    if q.get("header"):
+                        q_obj["header"] = str(q["header"]).strip()
+                    if q.get("multiSelect") or q.get("multi_select"):
+                        q_obj["multiSelect"] = True
+                    qs.append(q_obj)
+                if qs:
+                    pending[cid] = {
+                        "source": "codex",
+                        "callId": cid,
+                        "toolName": name,
+                        "state": "open",
+                        "questions": qs,
+                    }
+        elif rec.get("type") == "response_item" and p.get("type") == "message" and p.get("role") == "user" and pending:
             txt = ""
             for b in (p.get("content") or []):
                 if isinstance(b, dict) and isinstance(b.get("text"), str):
                     txt += b["text"]
             t = txt.strip()
-            if "send_user_message_question_reply" in t or (t and not t.startswith("<") and not t.startswith("Current runtime context") and not t.startswith("Time sampled")):
-                pending = None
-    return pending
+            m = re.match(r"^<send_user_message_question_reply>([\s\S]+?)</send_user_message_question_reply>$", t)
+            if m:
+                try:
+                    replies = json.loads(m.group(1))
+                    answered = set()
+                    for rep in (replies if isinstance(replies, list) else []):
+                        qid = rep.get("questionItemId") if isinstance(rep, dict) else None
+                        if isinstance(qid, str):
+                            try:
+                                parsed = json.loads(qid)
+                                if isinstance(parsed, list) and len(parsed) >= 2 and isinstance(parsed[1], str):
+                                    answered.add(parsed[1])
+                            except Exception:
+                                pass
+                    if answered:
+                        for aid in answered:
+                            pending.pop(aid, None)
+                    else:
+                        pending.clear()
+                except Exception:
+                    pending.clear()
+            elif t and not t.startswith("<") and not t.startswith("Current runtime context") and not t.startswith("Time sampled"):
+                pending.clear()
+    return list(pending.values())
+
+def codex_pending_question(sid):
+    batches = codex_pending_questions(sid)
+    if not batches:
+        return None
+    first = batches[0]
+    q0 = (first.get("questions") or [{}])[0]
+    if first.get("callId") and q0.get("question"):
+        return {"callId": str(first["callId"]), "question": str(q0["question"])[:240]}
+    return None
 
 
 def codex_recently_written_externally(sid, seconds=6):
@@ -389,7 +451,11 @@ async def connected_codex(req):
                 if req["op"] == "status":
                     try:
                         await rpc("thread/read", {"threadId": sid, "includeTurns": False})
-                        return {"connected": True, "running": False, "detail": "已就绪（发送时接入）"}
+                        out = {"connected": True, "running": False, "detail": "已就绪（发送时接入）"}
+                        pqs = codex_pending_questions(sid)
+                        if pqs:
+                            out["pendingQuestions"] = pqs
+                        return out
                     except NativeError:
                         return await offline_status("此会话尚未在这台主机的 Codex 索引中。", probe_queue=True)
                 if req["op"] == "interrupt":
@@ -415,7 +481,11 @@ async def connected_codex(req):
             if running and (req["op"] == "status" or (req["op"] == "steer" and not expected)):
                 expected = await active_turn()
             if req["op"] == "status":
-                return {"connected":True, "running":running, "turn":expected}
+                out = {"connected":True, "running":running, "turn":expected}
+                pqs = codex_pending_questions(sid)
+                if pqs:
+                    out["pendingQuestions"] = pqs
+                return out
             if req["op"] == "interrupt":
                 if not running: return {"accepted":True,"idle":True}
                 if not expected: expected = await active_turn()
