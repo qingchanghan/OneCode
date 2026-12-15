@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import stat
 import shutil
+import sqlite3
 import ssl
 import sys
 import time
