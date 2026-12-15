@@ -625,7 +625,7 @@ function normalizeQuestionBatch(source, callId, rawQuestions, state, toolName) {
     questions
   }
 }
-function deepseekProjection(id,seq,lastPrompt,emptyAttempt) {
+function deepseekProjection(id,seq,lastPrompt,emptyAttempt,todosSeq=-1) {
   const rows=readJSON(path.join(dsh,'storages','session_projcache','sessions',id+'.json'))?.record?.rows
   const atHead=k=>seq>=0 && rows?.[k]?.seq===seq ? rows[k].val:undefined
   const raw=atHead('sessionStats')
@@ -655,7 +655,7 @@ function deepseekProjection(id,seq,lastPrompt,emptyAttempt) {
       context.projected=false
     }
   }
-  const hasTodos=seq>=0 && rows?.todos && rows.todos.seq===seq
+  const hasTodos=Boolean(rows?.todos && Number.isSafeInteger(rows.todos.seq) && rows.todos.seq >= todosSeq)
   const todos=hasTodos ? normalizeTodos(rows.todos.val) : undefined
   const rawUq=rows?.userQuestions?.val
   const uqActive=Array.isArray(rawUq?.questions?.active) ? rawUq.questions.active : (Array.isArray(rawUq?.active) ? rawUq.active : null)
@@ -732,7 +732,7 @@ function firstToken(stream) {
 
 // Latest-page reads of large append-only transcripts resume from a checkpoint saved at the
 // end of the previous read, instead of parsing the whole file again.
-const HISTORY_CACHE_VERSION = 11
+const HISTORY_CACHE_VERSION = 12
 // Primary user/assistant messages allow long reports (up to 120K chars); raw tool logs stay capped at 12K.
 const messageTextLimit = (kind, activityType) =>
   ((kind === 'assistant' || kind === 'user') && (!activityType || activityType === 'commentary')) ? 120000 : 12000
@@ -1590,7 +1590,8 @@ async function handle(request) {
         if (calls.has(callId)) { addTime('toolMs',r.time-calls.get(callId)); calls.delete(callId) }
       }
       if (r.type==='turn/end') calls.clear()
-      if (r.type==='turn/start') { activeTurn=r.data?.turn; turnStart=r.time }
+      if (r.type==='turn/start') { activeTurn=r.data?.turn; turnStart=r.time; latestTodos=[]; todosTurn=validCount(r.seq)?r.seq:maxSeq }
+      if (r.type==='todo/write') { latestTodos=normalizeTodos(r.data?.todos); todosTurn=validCount(r.seq)?r.seq:maxSeq }
       if (r.type==='turn/end' && activeTurn!=null && activeTurn===r.data?.turn) {
         if (Number.isSafeInteger(turnStart) && Number.isSafeInteger(r.time) && r.time>=turnStart) {
           durations.set(String(activeTurn),r.time-turnStart)
@@ -1769,7 +1770,7 @@ async function handle(request) {
     tokens={counts,prompt,total:prompt!=null && counts.output!=null?prompt+counts.output:undefined}
   }
   if (request.agent==='DeepSeek Harness') {
-    const native=deepseekProjection(request.id,maxSeq,lastPrompt,emptyAttempt)
+    const native=deepseekProjection(request.id,maxSeq,lastPrompt,emptyAttempt,todosTurn)
     Object.assign(activity,native.activity)
     // DSH's own session projection is authoritative for todos (e.g. null after compaction).
     if (native.hasTodos) latestTodos=native.todos
