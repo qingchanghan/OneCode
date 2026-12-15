@@ -7,5 +7,6 @@ xcuserdata/
 desktop/node_modules/
 desktop/out/
 desktop/dist/
+*.tsbuildinfo
 ios/HarnessDeskPhone/WebApp/
 mobile/pwa/

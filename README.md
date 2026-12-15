@@ -2,126 +2,78 @@
 
 # OneCode
 
-OneCode 是一个跨机器的编码 Agent 会话客户端。在 Mac 上通过 SSH 打开开发机上的原生会话，查看对话和 Git 变更；在 iPhone 上通过自己的中转服务继续同一轮工作。支持 Codex、DeepSeek Harness、Claude Code 和 Antigravity 的历史记录。
+OneCode 是一个跨机器、多端统一的编码 Agent 会话与多智能体协作客户端。在 **macOS 桌面端**通过 SSH 统一管理本机和远端 Linux 开发机上的原生编码会话与 **Agent Team**；在 **iOS、Android 与手机浏览器（PWA）** 上通过端到端加密（AES-256-GCM）的自托管中继随时随地继续同一轮开发工作。
 
-## 功能
+完整支持 **Codex**、**DeepSeek Harness**、**Antigravity** 与 **Claude Code** 四大原生编码 Agent。
 
-| Agent | 查看历史 | 新建会话 | 向已有会话发送消息、图片或引导当前轮 |
+## 架构概览
+
+OneCode 采用 **「一套 React/TypeScript 商业级前端 + 一套跨平台主机引擎」** 架构，实现桌面端与三端移动体验 100% 能力拉齐：
+
+| 端 | 技术栈 | 目录 | 特点 |
 | --- | --- | --- | --- |
-| Codex | 本机、SSH | 在所选项目创建 | 支持已接入原生 app-server 的远程会话。本机 Codex Desktop 的已有会话只读 |
-| DeepSeek Harness | 本机、SSH | 在所选项目创建 | 支持运行中的原生 Web Host。执行中可选「引导当前轮」或「排到下一轮」 |
-| Claude Code | 本机、SSH | 已登录的原生 CLI 可创建并处理首条消息 | 已有会话只读 |
-| Antigravity | 本机、SSH | 已接入 `agy` 首轮创建；登录后的端到端验收待完成 | 已有会话只读 |
+| **macOS 桌面端** | Electron + React / TypeScript + 原生通知模块 | [desktop/](desktop/) | 完整工作台、分屏 Agent Team、Git Diff 与行内批注、原生日夜间主题与 `UNUserNotificationCenter` 通知 |
+| **iOS 原生端** | SwiftUI + `WKWebView` 离线壳（Scheme C） | [ios/HarnessDeskPhone/](ios/HarnessDeskPhone/) | 离线内置 React/TS 产物（零白屏冷启）、Keychain 凭据、触感反馈、120Hz 防冲突全屏右滑返回、相册多图上传 |
+| **Android 原生端** | 原生 Java `WebView` 离线壳（Scheme C） | [android/](android/) | 离线内置 React/TS 产物、零 Gradle 轻量构建、系统侧滑返回与全屏右滑返回、多图选择器、无 7 天重签限制 |
+| **手机网页（PWA）** | 离线打包单页 + WebCrypto E2EE 中继 | [mobile/](mobile/) | 预压缩 gzip、支持多手机独立配对令牌、Safari / Chrome 添加主屏幕即用 |
+| **共享主机引擎** | Node.js（22+）+ Python（3.9+） | [Sources/HarnessDesk/Resources/](Sources/HarnessDesk/Resources/) | `host.mjs`（历史索引与增量缓存、Git Diff、TPS 分析）、`live.py`（四 Agent 原生实时控制与余量采集）、`orch.py`（主机常驻 Agent Team 编排守护进程与 `onecode-orch` CLI） |
 
-- **找会话。** Mac 侧栏有「最近 / 项目 / 分组」三种浏览方式，可按机器或 Agent 筛选、搜索、置顶；悬停时预读会话，切换几乎没有等待。正在回复的会话显示进度，回复结束后发系统通知。新会话在主区域选择 Agent、机器、最近项目，并可直接写首条消息。
-- **看执行过程。** 聊天完整支持 Markdown（嵌套与任务列表、表格、引用、代码块）、图片和静态 HTML 预览。每段执行过程折叠为一行摘要（如「运行 3 条命令 · 读取 2 个文件」），展开后逐条查看命令、参数与输出，回复、代码、命令和输出都能一键复制。原生端与 OneCode 共用会话记录，更新速度取决于原生落盘和网络。
-- **调下一轮。** 支持写入的会话可以从原生目录选模型和思考强度；Codex 还可选该模型支持的速度档位。引导当前轮会沿用该轮设置。
-- **审查 Git 变更。** Mac 可在对话右侧查看项目所在机器的工作区、暂存区或分支差异，按文件展开增删行，分支比较可切换基准。
-- **查用量。** Mac 输入框下方可分别展开会话统计、Token 用量和上下文占用，右侧「会话详情」（⌥⌘I）汇总模型、上下文、用量、订阅额度与目标。可查看来源提供的缓存命中率、首 Token 延迟、输出速度及费用；Codex 记录没有首 Token 时间，输出速度按整次请求估算并标注「≈」。界面区分原生读数、分项估算和缺价调用。Codex、Claude Code、Antigravity 的订阅额度依赖各自可用的额度来源。
-- **从手机接手。** iPhone、手机浏览器和 Android 客户端通过 HTTPS 中转访问已配对的机器。手机首页显示最近会话，独立的分组入口支持机器、Agent、项目逐层展开。聊天页支持展开执行过程、查看本页变更和用量明细。每台开发机独立建立出站 WSS 连接；Mac 离线时，持续在线并运行主机进程的 Linux 开发机仍可访问。
+## Agent 原生支持矩阵
 
-各 Agent 的原生接口、已验证的组合和待验收场景见[功能验收记录](docs/requirements-status.md)。
+| Agent | 历史与实时控制 | 新建 / 续聊 / 引导 | 模型、速度与权限切换 | 提问交互与订阅余量 |
+| --- | --- | --- | --- | --- |
+| **Codex** | 原生 `app-server` Unix Socket 全读写 | 支持新建、续聊、轮中引导（Steer）与原生队列 | 实时模型目录、思考强度、`⚡ 标准 / 快速 / 超快` 持久速度档、`🛡` 权限切换 | 异步提问 `request_user_input*` 交互卡片与通知；7 天额度 + 重置券 |
+| **DeepSeek Harness** | 原生 Web Host HTTP/RPC 全读写 | 支持新建、续聊、轮中引导与「排到下一轮」 | 实时模型目录、思考强度、`🛡 完全权限 / 工作区内 / 仅可查看 / 自动审查` | `ask_user_question`（兼容 `.jsonl` 与 `.v4.jsonl.zstd`）；精确纯解码 TPS 与 TTFT；原生待办与子代理树 |
+| **Antigravity** | 原生 `language_server` Connect-RPC 全读写（离线回退 `agy` CLI） | 支持新建（含空会话延迟首轮权限）、续聊、轮中引导与撤回排队 | 实时模型与思考强度、`🛡 完全访问（Turbo 8 项资源全放行并跨轮继承）/ 工作区内 / 审查模式` | 原生权限 / 命令 / 提问交互卡片（`HandleCascadeUserInteraction`）；纳秒级纯解码 TPS 与 TTFT；`AI Ultra / AI Pro` 分桶余量 |
+| **Claude Code** | 原生日志索引 + `claude` CLI 新建与续聊 | 支持新建与带初始任务的续聊（含 Agent Team Worker） | 会话权限与模型参数 | `claude_meter.py` 非阻塞 `statusLine` 额度采集（`Max 20x / 5x`） |
 
+## 核心特性
 
-### Claude Code 与 Antigravity 续聊
-
-已有的 Claude Code、Antigravity 会话可以直接在 Mac、iPhone、网页和 Android 上继续发消息。OneCode 在会话所在的机器上调用官方 CLI（`claude -p --resume`、`agy --conversation`）后台跑完这一轮，回复写进原生记录后自动出现在界面上。一次一轮：回复进行中不能引导，可以先停止；暂不支持图片和切换模型。CLI 未安装或未登录时，发送会直接给出原因。本机 Codex Desktop 的会话仍只读，避免和桌面端同时写入。
+- **统一会话工作台与检索**：支持「最近 / 分组」视图、按主机/Agent 筛选、跨机全文搜索（⌘K / ⇧⌘F）、置顶与重命名、未读与活跃状态追踪，以及折叠态持久化。
+- **高保真对话渲染**：完整 Markdown、Shiki 语法高亮与 Diff、KaTeX 数学公式、Mermaid 真矢量缩放灯箱、静态 HTML 预览、图片粘贴/拖拽/预览，以及助手与用户消息气泡一键复制。
+- **输入框实时控制栏**：直接在同一处切换**模型、思考强度、Codex 3 档速度（`⚡`）与会话权限模式（`🛡`）**，无需离开对话或修改命令行参数。
+- **Agent Team 多智能体自主编排**：支持 Lead 自主规划模式（Auto Mode）与递归派生（`Lead → Worker → Sub-agent`），由宿主机常驻 `orch.py` 守护进程驱动（Mac 休眠不断链），严格执行轮次 / 深度 / 节点硬上限与一键硬中断暂停；桌面端支持 Lead + Worker 分屏对比查看。
+- **全链路提问提醒与状态感知**：任意 Agent 等待人工回答或审批时，侧栏顶部亮起 **`● 待回答 N`** 快捷跳转胶囊、会话行与顶部栏同步切换琥珀色待回答态，并触发 Mac 原生通知横幅、Dock 角标及远端 Webhook（Bark / 企微 / 飞书 / 钉钉等）推送。
+- **订阅余量与性能观测**：侧栏底部 **`◔ 余量`** 浮层汇总各平台订阅套餐与重置倒计时；输入框下方实时展示轮次、步数、Output TPS、TTFT、缓存命中率、上下文占用与费用估算。
+- **原生级移动端交互**：iOS / Android / PWA 统一采用 GPU 合成视差导航栈，支持 120Hz 左边缘与防冲突全屏右滑返回（自动避让横向滚动代码块、表格、Diff、文字选区、输入框与放大灯箱）并保留列表滚动位置。
 
 ## 快速开始
 
-### 在 Mac 上打开第一条会话
+### 环境要求
 
-在 macOS 14 或更高版本准备 Swift 5.9+ 工具链和 Python 3。在要读取历史的每台机器上安装 Node.js，建议使用 22.22 或更高的 22.x 版本，并确保能加载内置的 SQLite 和 Zstandard 模块。以下命令从仓库根目录执行。
+- **开发机（本机 Mac 或 SSH 远端 Linux）**：
+  - **Node.js ≥ 22.5**（推荐 22.22+，需内置 `node:sqlite` 与 `node:zlib` 的 Zstandard 解压支持）；
+  - **Python ≥ 3.9** 且安装 `aiohttp`（远程手机主机另需 `cryptography`；`onecode-orch` CLI 脚本兼容系统 Python 3.6+）。
+- **Mac 构建机**：macOS 14+、Node.js 22+、Xcode（仅构建 iOS 时需要）、JDK 17 + Android SDK 34（仅构建 Android 时需要）。
+
+### 启动或打包 Mac 桌面端
 
 ```sh
+# 校验 Node.js 内置模块
 node --input-type=module -e "import { DatabaseSync } from 'node:sqlite'; import { zstdDecompressSync } from 'node:zlib'"
-make app
-open .build/OneCode.app
+
+# 安装依赖并启动开发模式 / 打包签名的 macOS .app
+cd desktop
+npm install
+npm run typecheck
+npm run pack:mac          # 产物位于 desktop/dist/mac-arm64/OneCode.app
 ```
 
-左侧「连接 → 本机」会列出当前用户已有的 Agent 会话。要添加远程主机，先确认 SSH 别名能免交互登录，并且非交互 shell 能找到 Node.js。下面以 `devbox` 为例。
+> 详细的多端构建（Mac / iOS / Android / PWA）、可视化回归验收（`--tour`）、远端引擎同步与测试指南请见 **[开发者指南（docs/DEVELOPMENT.md）](docs/DEVELOPMENT.md)**；自托管端到端加密中继与手机配对详见 **[手机远控指南（mobile/README.md）](mobile/README.md)**。
 
-```sh
-ssh -o BatchMode=yes devbox 'node --version'
-```
+### 常用快捷键（macOS）
 
-点侧栏左下角的机器状态，选「连接 SSH 开发机…」并输入别名（也可在「设置 ⌘, → 机器」管理）。点会话即可查看记录，**⌘K** 跳转到任意会话，**⌘N** 新建会话，**⌘F** 在会话中查找，**⇧⌘F** 搜索会话列表，**⌥⌘↑/↓** 在列表中切换，**⌘.** 停止当前轮，**⌘+ / ⌘− / ⌘0** 调整对话字号。在输入框按 **⏎** 发送，**⇧⏎** 换行，可直接粘贴或拖入图片。首次启动时也可以用 `open .build/OneCode.app --args --ssh devbox` 直接添加机器。
+| 快捷键 | 功能 |
+| --- | --- |
+| `⌘N` | 新建会话 |
+| `⌘K` | 快速跳转会话 |
+| `⌘F` / `⇧⌘F` | 会话内查找 / 搜索会话列表 |
+| `⇧⌘G` / `⇧⌘I` | 切换右侧 Git 变更 / 会话详情面板 |
+| `⌘.` | 停止当前正在执行的轮次 |
+| `⌘,` | 打开设置（机器、通知 Webhook、模型定价、外观） |
+| `⏎` / `⇧⏎` | 发送消息 / 换行（支持直接粘贴或拖入图片） |
 
-需要发送或引导时，在会话所在机器启动并登录对应的原生服务，并让控制脚本使用的 Python 能导入 `aiohttp`。Mac 客户端使用系统 Python 3；SSH 控制优先查找 `python3.9`，其次是 `python3`。仅浏览历史时，Mac 通过现有 SSH 连接下发读取脚本。
+## 开源与安全说明
 
-### 在 iPhone 上连接开发机
-
-1. **准备中转和主机。** 已有配对的用户可直接进入下一步。首次自建时，在可信机器生成一组配对文件，目录必须是新目录。将下例中的域名换成你自己的 HTTPS 中转地址。
-
-   ```sh
-   python3 mobile/pair.py "$HOME/.onecode-pair" --origin https://relay.example.com --name devbox
-   ```
-
-   中转使用 `relay.json` 和 TLS 证书。开发机使用 `host.json` 启动 `mobile/host.py`，所用 Python 需要 `aiohttp` 和 `cryptography`。将进程设为常驻后，SSH 断开时也能接受手机请求。部署、证书和添加第二台主机的步骤见[手机远控指南](mobile/README.md)。
-2. **安装 iOS 客户端。** 在 Mac 上运行 `open ios/HarnessDeskPhone.xcodeproj`，选择 `HarnessDeskPhone` scheme 和已连接的 iPhone（iOS 18+）。在 **Signing & Capabilities → Team** 选择自己的开发团队，按 **⌘R** 安装。首次真机调试按系统提示信任 Mac、开启开发者模式。
-3. **配对一次。** 在 Mac 的「手机连接 → 导入配对文件」选取生成的 `phone.url`，窗口会显示配对二维码；也可点「复制连接令牌」。打开 iPhone 上的 OneCode，扫描二维码或粘贴令牌。验证成功后凭据保存在钥匙串，下次打开即可恢复连接。配对文件和令牌仅保存在自己的设备上。
-
-## 开发说明
-
-### Mac 客户端
-
-Mac 使用 SwiftUI、AppKit 和 Swift Package Manager。界面在 [Sources/HarnessDesk](Sources/HarnessDesk/)，历史索引和 Git 差异由 [host.mjs](Sources/HarnessDesk/Resources/host.mjs) 读取，[hdesk.py](Sources/HarnessDesk/Resources/hdesk.py) 选择本机或 SSH，[live.py](Sources/HarnessDesk/Resources/live.py) 连接原生运行时。
-
-```sh
-swift run --jobs 2 OneCode           # 本机调试
-make app                            # 打包 Release；有 Apple Development 证书时用它签名，钥匙串授权在重新构建后仍有效
-```
-
-排查单台主机的索引或连接时，可直接调用同一后端。把示例中的 ID 替换为列表返回的原生会话 ID。
-
-```sh
-engine=Sources/HarnessDesk/Resources/hdesk.py
-python3 "$engine" --host local --host devbox list
-python3 "$engine" --host devbox history Codex THREAD_ID
-python3 "$engine" --host devbox status "DeepSeek Harness" SESSION_ID
-```
-
-DeepSeek Harness 的自接模型按 provider 和模型维护单价。Mac 的「下一轮设置 → 自接模型单价」可通过已登录的 `maas` CLI 导入服务价格，缓存时长价可手动补全。Claude Code 可用 [claude_meter.py](Sources/HarnessDesk/Resources/claude_meter.py) 采集 statusLine 额度，或读取已有的 OpenUsage 快照。若已有 statusLine 命令，在它前面串接 `python3 /绝对路径/claude_meter.py --pass-through |` 即可沿用原显示。各来源的覆盖情况见[验收记录](docs/requirements-status.md)。
-
-界面开发不依赖屏幕录制权限：`--tour` 会按脚本操作窗口并把每一步画成 PNG；`make snapshots` 离屏渲染共享的消息、执行过程和模型面板组件。
-
-```sh
-.build/OneCode.app/Contents/MacOS/OneCode --tour /tmp/tour \
-  "size:1280x800;wait:8;select:关键词;wait:5;shot:conversation;details;wait:2;shot:inspector;new;wait:2;shot:new"
-make snapshots                      # 输出到 .build/snapshots
-```
-
-### iOS 客户端
-
-使用带 iOS 18 或更高版本 SDK 的 Xcode。项目保留了原工程名 `HarnessDeskPhone`；构建出的应用名为 **OneCode**。[iOS 源码](ios/HarnessDeskPhone/) 包含配对、钥匙串、中转通信和手机会话界面。工程直接引用 Mac 源码目录中的会话模型、分组和消息渲染组件。显示名称、版本与签名配置在 [Phone.xcconfig](ios/Phone.xcconfig)。
-
-以下命令编译设备目标，适用于检查改动或 CI。在模拟器调试时，可用 `SIMCTL_CHILD_ONECODE_PAIRING=<phone.url 内容>` 跳过钥匙串直接配对，`SIMCTL_CHILD_ONECODE_OPEN=<标题关键词>` 打开指定会话，`SIMCTL_CHILD_ONECODE_SCREEN=create|details|settings` 打开对应页面。真机安装使用上面的 Xcode 签名流程；在模拟器运行时，选择一台已安装对应运行时的 iPhone 模拟器，并用连接令牌配对。
-
-```sh
-xcodebuild -project ios/HarnessDeskPhone.xcodeproj -scheme HarnessDeskPhone \
-  -configuration Debug -destination 'generic/platform=iOS' \
-  -derivedDataPath .build/ios -jobs 2 CODE_SIGNING_ALLOWED=NO build
-```
-
-### 手机网页与 Android
-
-[mobile/web](mobile/web/) 是手机浏览器和 Android 客户端共用的页面。本地调试时用开发代理在 127.0.0.1 提供当前源码，并把 `/rpc`、`/hosts` 转发到真实中转：
-
-```sh
-python3 tools/web_preview.py --pairing path/to/phone.url --port 8788   # 打开它打印的地址
-```
-
-### 测试
-
-以下检查使用临时会话、临时 Git 仓库或模拟服务。Python 测试使用安装了 `aiohttp` 的解释器。
-
-```sh
-node --test tests/history.test.mjs tests/mobile-ui.test.mjs
-python3 -m unittest discover -s tests -p '*_test.py'
-mkdir -p .build/tests
-swiftc -j 2 -parse-as-library Sources/HarnessDesk/{ConversationBrowser,ConversationModels,ConnectionToken}.swift \
-  tests/library.test.swift -o .build/tests/library
-.build/tests/library
-```
-
-公网发送、引导和真机测试使用专用测试会话，实际消息会写入原生历史。中转协议、Android 构建和这些测试的入口见[手机远控指南](mobile/README.md)；早期设计取舍见[设计记录](docs/plans/2026-11-30-harnessdesk-design.md)。
+- 所有配对密钥、Webhook 地址、SSH 主机配置和会话缓存均仅存于用户本机配置目录，不会提交到版本库；
+- 手机远控中继仅负责转发加密密文与主机在线心跳，消息正文与代码片段全程在终端设备间执行 **AES-256-GCM** 端到端加密。
