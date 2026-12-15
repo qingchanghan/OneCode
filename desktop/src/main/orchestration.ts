@@ -128,9 +128,14 @@ export class TeamManager {
       await this.ensureRemoteEngine(host)
       const remoteCmd =
         `p=""; ` +
-        `for cand in "$HOME/workspace/cc_workspace/harnessdesk-mobile/venv/bin/python" "/data/$(whoami)/workspace/cc_workspace/harnessdesk-mobile/venv/bin/python" "$(command -v python3.9 || true)" "$(command -v python3 || true)"; do ` +
+        `for cand in "$HOME/workspace/cc_workspace/harnessdesk-mobile/venv/bin/python" "/data/$(whoami)/workspace/cc_workspace/harnessdesk-mobile/venv/bin/python" "$(command -v python3.12 || true)" "$(command -v python3.11 || true)" "$(command -v python3.10 || true)" "$(command -v python3.9 || true)" "$(command -v python3 || true)"; do ` +
         `if [ -n "$cand" ] && [ -x "$cand" ] && "$cand" -c "import aiohttp" 2>/dev/null; then p="$cand"; break; fi; done; ` +
-        `[ -n "$p" ] || p="$(command -v python3)"; ` +
+        `[ -n "$p" ] || p="$(command -v python3.12 || command -v python3.11 || command -v python3.10 || command -v python3.9 || command -v python3)"; ` +
+        `if [ -z "\${ONECODE_NODE_BIN:-}" ]; then ` +
+        `  for nc in "$(command -v node || true)" "$HOME"/.nvm/versions/node/v*/bin/node "$HOME/.local/bin/node" /opt/homebrew/bin/node /usr/local/bin/node /usr/bin/node; do ` +
+        `    if [ -n "$nc" ] && [ -x "$nc" ] && "$nc" --no-warnings -e "require('node:sqlite')" 2>/dev/null; then export ONECODE_NODE_BIN="$nc"; break; fi; ` +
+        `  done; ` +
+        `fi; ` +
         `eng=""; for d in "$HOME/.onecode/engine" "$HOME/.local/share/onecode/engine" "/tmp/onecode-$(id -u)/engine"; do [ -f "$d/orch.py" ] && { eng="$d/orch.py"; break; }; done; ` +
         `exec "$p" "$eng" --admin ${op} --host-label ${JSON.stringify(host)}`
       raw = await runProcess('/usr/bin/ssh', [...sshBaseArgs(host), remoteCmd], body, timeoutMs)

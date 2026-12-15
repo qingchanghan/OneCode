@@ -7,10 +7,13 @@ so same-host Agent Teams keep running autonomously even if Mac sleeps or disconn
 import argparse
 import asyncio
 import fcntl
+import glob
 import hashlib
 import json
 import os
+import re
 import secrets
+import shutil
 import signal
 import socket
 import stat
@@ -109,16 +112,18 @@ def call(url, token, path, payload=None, timeout=1900):
 def main():
     p = argparse.ArgumentParser(prog="onecode-orch", description="OneCode Agent Team coordinator CLI")
     p.add_argument("--token-file", default=os.getenv("ONECODE_ORCH_TOKEN_FILE", ""))
-    sub = p.add_subparsers(dest="cmd", required=True)
+    # Compatible with Python 3.6+ (argparse `required=True` on add_subparsers was added in Python 3.7)
+    sub = p.add_subparsers(dest="cmd")
 
     sub.add_parser("list", help="List direct workers / sub-agents under your node")
 
     sp = sub.add_parser("spawn", help="Create a new Worker or Sub-agent session")
     sp.add_argument("--alias", required=True, help="Short role alias, e.g. code-impl, bench, review")
-    sp.add_argument("--agent", default="", help="Agent type: Codex, DeepSeek Harness, or Claude Code")
+    sp.add_argument("--agent", default="", help="Agent type: Codex, DeepSeek Harness, Antigravity, or Claude Code")
     sp.add_argument("--project", default="", help="Working directory path")
     sp.add_argument("--model", default="", help="Optional model override")
     sp.add_argument("--effort", default="", help="Optional reasoning effort")
+    sp.add_argument("--service-tier", dest="service_tier", default="", help="Optional Codex speed tier (priority / ultrafast / __standard)")
     sp.add_argument("--brief", default="", help="Optional initial task prompt sent right away")
     sp.add_argument("--wait", action="store_true", help="Wait for initial brief completion")
     sp.add_argument("--timeout", type=int, default=1800)
@@ -153,12 +158,15 @@ def main():
     dn.add_argument("--summary", default="任务已完成")
 
     args = p.parse_args()
+    if not args.cmd:
+        p.print_help()
+        sys.exit(2)
     url, token = load_creds(args.token_file)
 
     if args.cmd == "list":
         call(url, token, "/node/list")
     elif args.cmd == "spawn":
-        call(url, token, "/node/spawn", {
+        payload = {
             "alias": args.alias,
             "agent": args.agent,
             "project": args.project,
@@ -167,7 +175,10 @@ def main():
             "brief": args.brief,
             "wait": args.wait,
             "timeout": args.timeout,
-        }, timeout=max(60, args.timeout + 30))
+        }
+        if args.service_tier:
+            payload["serviceTier"] = args.service_tier
+        call(url, token, "/node/spawn", payload, timeout=max(60, args.timeout + 30))
     elif args.cmd == "status":
         call(url, token, "/node/status", {"alias": args.alias})
     elif args.cmd == "send":
@@ -209,11 +220,21 @@ def ensure_dirs():
     CLI_PATH.parent.mkdir(parents=True, exist_ok=True)
 
 
+def _render_cli_script():
+    """Embed a direct shebang pointing to the current Python (>=3.7) when available,
+    so `~/.local/bin/onecode-orch` does not accidentally bind to an ancient system Python 3.6."""
+    exe = sys.executable or ""
+    if exe and sys.version_info >= (3, 7) and os.path.isabs(exe) and os.access(exe, os.X_OK) and " " not in exe:
+        return f"#!{exe}\n" + CLI_SCRIPT.split("\n", 1)[1]
+    return CLI_SCRIPT
+
+
 def install_cli():
     ensure_dirs()
-    if not CLI_PATH.exists() or CLI_PATH.read_text(encoding="utf-8", errors="ignore") != CLI_SCRIPT:
+    rendered = _render_cli_script()
+    if not CLI_PATH.exists() or CLI_PATH.read_text(encoding="utf-8", errors="ignore") != rendered:
         tmp = CLI_PATH.with_suffix(".tmp")
-        tmp.write_text(CLI_SCRIPT, encoding="utf-8")
+        tmp.write_text(rendered, encoding="utf-8")
         os.chmod(tmp, 0o755)
         os.replace(tmp, CLI_PATH)
 
@@ -359,18 +380,104 @@ def build_agent_briefing(team, node, cli_path, token_file, user_task=""):
     return "\n".join(lines)
 
 
+def _semver_key(path_str):
+    m = re.search(r"v?(\d+)\.(\d+)\.(\d+)", path_str)
+    if m:
+        return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    return (0, 0, 0)
+
+
+def _node_supports_sqlite(node_bin):
+    try:
+        res = subprocess.run(
+            [node_bin, "--no-warnings", "-e", "require('node:sqlite')"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def resolve_node_bin(extra_candidates=None):
+    """Find a Node.js executable that supports built-in `node:sqlite` (Node >= 22.5).
+    Priority: ONECODE_NODE_BIN -> extra_candidates -> user PATH (`shutil.which("node")`) -> nvm/fnm/volta/local -> system paths."""
+    seen = set()
+    candidates = []
+
+    def add(p):
+        if not p:
+            return
+        real = os.path.realpath(p) if os.path.exists(p) else p
+        if real in seen:
+            return
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            seen.add(real)
+            candidates.append(p)
+
+    env_node = os.getenv("ONECODE_NODE_BIN", "").strip()
+    if env_node:
+        add(env_node)
+    if extra_candidates:
+        for c in extra_candidates:
+            add(c)
+    add(shutil.which("node"))
+
+    home = str(Path.home())
+    nvm_nodes = sorted(
+        glob.glob(os.path.join(home, ".nvm/versions/node/v*/bin/node"))
+        + glob.glob(os.path.join(home, ".fnm/node-versions/v*/installation/bin/node"))
+        + glob.glob(os.path.join(home, ".local/share/fnm/node-versions/v*/installation/bin/node"))
+        + glob.glob(os.path.join(home, ".asdf/installs/nodejs/*/bin/node")),
+        key=_semver_key,
+        reverse=True,
+    )
+    for c in nvm_nodes:
+        add(c)
+    for c in (
+        os.path.join(home, ".volta/bin/node"),
+        os.path.join(home, ".local/bin/node"),
+        "/opt/homebrew/bin/node",
+        "/usr/local/bin/node",
+        "/usr/bin/node",
+    ):
+        add(c)
+
+    checked = []
+    for cand in candidates:
+        if _node_supports_sqlite(cand):
+            return cand
+        checked.append(cand)
+    raise RuntimeError(
+        "未找到支持内置 `node:sqlite`（Node >= 22.5）的 Node.js 可执行文件。"
+        + (f" 已检查: {', '.join(checked)}。" if checked else "")
+        + " 可通过环境变量 ONECODE_NODE_BIN 指定 Node 22+ 路径。"
+    )
+
+
 class LocalRuntimeAdapter:
     """Talks directly to sibling live.py & host.mjs on this host (zero SSH hops when same-host)."""
 
     def __init__(self, host_label="local"):
         self.host_label = host_label
         self._live = None
+        self._node_bin = None
 
     def _get_live(self):
         if self._live is None:
             import live as live_mod
             self._live = live_mod
         return self._live
+
+    def _get_node_bin(self):
+        env_node = os.getenv("ONECODE_NODE_BIN", "").strip()
+        if env_node and os.path.isfile(env_node) and os.access(env_node, os.X_OK):
+            return env_node
+        if self._node_bin and os.path.isfile(self._node_bin):
+            return self._node_bin
+        self._node_bin = resolve_node_bin()
+        return self._node_bin
 
     async def live_call(self, req):
         live = self._get_live()
@@ -379,12 +486,7 @@ class LocalRuntimeAdapter:
     async def host_query(self, req):
         import base64
         b64 = base64.b64encode(json.dumps(req, ensure_ascii=False).encode("utf-8")).decode("ascii")
-        node_bin = os.getenv("ONECODE_NODE_BIN") or "node"
-        if node_bin == "node":
-            for cand in ("/opt/homebrew/bin/node", "/usr/local/bin/node"):
-                if os.path.isfile(cand):
-                    node_bin = cand
-                    break
+        node_bin = self._get_node_bin()
         proc = await asyncio.create_subprocess_exec(
             node_bin, "--no-warnings", str(HERE / "host.mjs"), b64,
             stdout=asyncio.subprocess.PIPE,
@@ -940,8 +1042,11 @@ class TeamEngine:
             })
             res["initialSend"] = send_res
         elif needs_initial_text and brief:
-            reply = await self._fetch_last_reply(child)
-            res["initialSend"] = {"ok": True, "status": "completed", "alias": child["alias"], "replyText": reply[:12000]}
+            reply, reply_err = await self._fetch_last_reply(child)
+            init_send = {"ok": True, "status": "completed", "alias": child["alias"], "replyText": reply[:12000]}
+            if reply_err:
+                init_send["replyError"] = reply_err
+            res["initialSend"] = init_send
         return res
 
     async def node_status(self, token, body):
@@ -967,13 +1072,16 @@ class TeamEngine:
             items = h.get("items") or []
             for ev in reversed(items):
                 if ev.get("kind") == "assistant" and not ev.get("activityType") and (ev.get("text") or "").strip():
-                    return ev["text"].strip()
+                    return ev["text"].strip(), None
             for ev in reversed(items):
                 if ev.get("kind") == "assistant" and (ev.get("text") or "").strip():
-                    return ev["text"].strip()
-        except Exception:
-            pass
-        return ""
+                    return ev["text"].strip(), None
+            return "", None
+        except Exception as e:
+            err = f"{type(e).__name__}: {e}"
+            sys.stderr.write(f"[onecode-orch] _fetch_last_reply failed for {child.get('alias')} ({child.get('sessionId')}): {err}\n")
+            sys.stderr.flush()
+            return "", err
 
     async def node_send(self, token, body):
         team, node = self._find_by_token(token)
@@ -1105,13 +1213,15 @@ class TeamEngine:
             if st.get("running"):
                 saw_running = True
             elif saw_running or (time.monotonic() > deadline - timeout_s + 4.0):
-                reply = await self._fetch_last_reply(child)
+                reply, reply_err = await self._fetch_last_reply(child)
                 dispatch_rec["status"] = "completed"
                 dispatch_rec["replySummary"] = reply[:240]
+                if reply_err:
+                    dispatch_rec["replyError"] = reply_err[:400]
                 dispatch_rec["finishedAt"] = now_ms()
                 team["updatedAt"] = now_ms()
                 self._persist()
-                return {
+                out = {
                     "ok": True,
                     "status": "completed",
                     "alias": child["alias"],
@@ -1119,6 +1229,9 @@ class TeamEngine:
                     "replyText": reply[:12000],
                     "remainingTurns": rem,
                 }
+                if reply_err:
+                    out["replyError"] = reply_err
+                return out
             await asyncio.sleep(2.0)
 
         dispatch_rec["status"] = "timeout"
@@ -1264,16 +1377,12 @@ def build_web_app(engine, admin_token):
     app.router.add_post("/admin/webhooks", admin_webhooks)
 
     # Scoped Agent Node routes (used by onecode-orch CLI)
-    app.router.add_post("/node/list", lambda r: wrap(engine.node_list(get_bearer(r))))
-    app.router.add_post("/node/spawn", lambda r: wrap(engine.node_spawn(get_bearer(r), await_json_sync(r))))
-
-    # Wrap async JSON read cleanly for node routes
     async def node_route(r, fn):
         tok = get_bearer(r)
         body = await read_json(r)
         return await wrap(fn(tok, body))
 
-    app.router._resources.pop()  # replace placeholder /node/spawn
+    app.router.add_post("/node/list", lambda r: wrap(engine.node_list(get_bearer(r))))
     app.router.add_post("/node/spawn", lambda r: node_route(r, engine.node_spawn))
     app.router.add_post("/node/status", lambda r: node_route(r, engine.node_status))
     app.router.add_post("/node/send", lambda r: node_route(r, engine.node_send))
@@ -1283,10 +1392,6 @@ def build_web_app(engine, admin_token):
     app.router.add_post("/node/interrupt", lambda r: node_route(r, engine.node_interrupt))
     app.router.add_post("/node/done", lambda r: node_route(r, engine.node_done))
     return app
-
-
-def await_json_sync(_r):
-    return {}
 
 
 def read_running_daemon():
