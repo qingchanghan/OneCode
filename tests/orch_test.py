@@ -441,6 +441,21 @@ class AgentTeamEngineTest(unittest.TestCase):
             t2_text = [c for c in rt.calls if c.get("op") == "send"][-1]["text"]
             self.assertNotIn("[Worker 协作约定]", t2_text)
 
+            # Calling `done` marks milestone completed, NOT a hard pause; follow-up send/spawn auto-reactivates!
+            dn = await eng.node_done(lead_tok, {"summary": "Phase 1 done"})
+            self.assertEqual(dn["status"], "completed")
+            self.assertEqual(eng.state["teams"][team["id"]]["status"], "completed")
+
+            followup = await eng.node_send(lead_tok, {"alias": "reviewer-a", "text": "Phase 2 task", "wait": False})
+            self.assertTrue(followup["ok"])
+            self.assertEqual(eng.state["teams"][team["id"]]["status"], "active")
+
+            # Explicit human pause MUST still hard-block sends until resumed
+            await eng.pause_team(team["id"])
+            blocked = await eng.node_send(lead_tok, {"alias": "reviewer-a", "text": "Should block", "wait": False})
+            self.assertFalse(blocked["ok"])
+            self.assertEqual(blocked["error"], "paused_by_user")
+
         asyncio.run(run())
 
 

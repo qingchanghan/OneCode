@@ -947,7 +947,7 @@ class TeamEngine:
                 raise ValueError("协作树不存在")
             if team["maxTurns"] is not None:
                 team["maxTurns"] += int(delta)
-            if team["status"] == "paused":
+            if team["status"] in ("paused", "completed"):
                 team["status"] = "active"
             team["updatedAt"] = now_ms()
             self._persist()
@@ -1026,8 +1026,14 @@ class TeamEngine:
         team, node = self._find_by_token(token)
         if not team:
             raise PermissionError("无效的协同 Token")
-        if team["status"] != "active":
+        if team["status"] == "paused":
             return {"ok": False, "error": "paused_by_user", "message": "用户已暂停或中断当前 Agent Team"}
+        if team["status"] == "completed":
+            # Finishing a milestone via `done` should never hard-lock follow-up tasks from the user
+            async with self._lock:
+                team["status"] = "active"
+                team["updatedAt"] = now_ms()
+                self._persist()
         if not node.get("allowSubspawn") or node["depth"] >= team["maxDepth"]:
             return {"ok": False, "error": "depth_limit", "message": f"当前节点无权派生下一级（最大深度 {team['maxDepth']}）"}
         if len(team["nodes"]) >= team["maxNodes"]:
@@ -1156,7 +1162,7 @@ class TeamEngine:
         team, node = self._find_by_token(token)
         if not team:
             raise PermissionError("无效的协同 Token")
-        if team["status"] != "active":
+        if team["status"] == "paused":
             return {"ok": False, "error": "paused_by_user", "message": "当前 Agent Team 已被用户暂停/中断"}
         child = self._find_child(team, node["sessionKey"], body.get("alias"))
         if not child:
@@ -1166,6 +1172,8 @@ class TeamEngine:
             return {"ok": False, "error": "empty_text", "message": "消息内容不能为空"}
 
         async with self._lock:
+            if team["status"] == "completed":
+                team["status"] = "active"
             if team["maxTurns"] is not None and team["usedTurns"] >= team["maxTurns"]:
                 send_webhook_sync(
                     self.state.get("webhooks"),
