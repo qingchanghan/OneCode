@@ -147,6 +147,8 @@ if (!window.onecode && window.webkit?.messageHandlers?.onecode) {
     pauseTeam: (p) => invoke('team:pause', p),
     resumeTeam: (p) => invoke('team:resume', p),
     extendTeamTurns: (p) => invoke('team:extend', p),
+    extendTeamNodes: (p) => invoke('team:extendNodes', p),
+    renameTeam: (p) => invoke('team:rename', p),
     deleteTeam: (p) => invoke('team:delete', p),
 
     onHistoryPush: (cb) => on('stream:history', cb),

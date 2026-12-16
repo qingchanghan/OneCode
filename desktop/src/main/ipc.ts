@@ -124,6 +124,9 @@ export function registerIpcHandlers(
   ipcMain.handle('team:extend', (_e, p: { host: string; teamId: string; delta?: number }) =>
     teams.extendTurns(p.host, p.teamId, p.delta ?? 20)
   )
+  ipcMain.handle('team:extendNodes', (_e, p: { host: string; teamId: string; delta?: number }) =>
+    teams.extendNodes(p.host, p.teamId, p.delta ?? 8)
+  )
   ipcMain.handle('team:rename', (_e, p: { host: string; teamId: string; title: string }) =>
     teams.renameTeam(p.host, p.teamId, p.title)
   )

@@ -883,7 +883,25 @@ export function installPwaBridge(): void {
       const res = await callRelay<{ team?: unknown }>(p.host, {
         op: 'team',
         action: 'extend',
-        payload: { teamId: p.teamId, addTurns: p.delta ?? 20 }
+        payload: { teamId: p.teamId, delta: p.delta ?? 20 }
+      })
+      return (res.team || res) as never
+    },
+
+    extendTeamNodes: async (p) => {
+      const res = await callRelay<{ team?: unknown }>(p.host, {
+        op: 'team',
+        action: 'extendNodes',
+        payload: { teamId: p.teamId, delta: p.delta ?? 8 }
+      })
+      return (res.team || res) as never
+    },
+
+    renameTeam: async (p) => {
+      const res = await callRelay<{ team?: unknown }>(p.host, {
+        op: 'team',
+        action: 'rename',
+        payload: { teamId: p.teamId, title: p.title }
       })
       return (res.team || res) as never
     },

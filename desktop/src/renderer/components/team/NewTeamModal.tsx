@@ -182,7 +182,7 @@ export const NewTeamModal: React.FC<{ onSwitchSingle?: () => void }> = ({ onSwit
   const [maxTurns, setMaxTurns] = useState<number | null>(30)
   const [allowSubspawn, setAllowSubspawn] = useState(true)
   const [maxDepth, setMaxDepth] = useState(2)
-  const [maxNodes, setMaxNodes] = useState(8)
+  const [maxNodes, setMaxNodes] = useState(16)
   const [questionPolicy, setQuestionPolicy] = useState<'parent_first' | 'ask_human'>('parent_first')
 
   const [catalogs, setCatalogs] = useState<Record<string, NativeInfo | null>>({})
@@ -811,9 +811,9 @@ export const NewTeamModal: React.FC<{ onSwitchSingle?: () => void }> = ({ onSwit
                   <input
                     type="number"
                     min={2}
-                    max={20}
+                    max={64}
                     value={maxNodes}
-                    onChange={(e) => setMaxNodes(Math.max(2, Math.min(20, Number(e.target.value) || 8)))}
+                    onChange={(e) => setMaxNodes(Math.max(2, Math.min(64, Number(e.target.value) || 16)))}
                     className="w-11 px-1 py-0.5 rounded-[5px] border bg-transparent text-center tabular-nums"
                     style={{ borderColor: 'var(--border-strong)' }}
                   />

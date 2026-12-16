@@ -199,6 +199,10 @@ export class TeamManager {
     return this.callHostAdmin<AgentTeam>(host, 'extend', { teamId, delta }, 20_000)
   }
 
+  async extendNodes(host: string, teamId: string, delta = 8): Promise<AgentTeam> {
+    return this.callHostAdmin<AgentTeam>(host, 'extendNodes', { teamId, delta }, 20_000)
+  }
+
   async renameTeam(host: string, teamId: string, title: string): Promise<AgentTeam> {
     return this.callHostAdmin<AgentTeam>(host, 'rename', { teamId, title }, 20_000)
   }

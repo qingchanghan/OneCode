@@ -157,7 +157,7 @@ class Host:
             return await asyncio.wait_for(dispatch({"op":"quotas"}, reuse_http=True), 15)
         if op=="team":
             action = str(data.get("action") or "list")
-            if action not in ("ensure", "list", "create", "addMember", "removeMember", "pause", "resume", "extend", "delete", "webhooks"):
+            if action not in ("ensure", "list", "create", "addMember", "removeMember", "pause", "resume", "extend", "extendNodes", "rename", "delete", "webhooks"):
                 raise ValueError("未知团队操作")
             import orch as orch_mod
             return await asyncio.to_thread(

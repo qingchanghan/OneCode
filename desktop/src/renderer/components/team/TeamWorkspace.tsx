@@ -86,6 +86,19 @@ export const TeamControlBar: React.FC<{
     }
   }
 
+  const handleExtendNodes = async (): Promise<void> => {
+    if (!window.onecode.extendTeamNodes) return
+    setBusy(true)
+    try {
+      const next = await window.onecode.extendTeamNodes({ host: team.host, teamId: team.id, delta: 8 })
+      upsertTeam(next)
+      setMsg(`节点上限已扩至 ${next.maxNodes}`)
+      setTimeout(() => setMsg(''), 2500)
+    } finally {
+      setBusy(false)
+    }
+  }
+
   const handleAddWorker = async (): Promise<void> => {
     setBusy(true)
     try {
@@ -158,6 +171,22 @@ export const TeamControlBar: React.FC<{
             style={{ borderColor: 'var(--border-strong)', color: 'var(--text-1)' }}
           >
             + 续 20 轮
+          </button>
+        )}
+
+        {team.maxNodes < 64 && (
+          <button
+            disabled={busy}
+            onClick={() => void handleExtendNodes()}
+            title={`当前 ${team.nodes.length}/${team.maxNodes} 节点，点击扩容 +8`}
+            className="h-6 px-2 rounded-[6px] border text-[11px] font-medium hover:bg-[var(--hover)] disabled:opacity-40"
+            style={{
+              borderColor: team.nodes.length >= team.maxNodes ? 'var(--warn)' : 'var(--border-strong)',
+              background: team.nodes.length >= team.maxNodes ? 'rgba(233,163,76,0.16)' : undefined,
+              color: team.nodes.length >= team.maxNodes ? 'var(--warn)' : 'var(--text-1)'
+            }}
+          >
+            + 扩容
           </button>
         )}
 

@@ -718,7 +718,7 @@ class TeamEngine:
         if max_turns is not None:
             max_turns = max(1, int(max_turns))
         max_depth = max(1, min(3, int(cfg.get("maxDepth", 2))))
-        max_nodes = max(2, min(20, int(cfg.get("maxNodes", 8))))
+        max_nodes = max(2, min(64, int(cfg.get("maxNodes", 16))))
         allow_subspawn = cfg.get("allowSubspawn", True)
         worker_mode = cfg.get("workerMode") or "auto"
         allowed_agents = cfg.get("allowedAgents") or ["Codex", "DeepSeek Harness", "Claude Code"]
@@ -949,6 +949,17 @@ class TeamEngine:
                 team["maxTurns"] += int(delta)
             if team["status"] in ("paused", "completed"):
                 team["status"] = "active"
+            team["updatedAt"] = now_ms()
+            self._persist()
+            return self._public_team(team)
+
+    async def extend_nodes(self, team_id, delta=8):
+        async with self._lock:
+            team = self.state["teams"].get(team_id)
+            if not team:
+                raise ValueError("协作树不存在")
+            cur = int(team.get("maxNodes") or 16)
+            team["maxNodes"] = max(len(team.get("nodes") or []) + 1, min(64, cur + int(delta)))
             team["updatedAt"] = now_ms()
             self._persist()
             return self._public_team(team)
@@ -1443,6 +1454,7 @@ def build_web_app(engine, admin_token):
     async def admin_pause(r): check_admin(r); b = await read_json(r); return await wrap(engine.pause_team(b["teamId"]))
     async def admin_resume(r): check_admin(r); b = await read_json(r); return await wrap(engine.resume_team(b["teamId"]))
     async def admin_extend(r): check_admin(r); b = await read_json(r); return await wrap(engine.extend_turns(b["teamId"], b.get("delta", 20)))
+    async def admin_extend_nodes(r): check_admin(r); b = await read_json(r); return await wrap(engine.extend_nodes(b["teamId"], b.get("delta", 8)))
     async def admin_rename(r): check_admin(r); b = await read_json(r); return await wrap(engine.rename_team(b["teamId"], b.get("title", "")))
     async def admin_delete(r): check_admin(r); b = await read_json(r); return await wrap(engine.delete_team(b["teamId"]))
     async def admin_webhooks(r): check_admin(r); b = await read_json(r); return web.json_response(engine.set_webhooks(b.get("webhooks") or []))
@@ -1454,6 +1466,7 @@ def build_web_app(engine, admin_token):
     app.router.add_post("/admin/pause", admin_pause)
     app.router.add_post("/admin/resume", admin_resume)
     app.router.add_post("/admin/extend", admin_extend)
+    app.router.add_post("/admin/extendNodes", admin_extend_nodes)
     app.router.add_post("/admin/rename", admin_rename)
     app.router.add_post("/admin/delete", admin_delete)
     app.router.add_post("/admin/webhooks", admin_webhooks)
