@@ -333,6 +333,18 @@ def send_webhook_sync(urls, title, subtitle, body, urgent=False):
             pass
 
 
+def build_worker_contract(can_spawn=False):
+    lines = [
+        "[Worker 协作约定]",
+        "1. 严格遵守 Lead 划定的职责与文件边界，不擅自改动无关文件，不执行破坏同目录其他成员改动的 git 操作（如 reset / checkout / clean）。",
+        "2. 完成本轮任务后，回复须简洁包含：① 实际改动的文件清单（只读审查任务列明核查的文件与行号）；② 运行过的验证命令与真实结果；③ 发现的风险、假设或未覆盖项。",
+        "3. 遇到环境冲突、共享机器/GPU 占用、需求歧义或高风险不可逆操作时，立即暂停并说明原因，等待 Lead 指示，不要盲猜硬跑。",
+    ]
+    if can_spawn:
+        lines.append("4. 仅在子任务高度独立且收益明确时再 `spawn` Sub-agent，避免无意义套娃消耗预算。")
+    return "\n".join(lines)
+
+
 def build_agent_briefing(team, node, cli_path, token_file, user_task=""):
     depth = node["depth"]
     max_depth = team["maxDepth"]
@@ -349,22 +361,42 @@ def build_agent_briefing(team, node, cli_path, token_file, user_task=""):
         "你已接入 OneCode Agent Team 协调工具，可直接通过终端命令调度你名下的节点（严禁猜测或访问未授权的其他会话）：",
         f"- 查看当前名下节点: `{cmd} list`",
         f"- 给节点派发指令并等待回复（不消耗你的 Token，推荐放后台任务或设长超时）:",
-        f"  `{cmd} send <别名> --text \"你的明确指令\" --wait --timeout 1800`",
+        f"  `{cmd} send <别名> --text \"你的明确指令\" [--mode send|steer] --wait --timeout 1800`",
         f"- 查看节点状态 / 最近回复 / Git Diff / 打断:",
         f"  `{cmd} status <别名>` | `{cmd} read <别名> --last 4` | `{cmd} diff <别名>` | `{cmd} interrupt <别名>`",
     ]
     if team.get("questionPolicy") == "parent_first":
         lines.append(f"- 若子节点返回 `status: \"question\"`，你有权直接代答（不确定再向用户确认）: `{cmd} answer <别名> --call-id <callId> --answer \"你的回答\"`")
     if can_spawn:
-        allowed = ", ".join(team.get("allowedAgents") or ["Codex", "DeepSeek Harness", "Claude Code"])
+        allowed = ", ".join(team.get("allowedAgents") or ["Codex", "DeepSeek Harness", "Antigravity", "Claude Code"])
         default_proj = team.get("defaultProject") or node.get("project") or ""
         next_role = "Worker" if depth == 0 else "Sub-agent"
         lines.append(
-            f"- 按需动态派生新的 {next_role}（可用 Agent: {allowed}；默认目录: {default_proj or '当前目录'}；请务必用此命令而不是在终端裸跑 claude/codex CLI，这样所有 {next_role} 才会出现在用户的 OneCode 协作树与分屏面板中）:\n"
-            f"  `{cmd} spawn --alias <英文或中文角色名> --agent \"Codex\" --project \"{default_proj}\" --brief \"首轮任务\" --wait`"
+            f"- 按需动态派生新的 {next_role}（可用 Agent: {allowed}；默认目录: {default_proj or '当前目录'}；可选 `--model` / `--effort` / `--service-tier` / `--permission`；请务必用此命令而不是在终端裸跑 claude/codex/agy CLI，这样所有 {next_role} 才会出现在用户的 OneCode 协作树与分屏面板中）:\n"
+            f"  `{cmd} spawn --alias <英文或中文角色名> --agent \"Codex\" --project \"{default_proj}\" [--model <模型>] [--effort <强度>] [--service-tier <档位>] [--permission <权限>] --brief \"自包含的首轮任务\" [--wait]`"
         )
     if depth == 0:
-        lines.append(f"- 当全部目标验收达标准备收尾汇报时，请调用: `{cmd} done --summary \"简明成果摘要\"`")
+        lines.append(f"- 当全部目标验收达标准备收尾汇报时，请调用: `{cmd} done --summary \"简明成果与验证摘要\"`")
+
+    if depth == 0:
+        lines.extend([
+            "",
+            "## 默认协作纪律",
+            "1. 先摸清再拆活，职责自包含：先用最少步数理清代码与约束，再按需派生 Worker；每个 `--brief` / `send` 写清「目标、负责的文件/模块边界、验收标准、期望汇报格式」，避免多轮拉扯浪费预算。",
+            "2. 文件写入防冲突：同一工作目录下禁止多个 Worker 并发修改同一组文件，严禁擅自 `git reset --hard`、切分支或清理他人未提交改动；需要并行大改时明确划分互不重叠的文件清单，或为各 Worker 分配独立目录 / `git worktree`。",
+            "3. 独立任务并行推进：互不依赖的子任务（如多模块调研、多 Agent 独立 Review）优先并行派发（可不带 `--wait` 发出后配合 `status` / `read` 回收，或并行后台等待），发现节点跑偏或卡死及时 `interrupt` 并纠偏。",
+            "4. 代码 Review 默认多 Agent 交叉验证 & 先核验再验收：",
+            "   - 涉及代码 Review / MR 审查 / 缺陷审计任务时，默认至少派生 2 个不同 Agent / 异构模型（从可用 Agent 中选取不同组合，如 Codex + Antigravity / DeepSeek Harness）独立并行只读审查（不提前剧透另一方结论，避免锚定盲从），随后由 Lead 交叉核验：标注「多 Agent 共识问题」与「单侧发现的实证问题」，分歧项对照源码或测试核实后再输出结论。",
+            "   - 涉及代码实现/修改任务时，除用 `diff <别名>` 核对实际改动并确认关键测试真实跑过外，默认也应指派与实现者不同 Agent / 模型的独立只读 Reviewer 节点交叉审查 `diff`，确认无遗漏与回归后再调用 `done`。",
+            "5. 高风险与模糊点及时升级人类：技术细节与分工问题直接决策或代答；涉及共享 GPU/机器占用、不可逆删除/强推、线上部署重启、需求二义性时，先向用户确认，不要替用户盲猜拍板。",
+            "6. 诚实收尾：调用 `done` 与向用户汇报时，明确区分「已实际运行验证通过的项」与「未验证/遗留风险项」，不得伪造测试结果。",
+        ])
+    else:
+        lines.extend(["", build_worker_contract(can_spawn=can_spawn)])
+
+    custom_rules = (team.get("customRules") or "").strip()
+    if custom_rules:
+        lines.extend(["", "## 补充协作约定", custom_rules])
 
     if direct_children:
         lines.append("")
@@ -1024,7 +1056,8 @@ class TeamEngine:
         init_text = ""
         if needs_initial_text:
             header = f"[OneCode Team · From「{node['alias']}」]"
-            init_text = f"{header}\n{brief}" if brief else f"{header}\n你已作为 Worker「{alias}」加入 Agent Team「{team['title']}」，请简要回复 READY 待命。"
+            body_text = brief if brief else f"你已作为 Worker「{alias}」加入 Agent Team「{team['title']}」，请简要回复 READY 待命。"
+            init_text = f"{header}\n{body_text}\n\n{build_worker_contract(can_spawn=False)}"
 
         created = await self.runtime.live_call({
             "op": "create",
@@ -1164,10 +1197,13 @@ class TeamEngine:
             team["updatedAt"] = now_ms()
             self._persist()
 
-        # Include sub-agent capability brief if this child hasn't been briefed yet & can spawn
+        # Attach first-turn discipline & optional sub-agent briefing exactly once per Worker
         extra = ""
-        if child.get("allowSubspawn") and child["depth"] < team["maxDepth"] and not child.get("briefed"):
-            extra = "\n\n" + build_agent_briefing(team, child, str(CLI_PATH), child["tokenFile"])
+        if not child.get("briefed"):
+            if child.get("allowSubspawn") and child["depth"] < team["maxDepth"]:
+                extra = "\n\n" + build_agent_briefing(team, child, str(CLI_PATH), child["tokenFile"])
+            else:
+                extra = "\n\n" + build_worker_contract(can_spawn=False)
             child["briefed"] = True
             self._persist()
 
