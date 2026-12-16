@@ -198,24 +198,11 @@ export const TeamControlBar: React.FC<{
           <RefreshCw size={11} />
         </button>
 
-        {team.status === 'active' ? (
-          <button
-            disabled={busy}
-            onClick={() => void handleStop()}
-            className="h-6 px-2.5 rounded-[6px] border text-[11px] font-semibold inline-flex items-center gap-1 disabled:opacity-50"
-            style={{
-              borderColor: 'color-mix(in srgb, var(--error) 50%, transparent)',
-              background: 'var(--error-soft)',
-              color: 'var(--error)'
-            }}
-          >
-            <Square size={9} fill="currentColor" />
-            <span>Stop Team</span>
-          </button>
-        ) : (
+        {team.status === 'paused' ? (
           <button
             disabled={busy}
             onClick={() => void handleResume()}
+            title="恢复 Agent Team 协同"
             className="h-6 px-2.5 rounded-[6px] border text-[11px] font-semibold inline-flex items-center gap-1 disabled:opacity-50"
             style={{
               borderColor: 'color-mix(in srgb, var(--ok) 50%, transparent)',
@@ -225,6 +212,21 @@ export const TeamControlBar: React.FC<{
           >
             <Play size={9.5} fill="currentColor" />
             <span>恢复协同</span>
+          </button>
+        ) : (
+          <button
+            disabled={busy}
+            onClick={() => void handleStop()}
+            title="点击立即中断并暂停整个 Agent Team"
+            className="h-6 px-2.5 rounded-[6px] border text-[11px] font-semibold inline-flex items-center gap-1 disabled:opacity-50"
+            style={{
+              borderColor: 'color-mix(in srgb, var(--error) 50%, transparent)',
+              background: 'var(--error-soft)',
+              color: 'var(--error)'
+            }}
+          >
+            <Square size={9} fill="currentColor" />
+            <span>暂停协同</span>
           </button>
         )}
       </div>
