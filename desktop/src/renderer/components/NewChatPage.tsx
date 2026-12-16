@@ -46,6 +46,7 @@ export const NewChatPage: React.FC<{ mobile?: boolean }> = ({ mobile = false }) 
   // Live model / effort / Codex speed tier catalog for (host, agent)
   const [catalog, setCatalog] = useState<NativeInfo | null>(null)
   const [loadingCatalog, setLoadingCatalog] = useState(false)
+  const [catalogTick, setCatalogTick] = useState(0)
   const [selectedModel, setSelectedModel] = useState('')
   const [selectedProvider, setSelectedProvider] = useState('')
   const [selectedEffort, setSelectedEffort] = useState('')
@@ -122,7 +123,16 @@ export const NewChatPage: React.FC<{ mobile?: boolean }> = ({ mobile = false }) 
     return () => {
       alive = false
     }
-  }, [draft.host, draft.agent, supportsModelOptions])
+  }, [draft.host, draft.agent, supportsModelOptions, catalogTick])
+
+  // Auto-refresh model catalog when window regains focus if models haven't loaded yet
+  // (e.g. user just launched local Antigravity.app / Codex / DSH and switched back to OneCode).
+  useEffect(() => {
+    if (!supportsModelOptions || (catalog && catalog.models.length > 0)) return
+    const onFocus = (): void => setCatalogTick((t) => t + 1)
+    window.addEventListener('focus', onFocus)
+    return () => window.removeEventListener('focus', onFocus)
+  }, [supportsModelOptions, catalog])
 
   const activeModel = useMemo(() => {
     if (!catalog?.models.length) return null
@@ -499,6 +509,27 @@ export const NewChatPage: React.FC<{ mobile?: boolean }> = ({ mobile = false }) 
                       </div>
                     )}
                   </>
+                )}
+                {!loadingCatalog && (!catalog || catalog.models.length === 0) && (
+                  <div
+                    className="h-8 px-2.5 rounded-[8px] border inline-flex items-center gap-2 text-[12px]"
+                    style={{ background: 'var(--subtle)', borderColor: 'var(--border)', color: 'var(--text-2)' }}
+                  >
+                    <span>
+                      {catalog?.notes?.[0] ||
+                        (draft.agent === 'Antigravity'
+                          ? `${machineLabel(draft.host)}未检测到运行中的 Antigravity 服务，请先启动后点击重试`
+                          : `暂未读取到 ${draft.agent} 模型目录`)}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setCatalogTick((t) => t + 1)}
+                      className="px-2 h-5 rounded-[5px] text-[11px] font-medium hover:bg-[var(--hover)]"
+                      style={{ background: 'var(--raised)', color: 'var(--accent)' }}
+                    >
+                      重新检测
+                    </button>
+                  </div>
                 )}
               </div>
             </div>
