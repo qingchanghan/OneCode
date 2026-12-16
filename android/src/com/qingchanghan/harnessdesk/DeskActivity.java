@@ -240,7 +240,7 @@ public final class DeskActivity extends Activity {
                 headers.put("X-Content-Type-Options", "nosniff");
                 headers.put("Referrer-Policy", "no-referrer");
                 headers.put("Content-Security-Policy",
-                    "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob:; frame-src 'self'; connect-src 'self'; manifest-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'");
+                    "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob:; frame-src 'self' blob:; object-src 'self' blob:; connect-src 'self'; manifest-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'");
                 try {
                     return new WebResourceResponse(mime, mime.startsWith("image/") ? null : "UTF-8",
                         200, "OK", headers, getAssets().open(path.substring(1)));

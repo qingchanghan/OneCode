@@ -1345,6 +1345,10 @@ function readFilePreview(request) {
     if (st.size>15*1024*1024) throw new Error('图片超过 15 MB，请直接点击下载')
     return {kind:'image',path:target,mediaType:imageTypes[ext],size:st.size,data:fs.readFileSync(target).toString('base64')}
   }
+  if (ext==='.pdf') {
+    if (st.size>25*1024*1024) return {kind:'binary',path:target,size:st.size}
+    return {kind:'pdf',path:target,mediaType:'application/pdf',size:st.size,data:fs.readFileSync(target).toString('base64')}
+  }
   const limit=512*1024
   const fd=fs.openSync(target,'r')
   try {

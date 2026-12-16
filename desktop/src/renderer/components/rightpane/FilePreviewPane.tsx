@@ -80,8 +80,24 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
   const [downloadBanner, setDownloadBanner] = useState<{ ok: boolean; text: string; savePath?: string } | null>(null)
   const [editingPath, setEditingPath] = useState(false)
   const [pathDraft, setPathDraft] = useState('')
+  const [pdfUrl, setPdfUrl] = useState<string | null>(null)
   const codeBoxRef = useRef<HTMLDivElement>(null)
   const [codePaneWidth, setCodePaneWidth] = useState<number>(460)
+
+  useEffect(() => {
+    if (payload?.kind !== 'pdf' || !payload.data) {
+      setPdfUrl(null)
+      return
+    }
+    const bin = atob(payload.data)
+    const bytes = new Uint8Array(bin.length)
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
+    const url = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }))
+    setPdfUrl(url)
+    return () => {
+      URL.revokeObjectURL(url)
+    }
+  }, [payload?.kind, payload?.data])
 
   useEffect(() => {
     const el = codeBoxRef.current
@@ -384,6 +400,15 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
         ) : payload?.kind === 'image' && payload.data ? (
           <div className="p-4 flex justify-center">
             <img src={`data:${payload.mediaType || 'image/png'};base64,${payload.data}`} alt={displayName} className="max-w-full rounded-[8px]" />
+          </div>
+        ) : payload?.kind === 'pdf' && pdfUrl ? (
+          <div className="w-full h-full flex flex-col">
+            <iframe
+              src={`${pdfUrl}#navpanes=0&view=FitH`}
+              title={displayName}
+              className="w-full flex-1 border-0"
+              style={{ minHeight: '100%', background: 'var(--canvas)' }}
+            />
           </div>
         ) : payload?.kind === 'text' ? (
           isMd && renderMd ? (

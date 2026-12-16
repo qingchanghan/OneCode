@@ -332,7 +332,7 @@ export interface RemoteDirEntry {
 }
 
 export interface RemoteFilePayload {
-  kind: 'text' | 'image' | 'binary' | 'dir' | 'directory' | string
+  kind: 'text' | 'image' | 'pdf' | 'binary' | 'dir' | 'directory' | string
   path: string
   text?: string | null
   data?: string | null
