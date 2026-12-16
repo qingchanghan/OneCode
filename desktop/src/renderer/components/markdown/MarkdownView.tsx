@@ -194,6 +194,16 @@ export interface MarkdownCallbacks {
   onOpenImage: (src: string, alt: string) => void
 }
 
+function decodeFilePath(raw: string): string {
+  const noScheme = raw.replace(/^file:\/\//, '')
+  if (!noScheme.includes('%')) return noScheme
+  try {
+    return decodeURIComponent(noScheme)
+  } catch {
+    return noScheme
+  }
+}
+
 function parseFileTarget(href: string): { path: string; line?: number; endLine?: number } | null {
   const clean = href.replace(/^<|>$/g, '').trim()
   if (!clean || /^(https?:|mailto:|#)/i.test(clean)) return null
@@ -201,9 +211,9 @@ function parseFileTarget(href: string): { path: string; line?: number; endLine?:
   if (m) {
     const start = Number(m[2] || m[4])
     const end = m[3] || m[5] ? Number(m[3] || m[5]) : undefined
-    return { path: m[1].replace(/^file:\/\//, ''), line: start, endLine: end }
+    return { path: decodeFilePath(m[1]), line: start, endLine: end }
   }
-  return { path: clean.replace(/^file:\/\//, '') }
+  return { path: decodeFilePath(clean) }
 }
 
 function extractPlainText(node: React.ReactNode): string {

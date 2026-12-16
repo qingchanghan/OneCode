@@ -143,6 +143,10 @@ class Host:
             req_f = {"op": "readFile", "path": str(data.get("path") or "")}
             if data.get("root"): req_f["root"] = str(data["root"])
             return await asyncio.to_thread(query, "local", req_f)
+        if op=="fileBytes":
+            req_f = {"op": "fileBytes", "path": str(data.get("path") or ""), "maxBytes": 8 * 1024 * 1024}
+            if data.get("root"): req_f["root"] = str(data["root"])
+            return await asyncio.to_thread(query, "local", req_f)
         if op=="changes":
             req_c = {"op": "changes", "path": str(data.get("path") or ""), "scope": str(data.get("scope") or "working")}
             if data.get("base"): req_c["base"] = str(data["base"])

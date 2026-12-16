@@ -105,6 +105,7 @@ if (!window.onecode && window.webkit?.messageHandlers?.onecode) {
     getImage: (p) => invoke('host:image', p),
     getChanges: (p) => invoke('host:changes', p),
     readFile: (p) => invoke('host:readFile', p),
+    downloadFile: (p) => invoke('host:downloadFile', p),
     readLocalFile: () => Promise.resolve(null),
     listFolders: (p) => invoke('host:folders', p),
     priceRead: () => Promise.resolve({ price: null }),

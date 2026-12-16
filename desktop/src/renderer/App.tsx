@@ -459,6 +459,27 @@ const ConversationWorkspace: React.FC<{ session: Session; mobile?: boolean; onBa
                 </button>
               )}
               <button
+                onClick={() => {
+                  if (rightPane?.kind === 'file') {
+                    setRightPane(null)
+                  } else {
+                    openFilePreview({
+                      host: session.host,
+                      path: session.project || '~',
+                      root: session.project || ''
+                    })
+                  }
+                }}
+                title={session.host === 'local' ? '浏览项目文件' : `浏览 / 下载 ${machineLabel(session.host)} 远程文件`}
+                className="w-8 h-8 rounded-[8px] flex items-center justify-center hover:bg-[var(--hover)]"
+                style={{
+                  color: rightPane?.kind === 'file' ? 'var(--accent)' : 'var(--text-2)',
+                  background: rightPane?.kind === 'file' ? 'var(--accent-soft)' : undefined
+                }}
+              >
+                <FolderOpen size={15} />
+              </button>
+              <button
                 onClick={() => toggleRightPane('changes')}
                 title="Git 变更（⇧⌘G）"
                 className="w-8 h-8 rounded-[8px] flex items-center justify-center hover:bg-[var(--hover)]"
@@ -724,6 +745,13 @@ const ConversationWorkspace: React.FC<{ session: Session; mobile?: boolean; onBa
                   expanded={rightPaneExpanded}
                   onToggleExpand={() => setRightPaneExpanded(!rightPaneExpanded)}
                   onSwitchChanges={() => setRightPane({ kind: 'changes' })}
+                  onNavigatePath={(nextPath) =>
+                    openFilePreview({
+                      host: rightPane.target.host,
+                      path: nextPath,
+                      root: rightPane.target.root
+                    })
+                  }
                   onSelectComment={(nextIdx) => {
                     const comments = rightPane.target.comments
                     if (!comments || !comments[nextIdx]) return
@@ -892,6 +920,11 @@ export const App: React.FC = () => {
           setQuickSwitcherOpen(true)
         } else if (cmd === 'settings') {
           setSettingsOpen(true)
+        } else if (cmd === 'openFile') {
+          const active = st.sessions.find((s) => sessionKey(s) === st.selectedKey)
+          if (active && arg) {
+            st.openFilePreview({ host: active.host, path: arg, root: active.project || '' })
+          }
         } else if (cmd === 'newTeam') {
           openNewTeamModal(null)
         } else if (cmd === 'demoTeam') {

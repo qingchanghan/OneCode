@@ -324,8 +324,15 @@ export interface ChangePatch {
   truncated: boolean
 }
 
+export interface RemoteDirEntry {
+  name: string
+  isDir: boolean
+  size?: number | null
+  mtime?: number | null
+}
+
 export interface RemoteFilePayload {
-  kind: 'text' | 'image' | 'binary' | 'directory' | string
+  kind: 'text' | 'image' | 'binary' | 'dir' | 'directory' | string
   path: string
   text?: string | null
   data?: string | null
@@ -333,6 +340,7 @@ export interface RemoteFilePayload {
   truncated?: boolean | null
   size?: number | null
   entries?: string[] | null
+  items?: RemoteDirEntry[] | null
 }
 
 export interface CodeComment {

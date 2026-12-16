@@ -3,9 +3,15 @@ import {
   ArrowDown,
   ArrowUp,
   Check,
+  ChevronRight,
   Code2,
   Copy,
+  CornerLeftUp,
+  Download,
   Eye,
+  FileCode2,
+  FileText,
+  Folder,
   FolderOpen,
   GitBranch,
   Maximize2,
@@ -14,20 +20,35 @@ import {
   WrapText,
   X
 } from 'lucide-react'
-import type { FilePreviewTarget, RemoteFilePayload } from '@shared/types'
+import type { FilePreviewTarget, RemoteDirEntry, RemoteFilePayload } from '@shared/types'
 import { formatReviewCommentsPrompt } from '@shared/diff'
-import { triggerHaptic } from '../../mobile-bridge'
+import { isMobileShell, triggerHaptic } from '../../mobile-bridge'
 import { useWorkspaceStore } from '../../stores/workspace'
 import { AccentSpinner } from '../AgentMark'
 import { MarkdownView } from '../markdown/MarkdownView'
 import { highlightCodeLines } from '../markdown/shiki'
 import { InlineCommentBox } from './InlineCommentBox'
 
+function formatSize(n?: number | null): string {
+  if (n == null || n < 0) return ''
+  if (n < 1024) return `${n} B`
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`
+}
+
+function parentPath(p: string): string {
+  const clean = p.replace(/\/+$/, '')
+  if (!clean || clean === '/') return '/'
+  const idx = clean.lastIndexOf('/')
+  return idx <= 0 ? '/' : clean.slice(0, idx)
+}
+
 interface FilePreviewPaneProps {
   target: FilePreviewTarget
   expanded: boolean
   onToggleExpand: () => void
   onSwitchChanges: () => void
+  onNavigatePath: (nextPath: string) => void
   onSelectComment: (idx: number) => void
   onSendCodeComment: (prompt: string) => Promise<void>
   onClose: () => void
@@ -38,11 +59,13 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
   expanded,
   onToggleExpand,
   onSwitchChanges,
+  onNavigatePath,
   onSelectComment,
   onSendCodeComment,
   onClose
 }) => {
   const dark = useWorkspaceStore((s) => s.dark)
+  const mobile = isMobileShell()
   const [payload, setPayload] = useState<RemoteFilePayload | null>(null)
   const [commentRange, setCommentRange] = useState<{ start: number; end: number } | null>(null)
   const [sendingComment, setSendingComment] = useState(false)
@@ -53,6 +76,10 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
   const [renderMd, setRenderMd] = useState(target.line == null)
   const [wrap, setWrap] = useState(false)
   const [copied, setCopied] = useState(false)
+  const [downloadingPath, setDownloadingPath] = useState<string | null>(null)
+  const [downloadBanner, setDownloadBanner] = useState<{ ok: boolean; text: string; savePath?: string } | null>(null)
+  const [editingPath, setEditingPath] = useState(false)
+  const [pathDraft, setPathDraft] = useState('')
   const codeBoxRef = useRef<HTMLDivElement>(null)
   const [codePaneWidth, setCodePaneWidth] = useState<number>(460)
 
@@ -123,6 +150,44 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
     setTimeout(() => setCopied(false), 1200)
   }
 
+  const isDir = payload?.kind === 'dir' || payload?.kind === 'directory'
+
+  const triggerDownload = async (filePath: string): Promise<void> => {
+    if (downloadingPath) return
+    setDownloadingPath(filePath)
+    setDownloadBanner(null)
+    try {
+      const res = await window.onecode.downloadFile({
+        host: target.host,
+        path: filePath,
+        root: target.root
+      })
+      if (res.saved) {
+        triggerHaptic('success')
+        setDownloadBanner({
+          ok: true,
+          text: res.savePath ? `已保存：${res.savePath}` : '已开始下载',
+          savePath: res.savePath
+        })
+      }
+    } catch (err) {
+      setDownloadBanner({
+        ok: false,
+        text: err instanceof Error ? err.message : String(err)
+      })
+    } finally {
+      setDownloadingPath(null)
+    }
+  }
+
+  const dirItems: RemoteDirEntry[] =
+    payload?.items && payload.items.length > 0
+      ? payload.items
+      : (payload?.entries || []).map((e) => ({
+          name: e.replace(/\/$/, ''),
+          isDir: e.endsWith('/')
+        }))
+
   return (
     <div className="h-full flex flex-col border-l" style={{ background: 'var(--canvas)', borderColor: 'var(--border)' }}>
       {/* Top bar */}
@@ -145,6 +210,18 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
           >
             {renderMd ? <Code2 size={11} /> : <Eye size={11} />}
             <span>{renderMd ? '源码' : '预览'}</span>
+          </button>
+        )}
+        {payload && !isDir && (
+          <button
+            disabled={downloadingPath !== null}
+            onClick={() => void triggerDownload(resolvedPath)}
+            title={target.host === 'local' ? '另存为副本' : `从 ${target.host} 下载到本地`}
+            className="px-2 h-6 rounded-[6px] inline-flex items-center gap-1 text-[11px] font-medium hover:bg-[var(--hover)] disabled:opacity-50 shrink-0"
+            style={{ background: 'var(--subtle)', color: 'var(--text-1)' }}
+          >
+            <Download size={11.5} />
+            <span>{downloadingPath === resolvedPath ? '下载中…' : '下载'}</span>
           </button>
         )}
         {payload?.kind === 'text' && (!isMd || !renderMd) && (
@@ -173,15 +250,87 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
         </button>
       </div>
 
-      {/* Path subtitle */}
-      <div className="px-3.5 py-1.5 border-b flex items-center justify-between text-[11px] font-mono shrink-0" style={{ borderColor: 'var(--border)', color: 'var(--text-3)' }}>
-        <span className="truncate">{resolvedPath}</span>
+      {/* Interactive Path subtitle (click to jump to any remote path, or go up parent folder) */}
+      <div className="px-2.5 py-1.5 border-b flex items-center gap-1.5 text-[11px] font-mono shrink-0" style={{ borderColor: 'var(--border)', color: 'var(--text-3)' }}>
+        <button
+          onClick={() => onNavigatePath(parentPath(resolvedPath))}
+          title="打开上一级目录"
+          className="w-5 h-5 rounded flex items-center justify-center hover:bg-[var(--hover)] shrink-0"
+          style={{ color: 'var(--text-2)' }}
+        >
+          <CornerLeftUp size={12} />
+        </button>
+        {editingPath ? (
+          <form
+            className="flex-1 min-w-0 flex items-center gap-1"
+            onSubmit={(e) => {
+              e.preventDefault()
+              const next = pathDraft.trim()
+              setEditingPath(false)
+              if (next && next !== resolvedPath) onNavigatePath(next)
+            }}
+          >
+            <input
+              autoFocus
+              value={pathDraft}
+              onChange={(e) => setPathDraft(e.target.value)}
+              onBlur={() => setEditingPath(false)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') setEditingPath(false)
+              }}
+              placeholder="输入或粘贴远程文件路径/目录后回车…"
+              className="flex-1 min-w-0 px-1.5 py-0.5 rounded border bg-transparent outline-none text-[11px]"
+              style={{ borderColor: 'var(--accent)', color: 'var(--text-1)' }}
+            />
+          </form>
+        ) : (
+          <button
+            type="button"
+            onClick={() => {
+              setPathDraft(resolvedPath)
+              setEditingPath(true)
+            }}
+            title="点击输入或跳转任意远程路径"
+            className="flex-1 min-w-0 text-left truncate hover:underline cursor-text"
+          >
+            {resolvedPath}
+          </button>
+        )}
+        {payload?.size != null && !isDir && (
+          <span className="shrink-0 tabular-nums opacity-75">{formatSize(payload.size)}</span>
+        )}
         {target.host !== 'local' && (
-          <span className="ml-2 px-1.5 py-0.5 rounded-[4px] shrink-0" style={{ background: 'var(--subtle)' }}>
+          <span className="px-1.5 py-0.5 rounded-[4px] shrink-0" style={{ background: 'var(--subtle)' }}>
             {target.host}
           </span>
         )}
       </div>
+
+      {/* Download status toast */}
+      {downloadBanner && (
+        <div
+          className="px-3.5 py-1.5 border-b flex items-center gap-2 text-[11.5px] shrink-0"
+          style={{
+            borderColor: 'var(--border)',
+            background: downloadBanner.ok ? 'var(--ok-soft)' : 'var(--error-soft)',
+            color: downloadBanner.ok ? 'var(--ok)' : 'var(--error)'
+          }}
+        >
+          <span className="flex-1 truncate">{downloadBanner.text}</span>
+          {downloadBanner.ok && downloadBanner.savePath && !mobile && (
+            <button
+              onClick={() => void window.onecode.openFinder(downloadBanner.savePath!)}
+              className="px-2 py-0.5 rounded-[5px] font-medium hover:underline shrink-0"
+              style={{ background: 'var(--raised)', color: 'var(--text-1)' }}
+            >
+              在访达中显示
+            </button>
+          )}
+          <button onClick={() => setDownloadBanner(null)} style={{ color: 'inherit' }}>
+            <X size={12} />
+          </button>
+        </div>
+      )}
 
       {/* Docked Codex review callout when opened from a CodeCommentsCard */}
       {activeComment && target.comments && target.activeCommentIndex != null && (
@@ -364,6 +513,79 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
               })()}
             </div>
           )
+        ) : isDir ? (
+          <div className="p-2 space-y-0.5">
+            {dirItems.length === 0 ? (
+              <div className="py-16 text-center text-[12.5px]" style={{ color: 'var(--text-3)' }}>
+                空目录
+              </div>
+            ) : (
+              dirItems.map((entry) => {
+                const full = `${resolvedPath.replace(/\/+$/, '')}/${entry.name}`
+                const isCode = /\.(py|ts|tsx|js|jsx|cu|c|cc|cpp|h|rs|go|sh|json|yaml|yml|md|toml|sql)$/i.test(entry.name)
+                return (
+                  <div
+                    key={entry.name}
+                    className="group flex items-center gap-2 px-2.5 py-1.5 rounded-[8px] hover:bg-[var(--hover)] transition-colors"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => onNavigatePath(full)}
+                      className="flex-1 min-w-0 flex items-center gap-2 text-left text-[12.5px]"
+                    >
+                      {entry.isDir ? (
+                        <Folder size={14} className="shrink-0" style={{ color: 'var(--accent)' }} />
+                      ) : isCode ? (
+                        <FileCode2 size={14} className="shrink-0" style={{ color: 'var(--text-2)' }} />
+                      ) : (
+                        <FileText size={14} className="shrink-0" style={{ color: 'var(--text-3)' }} />
+                      )}
+                      <span className="truncate font-medium" style={{ color: 'var(--text-1)' }}>
+                        {entry.name}
+                      </span>
+                      {entry.isDir && <ChevronRight size={12} className="shrink-0 opacity-40" />}
+                    </button>
+                    {!entry.isDir && entry.size != null && (
+                      <span className="text-[11px] tabular-nums shrink-0" style={{ color: 'var(--text-3)' }}>
+                        {formatSize(entry.size)}
+                      </span>
+                    )}
+                    {!entry.isDir && (
+                      <button
+                        type="button"
+                        disabled={downloadingPath !== null}
+                        onClick={() => void triggerDownload(full)}
+                        title={`下载 ${entry.name}`}
+                        className="w-6 h-6 rounded-[6px] flex items-center justify-center opacity-60 sm:opacity-0 sm:group-hover:opacity-100 hover:bg-[var(--subtle)] shrink-0 transition-opacity"
+                        style={{ color: 'var(--accent)' }}
+                      >
+                        <Download size={12} />
+                      </button>
+                    )}
+                  </div>
+                )
+              })
+            )}
+          </div>
+        ) : payload?.kind === 'binary' ? (
+          <div className="py-16 px-6 flex flex-col items-center gap-3 text-center">
+            <FileText size={32} style={{ color: 'var(--text-3)' }} />
+            <div className="space-y-1">
+              <div className="text-[13.5px] font-semibold">{displayName}</div>
+              <div className="text-[12px]" style={{ color: 'var(--text-3)' }}>
+                二进制文件{payload.size != null ? ` · ${formatSize(payload.size)}` : ''}，可直接下载到本地查看
+              </div>
+            </div>
+            <button
+              disabled={downloadingPath !== null}
+              onClick={() => void triggerDownload(resolvedPath)}
+              className="px-4 h-8 rounded-[9px] inline-flex items-center gap-1.5 text-[12.5px] font-medium disabled:opacity-50"
+              style={{ background: 'var(--accent)', color: 'var(--accent-fg)' }}
+            >
+              <Download size={13} />
+              <span>{downloadingPath === resolvedPath ? '正在下载…' : '下载到本地'}</span>
+            </button>
+          </div>
         ) : (
           <div className="py-16 text-center text-[12.5px]" style={{ color: 'var(--text-3)' }}>
             不支持预览此文件类型（{payload?.kind}）

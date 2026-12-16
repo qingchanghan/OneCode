@@ -1,6 +1,7 @@
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
-import { execFile, execFileSync } from 'node:child_process'
+import { execFile, execFileSync, spawn } from 'node:child_process'
 import { clipboard, dialog, shell, type BrowserWindow } from 'electron'
 
 export async function openExternalURL(url: string): Promise<void> {
@@ -206,6 +207,108 @@ export function readClipboardFiles(): PickedAttachments {
   const paths = getClipboardFilePaths()
   if (!paths.length) return { images: [], files: [], skipped: [] }
   return readPathsAsAttachments(paths)
+}
+
+function shellSingleQuote(s: string): string {
+  return `'${s.replace(/'/g, `'\\''`)}'`
+}
+
+export async function downloadRemoteFile(
+  win: BrowserWindow | null,
+  params: { host: string; path: string }
+): Promise<{ saved: boolean; savePath?: string }> {
+  let remotePath = String(params.path || '').trim()
+  if (remotePath.includes('%')) {
+    try {
+      remotePath = decodeURIComponent(remotePath)
+    } catch {}
+  }
+  if (!remotePath) throw new Error('文件路径为空')
+  const baseName = path.basename(remotePath) || 'download'
+  const defaultPath = path.join(os.homedir(), 'Downloads', baseName)
+  const opts: Electron.SaveDialogOptions = {
+    title: params.host === 'local' ? '另存为本地文件' : `从 ${params.host} 下载文件`,
+    defaultPath,
+    buttonLabel: '下载保存'
+  }
+  const res = win ? await dialog.showSaveDialog(win, opts) : await dialog.showSaveDialog(opts)
+  if (res.canceled || !res.filePath) return { saved: false }
+  const savePath = res.filePath
+
+  if (params.host === 'local') {
+    const src = remotePath.startsWith('~/') ? path.join(os.homedir(), remotePath.slice(2)) : remotePath
+    if (!fs.existsSync(src)) throw new Error(`文件不存在：${src}`)
+    fs.copyFileSync(src, savePath)
+    return { saved: true, savePath }
+  }
+
+  // Stream directly over SSH (reusing /tmp/oc-ssh multiplexed socket) so even 100MB+ binary files download fast!
+  const sockDir = '/tmp/oc-ssh'
+  try {
+    fs.mkdirSync(sockDir, { mode: 0o700, recursive: true })
+  } catch {}
+  const tmpPath = `${savePath}.onecode-dl.tmp`
+  await new Promise<void>((resolve, reject) => {
+    const ssh = spawn(
+      '/usr/bin/ssh',
+      [
+        '-o', 'BatchMode=yes',
+        '-o', 'ConnectTimeout=10',
+        '-o', 'ControlMaster=auto',
+        '-o', `ControlPath=${sockDir}/%C`,
+        '-o', 'ControlPersist=300',
+        '--',
+        params.host,
+        `cat -- ${shellSingleQuote(remotePath)}`
+      ],
+      { stdio: ['ignore', 'pipe', 'pipe'] }
+    )
+    const out = fs.createWriteStream(tmpPath)
+    let errText = ''
+    ssh.stderr.on('data', (c: Buffer) => {
+      errText += c.toString('utf8')
+    })
+    ssh.stdout.pipe(out)
+    let settled = false
+    const fail = (err: Error): void => {
+      if (settled) return
+      settled = true
+      try {
+        out.destroy()
+      } catch {}
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath)
+      } catch {}
+      reject(err)
+    }
+    ssh.on('error', fail)
+    out.on('error', fail)
+    let sshCode: number | null = null
+    let outDone = false
+    const finish = (): void => {
+      if (settled || sshCode === null || !outDone) return
+      if (sshCode !== 0) {
+        fail(new Error(errText.trim() || `远程下载失败（退出码 ${sshCode}）`))
+      } else {
+        try {
+          fs.renameSync(tmpPath, savePath)
+          settled = true
+          resolve()
+        } catch (e) {
+          fail(e instanceof Error ? e : new Error(String(e)))
+        }
+      }
+    }
+    ssh.on('close', (code) => {
+      sshCode = code ?? 1
+      finish()
+    })
+    out.on('finish', () => {
+      outDone = true
+      finish()
+    })
+  })
+  return { saved: true, savePath }
 }
 
 export async function saveMarkdownExport(win: BrowserWindow | null, defaultName: string, content: string): Promise<boolean> {

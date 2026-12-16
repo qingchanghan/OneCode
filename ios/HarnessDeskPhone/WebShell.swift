@@ -457,6 +457,25 @@ final class MobileWebBridge: NSObject, ObservableObject, WKScriptMessageHandler,
             if let root = p["root"] as? String { cmd["root"] = root }
             return try await relayForHost(host).callRaw(cmd)
 
+        case "host:downloadFile":
+            let p = args.first as? [String: Any] ?? [:]
+            let host = p["host"] as? String ?? ""
+            var cmd: [String: Any] = ["op": "fileBytes", "path": p["path"] ?? ""]
+            if let root = p["root"] as? String { cmd["root"] = root }
+            guard let res = try await relayForHost(host).callRaw(cmd) as? [String: Any],
+                  let b64 = res["data"] as? String,
+                  let data = Data(base64Encoded: b64) else {
+                return ["saved": false]
+            }
+            let name = (res["name"] as? String) ?? "download"
+            let tmpURL = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+            try data.write(to: tmpURL, options: .atomic)
+            if let top = topViewController() {
+                let ac = UIActivityViewController(activityItems: [tmpURL], applicationActivities: nil)
+                top.present(ac, animated: true)
+            }
+            return ["saved": true, "savePath": name]
+
         case "host:folders":
             let p = args.first as? [String: Any] ?? [:]
             let host = p["host"] as? String ?? ""

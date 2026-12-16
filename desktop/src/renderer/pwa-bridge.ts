@@ -566,6 +566,24 @@ export function installPwaBridge(): void {
       }),
 
     readFile: (p) => callRelay(p.host, { op: 'readFile', path: p.path, ...(p.root ? { root: p.root } : {}) }),
+    downloadFile: async (p) => {
+      const res = await callRelay<{ name: string; data: string }>(p.host, {
+        op: 'fileBytes',
+        path: p.path,
+        ...(p.root ? { root: p.root } : {})
+      })
+      const bin = atob(res.data)
+      const bytes = new Uint8Array(bin.length)
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
+      const blob = new Blob([bytes])
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = res.name || 'download'
+      a.click()
+      setTimeout(() => URL.revokeObjectURL(url), 1500)
+      return { saved: true, savePath: res.name }
+    },
     readLocalFile: () => Promise.resolve(null),
     listFolders: (p) => callRelay(p.host, { op: 'folders', project: p.path || '~' }),
     priceRead: () => Promise.resolve({ price: null }),

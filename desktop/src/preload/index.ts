@@ -43,6 +43,7 @@ export interface OneCodeAPI {
   getImage: (params: { host: string; agent: string; id: string; index: number; part: number; nativeId?: string | null }) => Promise<ImageBytes>
   getChanges: (params: { host: string; path: string; scope: string; base?: string; file?: string; context?: number }) => Promise<ChangeIndex | ChangePatch>
   readFile: (params: { host: string; path: string; root?: string }) => Promise<RemoteFilePayload>
+  downloadFile: (params: { host: string; path: string; root?: string }) => Promise<{ saved: boolean; savePath?: string }>
   readLocalFile: (filePath: string) => Promise<string | null>
   listFolders: (params: { host: string; path?: string }) => Promise<RemoteDirectory>
   priceRead: (params: { host: string; provider: string; model: string }) => Promise<{ price: PriceSpec | null }>
@@ -146,6 +147,7 @@ const api: OneCodeAPI = {
   getImage: (p) => ipcRenderer.invoke('host:image', p),
   getChanges: (p) => ipcRenderer.invoke('host:changes', p),
   readFile: (p) => ipcRenderer.invoke('host:readFile', p),
+  downloadFile: (p) => ipcRenderer.invoke('host:downloadFile', p),
   readLocalFile: (fp) => ipcRenderer.invoke('host:readLocalFile', fp),
   listFolders: (p) => ipcRenderer.invoke('host:folders', p),
   priceRead: (p) => ipcRenderer.invoke('host:priceRead', p),

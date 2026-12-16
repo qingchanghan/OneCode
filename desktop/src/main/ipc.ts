@@ -9,6 +9,7 @@ import { TeamManager } from './orchestration'
 import { RunWatcher } from './run-watcher'
 import { SettingsStore } from './settings'
 import {
+  downloadRemoteFile,
   hasClipboardFiles,
   openExternalURL,
   openInApp,
@@ -206,6 +207,19 @@ export function registerIpcHandlers(
     const req: Record<string, unknown> = { op: 'readFile', path: params.path }
     if (params.root) req.root = params.root
     return pool.queryChannel(params.host).call(req, 25_000)
+  })
+
+  ipcMain.handle('host:downloadFile', async (_e, params: { host: string; path: string; root?: string }) => {
+    let targetPath = params.path
+    if (!targetPath.startsWith('/') && !targetPath.startsWith('~/') && params.root) {
+      try {
+        const preview = await pool
+          .queryChannel(params.host)
+          .call<{ path?: string }>({ op: 'readFile', path: params.path, root: params.root }, 15_000)
+        if (preview?.path) targetPath = preview.path
+      } catch {}
+    }
+    return downloadRemoteFile(getWindow(), { host: params.host, path: targetPath })
   })
 
   ipcMain.handle('host:readLocalFile', (_e, filePath: string) => {

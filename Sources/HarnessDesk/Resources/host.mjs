@@ -1257,10 +1257,17 @@ function gitChanges(request) {
   return response
 }
 
-function readFilePreview(request) {
+function resolveRemotePath(request) {
   let raw=String(request.path || '').trim()
   if (!raw) throw new Error('文件路径为空')
-  if (raw.startsWith('~/')) raw=path.join(os.homedir(),raw.slice(2))
+  if (raw.includes('%')) {
+    try {
+      const dec=decodeURIComponent(raw)
+      if (dec) raw=dec
+    } catch {}
+  }
+  if (raw==='~') raw=os.homedir()
+  else if (raw.startsWith('~/')) raw=path.join(os.homedir(),raw.slice(2))
   let target=path.isAbsolute(raw) ? raw : (request.root ? path.resolve(request.root,raw) : path.resolve(raw))
   if (!fs.existsSync(target) && request.root && !path.isAbsolute(raw)) {
     const base=path.basename(raw)
@@ -1303,16 +1310,40 @@ function readFilePreview(request) {
     }
   }
   if (!fs.existsSync(target)) throw new Error('文件不存在或已移动：'+raw)
+  return target
+}
+
+function readFilePreview(request) {
+  const target=resolveRemotePath(request)
   const st=fs.statSync(target)
   if (st.isDirectory()) {
-    const entries=fs.readdirSync(target,{withFileTypes:true}).slice(0,200).map(e=>e.name+(e.isDirectory()?'/':''))
-    return {kind:'dir',path:target,entries}
+    const rawEntries=fs.readdirSync(target,{withFileTypes:true})
+      .filter(e=>e.name!=='.DS_Store')
+      .sort((a,b)=>{
+        const ah=a.name.startsWith('.')?1:0, bh=b.name.startsWith('.')?1:0
+        if (ah!==bh) return ah-bh
+        const ad=a.isDirectory()?0:1, bd=b.isDirectory()?0:1
+        if (ad!==bd) return ad-bd
+        return a.name.localeCompare(b.name)
+      })
+      .slice(0,300)
+    const entries=rawEntries.map(e=>e.name+(e.isDirectory()?'/':''))
+    const items=rawEntries.map(e=>{
+      let size=null, mtime=null
+      try {
+        const s=fs.statSync(path.join(target,e.name))
+        size=e.isDirectory()?null:s.size
+        mtime=Math.round(s.mtimeMs)
+      } catch {}
+      return {name:e.name, isDir:e.isDirectory(), size, mtime}
+    })
+    return {kind:'dir',path:target,entries,items}
   }
   const ext=path.extname(target).toLowerCase()
   const imageTypes={'.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp','.gif':'image/gif','.bmp':'image/bmp','.svg':'image/svg+xml'}
   if (imageTypes[ext]) {
-    if (st.size>15*1024*1024) throw new Error('图片超过 15 MB，暂不支持远程预览')
-    return {kind:'image',path:target,mediaType:imageTypes[ext],data:fs.readFileSync(target).toString('base64')}
+    if (st.size>15*1024*1024) throw new Error('图片超过 15 MB，请直接点击下载')
+    return {kind:'image',path:target,mediaType:imageTypes[ext],size:st.size,data:fs.readFileSync(target).toString('base64')}
   }
   const limit=512*1024
   const fd=fs.openSync(target,'r')
@@ -1323,6 +1354,15 @@ function readFilePreview(request) {
     const text=buf.toString('utf8')
     return {kind:'text',path:target,text,truncated:st.size>limit,size:st.size}
   } finally { fs.closeSync(fd) }
+}
+
+function readFileBytes(request) {
+  const target=resolveRemotePath(request)
+  const st=fs.statSync(target)
+  if (!st.isFile()) throw new Error('无法下载目录，请选择具体文件')
+  const maxBytes=Number(request.maxBytes) || 8*1024*1024
+  if (st.size>maxBytes) throw new Error('文件超过 '+Math.round(maxBytes/(1024*1024))+' MB，请在 Mac 桌面端直接流式下载')
+  return {path:target, name:path.basename(target), size:st.size, data:fs.readFileSync(target).toString('base64')}
 }
 
 async function searchAllSessions(query) {
@@ -1418,6 +1458,7 @@ async function scanAgents(agentList, forceRefresh = false) {
 async function handle(request) {
   if (request.op==='changes') return gitChanges(request)
   if (request.op==='readFile') return readFilePreview(request)
+  if (request.op==='fileBytes') return readFileBytes(request)
   if (request.op==='searchAll') return await searchAllSessions(request.query)
   if (request.op==='quota') return quotaSnapshot(request.agent)
   if (request.op==='priceRead' || request.op==='priceSave') {
