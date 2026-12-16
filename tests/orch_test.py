@@ -409,6 +409,39 @@ class AgentTeamEngineTest(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_default_collaboration_discipline_and_cross_review_prompts(self):
+        """Verify Lead gets default 6-rule discipline (including multi-agent cross-review) & complete spawn flags; Worker gets contract once."""
+        async def run():
+            rt = MockRuntime()
+            eng = self.orch.TeamEngine(rt, "http://127.0.0.1:18477", host_label="H20-demo", state={"version": 1, "webhooks": [], "teams": {}})
+            team = await eng.create_team({
+                "title": "Cross Review Team",
+                "host": "H20-demo",
+                "workerMode": "auto",
+                "lead": {"agent": "DeepSeek Harness", "project": "/tmp/repo"},
+                "task": "Review PR #42",
+                "maxDepth": 1,
+                "allowSubspawn": False,
+            })
+            lead_sends = [c for c in rt.calls if c.get("op") == "send"]
+            self.assertTrue(lead_sends)
+            lead_prompt = lead_sends[0]["text"]
+            self.assertIn("## 默认协作纪律", lead_prompt)
+            self.assertIn("代码 Review 默认多 Agent 交叉验证", lead_prompt)
+            self.assertIn("至少派生 2 个不同 Agent / 异构模型", lead_prompt)
+            self.assertIn("--service-tier", lead_prompt)
+            self.assertIn("--permission", lead_prompt)
+
+            lead_tok = eng.state["teams"][team["id"]]["nodes"][0]["token"]
+            await eng.node_spawn(lead_tok, {"alias": "reviewer-a", "agent": "Codex", "brief": "Review module A", "wait": False})
+            t1_text = [c for c in rt.calls if c.get("op") == "send"][-1]["text"]
+            self.assertIn("[Worker 协作约定]", t1_text)
+            await eng.node_send(lead_tok, {"alias": "reviewer-a", "text": "Follow-up check", "wait": False})
+            t2_text = [c for c in rt.calls if c.get("op") == "send"][-1]["text"]
+            self.assertNotIn("[Worker 协作约定]", t2_text)
+
+        asyncio.run(run())
+
 
 if __name__ == "__main__":
     unittest.main()
