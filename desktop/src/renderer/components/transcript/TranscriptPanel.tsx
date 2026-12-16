@@ -74,6 +74,27 @@ const SessionThumbnail: React.FC<{
   )
 }
 
+function extractUploadedAttachments(raw: string): {
+  cleanText: string
+  files: Array<{ name: string; size: string; path: string }>
+} {
+  const files: Array<{ name: string; size: string; path: string }> = []
+  const kept: string[] = []
+  for (const line of raw.split('\n')) {
+    const m = line.match(/^\[OneCode 附件\]\s+(.+?)\s+\(([^)]+)\)\s+->\s+(.+)$/)
+    if (m) {
+      files.push({ name: m[1].trim(), size: m[2].trim(), path: m[3].trim() })
+    } else {
+      kept.push(line)
+    }
+  }
+  let cleanText = kept.join('\n').trim()
+  if (files.length > 0 && cleanText === '请查看以下上传的附件：') {
+    cleanText = ''
+  }
+  return { cleanText, files }
+}
+
 const UserBubble: React.FC<{
   block: Extract<TranscriptBlock, { kind: 'user' }>
   session: Session
@@ -83,7 +104,9 @@ const UserBubble: React.FC<{
   const [ctxOpen, setCtxOpen] = useState(false)
   const [copied, setCopied] = useState(false)
   const parsedTeam = parseTeamMessageSource(block.displayText)
-  const text = parsedTeam.body
+  const extracted = extractUploadedAttachments(parsedTeam.body)
+  const text = extracted.cleanText
+  const uploadedFiles = extracted.files
   const lines = text.split('\n')
   const isLong = lines.length > 10 || text.length > 650
   const shown = expanded || !isLong ? text : lines.slice(0, 6).join('\n').slice(0, 420) + ' …'
@@ -124,6 +147,25 @@ const UserBubble: React.FC<{
           <div className="flex flex-wrap justify-end gap-2 max-w-[82%]">
             {block.images.map((img, i) => (
               <SessionThumbnail key={i} session={session} refImg={img} onZoom={callbacks.onOpenImage} />
+            ))}
+          </div>
+        )}
+        {uploadedFiles.length > 0 && (
+          <div className="flex flex-wrap justify-end gap-1.5 max-w-[82%] pt-0.5">
+            {uploadedFiles.map((f, idx) => (
+              <button
+                key={`${f.path}-${idx}`}
+                onClick={() => callbacks.onOpenFile(f.path)}
+                title={`点击预览或查看 ${f.path}`}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[9px] border text-[12px] hover:bg-[var(--hover)] transition-colors"
+                style={{ background: 'var(--raised)', borderColor: 'var(--border-strong)', color: 'var(--text-1)' }}
+              >
+                <Paperclip size={12} style={{ color: 'var(--accent)' }} />
+                <span className="font-medium max-w-[200px] truncate">{f.name}</span>
+                <span className="text-[10.5px] tabular-nums" style={{ color: 'var(--text-3)' }}>
+                  {f.size}
+                </span>
+              </button>
             ))}
           </div>
         )}

@@ -32,6 +32,69 @@ def installed_mac_codex():
         "/opt/homebrew/bin/codex", "/usr/local/bin/codex"]
     return next((p for p in candidates if p and os.path.isfile(p) and os.access(p, os.X_OK)), None)
 
+def _uploads_dir():
+    home = Path.home()
+    day = time.strftime("%Y%m%d")
+    for base in (home / ".onecode", home / ".local" / "share" / "onecode", Path(f"/tmp/onecode-{os.getuid()}")):
+        try:
+            d = base / "uploads" / day
+            d.mkdir(parents=True, exist_ok=True)
+            if os.access(d, os.W_OK):
+                return d
+        except OSError:
+            continue
+    d = Path(f"/tmp/onecode-{os.getuid()}-uploads")
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _fmt_bytes(n):
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024 * 1024:
+        return f"{n / 1024:.1f} KB"
+    return f"{n / (1024 * 1024):.1f} MB"
+
+
+def materialize_uploaded_files(req):
+    """Write base64 `req["files"]` onto the target host and append clean `[OneCode 附件]` references to `req["text"]`.
+    Works uniformly for Codex, DeepSeek Harness, Antigravity, and Claude Code on both local Mac and remote SSH hosts."""
+    raw_files = req.get("files")
+    if not isinstance(raw_files, list) or not raw_files:
+        return []
+    if len(raw_files) > 8:
+        raise NativeError("单次最多附带 8 个文件")
+    out_dir = _uploads_dir()
+    written = []
+    lines = []
+    for idx, f in enumerate(raw_files):
+        if not isinstance(f, dict) or not f.get("data"):
+            continue
+        raw_name = os.path.basename(str(f.get("name") or f"file-{idx + 1}")).strip()
+        safe_name = re.sub(r"[^A-Za-z0-9._\-\u4e00-\u9fff]+", "_", raw_name).strip("._") or f"file-{idx + 1}"
+        if len(safe_name) > 120:
+            stem, ext = os.path.splitext(safe_name)
+            safe_name = stem[:100] + ext[:20]
+        try:
+            payload = base64.b64decode(f["data"], validate=True)
+        except Exception:
+            raise NativeError(f"附件 {raw_name} 解码失败")
+        if len(payload) > 25 * 1024 * 1024:
+            raise NativeError(f"附件 {raw_name} 超过 25 MB 限制")
+        dest = out_dir / f"{uuid.uuid4().hex[:8]}-{safe_name}"
+        tmp = dest.with_suffix(dest.suffix + ".tmp")
+        tmp.write_bytes(payload)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, dest)
+        written.append({"name": raw_name, "path": str(dest), "size": len(payload)})
+        lines.append(f"[OneCode 附件] {raw_name} ({_fmt_bytes(len(payload))}) -> {dest}")
+    if lines:
+        base_text = (req.get("text") or "").rstrip()
+        block = "\n".join(lines)
+        req["text"] = f"{base_text}\n\n{block}" if base_text else f"请查看以下上传的附件：\n{block}"
+    return written
+
+
 def message_parts(req):
     text = req.get("text", "")
     parts = [{"type":"text", "text":text}] if isinstance(text,str) and text.strip() else []
@@ -2182,6 +2245,8 @@ async def dispatch(req, reuse_http=False):
                 return {"agent": item["agent"], "id": item["id"], "connected": False, "running": False}
         results = await asyncio.gather(*(one(x) for x in items[:30]))
         return {"statuses": list(results)}
+    if req.get("op") in ("send", "steer", "queue", "create") and req.get("files"):
+        materialize_uploaded_files(req)
     if req.get("op") == "create":
         req["project"] = project_directory(req.get("project"))
         if req["agent"] == "Codex":
@@ -2196,7 +2261,7 @@ async def dispatch(req, reuse_http=False):
         title=req.get("title")
         if not isinstance(title,str) or not title.strip() or len(title)>200: raise NativeError("请输入 200 字以内的标题")
         req["title"]=title.strip()
-    if req["op"] in ("send","steer","queue") and not req.get("images") and not req.get("text","").strip():raise NativeError("请输入消息或图片")
+    if req["op"] in ("send","steer","queue") and not req.get("images") and not req.get("files") and not req.get("text","").strip():raise NativeError("请输入消息、图片或文件")
     if req["op"]=="steer" and req.get("options"): raise NativeError("当前轮不能修改模型设置")
     if req["op"]=="attachment" and req["agent"]!="DeepSeek Harness": raise NativeError("此来源没有原生附件读取接口")
     if req["op"]=="updateQueue":

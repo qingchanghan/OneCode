@@ -262,9 +262,14 @@ public final class DeskActivity extends Activity {
             @Override public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback, FileChooserParams params) {
                 if (picker != null) picker.onReceiveValue(null);
                 picker = callback;
+                String[] accept = params != null ? params.getAcceptTypes() : null;
+                String mime = "*/*";
+                if (accept != null && accept.length == 1 && accept[0] != null && !accept[0].isEmpty()) {
+                    mime = accept[0];
+                }
                 Intent file = new Intent(Intent.ACTION_OPEN_DOCUMENT)
                     .addCategory(Intent.CATEGORY_OPENABLE)
-                    .setType("image/*")
+                    .setType(mime)
                     .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
                 try { startActivityForResult(file, 1); }
                 catch (android.content.ActivityNotFoundException e) { picker.onReceiveValue(null); picker = null; }

@@ -624,6 +624,7 @@ export function installPwaBridge(): void {
         id: p.id,
         text: p.text,
         images: p.images || [],
+        ...(p.files && p.files.length ? { files: p.files } : {}),
         ...(p.options ? { options: p.options } : {}),
         ...(p.expectedTurnId ? { expectedTurnId: p.expectedTurnId } : {})
       }),
@@ -720,6 +721,43 @@ export function installPwaBridge(): void {
         }
         inp.click()
       }),
+
+    pickFiles: () =>
+      new Promise((resolve) => {
+        const inp = document.createElement('input')
+        inp.type = 'file'
+        inp.multiple = true
+        inp.onchange = async () => {
+          const picked = Array.from(inp.files || []).slice(0, 6)
+          const images: Array<{ name: string; mediaType: string; data: string }> = []
+          const files: Array<{ name: string; mediaType: string; size: number; data: string }> = []
+          const skipped: string[] = []
+          const maxBytes = 8 * 1024 * 1024
+          for (const f of picked) {
+            if (f.size > maxBytes) {
+              skipped.push(`${f.name}（移动端中继单文件限 8 MB）`)
+              continue
+            }
+            const dataUrl = await new Promise<string>((res) => {
+              const rd = new FileReader()
+              rd.onload = () => res(String(rd.result || ''))
+              rd.readAsDataURL(f)
+            })
+            const m = dataUrl.match(/^data:([^;]*);base64,(.+)$/)
+            if (!m) continue
+            const mime = m[1] || f.type || 'application/octet-stream'
+            if (/^image\/(png|jpeg|jpg|webp|gif)$/i.test(mime)) {
+              images.push({ name: f.name, mediaType: mime === 'image/jpg' ? 'image/jpeg' : mime, data: m[2] })
+            } else {
+              files.push({ name: f.name, mediaType: mime, size: f.size, data: m[2] })
+            }
+          }
+          resolve({ images, files, skipped })
+        }
+        inp.click()
+      }),
+    hasClipboardFiles: () => false,
+    readClipboardFiles: () => Promise.resolve({ images: [], files: [], skipped: [] }),
 
     exportMarkdown: async (name, content) => {
       const blob = new Blob([content], { type: 'text/markdown;charset=utf-8' })

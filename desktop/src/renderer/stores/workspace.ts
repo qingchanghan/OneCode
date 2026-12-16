@@ -2,6 +2,7 @@ import { create } from 'zustand'
 import {
   type AgentTeam,
   type AppSettings,
+  type DraftFile,
   type DraftImage,
   type FilePreviewTarget,
   type History,
@@ -57,6 +58,7 @@ interface WorkspaceState {
   pendingQuestionKeys: Set<string>
   drafts: Record<string, string>
   draftImages: Record<string, DraftImage[]>
+  draftFiles: Record<string, DraftFile[]>
   historyCache: Record<string, { data: History; stamp: number }>
   ownerCache: Record<string, Owner>
   infoCache: Record<string, NativeInfo>
@@ -105,6 +107,7 @@ interface WorkspaceState {
   openCreatedSession: (session: Session) => void
   setDraftText: (key: string, text: string) => void
   setDraftImages: (key: string, images: DraftImage[]) => void
+  setDraftFiles: (key: string, files: DraftFile[]) => void
   storeHistory: (key: string, data: History) => void
   prependHistory: (key: string, older: History) => void
   storeOwner: (key: string, owner: Owner) => void
@@ -182,6 +185,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   pendingQuestionKeys: new Set<string>(),
   drafts: {},
   draftImages: {},
+  draftFiles: {},
   historyCache: {},
   ownerCache: {},
   infoCache: {},
@@ -505,6 +509,15 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       if (!images.length) delete next[key]
       else next[key] = images
       return { draftImages: next }
+    })
+  },
+
+  setDraftFiles: (key, files) => {
+    set((st) => {
+      const next = { ...st.draftFiles }
+      if (!files.length) delete next[key]
+      else next[key] = files
+      return { draftFiles: next }
     })
   },
 

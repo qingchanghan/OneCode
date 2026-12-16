@@ -24,6 +24,7 @@ interface MarkdownInputProps {
   onSubmit: () => void
   onTogglePreview: () => void
   onPasteFiles: (files: File[]) => void
+  onPasteClipboardFiles?: () => void
   onFocusChange?: (focused: boolean) => void
 }
 
@@ -114,11 +115,11 @@ function smartListNewline(view: EditorView): boolean {
 }
 
 export const MarkdownInput = React.forwardRef<MarkdownInputHandle, MarkdownInputProps>(
-  ({ initialValue, placeholder, fontSize, autoFocus = true, onChange, onSubmit, onTogglePreview, onPasteFiles, onFocusChange }, ref) => {
+  ({ initialValue, placeholder, fontSize, autoFocus = true, onChange, onSubmit, onTogglePreview, onPasteFiles, onPasteClipboardFiles, onFocusChange }, ref) => {
     const hostRef = useRef<HTMLDivElement>(null)
     const viewRef = useRef<EditorView | null>(null)
-    const cbRef = useRef({ onChange, onSubmit, onTogglePreview, onPasteFiles, onFocusChange })
-    cbRef.current = { onChange, onSubmit, onTogglePreview, onPasteFiles, onFocusChange }
+    const cbRef = useRef({ onChange, onSubmit, onTogglePreview, onPasteFiles, onPasteClipboardFiles, onFocusChange })
+    cbRef.current = { onChange, onSubmit, onTogglePreview, onPasteFiles, onPasteClipboardFiles, onFocusChange }
 
     useImperativeHandle(ref, () => ({
       focus: () => viewRef.current?.focus(),
@@ -280,9 +281,16 @@ export const MarkdownInput = React.forwardRef<MarkdownInputHandle, MarkdownInput
               cbRef.current.onFocusChange?.(false)
             },
             paste: (event) => {
+              // On macOS Electron, Finder Cmd+C puts real file paths in NSFilenamesPboardType / public.file-url
+              // while DOM clipboardData often only carries the filename text. Check native Finder clipboard first!
+              if (cbRef.current.onPasteClipboardFiles && window.onecode.hasClipboardFiles?.()) {
+                event.preventDefault()
+                cbRef.current.onPasteClipboardFiles()
+                return true
+              }
               const items = Array.from(event.clipboardData?.items || [])
               const files = items
-                .filter((it) => it.kind === 'file' && it.type.startsWith('image/'))
+                .filter((it) => it.kind === 'file')
                 .map((it) => it.getAsFile())
                 .filter((f): f is File => Boolean(f))
               if (files.length > 0) {

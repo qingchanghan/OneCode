@@ -230,6 +230,20 @@ export interface DraftImage {
   data: string
 }
 
+export interface DraftFile {
+  id: string
+  name: string
+  mediaType: string
+  size: number
+  data: string
+}
+
+export interface PickedAttachments {
+  images: Array<{ name: string; mediaType: string; data: string }>
+  files: Array<{ name: string; mediaType: string; size: number; data: string }>
+  skipped: string[]
+}
+
 export interface QuotaWindow {
   label: string
   detail?: string | null

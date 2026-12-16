@@ -1,6 +1,7 @@
 import PhotosUI
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 import UserNotifications
 @preconcurrency import WebKit
 
@@ -45,7 +46,7 @@ private final class OneCodeBundleSchemeHandler: NSObject, WKURLSchemeHandler {
 /// Bridges the shared React/TS `window.onecode` API directly to the native iOS E2EE `PhoneRelay`,
 /// `PairingKeychain`, `PHPickerViewController`, `UIImpactFeedbackGenerator`, and persistent local store.
 @MainActor
-final class MobileWebBridge: NSObject, ObservableObject, WKScriptMessageHandler, PHPickerViewControllerDelegate, UNUserNotificationCenterDelegate {
+final class MobileWebBridge: NSObject, ObservableObject, WKScriptMessageHandler, PHPickerViewControllerDelegate, UIDocumentPickerDelegate, UNUserNotificationCenterDelegate {
     weak var webView: WKWebView?
     let model: WorkspaceModel
     var onOpenPairing: () -> Void = {}
@@ -64,6 +65,7 @@ final class MobileWebBridge: NSObject, ObservableObject, WKScriptMessageHandler,
     private var seededInitialQuestions = false
     private var sessionMetaByKey: [String: (title: String, host: String, agent: String, id: String)] = [:]
     private var imagePickerContinuation: CheckedContinuation<[[String: String]], Never>?
+    private var filePickerContinuation: CheckedContinuation<[String: Any], Never>?
 
     private static let settingsKey = "onecode.mobile.settings.v1"
     private static let draftsKey = "onecode.mobile.drafts.v1"
@@ -518,6 +520,7 @@ final class MobileWebBridge: NSObject, ObservableObject, WKScriptMessageHandler,
                 "text": p["text"] ?? "",
                 "images": p["images"] ?? []
             ]
+            if let files = p["files"] as? [[String: Any]], !files.isEmpty { cmd["files"] = files }
             if let opts = p["options"] as? [String: Any] { cmd["options"] = opts }
             if let turn = p["expectedTurnId"] as? String { cmd["expectedTurnId"] = turn }
             return try await relayForHost(host).callRaw(cmd)
@@ -653,6 +656,9 @@ final class MobileWebBridge: NSObject, ObservableObject, WKScriptMessageHandler,
         case "native:pickImages":
             return await presentPhotoPicker()
 
+        case "native:pickFiles":
+            return await presentDocumentPicker()
+
         case "native:exportMarkdown":
             if let content = args.dropFirst().first as? String {
                 UIPasteboard.general.string = content
@@ -732,6 +738,66 @@ final class MobileWebBridge: NSObject, ObservableObject, WKScriptMessageHandler,
                 }
             }
             cont.resume(returning: out)
+        }
+    }
+
+    // MARK: - Native UIDocumentPickerViewController (Files / iCloud Drive / PDFs / Code)
+
+    private func presentDocumentPicker() async -> [String: Any] {
+        await withCheckedContinuation { cont in
+            guard let top = topViewController() else {
+                cont.resume(returning: ["images": [], "files": [], "skipped": []])
+                return
+            }
+            filePickerContinuation = cont
+            let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: true)
+            picker.allowsMultipleSelection = true
+            picker.delegate = self
+            top.present(picker, animated: true)
+        }
+    }
+
+    nonisolated func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        Task { @MainActor in
+            guard let cont = self.filePickerContinuation else { return }
+            self.filePickerContinuation = nil
+            var images: [[String: String]] = []
+            var files: [[String: Any]] = []
+            var skipped: [String] = []
+            let maxBytes = 8 * 1024 * 1024
+            let imgExts: Set<String> = ["png", "jpg", "jpeg", "webp", "gif"]
+            for url in urls.prefix(6) {
+                let name = url.lastPathComponent
+                let ext = url.pathExtension.lowercased()
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                guard let data = try? Data(contentsOf: url) else {
+                    skipped.append(name)
+                    continue
+                }
+                if imgExts.contains(ext), let img = UIImage(data: data), let jpeg = Self.downscaleToJPEG(img) {
+                    images.append(["name": name, "mediaType": "image/jpeg", "data": jpeg.base64EncodedString()])
+                } else if data.count > maxBytes {
+                    skipped.append("\(name)（移动端单文件限 8 MB）")
+                } else {
+                    let mime = UTType(filenameExtension: ext)?.preferredMIMEType ?? "application/octet-stream"
+                    files.append([
+                        "name": name,
+                        "mediaType": mime,
+                        "size": data.count,
+                        "data": data.base64EncodedString()
+                    ])
+                }
+            }
+            cont.resume(returning: ["images": images, "files": files, "skipped": skipped])
+        }
+    }
+
+    nonisolated func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        Task { @MainActor in
+            guard let cont = self.filePickerContinuation else { return }
+            self.filePickerContinuation = nil
+            cont.resume(returning: ["images": [], "files": [], "skipped": []])
         }
     }
 

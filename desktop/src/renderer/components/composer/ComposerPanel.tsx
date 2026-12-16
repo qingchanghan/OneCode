@@ -4,7 +4,11 @@ import {
   ChevronDown,
   CornerDownRight,
   Eye,
+  FileCode2,
+  FileText,
   Gauge,
+  Image as ImageIcon,
+  Paperclip,
   Pencil,
   Plus,
   Shield,
@@ -16,10 +20,12 @@ import {
   canControlSession,
   canSteerSession,
   sessionKey,
+  type DraftFile,
   type DraftImage,
   type NativeInfo,
   type Owner,
   type PendingQuestionBatch,
+  type PickedAttachments,
   type QuestionAnswerInput,
   type QueuedMessage,
   type Session,
@@ -54,21 +60,33 @@ interface ComposerPanelProps {
   mobile?: boolean
 }
 
-async function fileToDraftImage(file: File): Promise<DraftImage | null> {
-  if (file.size > 8 * 1024 * 1024) return null
+function formatFileBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
+function isImageFile(file: File): boolean {
+  if (/^image\/(png|jpeg|jpg|webp|gif)$/i.test(file.type)) return true
+  return /\.(png|jpe?g|webp|gif)$/i.test(file.name)
+}
+
+function isCodeFileName(name: string): boolean {
+  return /\.(py|ts|tsx|js|jsx|mjs|cjs|cu|cuh|c|cc|cpp|h|hpp|rs|go|java|swift|sh|json|yaml|yml|toml|sql|md|patch|diff)$/i.test(
+    name
+  )
+}
+
+async function fileToBase64(file: File): Promise<{ mime: string; data: string } | null> {
   return new Promise((resolve) => {
     const reader = new FileReader()
     reader.onload = () => {
       const url = String(reader.result || '')
       const comma = url.indexOf(',')
       if (comma < 0) return resolve(null)
-      const mime = file.type || 'image/png'
-      resolve({
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        name: file.name || '粘贴的图片.png',
-        mediaType: mime,
-        data: url.slice(comma + 1)
-      })
+      const head = url.slice(5, comma)
+      const mime = head.split(';')[0] || file.type || 'application/octet-stream'
+      resolve({ mime, data: url.slice(comma + 1) })
     }
     reader.onerror = () => resolve(null)
     reader.readAsDataURL(file)
@@ -76,6 +94,7 @@ async function fileToDraftImage(file: File): Promise<DraftImage | null> {
 }
 
 const EMPTY_IMAGES: DraftImage[] = []
+const EMPTY_FILES: DraftFile[] = []
 
 export const ComposerPanel: React.FC<ComposerPanelProps> = ({
   session,
@@ -96,8 +115,10 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
   const readingSize = useWorkspaceStore((s) => s.settings.readingSize)
   const initialDraft = useWorkspaceStore.getState().drafts[key] || ''
   const images = useWorkspaceStore((s) => s.draftImages[key] ?? EMPTY_IMAGES)
+  const attachedFiles = useWorkspaceStore((s) => s.draftFiles[key] ?? EMPTY_FILES)
   const setDraftText = useWorkspaceStore((s) => s.setDraftText)
   const setDraftImages = useWorkspaceStore((s) => s.setDraftImages)
+  const setDraftFiles = useWorkspaceStore((s) => s.setDraftFiles)
   const storeInfo = useWorkspaceStore((s) => s.storeInfo)
 
   const editorRef = useRef<MarkdownInputHandle>(null)
@@ -113,6 +134,7 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
   const [effortOpen, setEffortOpen] = useState(false)
   const [tierOpen, setTierOpen] = useState(false)
   const [permOpen, setPermOpen] = useState(false)
+  const [attachMenuOpen, setAttachMenuOpen] = useState(false)
   const [mdMenuOpen, setMdMenuOpen] = useState(false)
   const [zoomedImg, setZoomedImg] = useState<DraftImage | null>(null)
   const [dismissedQIds, setDismissedQIds] = useState<Set<string>>(new Set())
@@ -128,6 +150,7 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
         setEffortOpen(false)
         setTierOpen(false)
         setPermOpen(false)
+        setAttachMenuOpen(false)
         setMdMenuOpen(false)
       }
     }
@@ -148,6 +171,11 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
         setTierOpen(true)
       } else if (cmd === 'permMenu') {
         setPermOpen(true)
+      } else if (cmd === 'demoFiles') {
+        setDraftFiles(key, [
+          { id: 'demo-1', name: 'dspark_design_review.pdf', mediaType: 'application/pdf', size: 1_420_000, data: 'ZGVtbw==' },
+          { id: 'demo-2', name: 'bench_prefill_20k.py', mediaType: 'text/x-python', size: 18_420, data: 'ZGVtbw==' }
+        ])
       } else if (cmd === 'demoQuestion') {
         setTourQuestion({
           source: 'codex',
@@ -188,7 +216,7 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
       !sending &&
       !(owner.running && !canSteerSession(session)) &&
       !(operation === 'steer' && session.agent === 'Codex' && !owner.turn) &&
-      (hasText || (owner.connected && images.length > 0))
+      (hasText || (owner.connected && (images.length > 0 || attachedFiles.length > 0)))
   )
 
   const addImages = (more: DraftImage[]): void => {
@@ -200,9 +228,90 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
     setDraftImages(key, next)
   }
 
-  const handlePasteFiles = async (files: File[]): Promise<void> => {
-    const converted = (await Promise.all(files.map(fileToDraftImage))).filter((x): x is DraftImage => Boolean(x))
-    if (converted.length) addImages(converted)
+  const addFiles = (more: DraftFile[]): void => {
+    const next = [...attachedFiles, ...more]
+    if (next.length > 6) {
+      setFeedback({ text: '单次最多附带 6 个文件', error: true })
+      return
+    }
+    setDraftFiles(key, next)
+  }
+
+  const applyPickedAttachments = (picked: PickedAttachments): void => {
+    const now = Date.now()
+    if (picked.images.length) {
+      addImages(
+        picked.images.map((p, i) => ({
+          id: `${now}-img-${i}-${Math.random().toString(36).slice(2, 6)}`,
+          name: p.name,
+          mediaType: p.mediaType,
+          data: p.data
+        }))
+      )
+    }
+    if (picked.files.length) {
+      addFiles(
+        picked.files.map((f, i) => ({
+          id: `${now}-file-${i}-${Math.random().toString(36).slice(2, 6)}`,
+          name: f.name,
+          mediaType: f.mediaType,
+          size: f.size,
+          data: f.data
+        }))
+      )
+    }
+    if (picked.skipped.length) {
+      setFeedback({ text: `已跳过：${picked.skipped.join('、')}`, error: true })
+    }
+  }
+
+  const handlePasteFiles = async (rawFiles: File[]): Promise<void> => {
+    const maxFileBytes = mobile ? 8 * 1024 * 1024 : 20 * 1024 * 1024
+    const nextImgs: DraftImage[] = []
+    const nextFiles: DraftFile[] = []
+    const skipped: string[] = []
+    for (const f of rawFiles.slice(0, 8)) {
+      if (isImageFile(f)) {
+        if (f.size > 6 * 1024 * 1024) {
+          skipped.push(`${f.name || '图片'}（超过 6 MB）`)
+          continue
+        }
+        const b64 = await fileToBase64(f)
+        if (b64) {
+          nextImgs.push({
+            id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            name: f.name || '粘贴的图片.png',
+            mediaType: b64.mime === 'image/jpg' ? 'image/jpeg' : b64.mime,
+            data: b64.data
+          })
+        }
+      } else {
+        if (f.size > maxFileBytes) {
+          skipped.push(`${f.name || '文件'}（超过 ${Math.round(maxFileBytes / (1024 * 1024))} MB）`)
+          continue
+        }
+        const b64 = await fileToBase64(f)
+        if (b64) {
+          nextFiles.push({
+            id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            name: f.name || 'attachment',
+            mediaType: b64.mime,
+            size: f.size,
+            data: b64.data
+          })
+        }
+      }
+    }
+    if (nextImgs.length) addImages(nextImgs)
+    if (nextFiles.length) addFiles(nextFiles)
+    if (skipped.length) setFeedback({ text: `已跳过：${skipped.join('、')}`, error: true })
+  }
+
+  const handlePasteClipboardFiles = async (): Promise<void> => {
+    try {
+      const picked = await window.onecode.readClipboardFiles()
+      applyPickedAttachments(picked)
+    } catch {}
   }
 
   const chooseImages = async (): Promise<void> => {
@@ -219,10 +328,15 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
     }
   }
 
+  const chooseFiles = async (): Promise<void> => {
+    const picked = await window.onecode.pickFiles()
+    applyPickedAttachments(picked)
+  }
+
   const sendMessage = async (op: 'send' | 'steer' | 'queue'): Promise<void> => {
     if (sending) return
     const text = editorRef.current?.getText() ?? useWorkspaceStore.getState().drafts[key] ?? ''
-    if (!text.trim() && images.length === 0) return
+    if (!text.trim() && images.length === 0 && attachedFiles.length === 0) return
     setSending(true)
     setFeedback(null)
     try {
@@ -234,12 +348,17 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
         op,
         text,
         images: images.map(({ name, mediaType, data }) => ({ name, mediaType, data })),
+        files: attachedFiles.length
+          ? attachedFiles.map(({ name, mediaType, size, data }) => ({ name, mediaType, size, data }))
+          : undefined,
         options: opts ? { ...opts } : undefined,
         expectedTurnId: op === 'steer' ? owner?.turn : undefined
       })
       if (res.accepted) {
         triggerHaptic('success')
+        const sentFiles = attachedFiles
         setDraftImages(key, [])
+        setDraftFiles(key, [])
         editorRef.current?.setText('')
         setDraftText(key, '')
         setHasText(false)
@@ -256,7 +375,10 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
         } else if (op === 'steer' && !heldInDshInbox) {
           setFeedback({ text: '已送达当前轮', error: false })
         }
-        onSentOptimistic(text, heldInDshInbox)
+        const optimisticText =
+          text.trim() ||
+          (sentFiles.length ? `已发送 ${sentFiles.length} 个文件：${sentFiles.map((f) => f.name).join('、')}` : '')
+        onSentOptimistic(optimisticText, heldInDshInbox)
         if (heldInDshInbox) await onRefreshStatus()
       } else {
         setFeedback({ text: '原生服务未确认这条消息，请先核对记录', error: true })
@@ -418,7 +540,7 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
       : '等待当前轮完成…'
     : mobile
       ? `给 ${session.agent} 发消息（支持 Markdown）`
-      : `给 ${session.agent} 发消息（支持 Markdown、⌘V 贴图）`
+      : `给 ${session.agent} 发消息（支持 Markdown、⌘V 粘贴或拖入图片/文件）`
 
   const applyFormat = (op: MarkdownFormatOp): void => {
     setPreviewing(false)
@@ -467,16 +589,28 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
             onDrop={(e) => {
               e.preventDefault()
               setDragging(false)
-              const files = Array.from(e.dataTransfer.files).filter((f) => f.type.startsWith('image/'))
-              if (files.length) void handlePasteFiles(files)
+              const dropped = Array.from(e.dataTransfer.files)
+              if (dropped.length) void handlePasteFiles(dropped)
             }}
-            className="rounded-[15px] border px-3.5 pt-2.5 pb-2 space-y-2 transition-all"
+            className="rounded-[15px] border px-3.5 pt-2.5 pb-2 space-y-2 transition-all relative"
             style={{
               background: 'var(--raised)',
               borderColor: dragging || focused ? 'color-mix(in srgb, var(--accent) 55%, transparent)' : 'var(--border)',
               boxShadow: focused ? '0 0 0 3px var(--accent-soft)' : 'var(--shadow-float)'
             }}
           >
+            {dragging && (
+              <div
+                className="pointer-events-none absolute inset-0 z-30 rounded-[14px] flex items-center justify-center gap-2 text-[13px] font-medium"
+                style={{
+                  background: 'color-mix(in srgb, var(--raised) 88%, var(--accent-soft))',
+                  color: 'var(--accent)'
+                }}
+              >
+                <Paperclip size={15} />
+                <span>松开以添加图片或文件（将自动传到目标开发机）</span>
+              </div>
+            )}
             {feedback && (
               <div className="flex items-center gap-1.5 text-[11.5px]" style={{ color: feedback.error ? 'var(--warn)' : 'var(--ok)' }}>
                 <span className="flex-1 truncate">{feedback.text}</span>
@@ -486,9 +620,9 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
               </div>
             )}
 
-            {/* Pasted / attached images thumbnail bar */}
-            {images.length > 0 && (
-              <div className="flex items-center gap-2 overflow-x-auto pt-1 pb-0.5">
+            {/* Pasted / attached images & files bar */}
+            {(images.length > 0 || attachedFiles.length > 0) && (
+              <div className="flex items-center gap-2 flex-wrap pt-1 pb-0.5">
                 {images.map((img) => (
                   <div key={img.id} className="relative shrink-0 group">
                     <button
@@ -505,6 +639,36 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
                       className="absolute -top-1.5 -right-1.5 w-4 h-4 rounded-full bg-black/75 text-white flex items-center justify-center hover:bg-black"
                     >
                       <X size={10} />
+                    </button>
+                  </div>
+                ))}
+                {attachedFiles.map((f) => (
+                  <div
+                    key={f.id}
+                    title={`${f.name} (${formatFileBytes(f.size)})`}
+                    className="inline-flex items-center gap-2 pl-2.5 pr-1.5 py-1.5 rounded-[9px] border max-w-[240px] shrink-0"
+                    style={{ background: 'var(--subtle)', borderColor: 'var(--border-strong)' }}
+                  >
+                    {isCodeFileName(f.name) ? (
+                      <FileCode2 size={15} className="shrink-0" style={{ color: 'var(--accent)' }} />
+                    ) : (
+                      <FileText size={15} className="shrink-0" style={{ color: 'var(--accent)' }} />
+                    )}
+                    <div className="min-w-0 leading-tight">
+                      <div className="text-[12px] font-medium truncate" style={{ color: 'var(--text-1)' }}>
+                        {f.name}
+                      </div>
+                      <div className="text-[10.5px] tabular-nums" style={{ color: 'var(--text-3)' }}>
+                        {formatFileBytes(f.size)}
+                      </div>
+                    </div>
+                    <button
+                      onClick={() => setDraftFiles(key, attachedFiles.filter((x) => x.id !== f.id))}
+                      title={`移除 ${f.name}`}
+                      className="w-5 h-5 rounded-full flex items-center justify-center hover:bg-[var(--hover)] shrink-0"
+                      style={{ color: 'var(--text-3)' }}
+                    >
+                      <X size={11} />
                     </button>
                   </div>
                 ))}
@@ -539,23 +703,69 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
                 }}
                 onTogglePreview={() => setPreviewing((v) => !v)}
                 onPasteFiles={(files) => void handlePasteFiles(files)}
+                onPasteClipboardFiles={() => void handlePasteClipboardFiles()}
                 onFocusChange={setFocused}
               />
             )}
 
             {/* Bottom composer toolbar */}
             <div className="flex items-center gap-1.5 relative">
-              {owner?.connected && canSteerSession(session) && (
-                <>
+              {owner?.connected && (
+                <div className="relative">
                   <button
-                    onClick={() => void chooseImages()}
+                    onClick={() => {
+                      if (mobile) {
+                        setAttachMenuOpen((v) => !v)
+                        setModelOpen(false)
+                        setEffortOpen(false)
+                        setTierOpen(false)
+                        setPermOpen(false)
+                      } else {
+                        void chooseFiles()
+                      }
+                    }}
                     disabled={sending}
-                    title="添加图片（也可直接 ⌘V 粘贴或拖入）"
+                    title="上传文件或图片（也可直接 ⌘V 粘贴或拖入）"
                     className="w-7 h-7 rounded-[7px] flex items-center justify-center hover:bg-[var(--hover)]"
                     style={{ color: 'var(--text-2)' }}
                   >
                     <Plus size={15} />
                   </button>
+                  {mobile && attachMenuOpen && (
+                    <div
+                      className="absolute left-0 bottom-9 w-[164px] rounded-[11px] p-1.5 border z-50 text-[12.5px]"
+                      style={{
+                        background: 'var(--raised)',
+                        borderColor: 'var(--border-strong)',
+                        boxShadow: 'var(--shadow-float)'
+                      }}
+                    >
+                      <button
+                        onClick={() => {
+                          setAttachMenuOpen(false)
+                          void chooseImages()
+                        }}
+                        className="w-full px-2.5 py-2 rounded-[8px] flex items-center gap-2 hover:bg-[var(--hover)]"
+                      >
+                        <ImageIcon size={14} style={{ color: 'var(--accent)' }} />
+                        <span>选择照片</span>
+                      </button>
+                      <button
+                        onClick={() => {
+                          setAttachMenuOpen(false)
+                          void chooseFiles()
+                        }}
+                        className="w-full px-2.5 py-2 rounded-[8px] flex items-center gap-2 hover:bg-[var(--hover)]"
+                      >
+                        <Paperclip size={14} style={{ color: 'var(--accent)' }} />
+                        <span>选择文件</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+              {owner?.connected && canSteerSession(session) && (
+                <>
 
                   {/* Model picker */}
                   {info && info.models.length > 0 && (

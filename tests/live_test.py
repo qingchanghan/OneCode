@@ -49,6 +49,34 @@ class CodexConnectionTest(unittest.TestCase):
         self.assertEqual(asyncio.run(live.new_codex_thread(rpc, "/repo")), {"id":"new-id"})
         self.assertEqual(calls, ["thread/start","thread/name/set"])
 
+    def test_materialize_uploaded_files_writes_to_host_and_formats_reference(self):
+        import base64
+        with tempfile.TemporaryDirectory() as td, patch.object(live, "_uploads_dir", return_value=Path(td)):
+            payload = b"print('hello onecode')\n"
+            req = {
+                "op": "send",
+                "agent": "Codex",
+                "id": "t1",
+                "text": "请帮我分析这个脚本",
+                "files": [{
+                    "name": "demo script.py",
+                    "mediaType": "text/x-python",
+                    "data": base64.b64encode(payload).decode("ascii"),
+                }],
+            }
+            written = live.materialize_uploaded_files(req)
+            self.assertEqual(len(written), 1)
+            dest = Path(written[0]["path"])
+            self.assertTrue(dest.is_file())
+            self.assertEqual(dest.read_bytes(), payload)
+            self.assertIn("[OneCode 附件] demo script.py (23 B) -> ", req["text"])
+            self.assertIn(str(dest), req["text"])
+
+            # Empty text + file only should produce valid default prompt text
+            req2 = {"op": "send", "text": "", "files": req["files"]}
+            live.materialize_uploaded_files(req2)
+            self.assertTrue(req2["text"].startswith("请查看以下上传的附件：\n[OneCode 附件]"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -9,11 +9,14 @@ import { TeamManager } from './orchestration'
 import { RunWatcher } from './run-watcher'
 import { SettingsStore } from './settings'
 import {
+  hasClipboardFiles,
   openExternalURL,
   openInApp,
   openInFinder,
   pickLocalDirectory,
+  pickLocalFiles,
   pickLocalImages,
+  readClipboardFiles,
   saveMarkdownExport
 } from './native-open'
 
@@ -303,6 +306,7 @@ export function registerIpcHandlers(
         op: 'send' | 'steer' | 'queue'
         text: string
         images?: Array<{ name: string; mediaType: string; data: string }>
+        files?: Array<{ name: string; mediaType: string; size?: number; data: string }>
         options?: Record<string, string | undefined>
         expectedTurnId?: string | null
       }
@@ -314,9 +318,10 @@ export function registerIpcHandlers(
         text: params.text,
         images: params.images || []
       }
+      if (params.files && params.files.length > 0) req.files = params.files
       if (params.options && Object.values(params.options).some(Boolean)) req.options = params.options
       if (params.expectedTurnId) req.expectedTurnId = params.expectedTurnId
-      const res = await pool.liveChannel(params.host).call(req, 45_000)
+      const res = await pool.liveChannel(params.host).call(req, params.files?.length ? 90_000 : 45_000)
       const cached = store.getCachedSessions().find((s) => s.host === params.host && s.agent === params.agent && s.id === params.id)
       watcher.observe(
         cached || {
@@ -437,6 +442,11 @@ export function registerIpcHandlers(
   ipcMain.handle('native:openApp', (_e, target: string, appKind: 'terminal' | 'vscode' | 'cursor' | 'codex') => openInApp(target, appKind))
   ipcMain.handle('native:pickDirectory', (_e, defaultPath?: string) => pickLocalDirectory(getWindow(), defaultPath))
   ipcMain.handle('native:pickImages', () => pickLocalImages(getWindow()))
+  ipcMain.handle('native:pickFiles', () => pickLocalFiles(getWindow()))
+  ipcMain.on('native:hasClipboardFiles', (e) => {
+    e.returnValue = hasClipboardFiles()
+  })
+  ipcMain.handle('native:readClipboardFiles', () => readClipboardFiles())
   ipcMain.handle('native:exportMarkdown', (_e, name: string, content: string) => saveMarkdownExport(getWindow(), name, content))
   ipcMain.handle('native:getPairUrl', async () => {
     const dir = path.join(os.homedir(), 'Library', 'Application Support', 'HarnessDeskHost')

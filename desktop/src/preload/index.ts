@@ -11,6 +11,7 @@ import type {
   LiveDelta,
   NativeInfo,
   Owner,
+  PickedAttachments,
   PriceSpec,
   RemoteDirectory,
   RemoteFilePayload,
@@ -58,6 +59,7 @@ export interface OneCodeAPI {
     op: 'send' | 'steer' | 'queue'
     text: string
     images?: Array<{ name: string; mediaType: string; data: string }>
+    files?: Array<{ name: string; mediaType: string; size?: number; data: string }>
     options?: Record<string, string | undefined>
     expectedTurnId?: string | null
   }) => Promise<{ accepted: boolean; turn?: string; mode?: string }>
@@ -91,6 +93,9 @@ export interface OneCodeAPI {
   openApp: (target: string, appKind: 'terminal' | 'vscode' | 'cursor' | 'codex') => Promise<void>
   pickDirectory: (defaultPath?: string) => Promise<string | null>
   pickImages: () => Promise<Array<{ name: string; mediaType: string; data: string }>>
+  pickFiles: () => Promise<PickedAttachments>
+  hasClipboardFiles: () => boolean
+  readClipboardFiles: () => Promise<PickedAttachments>
   exportMarkdown: (name: string, content: string) => Promise<boolean>
   copyText: (text: string) => Promise<boolean>
   copyImage: (dataUrlOrHttpUrl: string) => Promise<boolean>
@@ -167,6 +172,9 @@ const api: OneCodeAPI = {
   openApp: (t, k) => ipcRenderer.invoke('native:openApp', t, k),
   pickDirectory: (d) => ipcRenderer.invoke('native:pickDirectory', d),
   pickImages: () => ipcRenderer.invoke('native:pickImages'),
+  pickFiles: () => ipcRenderer.invoke('native:pickFiles'),
+  hasClipboardFiles: () => Boolean(ipcRenderer.sendSync('native:hasClipboardFiles')),
+  readClipboardFiles: () => ipcRenderer.invoke('native:readClipboardFiles'),
   exportMarkdown: (n, c) => ipcRenderer.invoke('native:exportMarkdown', n, c),
   copyText: (t) => ipcRenderer.invoke('native:copyText', t),
   copyImage: (src) => ipcRenderer.invoke('native:copyImage', src),

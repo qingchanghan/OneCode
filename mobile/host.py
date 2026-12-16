@@ -225,9 +225,12 @@ class Host:
             raise ValueError("未知操作")
         text = data.get("text")
         images=data.get("images",[])
-        if not isinstance(text,str) or (not text.strip() and not images) or len(text.encode())>60000:
+        files=data.get("files",[])
+        if not isinstance(text,str) or (not text.strip() and not images and not files) or len(text.encode())>60000:
             raise ValueError("请输入 60 KB 以内的消息")
         request.update(text=text,images=images,options=data.get("options"))
+        if files:
+            request["files"] = files
         if op=="steer" and agent=="Codex":
             if not isinstance(data.get("expectedTurnId"),str) or not data["expectedTurnId"]:
                 raise ValueError("请刷新活动轮次")
