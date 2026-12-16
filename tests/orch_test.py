@@ -427,6 +427,7 @@ class AgentTeamEngineTest(unittest.TestCase):
             self.assertTrue(lead_sends)
             lead_prompt = lead_sends[0]["text"]
             self.assertIn("## 默认协作纪律", lead_prompt)
+            self.assertIn("Lead 专注组织、拆解与验收，不下场包办具体工作", lead_prompt)
             self.assertIn("代码 Review 默认多 Agent 交叉验证", lead_prompt)
             self.assertIn("至少派生 2 个不同 Agent / 异构模型", lead_prompt)
             self.assertIn("--service-tier", lead_prompt)
