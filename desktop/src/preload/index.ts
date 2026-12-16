@@ -71,6 +71,7 @@ export interface OneCodeAPI {
     agent: string
     project: string
     text: string
+    files?: Array<{ name: string; mediaType: string; size?: number; data: string }>
     options?: Record<string, string>
   }) => Promise<{ id: string; project: string; notice?: string }>
   updateQueue: (params: { host: string; agent: string; id: string; itemId: string; queueAction: 'edit' | 'remove' | 'steer'; text?: string }) => Promise<{ accepted: boolean }>

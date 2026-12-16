@@ -564,6 +564,7 @@ final class MobileWebBridge: NSObject, ObservableObject, WKScriptMessageHandler,
             var cmd: [String: Any] = [
                 "op": "create", "agent": p["agent"] ?? "", "project": p["project"] ?? "", "text": p["text"] ?? ""
             ]
+            if let files = p["files"] as? [[String: Any]], !files.isEmpty { cmd["files"] = files }
             if let opts = p["options"] as? [String: Any] { cmd["options"] = opts }
             return try await relayForHost(host).callRaw(cmd)
 

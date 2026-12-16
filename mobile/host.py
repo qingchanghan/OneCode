@@ -173,6 +173,8 @@ class Host:
             self.register_write(rid)
             req_create=dict(op=op,agent=agent,project=data.get("project"),
                 text=data.get("text") or "",localDesktop=sys.platform=="darwin")
+            if isinstance(data.get("files"), list) and data["files"]:
+                req_create["files"] = data["files"]
             if isinstance(data.get("options"), dict) and data["options"]:
                 req_create["options"] = data["options"]
             result=await asyncio.wait_for(dispatch(req_create),180)

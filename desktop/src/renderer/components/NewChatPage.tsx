@@ -1,10 +1,64 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
-import { CheckCircle2, Clock, Folder, Gauge, PanelLeft, Shield, Target, Trash2, X, Zap } from 'lucide-react'
-import { SUPPORTED_AGENTS, folderName, machineLabel, sessionKey, type NativeInfo, type TurnOptions } from '@shared/types'
+import {
+  CheckCircle2,
+  Clock,
+  FileCode2,
+  FileText,
+  Folder,
+  Gauge,
+  Image as ImageIcon,
+  PanelLeft,
+  Paperclip,
+  Shield,
+  Target,
+  Trash2,
+  X,
+  Zap
+} from 'lucide-react'
+import {
+  SUPPORTED_AGENTS,
+  folderName,
+  machineLabel,
+  sessionKey,
+  type DraftFile,
+  type DraftImage,
+  type NativeInfo,
+  type PickedAttachments,
+  type TurnOptions
+} from '@shared/types'
 import { effortLabel, shortProjectPath } from '@shared/format'
 import { useWorkspaceStore } from '../stores/workspace'
 import { AccentSpinner, AgentMark } from './AgentMark'
 import { RemoteFolderModal } from './RemoteFolderModal'
+
+function formatBytes(n: number): string {
+  if (n < 1024) return `${n} B`
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`
+}
+
+function isImgFile(f: File): boolean {
+  return /^image\/(png|jpeg|jpg|webp|gif)$/i.test(f.type) || /\.(png|jpe?g|webp|gif)$/i.test(f.name)
+}
+
+function isCodeFile(name: string): boolean {
+  return /\.(py|ts|tsx|js|jsx|cu|c|cc|cpp|h|rs|go|sh|json|yaml|yml|md|tex|sql|toml|patch|diff)$/i.test(name)
+}
+
+async function readFileB64(f: File): Promise<{ mime: string; data: string } | null> {
+  return new Promise((resolve) => {
+    const rd = new FileReader()
+    rd.onload = () => {
+      const url = String(rd.result || '')
+      const comma = url.indexOf(',')
+      if (comma < 0) return resolve(null)
+      const mime = url.slice(5, comma).split(';')[0] || f.type || 'application/octet-stream'
+      resolve({ mime, data: url.slice(comma + 1) })
+    }
+    rd.onerror = () => resolve(null)
+    rd.readAsDataURL(f)
+  })
+}
 
 export const NewChatPage: React.FC<{ mobile?: boolean }> = ({ mobile = false }) => {
   const {
@@ -42,6 +96,9 @@ export const NewChatPage: React.FC<{ mobile?: boolean }> = ({ mobile = false }) 
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [browsingRemote, setBrowsingRemote] = useState(false)
+  const [attachedImages, setAttachedImages] = useState<DraftImage[]>([])
+  const [attachedFiles, setAttachedFiles] = useState<DraftFile[]>([])
+  const [dragging, setDragging] = useState(false)
 
   // Live model / effort / Codex speed tier catalog for (host, agent)
   const [catalog, setCatalog] = useState<NativeInfo | null>(null)
@@ -56,8 +113,81 @@ export const NewChatPage: React.FC<{ mobile?: boolean }> = ({ mobile = false }) 
   const needsMessage = draft.agent === 'Claude Code'
   const supportsModelOptions =
     draft.agent === 'Codex' || draft.agent === 'DeepSeek Harness' || draft.agent === 'Antigravity'
-  const hasMessage = Boolean(localMessage.trim())
+  const hasMessage = Boolean(localMessage.trim()) || attachedImages.length > 0 || attachedFiles.length > 0
   const canCreate = !busy && Boolean(localProject.trim()) && (!needsMessage || hasMessage)
+
+  const applyPicked = (picked: PickedAttachments): void => {
+    const now = Date.now()
+    if (picked.images.length) {
+      setAttachedImages((prev) => {
+        const next = [
+          ...prev,
+          ...picked.images.map((p, i) => ({
+            id: `${now}-img-${i}-${Math.random().toString(36).slice(2, 6)}`,
+            name: p.name,
+            mediaType: p.mediaType,
+            data: p.data
+          }))
+        ]
+        if (next.length > 4) {
+          setError('最多附带 4 张图片')
+          return prev
+        }
+        return next
+      })
+    }
+    if (picked.files.length) {
+      setAttachedFiles((prev) => {
+        const next = [
+          ...prev,
+          ...picked.files.map((f, i) => ({
+            id: `${now}-file-${i}-${Math.random().toString(36).slice(2, 6)}`,
+            name: f.name,
+            mediaType: f.mediaType,
+            size: f.size,
+            data: f.data
+          }))
+        ]
+        if (next.length > 6) {
+          setError('单次最多附带 6 个文件')
+          return prev
+        }
+        return next
+      })
+    }
+    if (picked.skipped.length) setError(`已跳过：${picked.skipped.join('、')}`)
+  }
+
+  const handleDomFiles = async (rawFiles: File[]): Promise<void> => {
+    const maxBytes = mobile ? 8 * 1024 * 1024 : 20 * 1024 * 1024
+    const images: PickedAttachments['images'] = []
+    const files: PickedAttachments['files'] = []
+    const skipped: string[] = []
+    for (const f of rawFiles.slice(0, 8)) {
+      if (isImgFile(f)) {
+        if (f.size > 6 * 1024 * 1024) {
+          skipped.push(`${f.name || '图片'}（超过 6 MB）`)
+          continue
+        }
+        const b64 = await readFileB64(f)
+        if (b64) {
+          images.push({
+            name: f.name || '粘贴的图片.png',
+            mediaType: b64.mime === 'image/jpg' ? 'image/jpeg' : b64.mime,
+            data: b64.data
+          })
+        }
+      } else {
+        if (f.size > maxBytes) {
+          skipped.push(`${f.name || '文件'}（超过 ${Math.round(maxBytes / (1024 * 1024))} MB）`)
+          continue
+        }
+        const b64 = await readFileB64(f)
+        if (b64) files.push({ name: f.name || 'attachment', mediaType: b64.mime, size: f.size, data: b64.data })
+      }
+    }
+    applyPicked({ images, files, skipped })
+  }
 
   const persistDraftNow = (patch: Partial<typeof draft>): void => {
     if (persistTimerRef.current) {
@@ -247,31 +377,40 @@ export const NewChatPage: React.FC<{ mobile?: boolean }> = ({ mobile = false }) 
       const text = localMessage.trim()
       const createOptions = buildChosenOptions()
       const turnOptions = buildTurnOptions()
+      const payloadFiles = attachedFiles.length
+        ? attachedFiles.map(({ name, mediaType, size, data }) => ({ name, mediaType, size, data }))
+        : undefined
+      const payloadImages = attachedImages.map(({ name, mediaType, data }) => ({ name, mediaType, data }))
       const created = await window.onecode.createSession({
         host: draft.host,
         agent: draft.agent,
         project: cleanPath,
         text: needsMessage ? text : '',
+        files: needsMessage ? payloadFiles : undefined,
         options: createOptions
       })
-      if (!needsMessage && text) {
+      if (!needsMessage && (text || payloadImages.length > 0 || (payloadFiles && payloadFiles.length > 0))) {
         await window.onecode.sendTurn({
           host: draft.host,
           agent: draft.agent,
           id: created.id,
           op: 'send',
           text,
+          images: payloadImages,
+          files: payloadFiles,
           options: turnOptions
         })
       }
       setLocalMessage('')
+      setAttachedImages([])
+      setAttachedFiles([])
       persistDraftNow({ project: cleanPath, message: '' })
       openCreatedSession({
         host: draft.host,
         agent: draft.agent,
         id: created.id,
         project: created.project || cleanPath,
-        title: text ? text.slice(0, 80) : '新会话',
+        title: text ? text.slice(0, 80) : attachedFiles[0]?.name || '新会话',
         updated: Date.now()
       })
     } catch (err) {
@@ -605,44 +744,173 @@ export const NewChatPage: React.FC<{ mobile?: boolean }> = ({ mobile = false }) 
             )}
           </div>
 
-          {/* First message (Chinese IME safe!) */}
+          {/* First message + images & files (Chinese IME safe + Finder Cmd+V / Drag-Drop!) */}
           <div className="space-y-2">
-            <div className="text-[12px] font-semibold" style={{ color: 'var(--text-2)' }}>
-              {needsMessage ? '首条消息' : '首条消息（可选）'}
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-[12px] font-semibold" style={{ color: 'var(--text-2)' }}>
+                {needsMessage ? '首条消息' : '首条消息（可选）'}
+              </div>
+              <div className="flex items-center gap-1.5">
+                {mobile && !needsMessage && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() =>
+                      void window.onecode.pickImages().then((imgs) => {
+                        if (imgs.length) applyPicked({ images: imgs, files: [], skipped: [] })
+                      })
+                    }
+                    className="h-6 px-2 rounded-[6px] border inline-flex items-center gap-1 text-[11px] hover:bg-[var(--hover)]"
+                    style={{ borderColor: 'var(--border-strong)', color: 'var(--text-2)' }}
+                  >
+                    <ImageIcon size={11.5} />
+                    <span>照片</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void window.onecode.pickFiles().then(applyPicked)}
+                  title="添加文件或图片（也可直接 ⌘V 粘贴或拖入）"
+                  className="h-6 px-2 rounded-[6px] border inline-flex items-center gap-1 text-[11px] hover:bg-[var(--hover)]"
+                  style={{ borderColor: 'var(--border-strong)', color: 'var(--text-2)' }}
+                >
+                  <Paperclip size={11.5} />
+                  <span>{mobile ? '文件' : '添加图片 / 文件'}</span>
+                </button>
+              </div>
             </div>
-            <textarea
-              value={localMessage}
-              onCompositionStart={() => {
-                composingRef.current = true
+
+            <div
+              onDragOver={(e) => {
+                e.preventDefault()
+                setDragging(true)
               }}
-              onCompositionEnd={(e) => {
-                composingRef.current = false
-                const val = e.currentTarget.value
-                setLocalMessage(val)
-                schedulePersistDraft({ message: val })
+              onDragLeave={() => setDragging(false)}
+              onDrop={(e) => {
+                e.preventDefault()
+                setDragging(false)
+                const dropped = Array.from(e.dataTransfer.files)
+                if (dropped.length) void handleDomFiles(dropped)
               }}
-              onChange={(e) => {
-                const val = e.target.value
-                setLocalMessage(val)
-                if (!composingRef.current) schedulePersistDraft({ message: val })
+              className="rounded-[11px] border relative overflow-hidden transition-colors"
+              style={{
+                background: 'var(--raised)',
+                borderColor: dragging ? 'var(--accent)' : 'var(--border-strong)'
               }}
-              onBlur={() => persistDraftNow({ message: localMessage })}
-              onKeyDown={(e) => {
-                if (e.nativeEvent.isComposing || composingRef.current) return
-                if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && canCreate) {
-                  e.preventDefault()
-                  void create()
+            >
+              {dragging && (
+                <div
+                  className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center gap-2 text-[12.5px] font-medium"
+                  style={{
+                    background: 'color-mix(in srgb, var(--raised) 88%, var(--accent-soft))',
+                    color: 'var(--accent)'
+                  }}
+                >
+                  <Paperclip size={14} />
+                  <span>松开以添加图片或文件</span>
+                </div>
+              )}
+
+              {(attachedImages.length > 0 || attachedFiles.length > 0) && (
+                <div className="px-3 pt-2.5 pb-1 flex items-center gap-2 flex-wrap border-b" style={{ borderColor: 'var(--border)' }}>
+                  {attachedImages.map((img) => (
+                    <div key={img.id} className="relative shrink-0">
+                      <img
+                        src={`data:${img.mediaType};base64,${img.data}`}
+                        alt={img.name}
+                        className="w-[52px] h-[52px] rounded-[8px] object-cover border block"
+                        style={{ borderColor: 'var(--border)' }}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setAttachedImages((prev) => prev.filter((x) => x.id !== img.id))}
+                        className="absolute -top-1.5 -right-1.5 w-4 h-4 rounded-full bg-black/75 text-white flex items-center justify-center hover:bg-black"
+                      >
+                        <X size={10} />
+                      </button>
+                    </div>
+                  ))}
+                  {attachedFiles.map((f) => (
+                    <div
+                      key={f.id}
+                      title={`${f.name} (${formatBytes(f.size)})`}
+                      className="inline-flex items-center gap-1.5 pl-2 pr-1 py-1 rounded-[8px] border max-w-[230px]"
+                      style={{ background: 'var(--subtle)', borderColor: 'var(--border-strong)' }}
+                    >
+                      {isCodeFile(f.name) ? (
+                        <FileCode2 size={14} className="shrink-0" style={{ color: 'var(--accent)' }} />
+                      ) : (
+                        <FileText size={14} className="shrink-0" style={{ color: 'var(--accent)' }} />
+                      )}
+                      <div className="min-w-0 leading-tight">
+                        <div className="text-[11.5px] font-medium truncate">{f.name}</div>
+                        <div className="text-[10px] tabular-nums" style={{ color: 'var(--text-3)' }}>
+                          {formatBytes(f.size)}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setAttachedFiles((prev) => prev.filter((x) => x.id !== f.id))}
+                        className="w-4 h-4 rounded-full flex items-center justify-center hover:bg-[var(--hover)] shrink-0"
+                        style={{ color: 'var(--text-3)' }}
+                      >
+                        <X size={10} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <textarea
+                value={localMessage}
+                onCompositionStart={() => {
+                  composingRef.current = true
+                }}
+                onCompositionEnd={(e) => {
+                  composingRef.current = false
+                  const val = e.currentTarget.value
+                  setLocalMessage(val)
+                  schedulePersistDraft({ message: val })
+                }}
+                onChange={(e) => {
+                  const val = e.target.value
+                  setLocalMessage(val)
+                  if (!composingRef.current) schedulePersistDraft({ message: val })
+                }}
+                onPaste={(e) => {
+                  if (window.onecode.hasClipboardFiles?.()) {
+                    e.preventDefault()
+                    void window.onecode.readClipboardFiles().then(applyPicked)
+                    return
+                  }
+                  const items = Array.from(e.clipboardData?.items || [])
+                  const files = items
+                    .filter((it) => it.kind === 'file')
+                    .map((it) => it.getAsFile())
+                    .filter((f): f is File => Boolean(f))
+                  if (files.length > 0) {
+                    e.preventDefault()
+                    void handleDomFiles(files)
+                  }
+                }}
+                onBlur={() => persistDraftNow({ message: localMessage })}
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || composingRef.current) return
+                  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && canCreate) {
+                    e.preventDefault()
+                    void create()
+                  }
+                }}
+                rows={3}
+                placeholder={
+                  needsMessage
+                    ? `${draft.agent} 会在创建时执行这条消息（支持 ⌘V 粘贴或拖入文件）`
+                    : `创建后立即发送给 ${draft.agent}（支持 ⌘V 粘贴或拖入图片/文件；留空则只创建会话）`
                 }
-              }}
-              rows={3}
-              placeholder={
-                needsMessage
-                  ? `${draft.agent} 会在创建时执行这条消息`
-                  : `创建后立即发送给 ${draft.agent}；留空则只创建会话（切换历史会话时草稿会自动保留）`
-              }
-              className="w-full p-3 rounded-[11px] border bg-transparent outline-none resize-y text-[13.5px] leading-relaxed"
-              style={{ background: 'var(--raised)', borderColor: 'var(--border-strong)' }}
-            />
+                className="w-full p-3 bg-transparent outline-none resize-y text-[13.5px] leading-relaxed block"
+              />
+            </div>
           </div>
 
           {error && (
