@@ -364,7 +364,17 @@ export function registerIpcHandlers(
 
   ipcMain.handle(
     'live:create',
-    async (_e, params: { host: string; agent: string; project: string; text: string; options?: Record<string, string> }) => {
+    async (
+      _e,
+      params: {
+        host: string
+        agent: string
+        project: string
+        text: string
+        files?: Array<{ name: string; mediaType: string; size?: number; data: string }>
+        options?: Record<string, string>
+      }
+    ) => {
       const req: Record<string, unknown> = {
         op: 'create',
         agent: params.agent,
@@ -372,6 +382,7 @@ export function registerIpcHandlers(
         text: params.text,
         localDesktop: false
       }
+      if (params.files && params.files.length > 0) req.files = params.files
       if (params.options && Object.keys(params.options).length) req.options = params.options
       return pool.liveChannel(params.host).call(req, 200_000)
     }
