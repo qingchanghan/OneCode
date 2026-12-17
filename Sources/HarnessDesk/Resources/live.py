@@ -1451,6 +1451,96 @@ async def antigravity_batch_status(items, reuse_http=False):
         if close_after and session:
             await session.close()
 
+def _agy_norm_image_mime(mime):
+    m = str(mime or "").split(";", 1)[0].strip().lower()
+    aliases = {
+        "image/jpg": "image/jpeg",
+        "image/pjpeg": "image/jpeg",
+        "image/x-png": "image/png",
+        "image/x-ms-bmp": "image/bmp",
+    }
+    return aliases.get(m, m)
+
+
+def _agy_sniff_image_mime(raw):
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if raw.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "image/webp"
+    if raw[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if raw.startswith(b"BM"):
+        return "image/bmp"
+    return ""
+
+
+def _agy_build_media(images):
+    """Build `exa.codeium_common_pb.Media` list (`[{"mimeType", "inlineData"}]`) for SendUserCascadeMessage."""
+    if images is None:
+        return []
+    if not isinstance(images, list):
+        raise NativeError("图片格式无效")
+    if len(images) > 8:
+        raise NativeError("单次最多附加八张图片")
+    media = []
+    total_bytes = 0
+    for img in images:
+        if not isinstance(img, dict):
+            continue
+        raw_data = img.get("data")
+        if not isinstance(raw_data, str) or (len(raw_data) <= 16 * 1024 * 1024 and not raw_data.strip()):
+            alt = img.get("inlineData") if isinstance(img.get("inlineData"), str) else img.get("base64Data")
+            if isinstance(alt, str) and alt:
+                raw_data = alt
+        if not isinstance(raw_data, str):
+            continue
+        if len(raw_data) > 16 * 1024 * 1024:
+            raise NativeError("图片过大")
+        raw_data = raw_data.strip()
+        if not raw_data:
+            continue
+        declared_mime = img.get("mediaType")
+        if not isinstance(declared_mime, str) or not declared_mime.strip():
+            declared_mime = img.get("mimeType") if isinstance(img.get("mimeType"), str) else ""
+        declared_mime = declared_mime.strip()
+        head = raw_data[:160]
+        m = re.match(r"^data:([^;,]+)(?:;[^,]*)?;base64,", head, re.I)
+        if m:
+            if not declared_mime:
+                declared_mime = m.group(1).strip()
+            b64_part = raw_data[m.end():]
+        else:
+            b64_part = raw_data
+        b64_clean = re.sub(r"\s+", "", b64_part)
+        if not b64_clean:
+            continue
+        if len(b64_clean) > 12 * 1024 * 1024:
+            raise NativeError("图片过大")
+        try:
+            raw = base64.b64decode(b64_clean, validate=True)
+        except (ValueError, binascii.Error):
+            raise NativeError("图片数据无效")
+        if not raw:
+            continue
+        if len(raw) > 8 * 1024 * 1024:
+            raise NativeError("图片过大")
+        total_bytes += len(raw)
+        if total_bytes > 24 * 1024 * 1024:
+            raise NativeError("图片合计超过 24 MiB")
+        sniffed = _agy_sniff_image_mime(raw)
+        norm_declared = _agy_norm_image_mime(declared_mime)
+        final_mime = sniffed or (norm_declared if norm_declared.startswith("image/") else "")
+        if not final_mime:
+            raise NativeError("图片格式不受支持")
+        media.append({
+            "mimeType": final_mime,
+            "inlineData": base64.b64encode(raw).decode("ascii"),
+        })
+    return media
+
+
 async def antigravity(req, reuse_http=False):
     """Full native Antigravity integration via its running local language_server Connect-RPC daemon."""
     rpc, session, close_after = await _agy_rpc_client(reuse_http=reuse_http)
@@ -1470,6 +1560,7 @@ async def antigravity(req, reuse_http=False):
             cwd = req["project"]
             opts = req.get("options") or {}
             text = (req.get("text") or "").strip()
+            media_payload = _agy_build_media(req.get("images"))
             us = await rpc("GetUserStatus", {})
             _, pair_to_id, id_to_pair, _, _ = _agy_parse_models(us.get("userStatus"))
             default_id = (((us.get("userStatus") or {}).get("cascadeModelConfigData") or {}).get("defaultOverrideModelConfig") or {}).get("modelOrAlias", {}).get("model", "")
@@ -1485,16 +1576,18 @@ async def antigravity(req, reuse_http=False):
             cid = res.get("cascadeId") or ""
             if not cid:
                 raise NativeError("Antigravity 未返回新会话 ID")
-            if text:
+            if text or media_payload:
                 perm = opts.get("permission") or "danger-full-access"
                 send_body = {
                     "cascadeId": cid,
-                    "items": [{"text": text}],
+                    "items": [{"text": text}] if text else [],
                 }
+                if media_payload:
+                    send_body["media"] = media_payload
                 cc = _agy_cascade_config(placeholder, perm)
                 if cc:
                     send_body["cascadeConfig"] = cc
-                await rpc("SendUserCascadeMessage", send_body, timeout=20)
+                await rpc("SendUserCascadeMessage", send_body, timeout=30 if media_payload else 20)
             elif opts.get("permission"):
                 _agy_pending_perm(cid, set_val=opts["permission"])
             return {"id": "antigravity:" + cid}
@@ -1720,13 +1813,9 @@ async def antigravity(req, reuse_http=False):
 
         if op in ("send", "steer"):
             text = (req.get("text") or "").strip()
-            images = req.get("images") or []
             items = [{"text": text}] if text else []
-            img_payload = []
-            for img in images:
-                if isinstance(img, dict) and img.get("data") and img.get("mediaType"):
-                    img_payload.append({"base64Data": img["data"], "mimeType": img["mediaType"]})
-            if not items and not img_payload:
+            media_payload = _agy_build_media(req.get("images"))
+            if not items and not media_payload:
                 raise NativeError("请输入消息或图片")
             opts = req.get("options") or {}
             placeholder = ""
@@ -1778,13 +1867,13 @@ async def antigravity(req, reuse_http=False):
                 except NativeError:
                     placeholder = inherited_model
             send_body = {"cascadeId": sid, "items": items}
-            if img_payload:
-                send_body["images"] = img_payload
+            if media_payload:
+                send_body["media"] = media_payload
             # Never emit plannerConfig without a valid planModel/requestedModel (otherwise language_server rejects it)
             cc = _agy_cascade_config(placeholder, perm) if placeholder else {}
             if cc:
                 send_body["cascadeConfig"] = cc
-            await rpc("SendUserCascadeMessage", send_body, timeout=20)
+            await rpc("SendUserCascadeMessage", send_body, timeout=30 if media_payload else 20)
             return {"accepted": True}
 
         raise NativeError("Antigravity 暂不支持该操作：" + op)
@@ -2836,7 +2925,7 @@ async def daemon_loop():
             stop_stream(key)
             send({"id": rid, "ok": True, "value": {"unsubscribed": True}})
             return
-        limit = 180 if op == "create" else 30
+        limit = 180 if op == "create" else (60 if req.get("images") or req.get("files") else 30)
         try:
             val = await asyncio.wait_for(dispatch(req, reuse_http=True), limit)
             send({"id": rid, "ok": True, "value": val})
@@ -2877,7 +2966,7 @@ if __name__=="__main__":
     else:
         try:
             request=json.loads(sys.stdin.buffer.read())
-            print(json.dumps(asyncio.run(asyncio.wait_for(dispatch(request), 180 if request.get("op")=="create" else 25))))
+            print(json.dumps(asyncio.run(asyncio.wait_for(dispatch(request), 180 if request.get("op")=="create" else (60 if request.get("images") or request.get("files") else 25)))))
         except NativeError as exc:sys.exit(str(exc))
         except asyncio.TimeoutError:sys.exit("未在时限内收到原生确认，请先查看最近会话再决定是否重试")
         except (UnicodeError,PermissionError,FileNotFoundError) as exc:

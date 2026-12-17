@@ -71,6 +71,7 @@ export interface OneCodeAPI {
     agent: string
     project: string
     text: string
+    images?: Array<{ name: string; mediaType: string; data: string }>
     files?: Array<{ name: string; mediaType: string; size?: number; data: string }>
     options?: Record<string, string>
   }) => Promise<{ id: string; project: string; notice?: string }>

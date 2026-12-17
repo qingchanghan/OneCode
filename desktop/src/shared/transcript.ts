@@ -99,9 +99,14 @@ export interface TeamSourceTag {
 }
 
 export function parseTeamMessageSource(text: string): { source: TeamSourceTag | null; body: string } {
-  const m = text.match(/^\[OneCode Team · From「([^」]+)」(?: · 第 (\d+) 轮)?\]\s*\n?([\s\S]*)$/)
+  const m = text.match(
+    /^\[OneCode Team\s*·\s*From「([^」]+)」(?:\s*·\s*(?:Sub-agent\s*)?第\s*(\d+)\s*轮)?\]\s*\n?([\s\S]*)$/
+  )
   if (m) {
-    const cleanBody = m[3].replace(/\n{1,2}\[OneCode Agent Team · 角色:[\s\S]*$/, '').trim()
+    const cleanBody = m[3]
+      .replace(/\n{1,2}\[OneCode Agent Team · 角色:[\s\S]*$/, '')
+      .replace(/\n{1,2}\[协作提醒:[\s\S]*$/, '')
+      .trim()
     return {
       source: { fromAlias: m[1], turn: m[2] ? Number(m[2]) : undefined },
       body: cleanBody || m[3].trim()
@@ -115,6 +120,33 @@ export function parseTeamMessageSource(text: string): { source: TeamSourceTag | 
     }
   }
   return { source: null, body: text }
+}
+
+export interface UploadedAttachment {
+  name: string
+  size: string
+  path: string
+}
+
+export function extractUploadedAttachments(raw: string): {
+  cleanText: string
+  files: UploadedAttachment[]
+} {
+  const files: UploadedAttachment[] = []
+  const kept: string[] = []
+  for (const line of raw.split('\n')) {
+    const m = line.match(/^\[OneCode 附件\]\s+(.+?)\s+\(([^)]+)\)\s+->\s+(.+)$/)
+    if (m) {
+      files.push({ name: m[1].trim(), size: m[2].trim(), path: m[3].trim() })
+    } else {
+      kept.push(line)
+    }
+  }
+  let cleanText = kept.join('\n').trim()
+  if (files.length > 0 && cleanText === '请查看以下上传的附件：') {
+    cleanText = ''
+  }
+  return { cleanText, files }
 }
 
 export function userDisplayText(e: Event): string {
@@ -840,4 +872,206 @@ export function escapeSnakeCase(text: string): string {
       return out
     })
     .join('\n')
+}
+
+export interface UserTurnNavItem {
+  blockId: number
+  index: number
+  preview: string
+  sourceLabel?: string
+  at?: number | null
+}
+
+function stripMarkdownForPreview(raw: string): string {
+  if (!raw) return ''
+  let s = raw
+    // Remove fenced code block delimiter lines while keeping inner code readable
+    .replace(/```[^\n]*\n?/g, ' ')
+    // Images ![alt](url) -> alt or [图片]
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, (_, alt: string) => (alt.trim() ? alt.trim() : '[图片]'))
+    // Links [text](url) -> text
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    // Strip leading heading / blockquote / list markers per line
+    .replace(/^\s{0,3}(?:#{1,6}\s+|>\s+|[-*+]\s+|\d+\.\s+)/gm, '')
+    // Strip inline emphasis & code ticks
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/__([^_]+)__/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/~~([^~]+)~~/g, '$1')
+    .replace(/(^|\s)\*([^*\n]+)\*(?=\s|$)/g, '$1$2')
+  // Collapse whitespace and newlines
+  s = s.replace(/\s+/g, ' ').trim()
+  return s
+}
+
+function truncatePreview(text: string, maxLen: number): string {
+  if (text.length <= maxLen) return text
+  return text.slice(0, Math.max(1, maxLen - 1)).trimEnd() + '…'
+}
+
+export function extractUserTurnPreview(
+  block: Extract<TranscriptBlock, { kind: 'user' }>,
+  index: number,
+  maxLen = 100
+): UserTurnNavItem {
+  const parsedTeam = parseTeamMessageSource(block.displayText || '')
+  const { cleanText, files } = extractUploadedAttachments(parsedTeam.body)
+  let sourceLabel: string | undefined
+  if (parsedTeam.source) {
+    sourceLabel = parsedTeam.source.isLeadBrief
+      ? parsedTeam.source.fromAlias
+      : parsedTeam.source.turn != null
+        ? `From ${parsedTeam.source.fromAlias} · 第 ${parsedTeam.source.turn} 轮`
+        : `From ${parsedTeam.source.fromAlias}`
+  }
+
+  let preview = stripMarkdownForPreview(cleanText)
+  if (!preview) {
+    if (block.images.length > 0) {
+      preview = block.images.length === 1 ? '[图片]' : `[图片 ×${block.images.length}]`
+    } else if (files.length > 0) {
+      preview = files.length === 1 ? `[附件] ${files[0].name}` : `[附件 ×${files.length}] ${files[0].name}`
+    } else if (block.questions && block.questions.length > 0) {
+      const first = block.questions[0]
+      const qaText = stripMarkdownForPreview(first.answer || first.question)
+      preview = qaText ? `[回答] ${qaText}` : '[回答]'
+    } else {
+      preview = '用户消息'
+    }
+  }
+
+  return {
+    blockId: block.id,
+    index,
+    preview: truncatePreview(preview, maxLen),
+    sourceLabel,
+    at: block.event.at ?? null
+  }
+}
+
+export function collectUserTurnNavItems(blocks: TranscriptBlock[], maxLen = 100): UserTurnNavItem[] {
+  const items: UserTurnNavItem[] = []
+  let seq = 0
+  for (const b of blocks) {
+    if (b.kind !== 'user') continue
+    seq += 1
+    items.push(extractUserTurnPreview(b, seq, maxLen))
+  }
+  return items
+}
+
+export type TurnRailDensity = 'normal' | 'compact' | 'scrollable'
+
+export interface TurnRailDensitySpec {
+  mode: TurnRailDensity
+  slotHeightPx: number
+  barHeightPx: number
+  activeBarHeightPx: number
+  gapPx: number
+}
+
+export function getTurnRailDensity(count: number): TurnRailDensitySpec {
+  if (count <= 32) {
+    return { mode: 'normal', slotHeightPx: 11, barHeightPx: 2, activeBarHeightPx: 2.5, gapPx: 1 }
+  }
+  if (count <= 64) {
+    return { mode: 'compact', slotHeightPx: 7, barHeightPx: 1.5, activeBarHeightPx: 2.5, gapPx: 0 }
+  }
+  return { mode: 'scrollable', slotHeightPx: 7, barHeightPx: 1.5, activeBarHeightPx: 2.5, gapPx: 0 }
+}
+
+export type TurnTickTier = 'hovered' | 'active' | 'near' | 'rest'
+
+export interface TurnTickVisual {
+  tier: TurnTickTier
+  progress: number
+  distance: number
+  widthPx: number
+  heightPx: number
+  accentMix: number
+  opacity: number
+}
+
+export function computeTurnTickVisual(
+  index: number,
+  total: number,
+  activeIndex: number,
+  hoveredIndex: number | null,
+  density: Pick<TurnRailDensitySpec, 'barHeightPx' | 'activeBarHeightPx'> = getTurnRailDensity(total)
+): TurnTickVisual {
+  const progress = total <= 1 ? 1 : Math.max(0, Math.min(1, index / (total - 1)))
+  const distance = activeIndex >= 0 ? Math.abs(index - activeIndex) : Number.POSITIVE_INFINITY
+
+  if (hoveredIndex !== null && index === hoveredIndex) {
+    return {
+      tier: 'hovered',
+      progress,
+      distance,
+      widthPx: 22,
+      heightPx: density.activeBarHeightPx,
+      accentMix: 100,
+      opacity: 1
+    }
+  }
+  if (index === activeIndex) {
+    return {
+      tier: 'active',
+      progress,
+      distance: 0,
+      widthPx: 20,
+      heightPx: density.activeBarHeightPx,
+      accentMix: 100,
+      opacity: 1
+    }
+  }
+  if (distance === 1) {
+    return {
+      tier: 'near',
+      progress,
+      distance: 1,
+      widthPx: 15,
+      heightPx: density.barHeightPx,
+      accentMix: 52,
+      opacity: 0.85
+    }
+  }
+  if (distance === 2) {
+    return {
+      tier: 'near',
+      progress,
+      distance: 2,
+      widthPx: 13,
+      heightPx: density.barHeightPx,
+      accentMix: 28,
+      opacity: 0.7
+    }
+  }
+
+  return {
+    tier: 'rest',
+    progress,
+    distance,
+    widthPx: Math.round((8 + progress * 4) * 10) / 10,
+    heightPx: density.barHeightPx,
+    accentMix: 0,
+    opacity: Math.round((0.26 + progress * 0.34) * 100) / 100
+  }
+}
+
+export interface TurnAnchor {
+  blockId: number
+  top: number
+}
+
+export function findActiveTurnBlockId(anchors: readonly TurnAnchor[], baselineY: number): number | null {
+  if (anchors.length === 0) return null
+  if (baselineY < anchors[0].top) return anchors[0].blockId
+  let lo = 0
+  let hi = anchors.length - 1
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1
+    if (anchors[mid].top <= baselineY) lo = mid
+    else hi = mid - 1
+  }
+  return anchors[lo].blockId
 }

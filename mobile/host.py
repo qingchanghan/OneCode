@@ -173,6 +173,8 @@ class Host:
             self.register_write(rid)
             req_create=dict(op=op,agent=agent,project=data.get("project"),
                 text=data.get("text") or "",localDesktop=sys.platform=="darwin")
+            if isinstance(data.get("images"), list) and data["images"]:
+                req_create["images"] = data["images"]
             if isinstance(data.get("files"), list) and data["files"]:
                 req_create["files"] = data["files"]
             if isinstance(data.get("options"), dict) and data["options"]:
@@ -247,7 +249,7 @@ class Host:
         self.register_write(rid)
         self.writing.add(target)
         try:
-            return await asyncio.wait_for(dispatch(request), 30)
+            return await asyncio.wait_for(dispatch(request), 60 if (images or files) else 30)
         finally:
             self.writing.discard(target)
 

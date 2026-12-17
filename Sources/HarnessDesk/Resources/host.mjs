@@ -351,6 +351,77 @@ async function scanAntigravity() {
     }
   }
 }
+const AGY_RPC_MAX_BYTES = 64 * 1024 * 1024
+const AGY_TRAJ_CACHE_TTL_MS = 2000
+const AGY_TRAJ_CACHE_MAX = 16
+const agyTrajCache = new Map()
+const AGY_MEDIA_MAX_COUNT = 8
+const AGY_MEDIA_MAX_RAW_LEN = 16 * 1024 * 1024
+const AGY_MEDIA_MAX_B64_LEN = 12 * 1024 * 1024
+const AGY_MIME_ALIASES = {
+  'image/jpg': 'image/jpeg',
+  'image/pjpeg': 'image/jpeg',
+  'image/x-png': 'image/png',
+  'image/x-ms-bmp': 'image/bmp'
+}
+const AGY_VALID_MIME_RE = /^image\/(png|jpeg|webp|gif|bmp)$/
+
+function agyNormImageMime(rawMime) {
+  const low = String(rawMime || '').split(';', 1)[0].trim().toLowerCase()
+  const norm = AGY_MIME_ALIASES[low] || low
+  return AGY_VALID_MIME_RE.test(norm) ? norm : ''
+}
+
+function agyCollectMediaCandidates(ui) {
+  const rawList = Array.isArray(ui?.media) ? ui.media.slice(0, AGY_MEDIA_MAX_COUNT) : []
+  const out = []
+  for (let idx = 0; idx < rawList.length; idx++) {
+    const m = rawList[idx]
+    if (!m || typeof m !== 'object') continue
+    const rawData = typeof (m.inlineData ?? m.inline_data) === 'string' ? (m.inlineData ?? m.inline_data) : ''
+    if (!rawData || rawData.length > AGY_MEDIA_MAX_RAW_LEN) continue
+    let startOffset = 0
+    let headMime = ''
+    const head = rawData.slice(0, 160)
+    const dm = head.match(/^\s*data:([^;,]+)(?:;[^,]*)?;base64,/i)
+    if (dm) {
+      headMime = dm[1]
+      startOffset = dm[0].length
+    }
+    const mediaType = agyNormImageMime(m.mimeType || m.mime_type || headMime)
+    if (!mediaType) continue
+    let hasPayload = false
+    for (let i = startOffset; i < rawData.length; i++) {
+      const c = rawData.charCodeAt(i)
+      if (c !== 32 && c !== 10 && c !== 13 && c !== 9) { hasPayload = true; break }
+    }
+    if (!hasPayload) continue
+    out.push({
+      name: String(m.description || `图片 ${idx + 1}`).slice(0, 120),
+      mediaType,
+      rawData,
+      startOffset
+    })
+  }
+  return out
+}
+
+function agyExtractMediaMeta(ui) {
+  return agyCollectMediaCandidates(ui).map(({ name, mediaType }) => ({ name, mediaType }))
+}
+
+function agyDecodeMediaPart(ui, partIndex) {
+  const cand = agyCollectMediaCandidates(ui)[partIndex]
+  if (!cand) return null
+  const payloadStr = cand.startOffset ? cand.rawData.slice(cand.startOffset) : cand.rawData
+  const stripped = payloadStr.replace(/\s+/g, '')
+  if (!stripped || stripped.length > AGY_MEDIA_MAX_B64_LEN || stripped.length % 4 === 1) return null
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(stripped)) return null
+  if (stripped.includes('=') && stripped.length % 4 !== 0) return null
+  const data = stripped.length % 4 === 0 ? stripped : stripped + '='.repeat(4 - (stripped.length % 4))
+  return { data, mediaType: cand.mediaType }
+}
+
 function antigravityLiveRpc(method, body = {}) {
   const daemonDir = path.join(gemini, 'antigravity', 'daemon')
   const files = entries(daemonDir).filter(e => e.name.endsWith('.json'))
@@ -384,25 +455,77 @@ function antigravityLiveRpc(method, body = {}) {
     }
   }
   return new Promise(resolve => {
+    let settled = false
+    const finish = val => {
+      if (settled) return
+      settled = true
+      resolve(val)
+    }
     const req = mod.request(opts, res => {
       const chunks = []
-      res.on('data', c => chunks.push(c))
-      res.on('end', () => {
-        if (res.statusCode !== 200) return resolve(null)
-        try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))) } catch { resolve(null) }
+      let totalBytes = 0
+      res.on('data', c => {
+        totalBytes += c.length
+        if (totalBytes > AGY_RPC_MAX_BYTES) {
+          req.destroy()
+          finish(null)
+          return
+        }
+        chunks.push(c)
       })
+      res.on('end', () => {
+        if (settled || res.statusCode !== 200) return finish(null)
+        try { finish(JSON.parse(Buffer.concat(chunks).toString('utf8'))) } catch { finish(null) }
+      })
+      res.on('error', () => finish(null))
     })
-    req.on('error', () => resolve(null))
-    req.on('timeout', () => { req.destroy(); resolve(null) })
+    req.on('error', () => finish(null))
+    req.on('timeout', () => { req.destroy(); finish(null) })
     req.end(payload)
   })
 }
 
-async function antigravityLiveHistory(id, limit, before) {
+function antigravityGetTrajectory(id) {
   const rawId = id.replace(/^antigravity(?:-(?:cli|ide))?:/, '')
-  const res = await antigravityLiveRpc('GetCascadeTrajectory', { cascadeId: rawId })
-  const tr = res?.trajectory
-  if (!tr || !Array.isArray(tr.steps)) return null
+  const now = Date.now()
+  const cached = agyTrajCache.get(rawId)
+  if (cached && now - cached.at < AGY_TRAJ_CACHE_TTL_MS) return cached.promise
+  if (cached) agyTrajCache.delete(rawId)
+  while (agyTrajCache.size >= AGY_TRAJ_CACHE_MAX) {
+    const oldest = agyTrajCache.keys().next().value
+    if (oldest === undefined) break
+    agyTrajCache.delete(oldest)
+  }
+  const promise = antigravityLiveRpc('GetCascadeTrajectory', { cascadeId: rawId }).then(res => {
+    if (!res) {
+      const cur = agyTrajCache.get(rawId)
+      if (cur && cur.promise === promise) agyTrajCache.delete(rawId)
+    }
+    return res
+  })
+  agyTrajCache.set(rawId, { at: now, promise })
+  return promise
+}
+
+function antigravityExtractLiveMediaMap(res) {
+  const map = new Map()
+  const steps = res?.trajectory?.steps
+  if (!Array.isArray(steps)) return map
+  for (let idx = 0; idx < steps.length; idx++) {
+    const s = steps[idx]
+    if (s?.type !== 'CORTEX_STEP_TYPE_USER_INPUT') continue
+    const ui = s.userInput || {}
+    const mediaRefs = agyExtractMediaMeta(ui)
+    if (!mediaRefs.length) continue
+    const stepIdx = Number.isInteger(s.stepIndex) ? s.stepIndex : Number.isInteger(s.step_index) ? s.step_index : idx
+    const txt = ui.userResponse || (Array.isArray(ui.items) ? ui.items.map(x => x?.text || '').join('\n') : '')
+    const cleanTxt = (txt.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/)?.[1] || txt).trim()
+    map.set(stepIdx, { stepIdx, ui, mediaRefs, cleanTxt, at: safeTime(s?.metadata?.createdAt) || undefined })
+  }
+  return map
+}
+
+function antigravityBuildLiveEvents(tr) {
   const all = []
   let turns = 0
   const push = (kind, txt, activityType, meta = {}, at) => {
@@ -416,7 +539,13 @@ async function antigravityLiveHistory(id, limit, before) {
       turns++
       const ui = s.userInput || {}
       const txt = ui.userResponse || (Array.isArray(ui.items) ? ui.items.map(x => x?.text || '').join('\n') : '')
-      push('user', txt.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/)?.[1] || txt, undefined, {}, at)
+      const cleanTxt = txt.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/)?.[1] || txt
+      const mediaRefs = agyExtractMediaMeta(ui)
+      if (cleanTxt && cleanTxt.trim()) {
+        push('user', cleanTxt, undefined, mediaRefs.length ? { images: mediaRefs, _agyUi: ui } : {}, at)
+      } else if (mediaRefs.length) {
+        push('user', '图片附件', undefined, { images: mediaRefs, _agyUi: ui }, at)
+      }
     } else if (t === 'CORTEX_STEP_TYPE_PLANNER_RESPONSE') {
       const pr = s.plannerResponse || {}
       if (typeof pr.thinking === 'string' && pr.thinking.trim()) push('summary', pr.thinking, 'reasoning', {}, at)
@@ -445,11 +574,38 @@ async function antigravityLiveHistory(id, limit, before) {
       if (msg) push('assistant', `⚠️ Antigravity 错误：${msg}`, undefined, {}, at)
     }
   }
+  return { all, turns }
+}
+
+function antigravityLiveImageFromTraj(res, index, part) {
+  const tr = res?.trajectory
+  if (!tr || !Array.isArray(tr.steps)) return null
+  const { all } = antigravityBuildLiveEvents(tr)
+  const ev = all[index]
+  if (!ev || !ev._agyUi) return null
+  return agyDecodeMediaPart(ev._agyUi, part)
+}
+
+async function antigravityLiveHistory(id, limit, before, request = { op: 'history' }) {
+  const res = await antigravityGetTrajectory(id)
+  const tr = res?.trajectory
+  if (!tr || !Array.isArray(tr.steps)) return null
+  const { all, turns } = antigravityBuildLiveEvents(tr)
   const total = all.length
+  if (request.op === 'image') {
+    const ev = all[request.index]
+    if (!ev || !ev._agyUi) throw new Error('原生记录未包含图片数据')
+    const decoded = agyDecodeMediaPart(ev._agyUi, request.part)
+    if (!decoded) throw new Error('此图片字节未保存在原生记录中')
+    return decoded
+  }
   const end = Math.min(total, before)
   const start = Math.max(0, end - limit)
-  const items = all.slice(start, end)
-  const rev = createHash('sha256').update(JSON.stringify([res.status, total, items.at(-1)?.text?.slice(-120) || ''])).digest('hex')
+  const items = all.slice(start, end).map((ev, i) => {
+    const { _agyUi, ...cleanEv } = ev
+    return imagePage(cleanEv, start + i, request)
+  })
+  const rev = createHash('sha256').update(JSON.stringify([res.status, total, items.at(-1)?.text?.slice(-120) || '', items.at(-1)?.images?.length || 0])).digest('hex')
   return { items, total, start, revision: rev, warnings: [], todos: [], pendingQuestions: [], metrics: { activity: turns ? { turns } : {} } }
 }
 
@@ -1509,10 +1665,10 @@ async function handle(request) {
     file = locations.get(request.agent+'/'+request.id)
   }
   if (!locations.has(request.agent+'/'+request.id)) {
-    if (request.agent === 'Antigravity' && request.op === 'history') {
-      const liveHist = await antigravityLiveHistory(request.id, Number.isInteger(request.limit) ? Math.max(1, Math.min(request.limit, 300)) : 300, Number.isSafeInteger(request.before) && request.before >= 0 ? request.before : Infinity)
+    if (request.agent === 'Antigravity' && (request.op === 'history' || request.op === 'image')) {
+      const liveHist = await antigravityLiveHistory(request.id, Number.isInteger(request.limit) ? Math.max(1, Math.min(request.limit, 300)) : 300, Number.isSafeInteger(request.before) && request.before >= 0 ? request.before : Infinity, request)
       if (liveHist) {
-        if (request.after && liveHist.revision === request.after) return { unchanged: true, revision: liveHist.revision }
+        if (request.op === 'history' && request.after && liveHist.revision === request.after) return { unchanged: true, revision: liveHist.revision }
         return liveHist
       }
     }
@@ -1525,10 +1681,10 @@ async function handle(request) {
   const items = []
   const before = Number.isSafeInteger(request.before) && request.before >= 0 ? request.before : Infinity
   if (!file || !fs.existsSync(file)) {
-    if (request.agent === 'Antigravity' && request.op === 'history') {
-      const liveHist = await antigravityLiveHistory(request.id, limit, before)
+    if (request.agent === 'Antigravity' && (request.op === 'history' || request.op === 'image')) {
+      const liveHist = await antigravityLiveHistory(request.id, limit, before, request)
       if (liveHist) {
-        if (request.after && liveHist.revision === request.after) return { unchanged: true, revision: liveHist.revision }
+        if (request.op === 'history' && request.after && liveHist.revision === request.after) return { unchanged: true, revision: liveHist.revision }
         return liveHist
       }
     }
@@ -1572,8 +1728,16 @@ async function handle(request) {
     for (const [k,v] of st.claudeUsage) claudeUsage.set(k,v)
     Object.assign(cx,{boundary:st.cx.boundary,start:st.cx.start,end:st.cx.end}); for (const [k,v] of st.cx.calls) cx.calls.set(k,v)
   }
+  const agyLiveRes = (request.agent === 'Antigravity' && (request.op === 'history' || request.op === 'image'))
+    ? await antigravityGetTrajectory(request.id)
+    : null
+  const agyLiveMediaSteps = agyLiveRes ? antigravityExtractLiveMediaMap(agyLiveRes) : new Map()
+  const agyLivePendingSteps = [...agyLiveMediaSteps.keys()].sort((a, b) => a - b)
+  const agyMatchedSteps = new Set()
+  let agyPendingCursor = 0
   // Only the default newest page of an uncompressed file is checkpointed.
-  const resumable=request.op==='history' && before===Infinity && !file.endsWith('.zstd') && !process.env.ONECODE_NO_HISTORY_CACHE
+  // Skip checkpointing when live Antigravity media is merged so event indices stay 100% consistent with `op === 'image'`.
+  const resumable=request.op==='history' && before===Infinity && !file.endsWith('.zstd') && !process.env.ONECODE_NO_HISTORY_CACHE && agyLiveMediaSteps.size===0
   // A checkpoint always holds the newest 300 events, so phones asking for fewer share it.
   const keep=resumable?300:limit
   const pos={offset:0}
@@ -1611,7 +1775,102 @@ async function handle(request) {
       cx.end=t
     }
   }
+  function acceptItem(item) {
+    const agyStepIdx = item._agyStepIdx
+    if (agyStepIdx !== undefined) delete item._agyStepIdx
+    if (Array.isArray(item.todos)) { latestTodos=item.todos; todosTurn=latestTurn; delete item.todos }
+    if (item.questionBatch) {
+      if (request.agent==='Codex' || request.agent==='DeepSeek Harness') {
+        const batch = { ...item.questionBatch, matchId: item.callID || item.questionBatch.callId }
+        pendingQuestions = [...pendingQuestions.filter(q => q.callId !== batch.callId && q.matchId !== batch.matchId), batch]
+      }
+      delete item.questionBatch
+    }
+    if (request.agent==='DeepSeek Harness' && item.kind==='tool' && item.activityType==='result' && item.callID && pendingQuestions.length) {
+      const resTxt = String(item.text || '')
+      if (!resTxt.includes('TOOL_OUTCOME_UNKNOWN') && !resTxt.includes('"pending"')) {
+        pendingQuestions = pendingQuestions.filter(q => q.callId !== item.callID && q.matchId !== item.callID)
+      }
+    }
+    if (item.kind==='user' && !item.activityType && request.agent!=='DeepSeek Harness') {
+      latestTurn++
+      if (latestTodos.length && latestTodos.every(t => t.status==='completed') && latestTurn>todosTurn) latestTodos=[]
+      if (request.agent==='Codex' && pendingQuestions.length) {
+        const m = item.text.trim().match(/^<send_user_message_question_reply>([\s\S]+?)<\/send_user_message_question_reply>$/)
+        if (m) {
+          try {
+            const replies = JSON.parse(m[1])
+            const answeredIds = new Set()
+            for (const rep of Array.isArray(replies) ? replies : []) {
+              if (typeof rep?.questionItemId === 'string') {
+                try {
+                  const parsed = JSON.parse(rep.questionItemId)
+                  if (Array.isArray(parsed) && typeof parsed[1] === 'string') answeredIds.add(parsed[1])
+                } catch {}
+              }
+            }
+            pendingQuestions = answeredIds.size
+              ? pendingQuestions.filter(q => !answeredIds.has(q.callId))
+              : []
+          } catch { pendingQuestions = [] }
+        } else if (!item.text.trim().startsWith('<')) {
+          // A subsequent direct human message supersedes any earlier unanswered async prompt
+          pendingQuestions = []
+        }
+      }
+    }
+    if (item.kind==='assistant' && replyModel) item.model=String(replyModel).slice(0,80)
+    const index=total++
+    if (request.op==='search') {
+      // Whole-conversation search over what the transcript shows as messages.
+      if ((item.kind==='user' || item.kind==='assistant') && !item.activityType && hits.length<500) {
+        const at=item.text.toLowerCase().indexOf(needle)
+        if (at>=0) hits.push({index,kind:item.kind,snippet:item.text.slice(Math.max(0,at-30),at+needle.length+50).replace(/\s+/g,' ')})
+      }
+      return null
+    }
+    if (request.op==='image') {
+      if (index===request.index) {
+        if (agyStepIdx != null && agyLiveMediaSteps.has(agyStepIdx)) {
+          const decoded = agyDecodeMediaPart(agyLiveMediaSteps.get(agyStepIdx).ui, request.part)
+          if (decoded) return { imageResult: decoded }
+        }
+        if (agyStepIdx == null && item.images?.length) {
+          const result=imagePage(item,index,request)
+          if (result.data) return { imageResult: result }
+        }
+        if (request.agent==='Antigravity' && agyLiveRes) {
+          const fallback = antigravityLiveImageFromTraj(agyLiveRes, request.index, request.part)
+          if (fallback) return { imageResult: fallback }
+        }
+        throw new Error(agyStepIdx != null ? '此图片字节未保存在原生记录中' : '此事件没有内嵌图片')
+      }
+      return null
+    }
+    if (index>=before) return null
+    if (items.length===keep) items.shift()
+    if (activeTurn!=null) item.turnId=String(activeTurn)
+    const cap=messageTextLimit(item.kind,item.activityType)
+    items.push({...imagePage(item,index,request),text:item.text.slice(0,cap),truncated:item.text.length>cap})
+    return null
+  }
   for await (const r of records(file,file.endsWith('.zstd'),request.agent==='Codex'?codexLight:null,from,pos)) {
+    if (request.agent==='Antigravity' && agyLiveMediaSteps.size > 0 && Number.isInteger(r.step_index)) {
+      while (agyPendingCursor < agyLivePendingSteps.length && agyLivePendingSteps[agyPendingCursor] < r.step_index) {
+        const missedStep = agyLivePendingSteps[agyPendingCursor++]
+        if (agyMatchedSteps.has(missedStep)) continue
+        agyMatchedSteps.add(missedStep)
+        const entry = agyLiveMediaSteps.get(missedStep)
+        const hit = acceptItem({
+          kind: 'user',
+          text: entry.cleanTxt || '图片附件',
+          images: entry.mediaRefs,
+          _agyStepIdx: missedStep,
+          ...(entry.at ? { at: entry.at } : {})
+        })
+        if (hit?.imageResult) return hit.imageResult
+      }
+    }
     if (validCount(r.seq)) maxSeq=Math.max(maxSeq,r.seq)
     if (request.agent==='Codex') {
       const all=r.type==='event_msg' && r.payload?.type==='token_count' && r.payload.info?.total_token_usage
@@ -1726,75 +1985,70 @@ async function handle(request) {
       const x=r.rate_limit_info
       quota={plan:'Claude Code',detail:[x.rateLimitType,x.status].filter(Boolean).join(' · ')}
     }
-    for (const item of publicItems(request.agent,r)) {
-      if (Array.isArray(item.todos)) { latestTodos=item.todos; todosTurn=latestTurn; delete item.todos }
-      if (item.questionBatch) {
-        if (request.agent==='Codex' || request.agent==='DeepSeek Harness') {
-          const batch = { ...item.questionBatch, matchId: item.callID || item.questionBatch.callId }
-          pendingQuestions = [...pendingQuestions.filter(q => q.callId !== batch.callId && q.matchId !== batch.matchId), batch]
-        }
-        delete item.questionBatch
-      }
-      if (request.agent==='DeepSeek Harness' && item.kind==='tool' && item.activityType==='result' && item.callID && pendingQuestions.length) {
-        const resTxt = String(item.text || '')
-        if (!resTxt.includes('TOOL_OUTCOME_UNKNOWN') && !resTxt.includes('"pending"')) {
-          pendingQuestions = pendingQuestions.filter(q => q.callId !== item.callID && q.matchId !== item.callID)
-        }
-      }
-      if (item.kind==='user' && !item.activityType && request.agent!=='DeepSeek Harness') {
-        latestTurn++
-        if (latestTodos.length && latestTodos.every(t => t.status==='completed') && latestTurn>todosTurn) latestTodos=[]
-        if (request.agent==='Codex' && pendingQuestions.length) {
-          const m = item.text.trim().match(/^<send_user_message_question_reply>([\s\S]+?)<\/send_user_message_question_reply>$/)
-          if (m) {
-            try {
-              const replies = JSON.parse(m[1])
-              const answeredIds = new Set()
-              for (const rep of Array.isArray(replies) ? replies : []) {
-                if (typeof rep?.questionItemId === 'string') {
-                  try {
-                    const parsed = JSON.parse(rep.questionItemId)
-                    if (Array.isArray(parsed) && typeof parsed[1] === 'string') answeredIds.add(parsed[1])
-                  } catch {}
-                }
-              }
-              pendingQuestions = answeredIds.size
-                ? pendingQuestions.filter(q => !answeredIds.has(q.callId))
-                : []
-            } catch { pendingQuestions = [] }
-          } else if (!item.text.trim().startsWith('<')) {
-            // A subsequent direct human message supersedes any earlier unanswered async prompt
-            pendingQuestions = []
+    const emitted = publicItems(request.agent,r)
+    if (request.agent==='Antigravity' && agyLiveMediaSteps.size > 0 && r.type==='USER_INPUT') {
+      let matchedEntry = null
+      if (Number.isInteger(r.step_index) && agyLiveMediaSteps.has(r.step_index)) {
+        matchedEntry = agyLiveMediaSteps.get(r.step_index)
+      } else if (!Number.isInteger(r.step_index) && emitted.length) {
+        const uText = String(emitted[0]?.text || '').trim()
+        for (const [sIdx, entry] of agyLiveMediaSteps.entries()) {
+          if (!agyMatchedSteps.has(sIdx) && uText && entry.cleanTxt === uText) {
+            matchedEntry = entry
+            break
           }
         }
       }
-      if (item.kind==='assistant' && replyModel) item.model=String(replyModel).slice(0,80)
-      const index=total++
-      if (request.op==='search') {
-        // Whole-conversation search over what the transcript shows as messages.
-        if ((item.kind==='user' || item.kind==='assistant') && !item.activityType && hits.length<500) {
-          const at=item.text.toLowerCase().indexOf(needle)
-          if (at>=0) hits.push({index,kind:item.kind,snippet:item.text.slice(Math.max(0,at-30),at+needle.length+50).replace(/\s+/g,' ')})
+      if (matchedEntry) {
+        agyMatchedSteps.add(matchedEntry.stepIdx)
+        while (agyPendingCursor < agyLivePendingSteps.length && agyLivePendingSteps[agyPendingCursor] <= matchedEntry.stepIdx) {
+          agyPendingCursor++
         }
-        continue
-      }
-      if (request.op==='image') {
-        if (index===request.index) {
-          const result=imagePage(item,index,request)
-          if (result.data) return result
-          throw new Error('此事件没有内嵌图片')
+        const userItem = emitted.find(x => x.kind === 'user')
+        if (userItem) {
+          userItem.images = matchedEntry.mediaRefs
+          userItem._agyStepIdx = matchedEntry.stepIdx
+        } else {
+          const at = safeTime(r.created_at) || matchedEntry.at
+          emitted.push({
+            kind: 'user',
+            text: matchedEntry.cleanTxt || '图片附件',
+            images: matchedEntry.mediaRefs,
+            _agyStepIdx: matchedEntry.stepIdx,
+            ...(at ? { at } : {})
+          })
         }
-        continue
       }
-      if (index>=before) continue
-      if (items.length===keep) items.shift()
-      if (activeTurn!=null) item.turnId=String(activeTurn)
-      const cap=messageTextLimit(item.kind,item.activityType)
-      items.push({...imagePage(item,index,request),text:item.text.slice(0,cap),truncated:item.text.length>cap})
+    }
+    for (const item of emitted) {
+      const hit = acceptItem(item)
+      if (hit?.imageResult) return hit.imageResult
+    }
+  }
+  if (request.agent==='Antigravity' && agyLiveMediaSteps.size > 0) {
+    while (agyPendingCursor < agyLivePendingSteps.length) {
+      const tailStep = agyLivePendingSteps[agyPendingCursor++]
+      if (agyMatchedSteps.has(tailStep)) continue
+      agyMatchedSteps.add(tailStep)
+      const entry = agyLiveMediaSteps.get(tailStep)
+      const hit = acceptItem({
+        kind: 'user',
+        text: entry.cleanTxt || '图片附件',
+        images: entry.mediaRefs,
+        _agyStepIdx: tailStep,
+        ...(entry.at ? { at: entry.at } : {})
+      })
+      if (hit?.imageResult) return hit.imageResult
     }
   }
   if (request.op==='search') return {hits,total,truncated:hits.length>=500}
-  if (request.op==='image') throw new Error('找不到图片事件')
+  if (request.op==='image') {
+    if (request.agent==='Antigravity' && agyLiveRes) {
+      const fallback = antigravityLiveImageFromTraj(agyLiveRes, request.index, request.part)
+      if (fallback) return fallback
+    }
+    throw new Error('找不到图片事件')
+  }
   // Save before the derived fields below are applied; skip files that end mid-line (still being written).
   if (resumable && !pos.partial && pos.offset>from) saveHistoryCheckpoint(request.agent,file,pos.offset,snapshot())
   if (items.length>limit) items.splice(0,items.length-limit)
@@ -1842,7 +2096,10 @@ async function handle(request) {
       }
     }
   }
-  return {items,total,start:Math.max(0,Math.min(total,before)-items.length),usage,warnings:[...warnings],goal,quota,revision,
+  const finalRevision = (revision && agyLiveMediaSteps.size > 0)
+    ? createHash('sha256').update(JSON.stringify([revision, agyLivePendingSteps.map(s => [s, agyLiveMediaSteps.get(s).mediaRefs.length])])).digest('hex')
+    : revision
+  return {items,total,start:Math.max(0,Math.min(total,before)-items.length),usage,warnings:[...warnings],goal,quota,revision:finalRevision,
     todos:latestTodos,
     pendingQuestions,
     metrics:{activity,tokens,context}}

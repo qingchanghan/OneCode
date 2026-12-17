@@ -91,6 +91,32 @@ class RequestValidationTest(unittest.TestCase):
             self.assertTrue(any("过期" in e for e in errors), errors)
             self.assertTrue(any("主机" in e for e in errors), errors)
 
+    def test_create_forwards_images_to_live_dispatch(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+            host, _key = make_host(directory)
+            captured = []
+
+            async def fake_dispatch(req):
+                captured.append(req)
+                return {"id": "antigravity:cid-1", "project": req["project"]}
+
+            imgs = [{"name": "shot.png", "mediaType": "image/png", "data": "iVBORw0KGgo="}]
+            with patch.object(mobile_host, "dispatch", side_effect=fake_dispatch):
+                res = asyncio.run(host.run("c" * 32, {
+                    "op": "create",
+                    "ts": int(time.time()),
+                    "agent": "Antigravity",
+                    "project": directory,
+                    "text": "check screenshot",
+                    "images": imgs,
+                }))
+
+            self.assertEqual(res["id"], "antigravity:cid-1")
+            self.assertEqual(len(captured), 1)
+            self.assertEqual(captured[0]["images"], imgs)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -13,7 +13,8 @@ import {
   ZoomIn,
   ZoomOut
 } from 'lucide-react'
-import { folderName, machineLabel, type AgentTeam, type TeamDispatch } from '@shared/types'
+import { folderName, machineLabel, sessionKey, type AgentTeam, type Session, type TeamDispatch } from '@shared/types'
+import { relativeStamp } from '@shared/format'
 import { triggerHaptic } from '../../mobile-bridge'
 import { useWorkspaceStore } from '../../stores/workspace'
 import {
@@ -24,6 +25,7 @@ import {
   computeAdaptiveCompactOptions,
   getTeamAncestorChain,
   layoutTeamTree,
+  normalizeEpochMs,
   resolveDefaultTopologyExpanded,
   type PositionedTreeNode,
   type TeamTreeLayoutResult,
@@ -100,12 +102,106 @@ function buildNodeTooltip(item: PositionedTreeNode): string {
     if (item.subtreeQuestions > 0) subBits.push(`${item.subtreeQuestions} 待回答`)
     lines.push(subBits.join(' · '))
   }
+  if (item.subtreeLastActiveAt > 0) {
+    const stamp = relativeStamp(item.subtreeLastActiveAt)
+    if (stamp) lines.push(`最近活跃: ${stamp}`)
+  }
   if (latestDispatch) {
     const body = (latestDispatch.replySummary || latestDispatch.text || '').replace(/\s+/g, ' ').trim()
     const clipped = body.length > 90 ? `${body.slice(0, 89)}…` : body
     lines.push(`最近派发 (#${latestDispatch.turn} ${dispatchStatusText(latestDispatch.status)}): ${clipped || '—'}`)
   }
   return lines.join('\n')
+}
+
+/**
+ * Tracks per-node recency timestamps combining workspace sessions.updated and live
+ * running/question state transition instants (without changing on pure selection clicks).
+ */
+function useTeamActivityTimestamps(
+  team: AgentTeam,
+  sessions: Session[],
+  runningKeys: ReadonlySet<string>,
+  pendingQuestionKeys: ReadonlySet<string>
+): ReadonlyMap<string, number> {
+  const prevRunningRef = useRef<Set<string> | null>(null)
+  const prevQuestionsRef = useRef<Set<string> | null>(null)
+  const lastTransitionAtRef = useRef<Map<string, number>>(new Map())
+  const prevMapRef = useRef<Map<string, number>>(new Map())
+  const [transitionVersion, setTransitionVersion] = useState(0)
+
+  useEffect(() => {
+    prevRunningRef.current = null
+    prevQuestionsRef.current = null
+    lastTransitionAtRef.current = new Map()
+  }, [team.id])
+
+  useEffect(() => {
+    const prevRun = prevRunningRef.current
+    const prevQ = prevQuestionsRef.current
+    const nextRun = new Set(runningKeys)
+    const nextQ = new Set(pendingQuestionKeys)
+
+    if (prevRun === null || prevQ === null) {
+      prevRunningRef.current = nextRun
+      prevQuestionsRef.current = nextQ
+      return
+    }
+
+    const now = Date.now()
+    let changed = false
+    for (const n of team.nodes) {
+      const k = n.sessionKey
+      if (prevRun.has(k) !== nextRun.has(k) || prevQ.has(k) !== nextQ.has(k)) {
+        lastTransitionAtRef.current.set(k, now)
+        changed = true
+      }
+    }
+
+    prevRunningRef.current = nextRun
+    prevQuestionsRef.current = nextQ
+    if (changed) setTransitionVersion((v) => v + 1)
+  }, [team.id, team.nodes, runningKeys, pendingQuestionKeys])
+
+  return useMemo(() => {
+    const sessionUpdatedByExact = new Map<string, number>()
+    const sessionUpdatedByPair = new Map<string, number>()
+    for (const s of sessions) {
+      const ts = normalizeEpochMs(s.updated)
+      if (ts <= 0) continue
+      const k = sessionKey(s)
+      if (ts > (sessionUpdatedByExact.get(k) || 0)) sessionUpdatedByExact.set(k, ts)
+      const pair = `${s.agent}\u001f${s.id}`
+      if (ts > (sessionUpdatedByPair.get(pair) || 0)) sessionUpdatedByPair.set(pair, ts)
+    }
+
+    const nextMap = new Map<string, number>()
+    for (const n of team.nodes) {
+      const k = n.sessionKey
+      const fromExact = sessionUpdatedByExact.get(k) || 0
+      const fromHostKey = sessionUpdatedByExact.get(`${team.host}\u001f${n.agent}\u001f${n.sessionId}`) || 0
+      const fromPair = sessionUpdatedByPair.get(`${n.agent}\u001f${n.sessionId}`) || 0
+      const fromTransition = lastTransitionAtRef.current.get(k) || 0
+      const best = Math.max(fromExact, fromHostKey, fromPair, fromTransition)
+      if (best > 0) nextMap.set(k, best)
+    }
+
+    // Reuse previous Map reference when none of this team's node timestamps changed,
+    // avoiding unnecessary downstream layoutTeamTree recomputations on unrelated session refreshes.
+    const prev = prevMapRef.current
+    if (prev.size === nextMap.size) {
+      let same = true
+      for (const [k, v] of nextMap) {
+        if (prev.get(k) !== v) {
+          same = false
+          break
+        }
+      }
+      if (same) return prev
+    }
+    prevMapRef.current = nextMap
+    return nextMap
+  }, [team.host, team.nodes, sessions, transitionVersion])
 }
 
 const TopologyCanvas: React.FC<{
@@ -387,6 +483,7 @@ const TeamTopologyOverlay: React.FC<{
   runningKeys: ReadonlySet<string>
   pendingQuestionKeys: ReadonlySet<string>
   collapsedKeys: ReadonlySet<string>
+  sessionUpdatedAtByKey: ReadonlyMap<string, number>
   onToggleBranch: (key: string) => void
   onExpandAll: () => void
   onCollapseL2: () => void
@@ -398,6 +495,7 @@ const TeamTopologyOverlay: React.FC<{
   runningKeys,
   pendingQuestionKeys,
   collapsedKeys,
+  sessionUpdatedAtByKey,
   onToggleBranch,
   onExpandAll,
   onCollapseL2,
@@ -421,9 +519,10 @@ const TeamTopologyOverlay: React.FC<{
         collapsedKeys,
         filter,
         searchQuery,
+        sessionUpdatedAtByKey,
         layout: OVERLAY_LAYOUT_PRESET
       }),
-    [team, selectedKey, runningKeys, pendingQuestionKeys, collapsedKeys, filter, searchQuery]
+    [team, selectedKey, runningKeys, pendingQuestionKeys, collapsedKeys, filter, searchQuery, sessionUpdatedAtByKey]
   )
 
   const fitToViewport = useCallback(() => {
@@ -768,7 +867,8 @@ export const TeamTopologyHeader: React.FC<TeamTopologyHeaderProps> = ({
   onSelectWorker,
   onSelectLead
 }) => {
-  const { runningKeys, pendingQuestionKeys } = useWorkspaceStore()
+  const { runningKeys, pendingQuestionKeys, sessions } = useWorkspaceStore()
+  const sessionUpdatedAtByKey = useTeamActivityTimestamps(team, sessions, runningKeys, pendingQuestionKeys)
 
   const [savedPref, setSavedPref] = useState<SavedPref>(() => readSavedPref())
   const [tourExpandedOverride, setTourExpandedOverride] = useState<boolean | null>(null)
@@ -860,10 +960,20 @@ export const TeamTopologyHeader: React.FC<TeamTopologyHeaderProps> = ({
         pendingQuestionKeys,
         collapsedKeys,
         filter: inlineFilter,
+        sessionUpdatedAtByKey,
         layout: inlineLayoutOptions,
         anchorRootTopThreshold: 220
       }),
-    [team, activeNode?.sessionKey, runningKeys, pendingQuestionKeys, collapsedKeys, inlineFilter, inlineLayoutOptions]
+    [
+      team,
+      activeNode?.sessionKey,
+      runningKeys,
+      pendingQuestionKeys,
+      collapsedKeys,
+      inlineFilter,
+      sessionUpdatedAtByKey,
+      inlineLayoutOptions
+    ]
   )
 
   // Gently keep active node visible inside the inline vertical scroll area
@@ -1186,6 +1296,7 @@ export const TeamTopologyHeader: React.FC<TeamTopologyHeaderProps> = ({
           runningKeys={runningKeys}
           pendingQuestionKeys={pendingQuestionKeys}
           collapsedKeys={collapsedKeys}
+          sessionUpdatedAtByKey={sessionUpdatedAtByKey}
           onToggleBranch={toggleBranch}
           onExpandAll={expandAllBranches}
           onCollapseL2={collapseL2Branches}
@@ -1208,7 +1319,8 @@ export const MobileTeamTopologyBar: React.FC<MobileTeamTopologyBarProps> = ({
   currentKey,
   onSelectKey
 }) => {
-  const { runningKeys, pendingQuestionKeys } = useWorkspaceStore()
+  const { runningKeys, pendingQuestionKeys, sessions } = useWorkspaceStore()
+  const sessionUpdatedAtByKey = useTeamActivityTimestamps(team, sessions, runningKeys, pendingQuestionKeys)
   const [sheetOpen, setSheetOpen] = useState(false)
   const [filter, setFilter] = useState<TopologyFilter>('all')
   const [collapsedKeys, setCollapsedKeys] = useState<Set<string>>(() => new Set())
@@ -1249,9 +1361,10 @@ export const MobileTeamTopologyBar: React.FC<MobileTeamTopologyBarProps> = ({
         runningKeys,
         pendingQuestionKeys,
         collapsedKeys,
-        filter
+        filter,
+        sessionUpdatedAtByKey
       }),
-    [team, currentKey, runningKeys, pendingQuestionKeys, collapsedKeys, filter]
+    [team, currentKey, runningKeys, pendingQuestionKeys, collapsedKeys, filter, sessionUpdatedAtByKey]
   )
 
   const chain = useMemo(() => getTeamAncestorChain(team, currentKey), [team, currentKey])

@@ -6,6 +6,7 @@ import {
   computeAdaptiveCompactOptions,
   getTeamAncestorChain,
   layoutTeamTree,
+  normalizeEpochMs,
   resolveDefaultTopologyExpanded
 } from '../desktop/src/renderer/lib/teamTreeLayout.ts'
 
@@ -398,4 +399,177 @@ test('handles orphan nodes, cycles, duplicate keys, and picks latest dispatch pe
   assert.equal(positionedOrphan.parentKey, lead.sessionKey)
   assert.equal(positionedOrphan.latestDispatch?.id, 'd2')
   assert.equal(positionedOrphan.latestDispatch?.replySummary, 'latest summary')
+})
+
+test('normalizeEpochMs converts seconds to milliseconds and zeroes invalid timestamps', () => {
+  assert.equal(normalizeEpochMs(1_700_000_000), 1_700_000_000_000)
+  assert.equal(normalizeEpochMs(1_700_000_000_500), 1_700_000_000_500)
+  assert.equal(normalizeEpochMs(0), 0)
+  assert.equal(normalizeEpochMs(-123), 0)
+  assert.equal(normalizeEpochMs(null), 0)
+  assert.equal(normalizeEpochMs(undefined), 0)
+  assert.equal(normalizeEpochMs(Number.NaN), 0)
+  assert.equal(normalizeEpochMs(Number.POSITIVE_INFINITY), 0)
+})
+
+test('sorts siblings by running -> pending question -> LRU descending, with L2 bubbling up to L1', () => {
+  const lead = { ...makeNode('l0', 'Lead', null, 0), addedAt: 1_700_000_000_000 }
+  // wIdleFresh: very recent idle worker
+  const wIdleFresh = { ...makeNode('w-fresh', 'idle-fresh', lead.sessionKey, 1), addedAt: 1_700_000_900_000 }
+  // wQuestion: older pending-question worker
+  const wQuestion = { ...makeNode('w-q', 'need-answer', lead.sessionKey, 1), addedAt: 1_700_000_200_000 }
+  // wRunningDirect: older directly running worker
+  const wRunningDirect = { ...makeNode('w-run', 'running-l1', lead.sessionKey, 1), addedAt: 1_700_000_300_000 }
+  // wRunningSubParent: oldest L1, idle itself, but has a running L2 child with newer timestamp than wRunningDirect
+  const wRunningSubParent = { ...makeNode('w-subrun', 'parent-of-running-l2', lead.sessionKey, 1), addedAt: 1_700_000_050_000 }
+  const sIdleOld = { ...makeNode('s-old', 'sub-idle-old', wRunningSubParent.sessionKey, 2), addedAt: 1_700_000_060_000 }
+  const sQuestion = { ...makeNode('s-q', 'sub-question', wRunningSubParent.sessionKey, 2), addedAt: 1_700_000_070_000 }
+  const sRunning = { ...makeNode('s-run', 'sub-running', wRunningSubParent.sessionKey, 2), addedAt: 1_700_000_800_000 }
+  const sIdleRecent = { ...makeNode('s-recent', 'sub-idle-recent', wRunningSubParent.sessionKey, 2), addedAt: 1_700_000_700_000 }
+
+  const team = {
+    rootKey: lead.sessionKey,
+    nodes: [lead, wIdleFresh, wQuestion, wRunningDirect, wRunningSubParent, sIdleOld, sQuestion, sRunning, sIdleRecent]
+  }
+
+  const res = layoutTeamTree(team, {
+    runningKeys: new Set([wRunningDirect.sessionKey, sRunning.sessionKey]),
+    pendingQuestionKeys: new Set([wQuestion.sessionKey, sQuestion.sessionKey])
+  })
+
+  // L1 order:
+  // 1) wRunningSubParent (running via L2 AND also has pending question via L2! -> running=1, question=1)
+  // 2) wRunningDirect (running=1, question=0)
+  // 3) wQuestion (running=0, question=1)
+  // 4) wIdleFresh (running=0, question=0, newest idle)
+  const l1Order = res.nodes.filter((n) => n.depth === 1).map((n) => n.key)
+  assert.deepEqual(l1Order, [
+    wRunningSubParent.sessionKey,
+    wRunningDirect.sessionKey,
+    wQuestion.sessionKey,
+    wIdleFresh.sessionKey
+  ])
+
+  // Visual Y strictly increases top-to-bottom matching the sorted L1 order
+  const l1Ys = res.nodes.filter((n) => n.depth === 1).map((n) => n.y)
+  for (let i = 1; i < l1Ys.length; i++) {
+    assert.ok(l1Ys[i] > l1Ys[i - 1], `expected L1 Y to increase monotonically: ${l1Ys}`)
+  }
+
+  // L2 siblings under wRunningSubParent also strictly follow running -> question -> LRU desc
+  const l2Order = res.nodes.filter((n) => n.depth === 2).map((n) => n.key)
+  assert.deepEqual(l2Order, [
+    sRunning.sessionKey,
+    sQuestion.sessionKey,
+    sIdleRecent.sessionKey,
+    sIdleOld.sessionKey
+  ])
+
+  // flatRows and stats.*KeysOrdered follow the exact same sorted DFS order
+  assert.deepEqual(res.stats.runningKeysOrdered, [sRunning.sessionKey, wRunningDirect.sessionKey])
+  assert.deepEqual(res.stats.questionKeysOrdered, [sQuestion.sessionKey, wQuestion.sessionKey])
+  assert.deepEqual(
+    res.flatRows.map((n) => n.key),
+    [
+      lead.sessionKey,
+      wRunningSubParent.sessionKey,
+      sRunning.sessionKey,
+      sQuestion.sessionKey,
+      sIdleRecent.sessionKey,
+      sIdleOld.sessionKey,
+      wRunningDirect.sessionKey,
+      wQuestion.sessionKey,
+      wIdleFresh.sessionKey
+    ]
+  )
+})
+
+test('idle siblings sort by LRU descending across mixed sec/ms timestamps, fromKey/toKey dispatches, L2 bubbling, and addedAt', () => {
+  const lead = { ...makeNode('l0', 'Lead', null, 0), addedAt: 1_700_000_000_000 }
+  // wAddedOnly: only addedAt = 1700000100s -> 1700000100000ms
+  const wAddedOnly = { ...makeNode('w-added', 'added-only', lead.sessionKey, 1), addedAt: 1_700_000_100 }
+  // wFromDispatch: active via dispatch.fromKey finishedAt = 1700000400000ms
+  const wFromDispatch = { ...makeNode('w-from', 'from-dispatch', lead.sessionKey, 1), addedAt: 1_700_000_010_000 }
+  // wSessionSec: active via sessionUpdatedAtByKey in seconds = 1700000500s -> 1700000500000ms
+  const wSessionSec = { ...makeNode('w-sec', 'session-sec', lead.sessionKey, 1), addedAt: 1_700_000_020_000 }
+  // wSubBubble: old itself (no dispatch with fromKey/toKey on wSubBubble),
+  // but its L2 child updated via sessionUpdatedAtByKey at 1700000600000ms -> bubbles up purely via subtreeLastActiveAt!
+  const wSubBubble = { ...makeNode('w-bubble', 'bubble-parent', lead.sessionKey, 1), addedAt: 1_700_000_005_000 }
+  const sRecentChild = { ...makeNode('s-child', 'recent-child', wSubBubble.sessionKey, 2), addedAt: 1_700_000_006_000 }
+  // wToDispatch: active via dispatch.toKey startedAt = 1700000300000ms (no finishedAt)
+  const wToDispatch = { ...makeNode('w-to', 'to-dispatch', lead.sessionKey, 1), addedAt: 1_700_000_015_000 }
+
+  const team = {
+    rootKey: lead.sessionKey,
+    nodes: [lead, wAddedOnly, wFromDispatch, wSessionSec, wSubBubble, sRecentChild, wToDispatch],
+    dispatches: [
+      {
+        id: 'd-from',
+        fromAlias: wFromDispatch.alias,
+        fromKey: wFromDispatch.sessionKey,
+        toAlias: 'someone',
+        toKey: 'other-key',
+        turn: 1,
+        text: 'delegated',
+        status: 'completed',
+        startedAt: 1_700_000_250_000,
+        finishedAt: 1_700_000_400_000
+      },
+      {
+        id: 'd-to',
+        fromAlias: 'Lead',
+        fromKey: lead.sessionKey,
+        toAlias: wToDispatch.alias,
+        toKey: wToDispatch.sessionKey,
+        turn: 2,
+        text: 'started',
+        status: 'completed',
+        startedAt: 1_700_000_300_000
+      }
+    ]
+  }
+
+  const res = layoutTeamTree(team, {
+    sessionUpdatedAtByKey: new Map([
+      [wSessionSec.sessionKey, 1_700_000_500], // seconds -> 1_700_000_500_000 ms
+      [sRecentChild.sessionKey, 1_700_000_600_000] // ms on L2 child -> bubbles up to wSubBubble
+    ])
+  })
+
+  const l1Nodes = res.nodes.filter((n) => n.depth === 1)
+  assert.deepEqual(
+    l1Nodes.map((n) => n.key),
+    [
+      wSubBubble.sessionKey,    // 1_700_000_600_000 (bubbled strictly from sRecentChild)
+      wSessionSec.sessionKey,   // 1_700_000_500_000 (seconds normalized to ms)
+      wFromDispatch.sessionKey, // 1_700_000_400_000 (fromKey finishedAt)
+      wToDispatch.sessionKey,   // 1_700_000_300_000 (toKey startedAt)
+      wAddedOnly.sessionKey     // 1_700_000_100_000 (addedAt seconds normalized to ms)
+    ]
+  )
+  assert.equal(l1Nodes[0].lastActiveAt, 1_700_000_005_000)
+  assert.equal(l1Nodes[0].subtreeLastActiveAt, 1_700_000_600_000)
+  assert.equal(l1Nodes[1].lastActiveAt, 1_700_000_500_000)
+  assert.equal(l1Nodes[4].lastActiveAt, 1_700_000_100_000)
+})
+
+test('changing selectedKey never reorders nodes and equal timestamps preserve original insertion order', () => {
+  const lead = { ...makeNode('l0', 'Lead', null, 0), addedAt: 1_700_000_000_000 }
+  const wA = { ...makeNode('w-a', 'alpha', lead.sessionKey, 1), addedAt: 1_700_000_100_000 }
+  const wB = { ...makeNode('w-b', 'beta', lead.sessionKey, 1), addedAt: 1_700_000_100_000 }
+  const wC = { ...makeNode('w-c', 'gamma', lead.sessionKey, 1), addedAt: 1_700_000_100_000 }
+  const team = { rootKey: lead.sessionKey, nodes: [lead, wA, wB, wC] }
+
+  const selA = layoutTeamTree(team, { selectedKey: wA.sessionKey })
+  const selC = layoutTeamTree(team, { selectedKey: wC.sessionKey })
+  const selNone = layoutTeamTree(team, { selectedKey: null })
+
+  const expected = [lead.sessionKey, wA.sessionKey, wB.sessionKey, wC.sessionKey]
+  assert.deepEqual(selA.nodes.map((n) => n.key), expected)
+  assert.deepEqual(selC.nodes.map((n) => n.key), expected)
+  assert.deepEqual(selNone.nodes.map((n) => n.key), expected)
+  assert.deepEqual(
+    selA.nodes.map((n) => n.y),
+    selC.nodes.map((n) => n.y)
+  )
 })

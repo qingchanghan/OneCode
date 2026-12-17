@@ -1,11 +1,14 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ArrowDown, ArrowUp, Check, CheckCircle2, ChevronDown, ChevronRight, Copy, Layers, Paperclip, Search, X } from 'lucide-react'
 import type { Event, History, ImageReference, LiveDelta, Session } from '@shared/types'
 import { compactDuration, relativeStamp } from '@shared/format'
 import {
   activityLabel,
   buildTranscriptBlocks,
+  collectUserTurnNavItems,
   extractLiveStatus,
+  extractUploadedAttachments,
+  findActiveTurnBlockId,
   parseTeamMessageSource,
   stabilizeStreamingMarkdown,
   type TranscriptBlock
@@ -14,6 +17,7 @@ import { useWorkspaceStore } from '../../stores/workspace'
 import { AccentSpinner, AgentMark } from '../AgentMark'
 import { MarkdownView, type MarkdownCallbacks } from '../markdown/MarkdownView'
 import { ActivityBlockView } from './ActivityBlock'
+import { TurnNavigatorRail } from './TurnNavigatorRail'
 
 function hasMarkdownSyntax(s: string): boolean {
   if (s.includes('```') || s.includes('**') || s.includes('](')) return true
@@ -72,27 +76,6 @@ const SessionThumbnail: React.FC<{
       )}
     </button>
   )
-}
-
-function extractUploadedAttachments(raw: string): {
-  cleanText: string
-  files: Array<{ name: string; size: string; path: string }>
-} {
-  const files: Array<{ name: string; size: string; path: string }> = []
-  const kept: string[] = []
-  for (const line of raw.split('\n')) {
-    const m = line.match(/^\[OneCode 附件\]\s+(.+?)\s+\(([^)]+)\)\s+->\s+(.+)$/)
-    if (m) {
-      files.push({ name: m[1].trim(), size: m[2].trim(), path: m[3].trim() })
-    } else {
-      kept.push(line)
-    }
-  }
-  let cleanText = kept.join('\n').trim()
-  if (files.length > 0 && cleanText === '请查看以下上传的附件：') {
-    cleanText = ''
-  }
-  return { cleanText, files }
 }
 
 const UserBubble: React.FC<{
@@ -392,6 +375,8 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
   const [lightbox, setLightbox] = useState<{ src: string; alt: string } | null>(null)
   const [lightboxCopied, setLightboxCopied] = useState(false)
   const [hitIdx, setHitIdx] = useState(0)
+  const [activeTurnId, setActiveTurnId] = useState<number | null>(null)
+  const [jumpHighlightId, setJumpHighlightId] = useState<number | null>(null)
 
   // Seamless scroll-up auto-loading with pixel-exact anchor preservation
   const readyForAutoLoadRef = useRef(false)
@@ -399,10 +384,94 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
   const prevStartRef = useRef<number | null>(null)
   const prependAnchorRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null)
 
+  // rAF-throttled active user turn tracking + jump lock / pulse cleanup
+  const scrollRafRef = useRef<number | null>(null)
+  const jumpLockUntilRef = useRef(0)
+  const jumpScrollEndCleanupRef = useRef<(() => void) | null>(null)
+  const jumpHighlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
   const events = history?.items || []
   const start = history?.start || 0
 
   const blocks = useMemo(() => buildTranscriptBlocks(events, start, isRunning), [events, start, isRunning])
+  const userTurns = useMemo(() => collectUserTurnNavItems(blocks), [blocks])
+  const showTurnRail = !mobile && userTurns.length >= 2
+
+  useEffect(() => {
+    return () => {
+      if (scrollRafRef.current !== null) {
+        cancelAnimationFrame(scrollRafRef.current)
+        scrollRafRef.current = null
+      }
+      if (jumpScrollEndCleanupRef.current) {
+        jumpScrollEndCleanupRef.current()
+        jumpScrollEndCleanupRef.current = null
+      }
+      if (jumpHighlightTimerRef.current) {
+        clearTimeout(jumpHighlightTimerRef.current)
+        jumpHighlightTimerRef.current = null
+      }
+    }
+  }, [])
+
+  const syncActiveTurn = useCallback(() => {
+    if (!showTurnRail) return
+    if (Date.now() < jumpLockUntilRef.current) return
+    const container = scrollRef.current
+    if (!container) return
+    const distToBottom = container.scrollHeight - container.scrollTop - container.clientHeight
+    if (distToBottom < 36 && userTurns.length > 0) {
+      const lastId = userTurns[userTurns.length - 1].blockId
+      setActiveTurnId((prev) => (prev === lastId ? prev : lastId))
+      return
+    }
+    const containerRect = container.getBoundingClientRect()
+    const baselineY = container.scrollTop + container.clientHeight * 0.3
+    const nodes = container.querySelectorAll<HTMLElement>('[data-user-turn-id]')
+    const anchors: Array<{ blockId: number; top: number }> = []
+    nodes.forEach((node) => {
+      const raw = node.dataset.userTurnId
+      if (!raw) return
+      const blockId = Number(raw)
+      if (!Number.isFinite(blockId)) return
+      const top = node.getBoundingClientRect().top - containerRect.top + container.scrollTop
+      anchors.push({ blockId, top })
+    })
+    const nextId = findActiveTurnBlockId(anchors, baselineY)
+    if (nextId !== null) {
+      setActiveTurnId((prev) => (prev === nextId ? prev : nextId))
+    }
+  }, [showTurnRail, userTurns])
+
+  const handleJumpToTurn = useCallback((blockId: number) => {
+    const container = scrollRef.current
+    if (!container) return
+    const el = container.querySelector<HTMLElement>(`[data-block-id="${blockId}"]`)
+    if (!el) return
+    if (jumpScrollEndCleanupRef.current) {
+      jumpScrollEndCleanupRef.current()
+      jumpScrollEndCleanupRef.current = null
+    }
+    jumpLockUntilRef.current = Date.now() + 750
+    const onScrollEnd = (): void => {
+      jumpLockUntilRef.current = 0
+      jumpScrollEndCleanupRef.current = null
+    }
+    if ('onscrollend' in window) {
+      container.addEventListener('scrollend', onScrollEnd, { once: true })
+      jumpScrollEndCleanupRef.current = () => {
+        container.removeEventListener('scrollend', onScrollEnd)
+      }
+    }
+    setActiveTurnId(blockId)
+    el.scrollIntoView({ block: 'center', behavior: 'smooth' })
+    setJumpHighlightId(blockId)
+    if (jumpHighlightTimerRef.current) clearTimeout(jumpHighlightTimerRef.current)
+    jumpHighlightTimerRef.current = setTimeout(() => {
+      setJumpHighlightId((cur) => (cur === blockId ? null : cur))
+      jumpHighlightTimerRef.current = null
+    }, 900)
+  }, [])
 
   const matchBlockIds = useMemo(() => {
     const q = findQuery.trim().toLowerCase()
@@ -468,6 +537,9 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
   // Initial scroll to bottom when switching sessions (arm upward auto-load only after landing at bottom)
   useEffect(() => {
     setFollowing(true)
+    setJumpHighlightId(null)
+    setActiveTurnId(null)
+    jumpLockUntilRef.current = 0
     readyForAutoLoadRef.current = false
     prependAnchorRef.current = null
     prevStartRef.current = null
@@ -479,6 +551,16 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
     })
     return () => cancelAnimationFrame(raf)
   }, [session.host, session.agent, session.id])
+
+  // Keep active turn indicator in sync when user turns load or change
+  useEffect(() => {
+    if (!showTurnRail) {
+      setActiveTurnId(null)
+      return
+    }
+    const raf = requestAnimationFrame(() => syncActiveTurn())
+    return () => cancelAnimationFrame(raf)
+  }, [showTurnRail, userTurns, syncActiveTurn])
 
   // Tour helper for verifying upward auto-loading
   useEffect(() => {
@@ -574,19 +656,35 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
         </div>
       )}
 
-      {/* Scrollable transcript */}
-      <div
-        ref={scrollRef}
-        onScroll={(e) => {
-          const el = e.currentTarget
-          const dist = el.scrollHeight - el.scrollTop - el.clientHeight
-          setFollowing(dist < 90)
-          if (readyForAutoLoadRef.current && el.scrollTop < 280 && start > 0 && !loadingOlder && !loading) {
-            triggerLoadOlder()
-          }
-        }}
-        className={`flex-1 overflow-y-auto pb-3 ${mobile ? 'px-4 pt-3.5' : 'px-7 pt-6'}`}
-      >
+      {/* Scrollable transcript viewport + right turn navigator rail & back-to-bottom pill */}
+      <div className="flex-1 min-h-0 relative flex flex-col">
+        <div
+          ref={scrollRef}
+          onScroll={(e) => {
+            const el = e.currentTarget
+            const dist = el.scrollHeight - el.scrollTop - el.clientHeight
+            setFollowing(dist < 90)
+            if (
+              readyForAutoLoadRef.current &&
+              Date.now() >= jumpLockUntilRef.current &&
+              el.scrollTop < 280 &&
+              start > 0 &&
+              !loadingOlder &&
+              !loading
+            ) {
+              triggerLoadOlder()
+            }
+            if (showTurnRail && scrollRafRef.current === null) {
+              scrollRafRef.current = requestAnimationFrame(() => {
+                scrollRafRef.current = null
+                syncActiveTurn()
+              })
+            }
+          }}
+          className={`flex-1 overflow-y-auto pb-3 ${
+            mobile ? 'px-4 pt-3.5' : showTurnRail ? 'pl-7 pr-10 pt-6' : 'px-7 pt-6'
+          }`}
+        >
         <div
           className="mx-auto space-y-5"
           style={{ maxWidth: wideReading ? 1160 : 780, fontSize: readingSize }}
@@ -629,12 +727,20 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
             </div>
           ) : (
             blocks.map((block) => {
-              const highlighted = activeHighlightId === block.id
+              const findHighlighted = activeHighlightId === block.id
+              const jumpHighlighted = !findHighlighted && jumpHighlightId === block.id
               return (
                 <div
                   key={`${block.kind}:${block.id}`}
                   data-block-id={block.id}
-                  className={highlighted ? 'rounded-[10px] ring-2 ring-amber-400/70 bg-amber-400/10 p-2 -mx-2' : undefined}
+                  data-user-turn-id={block.kind === 'user' ? block.id : undefined}
+                  className={
+                    findHighlighted
+                      ? 'rounded-[10px] ring-2 ring-amber-400/70 bg-amber-400/10 p-2 -mx-2'
+                      : jumpHighlighted
+                        ? 'rounded-[12px] ring-2 ring-[var(--accent)]/45 bg-[var(--accent-soft)]/50 p-2 -mx-2 transition-all duration-300'
+                        : undefined
+                  }
                 >
                   {block.kind === 'user' ? (
                     <UserBubble block={block} session={session} callbacks={callbacks} />
@@ -759,25 +865,38 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
         </div>
       </div>
 
-      {/* Floating "Back to bottom" pill */}
-      {!following && events.length > 0 && (
-        <button
-          onClick={() => {
-            setFollowing(true)
-            scrollToBottom(true)
-          }}
-          className="absolute right-6 bottom-3 h-[28px] px-3 rounded-full border inline-flex items-center gap-1.5 text-[12px] font-medium backdrop-blur-md"
-          style={{
-            background: 'color-mix(in srgb, var(--raised) 88%, transparent)',
-            borderColor: 'var(--border-strong)',
-            color: 'var(--text-2)',
-            boxShadow: 'var(--shadow-float)'
-          }}
-        >
-          <ArrowDown size={12} />
-          <span>回到底部</span>
-        </button>
-      )}
+        {/* Right-edge user turn navigator rail (desktop only, >= 2 user turns) */}
+        {showTurnRail && (
+          <TurnNavigatorRail
+            turns={userTurns}
+            activeId={activeTurnId}
+            onJump={handleJumpToTurn}
+            hasEarlierHistory={start > 0}
+            loadingOlder={loadingOlder}
+            onLoadOlder={triggerLoadOlder}
+          />
+        )}
+
+        {/* Floating "Back to bottom" pill */}
+        {!following && events.length > 0 && (
+          <button
+            onClick={() => {
+              setFollowing(true)
+              scrollToBottom(true)
+            }}
+            className="absolute right-6 bottom-3 z-20 h-[28px] px-3 rounded-full border inline-flex items-center gap-1.5 text-[12px] font-medium backdrop-blur-md"
+            style={{
+              background: 'color-mix(in srgb, var(--raised) 88%, transparent)',
+              borderColor: 'var(--border-strong)',
+              color: 'var(--text-2)',
+              boxShadow: 'var(--shadow-float)'
+            }}
+          >
+            <ArrowDown size={12} />
+            <span>回到底部</span>
+          </button>
+        )}
+      </div>
 
       {/* Image Lightbox Modal */}
       {lightbox && (

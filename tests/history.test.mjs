@@ -402,3 +402,243 @@ test('a smaller page shares the checkpoint and equals a full read of that size',
     assert.equal(a.items.length,limit)
   }
 })
+
+test('Antigravity disk transcript merges live media, inserts pure-image steps, caches trajectory RPC, and handles flush-race image fallback', async t => {
+  const http = await import('node:http')
+  const { spawn } = await import('node:child_process')
+  const { DatabaseSync } = await import('node:sqlite')
+
+  const home = mkdtempSync(join(tmpdir(), 'harnessdesk-agy-media-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+
+  const pngB64 = Buffer.from('\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR', 'latin1').toString('base64')
+  const jpgB64 = Buffer.from('\xff\xd8\xff\xe0\x00\x10JFIF', 'latin1').toString('base64')
+  const pureImgB64 = Buffer.from('\x89PNG\r\n\x1a\nPUREIMG', 'latin1').toString('base64')
+
+  const cid = 'cid-media-merge-1'
+  const cidBad = 'cid-media-bad-b64'
+  const trajCalls = { [cid]: 0, [cidBad]: 0 }
+
+  const trajectories = {
+    [cid]: {
+      status: 'CASCADE_RUN_STATUS_IDLE',
+      trajectory: {
+        steps: [
+          {
+            type: 'CORTEX_STEP_TYPE_USER_INPUT',
+            metadata: { createdAt: '2026-12-17T08:00:00Z' },
+            userInput: {
+              items: [{ text: '看这两张截图' }],
+              media: [
+                { mimeType: 'image/pjpeg', inlineData: jpgB64, description: '图一' },
+                { mimeType: 'image/x-png', inlineData: ` data:image/x-png;base64,${pngB64.slice(0, 6)}\n${pngB64.slice(6)} `, description: '图二' }
+              ]
+            }
+          },
+          {
+            type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+            metadata: { createdAt: '2026-12-17T08:00:05Z' },
+            plannerResponse: { response: '已收到第一轮' }
+          },
+          {
+            type: 'CORTEX_STEP_TYPE_USER_INPUT',
+            metadata: { createdAt: '2026-12-17T08:01:00Z' },
+            userInput: {
+              items: [],
+              media: Array.from({ length: 10 }, (_, i) => ({
+                mimeType: 'image/x-ms-bmp',
+                inlineData: pureImgB64,
+                description: `纯图-${i + 1}`
+              }))
+            }
+          },
+          {
+            type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+            metadata: { createdAt: '2026-12-17T08:01:05Z' },
+            plannerResponse: { response: '已收到纯图' }
+          }
+        ]
+      }
+    },
+    [cidBad]: {
+      status: 'CASCADE_RUN_STATUS_IDLE',
+      trajectory: {
+        steps: [
+          {
+            type: 'CORTEX_STEP_TYPE_USER_INPUT',
+            userInput: {
+              items: [{ text: '坏图测试' }],
+              media: [{ mimeType: 'image/png', inlineData: '!!!not-valid-base64!!!' }]
+            }
+          }
+        ]
+      }
+    }
+  }
+
+  const server = http.createServer((req, res) => {
+    const chunks = []
+    req.on('data', c => chunks.push(c))
+    req.on('end', () => {
+      let body = {}
+      try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')) } catch {}
+      if (req.url?.endsWith('/GetAllCascadeTrajectories')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ trajectorySummaries: {} }))
+        return
+      }
+      if (req.url?.endsWith('/GetCascadeTrajectory')) {
+        const id = body.cascadeId
+        if (id in trajCalls) trajCalls[id]++
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify(trajectories[id] || {}))
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => server.close())
+  const port = server.address().port
+
+  const agyDir = join(home, 'antigravity')
+  mkdirSync(join(agyDir, 'daemon'), { recursive: true })
+  writeFileSync(
+    join(agyDir, 'daemon', 'ls_test.json'),
+    JSON.stringify({ pid: process.pid, httpPort: port, csrfToken: 'test-csrf' })
+  )
+
+  // Prepare conversation_summaries.db + disk transcript_full.jsonl (without any media field, and omitting pure-image step 2)
+  const db = new DatabaseSync(join(agyDir, 'conversation_summaries.db'))
+  db.exec('CREATE TABLE conversation_summaries(conversation_id TEXT, title TEXT, workspace_uris TEXT, last_modified_time TEXT, parent_conversation_id TEXT)')
+  db.prepare('INSERT INTO conversation_summaries VALUES(?,?,?,?,?)').run(cid, '带图会话', '["file:///repo"]', '2026-12-17 08:01:05', null)
+  db.prepare('INSERT INTO conversation_summaries VALUES(?,?,?,?,?)').run(cidBad, '坏图会话', '["file:///repo"]', '2026-12-17 08:02:00', null)
+  db.close()
+
+  const logDir = join(agyDir, 'brain', cid, '.system_generated', 'logs')
+  mkdirSync(logDir, { recursive: true })
+  // Note extra GENERIC step at disk index 2 shifts step 2's disk index to 3 while live event index is 2 (flush-race test)
+  const diskRows = [
+    { step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: '2026-12-17T08:00:00Z', content: '<USER_REQUEST>\n看这两张截图\n</USER_REQUEST>' },
+    { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-17T08:00:05Z', content: '已收到第一轮' },
+    { step_index: 1, type: 'GENERIC', status: 'DONE', created_at: '2026-12-17T08:00:06Z', content: 'tool done' },
+    { step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-17T08:01:05Z', content: '已收到纯图' }
+  ]
+  writeFileSync(join(logDir, 'transcript_full.jsonl'), diskRows.map(r => JSON.stringify(r)).join('\n') + '\n')
+
+  const badLogDir = join(agyDir, 'brain', cidBad, '.system_generated', 'logs')
+  mkdirSync(badLogDir, { recursive: true })
+  writeFileSync(
+    join(badLogDir, 'transcript_full.jsonl'),
+    JSON.stringify({ step_index: 0, type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\n坏图测试\n</USER_REQUEST>' }) + '\n'
+  )
+
+  // Spawn host.mjs in --daemon mode to verify both C-P1-1 merge/fallback and C-P2-1 2s trajectory cache
+  const proc = spawn(process.execPath, ['--no-warnings', worker, '--daemon'], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    env: { ...process.env, HOME: home, ANTIGRAVITY_GEMINI_DIR: home, DSH_HOME: home, CODEX_HOME: home, CLAUDE_CONFIG_DIR: home }
+  })
+  t.after(() => proc.kill())
+
+  let buf = ''
+  const pending = new Map()
+  let readyResolve
+  const readyP = new Promise(r => { readyResolve = r })
+  proc.stdout.on('data', chunk => {
+    buf += chunk.toString('utf8')
+    let nl = buf.indexOf('\n')
+    while (nl >= 0) {
+      const line = buf.slice(0, nl).trim()
+      buf = buf.slice(nl + 1)
+      if (line) {
+        const msg = JSON.parse(line)
+        if (msg.ready) readyResolve()
+        else if (pending.has(msg.id)) {
+          const { resolve, reject } = pending.get(msg.id)
+          pending.delete(msg.id)
+          if (msg.ok) resolve(msg.value)
+          else reject(new Error(msg.error))
+        }
+      }
+      nl = buf.indexOf('\n')
+    }
+  })
+  await readyP
+
+  let nextId = 1
+  const call = req => new Promise((resolve, reject) => {
+    const id = nextId++
+    pending.set(id, { resolve, reject })
+    proc.stdin.write(JSON.stringify({ id, req }) + '\n')
+  })
+
+  // 1. Disk history merges step 0 images AND inserts missing pure-image step 2 (capped at 8 images)
+  const hist = await call({ op: 'history', agent: 'Antigravity', id: `antigravity:${cid}` })
+  assert.equal(hist.items.length, 5)
+  assert.equal(hist.items[0].kind, 'user')
+  assert.equal(hist.items[0].text.trim(), '看这两张截图')
+  assert.deepEqual(hist.items[0].images, [
+    { name: '图一', index: 0, part: 0 },
+    { name: '图二', index: 0, part: 1 }
+  ])
+  assert.equal(hist.items[0]._agyStepIdx, undefined)
+
+  // Missing pure-image step 2 inserted right before step 3 at index 3, capped to 8 items
+  assert.equal(hist.items[3].kind, 'user')
+  assert.equal(hist.items[3].text, '图片附件')
+  assert.equal(hist.items[3].images.length, 8)
+  assert.equal(hist.items[3].images[0].index, 3)
+  assert.equal(hist.items[3].images[0].part, 0)
+
+  // 2. op=image resolves step 0 parts with MIME alias normalization and data-URL/whitespace stripping
+  const img0 = await call({ op: 'image', agent: 'Antigravity', id: `antigravity:${cid}`, index: 0, part: 0 })
+  assert.deepEqual(img0, { data: jpgB64, mediaType: 'image/jpeg' })
+  const img1 = await call({ op: 'image', agent: 'Antigravity', id: `antigravity:${cid}`, index: 0, part: 1 })
+  assert.deepEqual(img1, { data: pngB64, mediaType: 'image/png' })
+
+  // 3. op=image resolves inserted pure-image step at disk index 3 (normalizing image/x-ms-bmp -> image/bmp)
+  const imgPure = await call({ op: 'image', agent: 'Antigravity', id: `antigravity:${cid}`, index: 3, part: 0 })
+  assert.deepEqual(imgPure, { data: pureImgB64, mediaType: 'image/bmp' })
+
+  // 4. Flush-race fallback: pre-flush live index 2 (now disk GENERIC tool result) resolves step 2's image via live trajectory
+  const imgRace = await call({ op: 'image', agent: 'Antigravity', id: `antigravity:${cid}`, index: 2, part: 0 })
+  assert.deepEqual(imgRace, { data: pureImgB64, mediaType: 'image/bmp' })
+
+  // 5. Short-TTL trajectory cache prevented duplicate GetCascadeTrajectory RPCs across history + 4 image reads
+  assert.equal(trajCalls[cid], 1)
+
+  // 6. Invalid base64 charset is rejected cleanly on op=image
+  await assert.rejects(
+    call({ op: 'image', agent: 'Antigravity', id: `antigravity:${cidBad}`, index: 0, part: 0 }),
+    /此图片字节未保存在原生记录中/
+  )
+})
+
+test('Antigravity disk transcript degrades silently when language_server is unavailable', async t => {
+  const { DatabaseSync } = await import('node:sqlite')
+  const home = mkdtempSync(join(tmpdir(), 'harnessdesk-agy-offline-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const agyDir = join(home, 'antigravity')
+  mkdirSync(agyDir, { recursive: true })
+  const cid = 'cid-offline-1'
+  const db = new DatabaseSync(join(agyDir, 'conversation_summaries.db'))
+  db.exec('CREATE TABLE conversation_summaries(conversation_id TEXT, title TEXT, workspace_uris TEXT, last_modified_time TEXT, parent_conversation_id TEXT)')
+  db.prepare('INSERT INTO conversation_summaries VALUES(?,?,?,?,?)').run(cid, '离线会话', '["file:///repo"]', '2026-12-17 09:00:00', null)
+  db.close()
+  const logDir = join(agyDir, 'brain', cid, '.system_generated', 'logs')
+  mkdirSync(logDir, { recursive: true })
+  writeFileSync(
+    join(logDir, 'transcript_full.jsonl'),
+    [
+      { step_index: 0, type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\n离线消息\n</USER_REQUEST>' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', content: '离线回复' }
+    ].map(r => JSON.stringify(r)).join('\n') + '\n'
+  )
+  const hist = JSON.parse(execFileSync(
+    process.execPath,
+    ['--no-warnings', worker, Buffer.from(JSON.stringify({ op: 'history', agent: 'Antigravity', id: `antigravity:${cid}` })).toString('base64')],
+    { env: { ...process.env, HOME: home, ANTIGRAVITY_GEMINI_DIR: home, DSH_HOME: home, CODEX_HOME: home, CLAUDE_CONFIG_DIR: home } }
+  ))
+  assert.deepEqual(hist.items.map(x => [x.kind, x.text.trim()]), [['user', '离线消息'], ['assistant', '离线回复']])
+})

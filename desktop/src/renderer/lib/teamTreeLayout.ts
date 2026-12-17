@@ -54,6 +54,8 @@ export interface SubtreeSummary {
   subtreeRunning: number
   /** Number of pending-question descendants strictly below this node in the full tree */
   subtreeQuestions: number
+  /** Max normalized epoch ms activity timestamp across this node and all its descendants */
+  subtreeLastActiveAt: number
 }
 
 export interface PositionedTreeNode extends SubtreeSummary {
@@ -78,6 +80,8 @@ export interface PositionedTreeNode extends SubtreeSummary {
   onActivePath: boolean
   /** Latest recorded dispatch targeting this node */
   latestDispatch: TeamDispatch | null
+  /** Normalized epoch ms of this node's own most recent activity */
+  lastActiveAt: number
   x: number
   y: number
   width: number
@@ -121,6 +125,11 @@ export interface TeamTreeLayoutParams {
   searchQuery?: string
   layout?: TreeLayoutOptions
   /**
+   * Optional per-node latest session/transition activity timestamps (seconds or ms; normalized via normalizeEpochMs).
+   * Used together with team.dispatches and node.addedAt for LRU recency sorting.
+   */
+  sessionUpdatedAtByKey?: ReadonlyMap<string, number> | Readonly<Record<string, number>>
+  /**
    * When set and computed tree height exceeds this threshold (e.g. inline max-h-[220px]),
    * anchor L0 Lead near the top (aligned with the first visible L1 branch, clamped into the upper viewport)
    * instead of vertically centered mid-tree.
@@ -145,6 +154,15 @@ export interface TeamTreeLayoutResult {
 
 function clamp(val: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, val))
+}
+
+/**
+ * Normalizes Unix timestamps in either seconds or milliseconds to milliseconds.
+ * Invalid, non-finite, or non-positive values return 0.
+ */
+export function normalizeEpochMs(ts: number | null | undefined): number {
+  if (typeof ts !== 'number' || !Number.isFinite(ts) || ts <= 0) return 0
+  return ts < 1e12 ? ts * 1000 : ts
 }
 
 /**
@@ -218,6 +236,7 @@ export function computeAdaptiveCompactOptions(
 interface NormalizedTree {
   rootKey: string | null
   byKey: Map<string, TeamNode>
+  originalIndexByKey: Map<string, number>
   childrenByKey: Map<string, string[]>
   parentByKey: Map<string, string | null>
   depthByKey: Map<string, number>
@@ -228,10 +247,12 @@ interface NormalizedTree {
 function normalizeTeamTree(team: Pick<AgentTeam, 'rootKey' | 'nodes'>): NormalizedTree {
   const rawNodes = Array.isArray(team.nodes) ? team.nodes : []
   const byKey = new Map<string, TeamNode>()
+  const originalIndexByKey = new Map<string, number>()
   const orderedKeys: string[] = []
   for (const n of rawNodes) {
     if (!n || !n.sessionKey || byKey.has(n.sessionKey)) continue
     byKey.set(n.sessionKey, n)
+    originalIndexByKey.set(n.sessionKey, orderedKeys.length)
     orderedKeys.push(n.sessionKey)
   }
 
@@ -239,6 +260,7 @@ function normalizeTeamTree(team: Pick<AgentTeam, 'rootKey' | 'nodes'>): Normaliz
     return {
       rootKey: null,
       byKey,
+      originalIndexByKey,
       childrenByKey: new Map(),
       parentByKey: new Map(),
       depthByKey: new Map(),
@@ -299,6 +321,7 @@ function normalizeTeamTree(team: Pick<AgentTeam, 'rootKey' | 'nodes'>): Normaliz
   return {
     rootKey,
     byKey,
+    originalIndexByKey,
     childrenByKey,
     parentByKey,
     depthByKey,
@@ -349,6 +372,7 @@ export function layoutTeamTree(
     filter = 'all',
     searchQuery = '',
     layout: layoutOverrides,
+    sessionUpdatedAtByKey,
     anchorRootTopThreshold
   } = params
 
@@ -381,39 +405,117 @@ export function layoutTeamTree(
     }
   }
 
-  // Index latest dispatch per target sessionKey (O(D))
+  // Index latest dispatch per target sessionKey & per-node dispatch activity timestamps (O(D))
   const latestDispatchByKey = new Map<string, TeamDispatch>()
+  const dispatchActivityByKey = new Map<string, number>()
   for (const d of team.dispatches || []) {
-    if (!d || !d.toKey) continue
-    const prev = latestDispatchByKey.get(d.toKey)
-    if (!prev || d.startedAt >= prev.startedAt) {
-      latestDispatchByKey.set(d.toKey, d)
+    if (!d) continue
+    const startedMs = normalizeEpochMs(d.startedAt)
+    const finishedMs = normalizeEpochMs(d.finishedAt)
+    const activityMs = Math.max(finishedMs, startedMs)
+
+    if (d.toKey) {
+      const prev = latestDispatchByKey.get(d.toKey)
+      if (!prev || startedMs >= normalizeEpochMs(prev.startedAt)) {
+        latestDispatchByKey.set(d.toKey, d)
+      }
+      if (activityMs > (dispatchActivityByKey.get(d.toKey) || 0)) {
+        dispatchActivityByKey.set(d.toKey, activityMs)
+      }
+    }
+    if (d.fromKey && activityMs > (dispatchActivityByKey.get(d.fromKey) || 0)) {
+      dispatchActivityByKey.set(d.fromKey, activityMs)
     }
   }
 
-  // Full-tree bottom-up subtree summary (O(N))
-  const subtreeMap = new Map<string, SubtreeSummary>()
-  const runningKeysOrdered: string[] = []
-  const questionKeysOrdered: string[] = []
-  for (const k of tree.dfsOrder) {
-    if (runningKeys.has(k)) runningKeysOrdered.push(k)
-    if (pendingQuestionKeys.has(k)) questionKeysOrdered.push(k)
+  const readSessionUpdatedAt = (k: string): number => {
+    if (!sessionUpdatedAtByKey) return 0
+    if (sessionUpdatedAtByKey instanceof Map) {
+      return normalizeEpochMs(sessionUpdatedAtByKey.get(k))
+    }
+    return normalizeEpochMs((sessionUpdatedAtByKey as Readonly<Record<string, number>>)[k])
   }
 
-  // Post-order traversal via reverse DFS order (since parents always precede children in pre-order)
+  const lastActiveAtByKey = new Map<string, number>()
+  for (const k of tree.dfsOrder) {
+    const node = tree.byKey.get(k)!
+    const ts = Math.max(
+      dispatchActivityByKey.get(k) || 0,
+      readSessionUpdatedAt(k),
+      normalizeEpochMs(node.addedAt)
+    )
+    lastActiveAtByKey.set(k, ts)
+  }
+
+  // Full-tree bottom-up subtree summary (O(N)) including upward LRU timestamp bubbling
+  const subtreeMap = new Map<string, SubtreeSummary>()
   for (let i = tree.dfsOrder.length - 1; i >= 0; i--) {
     const k = tree.dfsOrder[i]
     const kids = tree.childrenByKey.get(k) || []
     let subtreeTotal = 0
     let subtreeRunning = 0
     let subtreeQuestions = 0
+    let subtreeLastActiveAt = lastActiveAtByKey.get(k) || 0
     for (const ck of kids) {
-      const cSum = subtreeMap.get(ck) || { subtreeTotal: 0, subtreeRunning: 0, subtreeQuestions: 0 }
+      const cSum = subtreeMap.get(ck) || {
+        subtreeTotal: 0,
+        subtreeRunning: 0,
+        subtreeQuestions: 0,
+        subtreeLastActiveAt: 0
+      }
       subtreeTotal += 1 + cSum.subtreeTotal
       subtreeRunning += (runningKeys.has(ck) ? 1 : 0) + cSum.subtreeRunning
       subtreeQuestions += (pendingQuestionKeys.has(ck) ? 1 : 0) + cSum.subtreeQuestions
+      if (cSum.subtreeLastActiveAt > subtreeLastActiveAt) {
+        subtreeLastActiveAt = cSum.subtreeLastActiveAt
+      }
     }
-    subtreeMap.set(k, { subtreeTotal, subtreeRunning, subtreeQuestions })
+    subtreeMap.set(k, { subtreeTotal, subtreeRunning, subtreeQuestions, subtreeLastActiveAt })
+  }
+
+  // Sort siblings under every parent:
+  // 1) Running branch first (self or descendant running)
+  // 2) Pending-question branch next (self or descendant awaiting answer)
+  // 3) Most recently active subtree first (LRU descending)
+  // 4) Original insertion index ascending (stable tie-breaker; never depends on selectedKey)
+  const compareSiblings = (a: string, b: string): number => {
+    const aSub = subtreeMap.get(a)!
+    const bSub = subtreeMap.get(b)!
+    const aRun = runningKeys.has(a) || aSub.subtreeRunning > 0 ? 1 : 0
+    const bRun = runningKeys.has(b) || bSub.subtreeRunning > 0 ? 1 : 0
+    if (aRun !== bRun) return bRun - aRun
+
+    const aQ = pendingQuestionKeys.has(a) || aSub.subtreeQuestions > 0 ? 1 : 0
+    const bQ = pendingQuestionKeys.has(b) || bSub.subtreeQuestions > 0 ? 1 : 0
+    if (aQ !== bQ) return bQ - aQ
+
+    if (aSub.subtreeLastActiveAt !== bSub.subtreeLastActiveAt) {
+      return bSub.subtreeLastActiveAt - aSub.subtreeLastActiveAt
+    }
+    return (tree.originalIndexByKey.get(a) ?? 0) - (tree.originalIndexByKey.get(b) ?? 0)
+  }
+
+  for (const k of tree.dfsOrder) {
+    const kids = tree.childrenByKey.get(k)
+    if (kids && kids.length > 1) {
+      kids.sort(compareSiblings)
+    }
+  }
+
+  // Rebuild DFS pre-order from sorted children so stats, flatRows, and visual coordinates stay 100% consistent
+  const sortedDfsOrder: string[] = []
+  const buildSortedDfs = (k: string): void => {
+    sortedDfsOrder.push(k)
+    const kids = tree.childrenByKey.get(k) || []
+    for (const ck of kids) buildSortedDfs(ck)
+  }
+  buildSortedDfs(tree.rootKey)
+
+  const runningKeysOrdered: string[] = []
+  const questionKeysOrdered: string[] = []
+  for (const k of sortedDfsOrder) {
+    if (runningKeys.has(k)) runningKeysOrdered.push(k)
+    if (pendingQuestionKeys.has(k)) questionKeysOrdered.push(k)
   }
 
   // Active ancestor chain from root -> selectedKey
@@ -445,11 +547,11 @@ export function layoutTeamTree(
   const keepKey = new Set<string>()
   let matchedCount = 0
   if (!filteringActive) {
-    for (const k of tree.dfsOrder) keepKey.add(k)
-    matchedCount = tree.dfsOrder.length
+    for (const k of sortedDfsOrder) keepKey.add(k)
+    matchedCount = sortedDfsOrder.length
   } else {
-    for (let i = tree.dfsOrder.length - 1; i >= 0; i--) {
-      const k = tree.dfsOrder[i]
+    for (let i = sortedDfsOrder.length - 1; i >= 0; i--) {
+      const k = sortedDfsOrder[i]
       const selfMatched = matchesSelf(k)
       if (selfMatched) matchedCount += 1
       const kids = tree.childrenByKey.get(k) || []
@@ -535,7 +637,12 @@ export function layoutTeamTree(
     const y = posY.get(k) ?? cfg.padY
     const w = widthForDepth(depth)
     const h = cfg.nodeHeight
-    const sub = subtreeMap.get(k) || { subtreeTotal: 0, subtreeRunning: 0, subtreeQuestions: 0 }
+    const sub = subtreeMap.get(k) || {
+      subtreeTotal: 0,
+      subtreeRunning: 0,
+      subtreeQuestions: 0,
+      subtreeLastActiveAt: 0
+    }
     const directKids = tree.childrenByKey.get(k) || []
     const visibleKids = visibleChildrenMap.get(k) || []
 
@@ -552,9 +659,11 @@ export function layoutTeamTree(
       isSelected: k === selectedKey,
       onActivePath: activePathNodeKeys.has(k),
       latestDispatch: latestDispatchByKey.get(k) || null,
+      lastActiveAt: lastActiveAtByKey.get(k) || 0,
       subtreeTotal: sub.subtreeTotal,
       subtreeRunning: sub.subtreeRunning,
       subtreeQuestions: sub.subtreeQuestions,
+      subtreeLastActiveAt: sub.subtreeLastActiveAt,
       x,
       y,
       width: w,

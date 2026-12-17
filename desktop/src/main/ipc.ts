@@ -356,7 +356,9 @@ export function registerIpcHandlers(
       if (params.files && params.files.length > 0) req.files = params.files
       if (params.options && Object.values(params.options).some(Boolean)) req.options = params.options
       if (params.expectedTurnId) req.expectedTurnId = params.expectedTurnId
-      const res = await pool.liveChannel(params.host).call(req, params.files?.length ? 90_000 : 45_000)
+      const res = await pool
+        .liveChannel(params.host)
+        .call(req, params.files?.length || params.images?.length ? 90_000 : 45_000)
       const cached = store.getCachedSessions().find((s) => s.host === params.host && s.agent === params.agent && s.id === params.id)
       watcher.observe(
         cached || {
@@ -392,6 +394,7 @@ export function registerIpcHandlers(
         agent: string
         project: string
         text: string
+        images?: Array<{ name: string; mediaType: string; data: string }>
         files?: Array<{ name: string; mediaType: string; size?: number; data: string }>
         options?: Record<string, string>
       }
@@ -403,6 +406,7 @@ export function registerIpcHandlers(
         text: params.text,
         localDesktop: false
       }
+      if (params.images && params.images.length > 0) req.images = params.images
       if (params.files && params.files.length > 0) req.files = params.files
       if (params.options && Object.keys(params.options).length) req.options = params.options
       return pool.liveChannel(params.host).call(req, 200_000)

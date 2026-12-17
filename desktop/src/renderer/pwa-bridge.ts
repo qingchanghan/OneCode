@@ -667,6 +667,7 @@ export function installPwaBridge(): void {
         agent: p.agent,
         project: p.project,
         text: p.text || '',
+        ...(p.images && p.images.length ? { images: p.images } : {}),
         ...(p.files && p.files.length ? { files: p.files } : {}),
         ...(p.options ? { options: p.options } : {})
       }),

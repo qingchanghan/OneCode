@@ -572,5 +572,256 @@ class ClaudeCodeDetachedAndZombieTest(unittest.TestCase):
             asyncio.run(run())
 
 
+class AntigravityImageSendTest(unittest.TestCase):
+    PNG_BYTES = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01"
+    JPEG_BYTES = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00"
+    WEBP_BYTES = b"RIFF\x18\x00\x00\x00WEBPVP8 \x0c\x00\x00\x00"
+    GIF_BYTES = b"GIF89a\x01\x00\x01\x00\x80\x00\x00"
+
+    def _b64(self, raw):
+        import base64
+        return base64.b64encode(raw).decode("ascii")
+
+    def _recording_rpc_client(self, extra_responses=None):
+        calls = []
+        responses = {
+            "GetUserStatus": {
+                "userStatus": {
+                    "cascadeModelConfigData": {
+                        "defaultOverrideModelConfig": {"modelOrAlias": {"model": "MODEL_GEMINI_HIGH"}},
+                        "clientModelConfigs": [
+                            {"label": "Gemini 4 Neon (High)", "modelOrAlias": {"model": "MODEL_GEMINI_HIGH"}},
+                        ],
+                    }
+                }
+            },
+            "StartCascade": {"cascadeId": "cid-new-img"},
+            "GetCascadeTrajectory": {"trajectory": {"steps": [], "generatorMetadata": []}},
+            "SendUserCascadeMessage": {},
+        }
+        if extra_responses:
+            responses.update(extra_responses)
+
+        async def _client(reuse_http=False):
+            async def rpc(method, body=None, timeout=15):
+                calls.append((method, body, timeout))
+                val = responses.get(method)
+                if isinstance(val, Exception):
+                    raise val
+                return val if val is not None else {}
+
+            return rpc, None, False
+
+        return _client, calls
+
+    def test_send_and_steer_emit_proto_media_with_multiple_images(self):
+        client, calls = self._recording_rpc_client()
+        png_b64 = self._b64(self.PNG_BYTES)
+        jpg_b64 = self._b64(self.JPEG_BYTES)
+        webp_b64 = self._b64(self.WEBP_BYTES)
+
+        with patch.object(live, "_agy_rpc_client", side_effect=client):
+            res_send = asyncio.run(live.antigravity({
+                "op": "send",
+                "agent": "Antigravity",
+                "id": "antigravity:cid-123",
+                "text": "请看这两张截图",
+                "images": [
+                    {"name": "shot1.png", "mediaType": "image/png", "data": png_b64},
+                    {"name": "shot2.jpg", "mediaType": "image/jpeg", "data": jpg_b64},
+                ],
+            }))
+            res_steer = asyncio.run(live.antigravity({
+                "op": "steer",
+                "agent": "Antigravity",
+                "id": "antigravity:cid-123",
+                "text": "",
+                "images": [
+                    {"name": "shot3.webp", "mediaType": "image/webp", "data": webp_b64},
+                ],
+            }))
+
+        self.assertEqual(res_send, {"accepted": True})
+        self.assertEqual(res_steer, {"accepted": True})
+        send_calls = [b for m, b, _ in calls if m == "SendUserCascadeMessage"]
+        self.assertEqual(len(send_calls), 2)
+
+        first = send_calls[0]
+        self.assertEqual(first["cascadeId"], "cid-123")
+        self.assertEqual(first["items"], [{"text": "请看这两张截图"}])
+        self.assertNotIn("images", first)
+        self.assertEqual(first["media"], [
+            {"mimeType": "image/png", "inlineData": png_b64},
+            {"mimeType": "image/jpeg", "inlineData": jpg_b64},
+        ])
+        for entry in first["media"]:
+            self.assertNotIn("base64Data", entry)
+
+        second = send_calls[1]
+        self.assertEqual(second["items"], [])
+        self.assertEqual(second["media"], [
+            {"mimeType": "image/webp", "inlineData": webp_b64},
+        ])
+
+    def test_create_with_text_and_images_image_only_and_empty(self):
+        client, calls = self._recording_rpc_client()
+        png_b64 = self._b64(self.PNG_BYTES)
+        gif_b64 = self._b64(self.GIF_BYTES)
+
+        with tempfile.TemporaryDirectory() as td, patch.object(live, "_agy_rpc_client", side_effect=client):
+            # 1. create with text + multiple images
+            created1 = asyncio.run(live.antigravity({
+                "op": "create",
+                "agent": "Antigravity",
+                "project": td,
+                "text": "分析截图报错",
+                "images": [
+                    {"name": "a.png", "mediaType": "image/png", "data": png_b64},
+                    {"name": "b.gif", "mediaType": "image/gif", "data": gif_b64},
+                ],
+            }))
+            # 2. create with image only (no text)
+            created2 = asyncio.run(live.antigravity({
+                "op": "create",
+                "agent": "Antigravity",
+                "project": td,
+                "text": "",
+                "images": [{"name": "only.png", "mediaType": "image/png", "data": png_b64}],
+            }))
+            # 3. create with neither text nor images does not send initial message
+            created3 = asyncio.run(live.antigravity({
+                "op": "create",
+                "agent": "Antigravity",
+                "project": td,
+                "text": "",
+                "images": [],
+                "options": {"permission": "workspace-write"},
+            }))
+
+        self.assertEqual(created1["id"], "antigravity:cid-new-img")
+        self.assertEqual(created2["id"], "antigravity:cid-new-img")
+        self.assertEqual(created3["id"], "antigravity:cid-new-img")
+        send_calls = [b for m, b, _ in calls if m == "SendUserCascadeMessage"]
+        self.assertEqual(len(send_calls), 2)
+        self.assertEqual(send_calls[0]["items"], [{"text": "分析截图报错"}])
+        self.assertEqual(send_calls[0]["media"], [
+            {"mimeType": "image/png", "inlineData": png_b64},
+            {"mimeType": "image/gif", "inlineData": gif_b64},
+        ])
+        self.assertEqual(send_calls[1]["items"], [])
+        self.assertEqual(send_calls[1]["media"], [
+            {"mimeType": "image/png", "inlineData": png_b64},
+        ])
+        # Clean up stored pending permission for cid-new-img
+        self.assertEqual(live._agy_pending_perm("cid-new-img", pop=True), "workspace-write")
+
+    def test_data_url_stripping_mime_normalization_and_magic_sniffing(self):
+        client, calls = self._recording_rpc_client()
+        png_b64 = self._b64(self.PNG_BYTES)
+        jpg_b64 = self._b64(self.JPEG_BYTES)
+        # Wrapped with data URL + whitespace/newlines and omitted mediaType; plus JPEG mislabeled as image/png
+        wrapped_png = f"  data:IMAGE/PNG;base64,{png_b64[:8]}\n{png_b64[8:]}  "
+        mislabeled_jpg = f"data:image/jpg;charset=utf-8;base64,{jpg_b64}"
+
+        with patch.object(live, "_agy_rpc_client", side_effect=client):
+            asyncio.run(live.antigravity({
+                "op": "send",
+                "agent": "Antigravity",
+                "id": "antigravity:cid-norm",
+                "text": "check mime",
+                "images": [
+                    {"data": wrapped_png},
+                    {"mediaType": "image/png", "data": mislabeled_jpg},
+                    {"mediaType": "image/jpg; charset=binary", "data": self._b64(b"synthetic-img")},
+                ],
+            }))
+
+        send_body = [b for m, b, _ in calls if m == "SendUserCascadeMessage"][0]
+        self.assertEqual(send_body["media"], [
+            {"mimeType": "image/png", "inlineData": png_b64},
+            {"mimeType": "image/jpeg", "inlineData": jpg_b64},
+            {"mimeType": "image/jpeg", "inlineData": self._b64(b"synthetic-img")},
+        ])
+
+    def test_empty_image_degradation_and_invalid_image_rejection(self):
+        client, calls = self._recording_rpc_client()
+
+        with tempfile.TemporaryDirectory() as td, patch.object(live, "_agy_rpc_client", side_effect=client):
+            # Empty/placeholder image dicts with valid text degrade cleanly without sending `media`
+            asyncio.run(live.antigravity({
+                "op": "send",
+                "agent": "Antigravity",
+                "id": "antigravity:cid-empty",
+                "text": "纯文本兜底",
+                "images": [
+                    {},
+                    {"name": "empty.png", "mediaType": "image/png", "data": ""},
+                    {"name": "empty-url.png", "data": "data:image/png;base64,   "},
+                ],
+            }))
+
+            # Empty images + empty text must raise NativeError
+            with self.assertRaises(live.NativeError):
+                asyncio.run(live.antigravity({
+                    "op": "send",
+                    "agent": "Antigravity",
+                    "id": "antigravity:cid-empty",
+                    "text": "   ",
+                    "images": [{"mediaType": "image/png", "data": ""}],
+                }))
+
+            # Invalid base64 on create must fail BEFORE StartCascade
+            calls_before = len(calls)
+            with self.assertRaises(live.NativeError):
+                asyncio.run(live.antigravity({
+                    "op": "create",
+                    "agent": "Antigravity",
+                    "project": td,
+                    "text": "bad img",
+                    "images": [{"mediaType": "image/png", "data": "!!!not-base64!!!"}],
+                }))
+            self.assertEqual(len(calls), calls_before)
+
+            # Unsupported non-image MIME with non-image bytes must raise NativeError
+            with self.assertRaises(live.NativeError):
+                live._agy_build_media([{"mediaType": "application/pdf", "data": self._b64(b"%PDF-1.7")}])
+
+            # More than 8 images must raise NativeError
+            with self.assertRaises(live.NativeError):
+                live._agy_build_media([{"mediaType": "image/png", "data": self._b64(self.PNG_BYTES)}] * 9)
+
+            # Raw input exceeding 16 MiB must be rejected before regex cleaning
+            with self.assertRaises(live.NativeError) as big_ctx:
+                live._agy_build_media([{"mediaType": "image/png", "data": "A" * (16 * 1024 * 1024 + 1)}])
+            self.assertIn("过大", str(big_ctx.exception))
+
+        send_calls = [b for m, b, _ in calls if m == "SendUserCascadeMessage"]
+        self.assertEqual(len(send_calls), 1)
+        self.assertEqual(send_calls[0]["items"], [{"text": "纯文本兜底"}])
+        self.assertNotIn("media", send_calls[0])
+        self.assertNotIn("images", send_calls[0])
+
+    def test_codex_and_dsh_message_parts_unchanged(self):
+        png_b64 = self._b64(self.PNG_BYTES)
+        codex_parts = live.message_parts({
+            "agent": "Codex",
+            "text": "hi",
+            "images": [{"name": "a.png", "mediaType": "image/png", "data": png_b64}],
+        })
+        self.assertEqual(codex_parts, [
+            {"type": "text", "text": "hi"},
+            {"type": "image", "url": "data:image/png;base64," + png_b64},
+        ])
+        dsh_parts = live.message_parts({
+            "agent": "DeepSeek Harness",
+            "text": "hi",
+            "images": [{"name": "a.png", "mediaType": "image/png", "data": png_b64}],
+        })
+        self.assertEqual(dsh_parts, [
+            {"type": "text", "text": "hi"},
+            {"type": "image", "mediaType": "image/png", "data": png_b64, "name": "a.png"},
+        ])
+
+
 if __name__ == "__main__":
     unittest.main()
