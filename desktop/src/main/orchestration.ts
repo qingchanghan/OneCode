@@ -1,3 +1,4 @@
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -80,21 +81,35 @@ function runProcess(cmd: string, args: string[], stdinText: string, timeoutMs = 
 }
 
 export class TeamManager {
-  private syncedHosts = new Set<string>()
+  private syncedHostHashes = new Map<string, string>()
 
   constructor(private settings: SettingsStore) {}
 
+  private computeLocalEngineBundle(): { hash: string; bundle: Record<string, string> } {
+    const engineDir = resolveEngineDir()
+    const files = ['orch.py', 'live.py', 'host.mjs', 'claude_meter.py', 'rthprice.py']
+    const bundle: Record<string, string> = {}
+    const hasher = crypto.createHash('sha256')
+    for (const name of files) {
+      const p = path.join(engineDir, name)
+      hasher.update(name + '\0')
+      if (fs.existsSync(p)) {
+        const content = fs.readFileSync(p, 'utf8')
+        bundle[name] = content
+        hasher.update(content)
+      } else {
+        hasher.update('<missing>')
+      }
+    }
+    return { hash: hasher.digest('hex').slice(0, 16), bundle }
+  }
+
   private async ensureRemoteEngine(host: string): Promise<string> {
     if (host === 'local') return path.join(resolveEngineDir(), 'orch.py')
-    if (!this.syncedHosts.has(host)) {
-      const engineDir = resolveEngineDir()
-      const files = ['orch.py', 'live.py', 'host.mjs', 'claude_meter.py', 'rthprice.py']
-      const bundle: Record<string, string> = {}
-      for (const name of files) {
-        const p = path.join(engineDir, name)
-        if (fs.existsSync(p)) {
-          bundle[name] = fs.readFileSync(p, 'utf8')
-        }
+    const { hash, bundle } = this.computeLocalEngineBundle()
+    if (this.syncedHostHashes.get(host) !== hash) {
+      if (Object.keys(bundle).length === 0 || Object.values(bundle).some((v) => !v)) {
+        throw new Error('本地引擎文件为空，拒绝覆盖远端引擎')
       }
       const script =
         'python3 -c "import json,os,sys; ' +
@@ -104,16 +119,38 @@ export class TeamManager {
         '  try:\n' +
         '    os.makedirs(c,exist_ok=True); d=c; break\n' +
         '  except OSError: continue\n' +
+        'if not d: raise RuntimeError(\'no writable engine dir\')\n' +
         'b=json.load(sys.stdin)\n' +
-        '[open(os.path.join(d,k),\'w\',encoding=\'utf-8\').write(v) for k,v in b.items()]\n' +
+        'if not isinstance(b,dict) or not b or any(not isinstance(v,str) or not v for v in b.values()):\n' +
+        '  raise RuntimeError(\'empty engine bundle\')\n' +
+        'pairs=[]\n' +
+        'try:\n' +
+        '  for k,v in b.items():\n' +
+        '    tmp=os.path.join(d,f\'.{k}.tmp.{os.getpid()}\')\n' +
+        '    with open(tmp,\'w\',encoding=\'utf-8\') as f: f.write(v)\n' +
+        '    pairs.append((tmp,os.path.join(d,k)))\n' +
+        '  for tmp,dst in pairs:\n' +
+        '    os.replace(tmp,dst)\n' +
+        'except Exception:\n' +
+        '  for tmp,_ in pairs:\n' +
+        '    try:\n' +
+        '      if os.path.exists(tmp): os.unlink(tmp)\n' +
+        '    except OSError: pass\n' +
+        '  raise\n' +
         'print(d)"'
       await runProcess('/usr/bin/ssh', [...sshBaseArgs(host), script], JSON.stringify(bundle), 25_000)
-      this.syncedHosts.add(host)
+      this.syncedHostHashes.set(host, hash)
     }
     return 'orch.py'
   }
 
-  private async callHostAdmin<T>(host: string, op: string, payload: Record<string, unknown> = {}, timeoutMs = 90_000): Promise<T> {
+  private async callHostAdmin<T>(
+    host: string,
+    op: string,
+    payload: Record<string, unknown> = {},
+    timeoutMs = 90_000,
+    allowSoftError = false
+  ): Promise<T> {
     const body = JSON.stringify(payload)
     let raw: string
     if (host === 'local') {
@@ -142,7 +179,7 @@ export class TeamManager {
     }
     const line = raw.split('\n').reverse().find((l) => l.trim().startsWith('{')) || raw
     const parsed = JSON.parse(line) as T & { ok?: boolean; error?: string }
-    if (parsed && parsed.ok === false && parsed.error) {
+    if (parsed && parsed.ok === false && parsed.error && !allowSoftError) {
       throw new Error(parsed.error)
     }
     return parsed
@@ -210,5 +247,34 @@ export class TeamManager {
   async deleteTeam(host: string, teamId: string): Promise<boolean> {
     await this.callHostAdmin(host, 'delete', { teamId }, 20_000)
     return true
+  }
+
+  async reloadHost(
+    host: string,
+    force = false
+  ): Promise<{
+    ok: boolean
+    reloaded?: boolean
+    upgradePending?: boolean
+    error?: string
+    message?: string
+    port?: number
+    codeHash?: string
+    bootId?: string
+  }> {
+    const res = await this.callHostAdmin<{
+      ok: boolean
+      reloaded?: boolean
+      upgradePending?: boolean
+      error?: string
+      message?: string
+      port?: number
+      codeHash?: string
+      bootId?: string
+    }>(host, 'reload', { force }, 35_000, true)
+    if (res && res.ok === false && res.error && !(res.error === 'v1_daemon_busy' && res.upgradePending)) {
+      throw new Error(res.error)
+    }
+    return res
   }
 }

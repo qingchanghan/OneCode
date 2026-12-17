@@ -54,6 +54,7 @@ class AgentTeamEngineTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         os.environ["ONECODE_ORCH_DIR"] = self.tmp.name
         os.environ["ONECODE_ORCH_BIN"] = str(Path(self.tmp.name) / "onecode-orch")
+        os.environ["ONECODE_ORCH_PORT"] = "0"
         import importlib
         import orch
         importlib.reload(orch)
@@ -782,6 +783,48 @@ class AgentTeamEngineTest(unittest.TestCase):
             self.assertEqual(len(raw_t2["nodes"]), 1)
             self.assertEqual(raw_t2["usedTurns"], 0)
 
+            # Detached Claude Code create (`asyncStarted=True`): submit returns sent+dispatchId immediately, /node/wait polls to completion
+            class DetachedCCRuntime(MockRuntime):
+                async def live_call(self, req):
+                    if req.get("op") == "create" and req.get("agent") == "Claude Code":
+                        self.calls.append(req)
+                        sid = req.get("sessionId") or "cc-det-sid"
+                        self.running_map[sid] = True
+                        return {"id": sid, "project": req.get("project") or "/tmp/repo", "asyncStarted": True}
+                    return await super().live_call(req)
+
+            rt3 = DetachedCCRuntime()
+            eng3 = self.orch.TeamEngine(rt3, "http://127.0.0.1:18477", host_label="test-host", state={"version": 1, "webhooks": [], "teams": {}})
+            t3 = await eng3.create_team({
+                "title": "Detached CC Team",
+                "host": "test-host",
+                "lead": {"agent": "DeepSeek Harness", "project": "/tmp/repo"},
+                "allowedAgents": ["Claude Code", "Codex"],
+                "maxTurns": 5,
+            })
+            raw_t3 = eng3.state["teams"][t3["id"]]
+            lead3_tok = raw_t3["nodes"][0]["token"]
+            sp3 = await eng3.node_spawn(lead3_tok, {
+                "alias": "cc-async",
+                "agent": "Claude Code",
+                "brief": "Run detached turn 1",
+                "wait": False,
+            })
+            self.assertTrue(sp3["ok"])
+            self.assertEqual(sp3["initialSend"]["status"], "sent")
+            d3_id = sp3["initialSend"]["dispatchId"]
+            self.assertTrue(d3_id)
+            create_req3 = [c for c in rt3.calls if c.get("op") == "create" and c.get("agent") == "Claude Code"][-1]
+            self.assertTrue(create_req3.get("detached"))
+            self.assertEqual(create_req3.get("sessionId"), sp3["sessionId"])
+            # Now mark detached process finished and verify /node/wait collects replyText
+            rt3.reply_map[sp3["sessionId"]] = "DETACHED_CC_FIRST_TURN_REPLY"
+            rt3.running_map[sp3["sessionId"]] = False
+            w3 = await eng3.node_wait(lead3_tok, {"dispatchId": d3_id, "sliceTimeout": 5})
+            self.assertTrue(w3["ok"])
+            self.assertEqual(w3["status"], "completed")
+            self.assertEqual(w3["replyText"], "DETACHED_CC_FIRST_TURN_REPLY")
+
         asyncio.run(run())
 
     def test_claude_code_spawn_cancelled_and_cascade_rollback(self):
@@ -1133,6 +1176,990 @@ class AgentTeamEngineTest(unittest.TestCase):
                 self.assertFalse(_json.loads(r_missing_file.stdout.decode("utf-8"))["ok"])
 
         asyncio.run(run())
+
+    def test_idempotent_client_request_id_send_spawn_crash_recovery_and_dispatch_retention(self):
+        """P0: clientRequestId dedup (in_flight + committed + post-crash submitting recovery) and active dispatch retention."""
+        async def run():
+            send_started = asyncio.Event()
+            allow_send = asyncio.Event()
+            send_count = {"n": 0}
+            create_count = {"n": 0}
+
+            class ControlledRuntime(MockRuntime):
+                async def live_call(self, req):
+                    if req.get("op") == "send":
+                        send_count["n"] += 1
+                        if "SLOW_DEDUP" in (req.get("text") or ""):
+                            send_started.set()
+                            await allow_send.wait()
+                    elif req.get("op") == "create":
+                        create_count["n"] += 1
+                    return await super().live_call(req)
+
+            rt = ControlledRuntime()
+            eng = self.orch.TeamEngine(rt, "http://127.0.0.1:18477", host_label="test-host", state={"version": 1, "webhooks": [], "teams": {}})
+            team = await eng.create_team({
+                "title": "Dedup Team",
+                "host": "test-host",
+                "lead": {"agent": "DeepSeek Harness", "project": "/tmp/repo"},
+                "maxTurns": 50,
+                "maxDepth": 2,
+                "maxNodes": 8,
+            })
+            raw_team = eng.state["teams"][team["id"]]
+            lead_tok = raw_team["nodes"][0]["token"]
+
+            # 1. Idempotent spawn with clientRequestId
+            create_before = create_count["n"]
+            send_before = send_count["n"]
+            sp1 = await eng.node_spawn(lead_tok, {
+                "alias": "w-dedup",
+                "agent": "Codex",
+                "brief": "Initial brief",
+                "wait": False,
+                "clientRequestId": "req-spawn-1",
+            })
+            sp2 = await eng.node_spawn(lead_tok, {
+                "alias": "w-dedup",
+                "agent": "Codex",
+                "brief": "Initial brief",
+                "wait": False,
+                "clientRequestId": "req-spawn-1",
+            })
+            self.assertTrue(sp1["ok"] and sp2["ok"])
+            self.assertEqual(sp1["sessionId"], sp2["sessionId"])
+            self.assertEqual(sp1["initialSend"]["dispatchId"], sp2["initialSend"]["dispatchId"])
+            self.assertEqual(create_count["n"] - create_before, 1)
+            self.assertEqual(send_count["n"] - send_before, 1)
+            self.assertEqual(raw_team["usedTurns"], 1)
+
+            # 2. Concurrent in_flight send dedup -> retry_submit, then committed cache hit
+            t_slow = asyncio.create_task(eng.node_send(lead_tok, {
+                "alias": "w-dedup",
+                "text": "SLOW_DEDUP task",
+                "wait": False,
+                "clientRequestId": "req-send-slow",
+            }))
+            await send_started.wait()
+            mid_retry = await eng.node_send(lead_tok, {
+                "alias": "w-dedup",
+                "text": "SLOW_DEDUP task",
+                "wait": False,
+                "clientRequestId": "req-send-slow",
+            })
+            self.assertTrue(mid_retry["ok"])
+            self.assertEqual(mid_retry["status"], "retry_submit")
+
+            allow_send.set()
+            r_first = await t_slow
+            r_dup = await eng.node_send(lead_tok, {
+                "alias": "w-dedup",
+                "text": "SLOW_DEDUP task",
+                "wait": False,
+                "clientRequestId": "req-send-slow",
+            })
+            self.assertTrue(r_first["ok"] and r_dup["ok"])
+            self.assertEqual(r_first["dispatchId"], r_dup["dispatchId"])
+            self.assertEqual(raw_team["usedTurns"], 2)
+
+            # 3. Simulated crash mid-live_call("send"): new engine boot sees submitting + changed historySig -> promotes without resending!
+            w_node = next(n for n in raw_team["nodes"] if n["alias"] == "w-dedup")
+            rt.reply_map[w_node["sessionId"]] = "ALREADY_DELIVERED_BEFORE_CRASH"
+            crashed_dispatch = {
+                "id": "d-crash-sub1",
+                "clientRequestId": "req-crash-sub1",
+                "fromAlias": "Lead",
+                "fromKey": raw_team["rootKey"],
+                "toAlias": "w-dedup",
+                "toKey": w_node["sessionKey"],
+                "turn": 3,
+                "isSubagentTurn": False,
+                "text": "crash test",
+                "status": "submitting",
+                "sawRunning": False,
+                "baselineHistorySig": "1::oldbaseline000",
+                "pendingQuestion": None,
+                "replyText": "",
+                "startedAt": self.orch.now_ms(),
+            }
+            raw_team["dispatches"].append(crashed_dispatch)
+            raw_team["requestDedup"]["req-crash-sub1"] = {
+                "op": "send",
+                "status": "in_flight",
+                "bootId": "b-old-dead-boot",
+                "dispatchId": "d-crash-sub1",
+                "createdAt": self.orch.now_ms(),
+            }
+            eng_new = self.orch.TeamEngine(rt, "http://127.0.0.1:18477", host_label="test-host", state=eng.state, boot_id="b-new-boot")
+            send_before_rec = send_count["n"]
+            r_rec = await eng_new.node_send(lead_tok, {
+                "alias": "w-dedup",
+                "text": "crash test",
+                "wait": False,
+                "clientRequestId": "req-crash-sub1",
+            })
+            self.assertTrue(r_rec["ok"])
+            self.assertEqual(r_rec["dispatchId"], "d-crash-sub1")
+            self.assertEqual(send_count["n"], send_before_rec)  # Zero duplicate live_call("send")!
+
+            # 4. Active dispatch retention: adding 45 terminal dispatches must NEVER evict active running/question dispatches
+            active_id = r_first["dispatchId"]
+            for i in range(45):
+                raw_team["dispatches"].append({
+                    "id": f"d-term-{i}",
+                    "fromAlias": "Lead",
+                    "fromKey": raw_team["rootKey"],
+                    "toAlias": "w-dedup",
+                    "toKey": w_node["sessionKey"],
+                    "turn": i + 10,
+                    "status": "completed",
+                    "replyText": f"full reply {i}",
+                    "replySummary": f"summary {i}",
+                    "startedAt": self.orch.now_ms(),
+                    "finishedAt": self.orch.now_ms(),
+                })
+            eng_new._trim_dispatches(raw_team)
+            kept_ids = {d["id"] for d in raw_team["dispatches"]}
+            self.assertIn(active_id, kept_ids)
+            term_kept = [d for d in raw_team["dispatches"] if d.get("status") == "completed"]
+            self.assertEqual(len(term_kept), 40)
+            # Older terminal records beyond latest 20 have replyText stripped while keeping replySummary
+            self.assertNotIn("replyText", term_kept[0])
+            self.assertTrue(term_kept[0].get("replySummary"))
+            self.assertTrue(term_kept[-1].get("replyText"))
+
+        asyncio.run(run())
+
+    def test_crash_takeover_history_running_dispatch_and_fast_turn_and_auth_guard(self):
+        """P0: New engine boot takes over historical running dispatch and detects fast-turn completion via baselineHistorySig."""
+        import time as _time
+
+        async def run():
+            rt = MockRuntime()
+            eng1 = self.orch.TeamEngine(rt, "http://127.0.0.1:18477", host_label="test-host", state={"version": 1, "webhooks": [], "teams": {}})
+            team = await eng1.create_team({
+                "title": "Crash Takeover Team",
+                "host": "test-host",
+                "lead": {"agent": "DeepSeek Harness", "project": "/tmp/repo"},
+                "maxDepth": 2,
+                "maxNodes": 8,
+            })
+            raw_team = eng1.state["teams"][team["id"]]
+            lead_tok = raw_team["nodes"][0]["token"]
+            await eng1.node_spawn(lead_tok, {"alias": "w-fast", "agent": "Codex"})
+            w_node = next(n for n in raw_team["nodes"] if n["alias"] == "w-fast")
+
+            # Simulate historical running dispatch persisted before crash; worker already finished with new reply during restart
+            rt.running_map[w_node["sessionId"]] = False
+            rt.reply_map[w_node["sessionId"]] = "FAST_TURN_FINISHED_DURING_RESTART"
+            raw_team["dispatches"].append({
+                "id": "d-hist-fast",
+                "fromAlias": "Lead",
+                "fromKey": raw_team["rootKey"],
+                "toAlias": "w-fast",
+                "toKey": w_node["sessionKey"],
+                "turn": 1,
+                "isSubagentTurn": False,
+                "text": "quick query",
+                "status": "running",
+                "sawRunning": False,
+                "baselineHistorySig": "1::previous_reply_sig",
+                "pendingQuestion": None,
+                "replyText": "",
+                "startedAt": self.orch.now_ms(),
+            })
+
+            # Brand new engine boot loads state and calls /node/wait
+            eng2 = self.orch.TeamEngine(rt, "http://127.0.0.1:18477", host_label="test-host", state=eng1.state)
+
+            # Scope isolation: worker token cannot wait on Lead's dispatchId
+            with self.assertRaises(PermissionError):
+                await eng2.node_wait(w_node["token"], {"dispatchId": "d-hist-fast", "sliceTimeout": 2})
+
+            t0 = _time.monotonic()
+            res = await eng2.node_wait(lead_tok, {"dispatchId": "d-hist-fast", "sliceTimeout": 5})
+            elapsed = _time.monotonic() - t0
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["status"], "completed")
+            self.assertEqual(res["replyText"], "FAST_TURN_FINISHED_DURING_RESTART")
+            self.assertLess(elapsed, 3.5)  # Detected via historySig without waiting full 4.5s fallback!
+
+            # Repeated /node/wait on completed dispatch returns persisted cached replyText idempotently
+            res2 = await eng2.node_wait(lead_tok, {"dispatchId": "d-hist-fast", "sliceTimeout": 2})
+            self.assertEqual(res2["status"], "completed")
+            self.assertEqual(res2["replyText"], "FAST_TURN_FINISHED_DURING_RESTART")
+
+        asyncio.run(run())
+
+    def test_admin_reload_write_guard_drain_503_and_syntax_check_rejection(self):
+        """P0: /admin/reload rejects invalid syntax (400), drains inflight writes, rejects new writes with 503, wakes /node/wait."""
+        from aiohttp.test_utils import TestClient, TestServer
+
+        async def run():
+            # 1. Invalid syntax in engine_dir must be rejected with HTTP 400 and NOT trigger drain
+            bad_dir = Path(self.tmp.name) / "bad_engine"
+            bad_dir.mkdir()
+            (bad_dir / "orch.py").write_text("def broken(:\n    pass\n", encoding="utf-8")
+            rt_bad = MockRuntime()
+            eng_bad = self.orch.TeamEngine(
+                rt_bad,
+                "http://127.0.0.1:18477",
+                host_label="test-host",
+                state={"version": 1, "webhooks": [], "teams": {}},
+                engine_dir=bad_dir,
+            )
+            reloaded_flag = {"called": False}
+            app_bad = self.orch.build_web_app(eng_bad, "adm", on_reload=lambda: reloaded_flag.update(called=True))
+            async with TestClient(TestServer(app_bad)) as c_bad:
+                r = await c_bad.post("/admin/reload", headers={"Authorization": "Bearer adm"}, json={})
+                self.assertEqual(r.status, 400)
+                d = await r.json()
+                self.assertFalse(d["ok"])
+                self.assertIn("syntax_check_failed", d["error"])
+                self.assertFalse(eng_bad._draining)
+                self.assertFalse(reloaded_flag["called"])
+
+            # 2. Inflight write draining + 503 rejection of new writes + instant /node/wait wake-up
+            send_entered = asyncio.Event()
+            release_send = asyncio.Event()
+
+            class SlowWriteRuntime(MockRuntime):
+                async def live_call(self, req):
+                    if req.get("op") == "send" and "SLOW_WRITE" in (req.get("text") or ""):
+                        send_entered.set()
+                        await release_send.wait()
+                    return await super().live_call(req)
+
+            rt = SlowWriteRuntime()
+            eng = self.orch.TeamEngine(rt, "http://127.0.0.1:18477", host_label="test-host", state={"version": 1, "webhooks": [], "teams": {}})
+            team = await eng.create_team({
+                "title": "Drain Guard Team",
+                "host": "test-host",
+                "lead": {"agent": "DeepSeek Harness", "project": "/tmp/repo"},
+            })
+            raw_team = eng.state["teams"][team["id"]]
+            lead_tok = raw_team["nodes"][0]["token"]
+            await eng.node_spawn(lead_tok, {"alias": "w1", "agent": "Codex"})
+            w1 = next(n for n in raw_team["nodes"] if n["alias"] == "w1")
+            rt.running_map[w1["sessionId"]] = True
+            r_pre = await eng.node_send(lead_tok, {"alias": "w1", "text": "running bg task", "wait": False})
+            bg_dispatch_id = r_pre["dispatchId"]
+
+            reload_cb_called = asyncio.Event()
+            app = self.orch.build_web_app(eng, "adm", on_reload=reload_cb_called.set)
+            async with TestClient(TestServer(app)) as client:
+                n_hdr = {"Authorization": f"Bearer {lead_tok}"}
+                a_hdr = {"Authorization": "Bearer adm"}
+
+                # Start an active /node/wait slice AND an in-flight slow write
+                wait_task = asyncio.create_task(client.post("/node/wait", headers=n_hdr, json={"dispatchId": bg_dispatch_id, "sliceTimeout": 20}))
+                slow_task = asyncio.create_task(client.post("/node/send", headers=n_hdr, json={"alias": "w1", "text": "SLOW_WRITE", "wait": False}))
+                await send_entered.wait()
+                await asyncio.sleep(0.05)
+
+                # Trigger /admin/reload while both are active
+                reload_task = asyncio.create_task(client.post("/admin/reload", headers=a_hdr, json={"drainTimeout": 10}))
+                # Active /node/wait must wake immediately with retry_wait!
+                w_resp = await asyncio.wait_for(wait_task, timeout=2.0)
+                w_data = await w_resp.json()
+                self.assertTrue(w_data["ok"])
+                self.assertEqual(w_data["status"], "retry_wait")
+                self.assertEqual(w_data["reason"], "daemon_reloading")
+
+                # New write during drain MUST be rejected with HTTP 503 daemon_reloading
+                r_503 = await client.post("/node/send", headers=n_hdr, json={"alias": "w1", "text": "new write during drain", "wait": False})
+                self.assertEqual(r_503.status, 503)
+                d_503 = await r_503.json()
+                self.assertEqual(d_503["error"], "daemon_reloading")
+
+                # /admin/reload must still be waiting for the in-flight slow write
+                self.assertFalse(reload_task.done())
+                release_send.set()
+
+                s_resp = await asyncio.wait_for(slow_task, timeout=3.0)
+                self.assertEqual(s_resp.status, 200)
+                self.assertTrue((await s_resp.json())["ok"])
+
+                rl_resp = await asyncio.wait_for(reload_task, timeout=3.0)
+                self.assertEqual(rl_resp.status, 200)
+                rl_data = await rl_resp.json()
+                self.assertTrue(rl_data["ok"] and rl_data["reloading"] and rl_data["drained"])
+                await asyncio.wait_for(reload_cb_called.wait(), timeout=1.0)
+
+        asyncio.run(run())
+
+    def test_hot_reload_zero_downtime_cli_wait_port_change_and_v1_fallback_e2e(self):
+        """P0 E2E: CLI `send --wait` survives daemon reload + port change seamlessly via /node/wait, plus standalone `wait` & v1 404 fallback."""
+        import json as _json
+        import subprocess
+        from aiohttp import web
+
+        self.orch.install_cli()
+        cli_file = Path(os.environ["ONECODE_ORCH_BIN"])
+
+        async def run():
+            rt = MockRuntime()
+            shared_state = {"version": 1, "webhooks": [], "teams": {}}
+            # Start Server 1 on ephemeral port P1
+            sock1, p1 = self.orch.bind_localhost_socket(0)
+            url1 = f"http://127.0.0.1:{p1}"
+            eng1 = self.orch.TeamEngine(rt, url1, host_label="test-host", state=shared_state, boot_id="b-boot-1")
+            team = await eng1.create_team({
+                "title": "Zero Downtime E2E",
+                "host": "test-host",
+                "lead": {"agent": "DeepSeek Harness", "project": "/tmp/repo"},
+            })
+            raw_team = eng1.state["teams"][team["id"]]
+            lead_node = raw_team["nodes"][0]
+            lead_tok = lead_node["token"]
+            await eng1.node_spawn(lead_tok, {"alias": "w-e2e", "agent": "Codex"})
+            w_node = next(n for n in raw_team["nodes"] if n["alias"] == "w-e2e")
+            rt.running_map[w_node["sessionId"]] = True
+
+            app1 = self.orch.build_web_app(eng1, "adm1", port=p1)
+            runner1 = web.AppRunner(app1, access_log=None)
+            await runner1.setup()
+            site1 = web.SockSite(runner1, sock1)
+            await site1.start()
+
+            tf = Path(lead_node["tokenFile"])
+            daemon_file = Path(self.tmp.name) / "daemon.json"
+            daemon_file.write_text(_json.dumps({"pid": os.getpid(), "port": p1, "url": url1, "protocolVersion": 2}), encoding="utf-8")
+
+            loop = asyncio.get_running_loop()
+
+            def _run_cli_sync(args_list):
+                return subprocess.run(
+                    [sys.executable, str(cli_file), "--token-file", str(tf)] + args_list,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=30,
+                )
+
+            cli_fut = loop.run_in_executor(None, _run_cli_sync, ["send", "w-e2e", "--text", "Long job across reload", "--wait", "--timeout", "25"])
+
+            # Wait until Server 1 receives the dispatch and CLI enters /node/wait
+            for _ in range(60):
+                if eng1._active_waits > 0 and raw_team["dispatches"]:
+                    break
+                await asyncio.sleep(0.05)
+            self.assertTrue(raw_team["dispatches"])
+
+            # Trigger drain on Server 1 and shut it down (simulating hot reload), then start Server 2 on a DIFFERENT port P2!
+            await eng1.begin_drain(timeout=5.0)
+            await asyncio.sleep(0.1)
+            await site1.stop()
+            await runner1.cleanup()
+
+            sock2, p2 = self.orch.bind_localhost_socket(0)
+            self.assertNotEqual(p1, p2)
+            url2 = f"http://127.0.0.1:{p2}"
+            eng2 = self.orch.TeamEngine(rt, url2, host_label="test-host", state=shared_state, boot_id="b-boot-2")
+            # Refresh tokenFile & daemon.json with new port P2 (just like run_daemon does on startup)
+            self.orch.write_node_token_file(team["id"], lead_node["sessionKey"], url2, lead_tok, lead_node["alias"], target_path=str(tf))
+            daemon_file.write_text(_json.dumps({"pid": os.getpid(), "port": p2, "url": url2, "protocolVersion": 2}), encoding="utf-8")
+
+            app2 = self.orch.build_web_app(eng2, "adm2", port=p2)
+            runner2 = web.AppRunner(app2, access_log=None)
+            await runner2.setup()
+            site2 = web.SockSite(runner2, sock2)
+            await site2.start()
+
+            try:
+                # Let worker complete on Server 2 after CLI reconnects
+                await asyncio.sleep(0.4)
+                rt.reply_map[w_node["sessionId"]] = "SEAMLESS_REPLY_FROM_SERVER_2"
+                rt.running_map[w_node["sessionId"]] = False
+
+                cli_res = await cli_fut
+                self.assertEqual(cli_res.returncode, 0, msg=cli_res.stdout.decode() + cli_res.stderr.decode())
+                cli_data = _json.loads(cli_res.stdout.decode("utf-8"))
+                self.assertTrue(cli_data["ok"])
+                self.assertEqual(cli_data["status"], "completed")
+                self.assertEqual(cli_data["replyText"], "SEAMLESS_REPLY_FROM_SERVER_2")
+
+                # Standalone `onecode-orch wait <dispatchId>` returns persisted result cleanly
+                d_id = cli_data["dispatchId"]
+                w_cmd = await loop.run_in_executor(None, _run_cli_sync, ["wait", d_id, "--timeout", "10"])
+                self.assertEqual(w_cmd.returncode, 0, msg=w_cmd.stdout.decode() + w_cmd.stderr.decode())
+                w_cmd_data = _json.loads(w_cmd.stdout.decode("utf-8"))
+                self.assertEqual(w_cmd_data["status"], "completed")
+                self.assertEqual(w_cmd_data["replyText"], "SEAMLESS_REPLY_FROM_SERVER_2")
+            finally:
+                await site2.stop()
+                await runner2.cleanup()
+
+            # v2 CLI graceful downgrade against a legacy v1 daemon (no /node/wait -> HTTP 404)
+            v1_app = web.Application()
+            v1_state = {"calls": 0}
+
+            async def v1_send(_r):
+                return web.json_response({"ok": True, "status": "sent", "dispatchId": "d-v1-1", "turn": 1})
+
+            async def v1_status(_r):
+                v1_state["calls"] += 1
+                return web.json_response({"ok": True, "alias": "w-v1", "running": v1_state["calls"] == 1, "connected": True, "pendingQuestion": None})
+
+            async def v1_read(_r):
+                return web.json_response({"ok": True, "alias": "w-v1", "messages": [{"role": "assistant", "text": "V1_FALLBACK_REPLY"}]})
+
+            v1_app.router.add_post("/node/send", v1_send)
+            v1_app.router.add_post("/node/status", v1_status)
+            v1_app.router.add_post("/node/read", v1_read)
+            sock_v1, p_v1 = self.orch.bind_localhost_socket(0)
+            runner_v1 = web.AppRunner(v1_app, access_log=None)
+            await runner_v1.setup()
+            site_v1 = web.SockSite(runner_v1, sock_v1)
+            await site_v1.start()
+            try:
+                tf_v1 = Path(self.tmp.name) / "v1-token.json"
+                tf_v1.write_text(_json.dumps({"url": f"http://127.0.0.1:{p_v1}", "token": "v1-tok"}), encoding="utf-8")
+
+                def _run_v1_cli():
+                    return subprocess.run(
+                        [sys.executable, str(cli_file), "--token-file", str(tf_v1), "send", "w-v1", "--text", "hi v1", "--wait", "--timeout", "15"],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        timeout=20,
+                    )
+
+                r_v1 = await loop.run_in_executor(None, _run_v1_cli)
+                self.assertEqual(r_v1.returncode, 0, msg=r_v1.stdout.decode() + r_v1.stderr.decode())
+                d_v1 = _json.loads(r_v1.stdout.decode("utf-8"))
+                self.assertTrue(d_v1["ok"])
+                self.assertEqual(d_v1["status"], "completed")
+                self.assertEqual(d_v1["replyText"], "V1_FALLBACK_REPLY")
+            finally:
+                await site_v1.stop()
+                await runner_v1.cleanup()
+
+        asyncio.run(run())
+
+    def test_version_hash_v1_busy_guard_v2_auto_reload_and_isolated_execv_revive(self):
+        """P1: v1 busy safety guard (no force-kill), v2 codeHash auto-reload, real isolated execv reload, and CLI dead-daemon revival."""
+        import json as _json
+        import signal as _signal
+        import subprocess
+        import time as _time
+        from unittest.mock import patch
+
+        # 1. Legacy v1 daemon with active dispatch MUST NOT be killed on ensure_daemon_running / non-forced reload
+        busy_state = {
+            "version": 1,
+            "webhooks": [],
+            "teams": {
+                "t1": {
+                    "id": "t1",
+                    "dispatches": [{"id": "d1", "status": "running"}],
+                }
+            },
+        }
+        v1_info = {"pid": 999999, "port": 19999, "url": "http://127.0.0.1:19999", "adminToken": "t", "host": "test-host"}
+        with (
+            patch.object(self.orch, "read_running_daemon", return_value=v1_info),
+            patch.object(self.orch, "load_state", return_value=busy_state),
+            patch.object(self.orch.os, "kill") as mock_kill,
+        ):
+            ensured = self.orch.ensure_daemon_running("test-host", 0)
+            self.assertTrue(ensured.get("upgradePending"))
+            mock_kill.assert_not_called()
+
+            rl_blocked = self.orch.admin_cli_call("reload", {"force": False}, "test-host", 0)
+            self.assertFalse(rl_blocked["ok"])
+            self.assertEqual(rl_blocked["error"], "v1_daemon_busy")
+            self.assertTrue(rl_blocked.get("upgradePending"))
+            mock_kill.assert_not_called()
+
+        # 2. v2 daemon with stale codeHash triggers automatic zero-downtime _trigger_v2_reload
+        stale_v2 = {
+            "pid": 12345,
+            "port": 19998,
+            "url": "http://127.0.0.1:19998",
+            "adminToken": "adm",
+            "host": "test-host",
+            "protocolVersion": 2,
+            "codeHash": "0000000000000000",
+            "bootId": "b-stale",
+        }
+        fresh_v2 = {**stale_v2, "codeHash": self.orch.compute_code_hash(), "bootId": "b-fresh"}
+        with (
+            patch.object(self.orch, "read_running_daemon", return_value=stale_v2),
+            patch.object(self.orch, "_trigger_v2_reload", return_value=fresh_v2) as mock_reload,
+        ):
+            got = self.orch.ensure_daemon_running("test-host", 0)
+            self.assertEqual(got["bootId"], "b-fresh")
+            mock_reload.assert_called_once_with(stale_v2, drain_timeout=25.0)
+
+        # 3. Isolated real orch.py daemon (port=0, temp ONECODE_ORCH_DIR): verify real os.execv reload + CLI dead-daemon revival
+        # STRICT SAFETY: uses temp ONECODE_ORCH_DIR and port=0, never touches port 18477 or default ~/.onecode/orch
+        daemon_pid = None
+        try:
+            info1 = self.orch.ensure_daemon_running("iso-test", 0)
+            daemon_pid = info1["pid"]
+            self.assertEqual(info1["protocolVersion"], 2)
+            self.assertEqual(info1["codeHash"], self.orch.compute_code_hash())
+            self.assertTrue(info1["bootId"])
+            self.assertNotEqual(info1["port"], 18477)
+
+            # Real os.execv reload keeps port via SO_REUSEADDR and rotates bootId
+            rl = self.orch.admin_cli_call("reload", {}, "iso-test", info1["port"])
+            self.assertTrue(rl["ok"] and rl["reloaded"])
+            self.assertNotEqual(rl["bootId"], info1["bootId"])
+            self.assertEqual(rl["port"], info1["port"])
+            daemon_pid = rl["pid"]
+
+            # Simulate hard crash/OOM (SIGKILL) of the isolated temp daemon, then verify state.json + CLI auto-revive
+            os.kill(daemon_pid, _signal.SIGKILL)
+            for _ in range(30):
+                try:
+                    os.kill(daemon_pid, 0)
+                    _time.sleep(0.1)
+                except OSError:
+                    break
+            daemon_pid = None
+
+            # Seed persisted team state + token file (as if persisted prior to OOM crash)
+            self.orch.install_cli()
+            cli_file = Path(os.environ["ONECODE_ORCH_BIN"])
+            st = self.orch.load_state()
+            node_tok = "tok-iso-revive-test"
+            sk = self.orch.session_key("iso-test", "Codex", "sess-iso-1")
+            tf = self.orch.write_node_token_file("team-iso", sk, f"http://127.0.0.1:{rl['port']}", node_tok, "Lead")
+            st["teams"]["team-iso"] = {
+                "id": "team-iso",
+                "title": "Iso Revive",
+                "host": "iso-test",
+                "rootKey": sk,
+                "status": "active",
+                "nodes": [{
+                    "sessionKey": sk,
+                    "host": "iso-test",
+                    "agent": "Codex",
+                    "sessionId": "sess-iso-1",
+                    "alias": "Lead",
+                    "parentKey": None,
+                    "depth": 0,
+                    "project": "/tmp",
+                    "allowSubspawn": True,
+                    "token": node_tok,
+                    "tokenFile": tf,
+                    "addedAt": self.orch.now_ms(),
+                }],
+                "dispatches": [],
+                "maxTurns": 10,
+                "usedTurns": 0,
+                "subagentTurns": 0,
+                "maxDepth": 2,
+                "maxNodes": 8,
+                "allowSubspawn": True,
+                "questionPolicy": "parent_first",
+                "createdAt": self.orch.now_ms(),
+                "updatedAt": self.orch.now_ms(),
+            }
+            self.orch.save_state(st)
+
+            # Run CLI list -> must auto-revive the dead isolated daemon and succeed!
+            env = dict(os.environ)
+            env["ONECODE_ORCH_DIR"] = self.tmp.name
+            res_revive = subprocess.run(
+                [sys.executable, str(cli_file), "--token-file", tf, "list"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+                timeout=25,
+            )
+            self.assertEqual(res_revive.returncode, 0, msg=res_revive.stdout.decode() + res_revive.stderr.decode())
+            d_list = _json.loads(res_revive.stdout.decode("utf-8"))
+            self.assertTrue(d_list["ok"])
+            self.assertEqual(d_list["teamTitle"], "Iso Revive")
+            revived = self.orch.read_running_daemon()
+            if revived:
+                daemon_pid = revived["pid"]
+        finally:
+            if daemon_pid:
+                try:
+                    os.kill(daemon_pid, _signal.SIGTERM)
+                except OSError:
+                    pass
+                for _ in range(20):
+                    try:
+                        os.kill(daemon_pid, 0)
+                        _time.sleep(0.1)
+                    except OSError:
+                        break
+
+    def test_audit_p1_1_concurrent_client_request_id_toctou_dedup(self):
+        """P1-1: Concurrent send & spawn with same clientRequestId must charge 1 turn and invoke live_call once (zero TOCTOU)."""
+        async def run():
+            send_calls = {"n": 0}
+            create_calls = {"n": 0}
+
+            class SlowBaselineRuntime(MockRuntime):
+                async def host_query(self, req):
+                    if req.get("op") == "history":
+                        await asyncio.sleep(0.08)  # Stretch the exact pre-send async window
+                    return await super().host_query(req)
+
+                async def live_call(self, req):
+                    if req.get("op") == "send":
+                        send_calls["n"] += 1
+                        await asyncio.sleep(0.05)
+                    elif req.get("op") == "create":
+                        create_calls["n"] += 1
+                        await asyncio.sleep(0.08)
+                    return await super().live_call(req)
+
+            rt = SlowBaselineRuntime()
+            eng = self.orch.TeamEngine(rt, "http://127.0.0.1:18477", host_label="test-host", state={"version": 1, "webhooks": [], "teams": {}})
+            team = await eng.create_team({
+                "title": "TOCTOU Team",
+                "host": "test-host",
+                "lead": {"agent": "DeepSeek Harness", "project": "/tmp/repo"},
+                "maxTurns": 20,
+                "maxNodes": 16,
+            })
+            raw_team = eng.state["teams"][team["id"]]
+            lead_tok = raw_team["nodes"][0]["token"]
+
+            # 1. 6 concurrent spawns with the exact same clientRequestId
+            create_before = create_calls["n"]
+            send_before = send_calls["n"]
+            spawn_results = await asyncio.gather(*(
+                eng.node_spawn(lead_tok, {
+                    "alias": "w-race",
+                    "agent": "Codex",
+                    "brief": "Race brief",
+                    "wait": False,
+                    "clientRequestId": "toctou-spawn-1",
+                })
+                for _ in range(6)
+            ))
+            self.assertEqual(create_calls["n"] - create_before, 1)
+            self.assertEqual(send_calls["n"] - send_before, 1)
+            self.assertEqual(len(raw_team["nodes"]), 2)
+            self.assertEqual(raw_team["usedTurns"], 1)
+            ok_spawns = [r for r in spawn_results if r.get("alias") == "w-race"]
+            retry_spawns = [r for r in spawn_results if r.get("status") == "retry_submit"]
+            self.assertEqual(len(ok_spawns), 1)
+            self.assertEqual(len(retry_spawns), 5)
+
+            # 2. 8 concurrent sends with the exact same clientRequestId across delayed history query
+            send_before2 = send_calls["n"]
+            send_results = await asyncio.gather(*(
+                eng.node_send(lead_tok, {
+                    "alias": "w-race",
+                    "text": "Race send body",
+                    "wait": False,
+                    "clientRequestId": "toctou-send-1",
+                })
+                for _ in range(8)
+            ))
+            self.assertEqual(send_calls["n"] - send_before2, 1)
+            self.assertEqual(raw_team["usedTurns"], 2)
+            sent_res = [r for r in send_results if r.get("status") == "sent"]
+            retry_res = [r for r in send_results if r.get("status") == "retry_submit"]
+            self.assertEqual(len(sent_res), 1)
+            self.assertEqual(len(retry_res), 7)
+
+        asyncio.run(run())
+
+    def test_audit_p1_2_spawn_post_stage_cleanup_and_crash_recovery_preserves_brief(self):
+        """P1-2 & P2-6: Post-create failure cleans in_flight; crash recovery sends missing brief or handles submitting dispatch; failed turn-1 send keeps briefed=False."""
+        async def run():
+            fail_send_once = {"fail": True}
+            send_texts = []
+
+            class FlakySendRuntime(MockRuntime):
+                async def live_call(self, req):
+                    if req.get("op") == "send":
+                        if "FAIL_POST_SPAWN" in (req.get("text") or "") and fail_send_once["fail"]:
+                            fail_send_once["fail"] = False
+                            raise RuntimeError("transient downstream send error")
+                        send_texts.append(req.get("text") or "")
+                    return await super().live_call(req)
+
+            rt = FlakySendRuntime()
+            eng = self.orch.TeamEngine(rt, "http://127.0.0.1:18477", host_label="test-host", state={"version": 1, "webhooks": [], "teams": {}})
+            team = await eng.create_team({
+                "title": "Spawn Cleanup & Recovery",
+                "host": "test-host",
+                "lead": {"agent": "DeepSeek Harness", "project": "/tmp/repo"},
+                "maxTurns": 20,
+                "maxNodes": 16,
+            })
+            raw_team = eng.state["teams"][team["id"]]
+            lead_tok = raw_team["nodes"][0]["token"]
+
+            # 1. Failure inside _node_send_submit during spawn must clean up spawn's in_flight claim AND keep child briefed=False (P2-6)
+            with self.assertRaises(RuntimeError):
+                await eng.node_spawn(lead_tok, {
+                    "alias": "w-flaky",
+                    "agent": "Codex",
+                    "brief": "FAIL_POST_SPAWN",
+                    "wait": False,
+                    "clientRequestId": "req-flaky-spawn",
+                })
+            self.assertNotIn("req-flaky-spawn", raw_team.get("requestDedup") or {})
+            flaky_child = next(n for n in raw_team["nodes"] if n["alias"] == "w-flaky")
+            self.assertFalse(flaky_child.get("briefed"))
+
+            # Subsequent send to w-flaky MUST still inject full first-turn briefing because turn 1 failed!
+            r_ok = await eng.node_send(lead_tok, {"alias": "w-flaky", "text": "Retry first turn", "wait": False})
+            self.assertTrue(r_ok["ok"])
+            self.assertTrue(flaky_child.get("briefed"))
+            self.assertIn("[OneCode Agent Team · 角色: Worker (w-flaky)]", send_texts[-1])
+
+            # 2. Crash recovery Case A: previous boot persisted child with clientRequestId but crashed BEFORE sending brief (d_rec is None)
+            sp_bare = await eng.node_spawn(lead_tok, {"alias": "w-recover-nobrief", "agent": "Codex"})
+            rec_child = next(n for n in raw_team["nodes"] if n["alias"] == "w-recover-nobrief")
+            rec_child["clientRequestId"] = "req-crash-missing-brief"
+            raw_team["requestDedup"]["req-crash-missing-brief"] = {
+                "op": "spawn",
+                "status": "in_flight",
+                "bootId": "b-crashed-boot",
+                "createdAt": self.orch.now_ms(),
+            }
+            eng2 = self.orch.TeamEngine(rt, "http://127.0.0.1:18477", host_label="test-host", state=eng.state, boot_id="b-recovered-boot")
+            nodes_before = len(raw_team["nodes"])
+            r_rec = await eng2.node_spawn(lead_tok, {
+                "alias": "w-recover-nobrief",
+                "agent": "Codex",
+                "brief": "MUST_NOT_DROP_THIS_BRIEF",
+                "wait": False,
+                "clientRequestId": "req-crash-missing-brief",
+            })
+            self.assertTrue(r_rec["ok"])
+            self.assertEqual(len(raw_team["nodes"]), nodes_before)  # No duplicate node!
+            self.assertIn("initialSend", r_rec)
+            self.assertEqual(r_rec["initialSend"]["status"], "sent")
+            self.assertTrue(r_rec["initialSend"].get("dispatchId"))
+            self.assertIn("MUST_NOT_DROP_THIS_BRIEF", send_texts[-1])
+
+            # 3. Crash recovery Case B: existing child has a 'submitting' dispatch that was NOT delivered -> re-delivers without double-charging budget
+            await eng2.node_spawn(lead_tok, {"alias": "w-recover-sub", "agent": "Codex"})
+            sub_child = next(n for n in raw_team["nodes"] if n["alias"] == "w-recover-sub")
+            sub_child["clientRequestId"] = "req-crash-submitting"
+            rt.running_map[sub_child["sessionId"]] = False
+            _, cur_sig, _ = await eng2._fetch_reply_and_sig(sub_child, log_errors=False)
+            raw_team["dispatches"].append({
+                "id": "d-sub-crash",
+                "clientRequestId": "req-crash-submitting:brief",
+                "fromAlias": "Lead",
+                "fromKey": raw_team["rootKey"],
+                "toAlias": "w-recover-sub",
+                "toKey": sub_child["sessionKey"],
+                "turn": raw_team["usedTurns"],
+                "isSubagentTurn": False,
+                "text": "RESEND_SUBMITTING_BRIEF",
+                "status": "submitting",
+                "sawRunning": False,
+                "baselineHistorySig": cur_sig,
+                "pendingQuestion": None,
+                "replyText": "",
+                "startedAt": self.orch.now_ms() - 10000,  # > 4.5s old!
+            })
+            raw_team["requestDedup"]["req-crash-submitting"] = {
+                "op": "spawn",
+                "status": "in_flight",
+                "bootId": "b-crashed-boot-2",
+                "dispatchId": "d-sub-crash",
+                "createdAt": self.orch.now_ms(),
+            }
+            # P2-6 check: _wait_dispatch_slice on a 'submitting' dispatch (>4.5s old, not running, same baseline sig) MUST NOT auto-complete!
+            w_sub = await eng2.node_wait(lead_tok, {"dispatchId": "d-sub-crash", "sliceTimeout": 0.6})
+            self.assertEqual(w_sub["status"], "running")
+
+            turns_before = raw_team["usedTurns"]
+            r_rec2 = await eng2.node_spawn(lead_tok, {
+                "alias": "w-recover-sub",
+                "agent": "Codex",
+                "brief": "RESEND_SUBMITTING_BRIEF",
+                "wait": False,
+                "clientRequestId": "req-crash-submitting",
+            })
+            self.assertTrue(r_rec2["ok"])
+            self.assertEqual(r_rec2["initialSend"]["dispatchId"], "d-sub-crash")
+            self.assertEqual(r_rec2["initialSend"]["status"], "sent")
+            self.assertEqual(raw_team["usedTurns"], turns_before)  # Reused dispatch, zero double-charge!
+            self.assertIn("RESEND_SUBMITTING_BRIEF", send_texts[-1])
+
+        asyncio.run(run())
+
+    def test_audit_p1_3_admin_cli_call_non_idempotent_no_blind_retry_and_webhooks_guard(self):
+        """P1-3 & P2-6: admin_cli_call never blind-retries non-idempotent writes on timeout; retries 503/ConnectionRefused/idempotent; /admin/webhooks honors _write_guard."""
+        import socket as _socket
+        import urllib.error
+        from unittest.mock import patch
+        from aiohttp.test_utils import TestClient, TestServer
+
+        fake_info = {"pid": os.getpid(), "port": 19991, "url": "http://127.0.0.1:19991", "adminToken": "adm", "host": "test-host", "protocolVersion": 2, "codeHash": self.orch.compute_code_hash()}
+
+        class FakeResp:
+            def __init__(self, body):
+                self._body = body
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+            def read(self):
+                return self._body.encode("utf-8")
+
+        # 1. Non-idempotent 'create' hitting post-connect socket.timeout MUST fail after 1 attempt (no duplicate creation!)
+        for non_idem_op in ("create", "addMember", "extend", "extendNodes"):
+            attempts = {"n": 0}
+            class TimeoutOpener:
+                def open(self, req, timeout=180):
+                    attempts["n"] += 1
+                    raise _socket.timeout("timed out after connect")
+            with (
+                patch.object(self.orch, "ensure_daemon_running", return_value=fake_info),
+                patch.object(self.orch.urllib.request, "build_opener", return_value=TimeoutOpener()),
+            ):
+                with self.assertRaises(_socket.timeout):
+                    self.orch.admin_cli_call(non_idem_op, {}, "test-host", 0)
+            self.assertEqual(attempts["n"], 1, msg=f"{non_idem_op} should not blind-retry on post-connect timeout")
+
+        # 2. Non-idempotent 'create' hitting pre-connect ConnectionRefusedError or HTTP 503 DOES retry safely
+        for err_factory in (
+            lambda: urllib.error.URLError(ConnectionRefusedError(61, "Connection refused")),
+            lambda: urllib.error.HTTPError("http://127.0.0.1:19991/admin/create", 503, "Reloading", {}, None),
+        ):
+            attempts = {"n": 0}
+            class RecoverableOpener:
+                def open(self, req, timeout=180):
+                    attempts["n"] += 1
+                    if attempts["n"] == 1:
+                        raise err_factory()
+                    return FakeResp('{"ok": true, "id": "team-1"}')
+            with (
+                patch.object(self.orch, "ensure_daemon_running", return_value=fake_info),
+                patch.object(self.orch.urllib.request, "build_opener", return_value=RecoverableOpener()),
+                patch.object(self.orch.time, "sleep"),
+            ):
+                out = self.orch.admin_cli_call("create", {}, "test-host", 0)
+                self.assertTrue(out["ok"])
+            self.assertEqual(attempts["n"], 2)
+
+        # 3. Idempotent 'list' DOES retry on timeout
+        attempts = {"n": 0}
+        class IdemOpener:
+            def open(self, req, timeout=180):
+                attempts["n"] += 1
+                if attempts["n"] == 1:
+                    raise _socket.timeout("transient read timeout")
+                return FakeResp('{"ok": true, "teams": []}')
+        with (
+            patch.object(self.orch, "ensure_daemon_running", return_value=fake_info),
+            patch.object(self.orch.urllib.request, "build_opener", return_value=IdemOpener()),
+            patch.object(self.orch.time, "sleep"),
+        ):
+            out = self.orch.admin_cli_call("list", {}, "test-host", 0)
+            self.assertTrue(out["ok"])
+        self.assertEqual(attempts["n"], 2)
+
+        # 4. P2-6: /admin/webhooks must return 503 daemon_reloading while draining
+        async def check_webhooks_503():
+            eng = self.orch.TeamEngine(MockRuntime(), "http://127.0.0.1:18477", host_label="test-host", state={"version": 1, "webhooks": [], "teams": {}})
+            eng._draining = True
+            app = self.orch.build_web_app(eng, "adm")
+            async with TestClient(TestServer(app)) as client:
+                r = await client.post("/admin/webhooks", headers={"Authorization": "Bearer adm"}, json={"webhooks": ["https://example.com"]})
+                self.assertEqual(r.status, 503)
+                self.assertEqual((await r.json())["error"], "daemon_reloading")
+
+        asyncio.run(check_webhooks_503())
+
+    def test_audit_p1_4_cli_revive_rate_limit_cooldown_and_uid0_trust(self):
+        """P1-4: try_revive_dead_daemon enforces max attempts + cooldown (no fork storm) and allows uid=0 non-world-writable paths."""
+        import json as _json
+        import types
+        from unittest.mock import patch
+
+        ns = {}
+        exec(compile(self.orch.CLI_SCRIPT, "onecode-orch", "exec"), ns)
+
+        td = Path(self.tmp.name) / "revive_test"
+        tokens_dir = td / "tokens"
+        tokens_dir.mkdir(parents=True)
+        tf = tokens_dir / "node.json"
+        tf.write_text(_json.dumps({"url": "http://127.0.0.1:19992", "token": "t"}), encoding="utf-8")
+
+        fake_orch = td / "orch.py"
+        fake_orch.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+        os.chmod(fake_orch, 0o644)
+        fake_py = td / "python3"
+        fake_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        os.chmod(fake_py, 0o755)
+
+        djson = td / "daemon.json"
+        djson.write_text(_json.dumps({
+            "pid": 999998,
+            "port": 19992,
+            "url": "http://127.0.0.1:19992",
+            "host": "test-host",
+            "scriptPath": str(fake_orch),
+            "pythonExe": str(fake_py),
+        }), encoding="utf-8")
+
+        spawn_count = {"n": 0}
+        class DeadProc:
+            def poll(self):
+                return 1
+
+        def fake_popen(*args, **kwargs):
+            spawn_count["n"] += 1
+            return DeadProc()
+
+        # 1. Rate limit + cooldown: max 2 attempts, cooldown blocks immediate retry
+        with (
+            patch.object(ns["subprocess"], "Popen", side_effect=fake_popen),
+            patch.object(ns["os"], "kill", side_effect=ProcessLookupError),
+            patch.object(ns["time"], "sleep"),
+        ):
+            ns["_REVIVE_STATE"]["attempts"] = 0
+            ns["_REVIVE_STATE"]["last_at"] = 0.0
+            # Attempt 1 -> spawns once
+            ns["try_revive_dead_daemon"](str(tf))
+            self.assertEqual(spawn_count["n"], 1)
+            # Immediate retry within cooldown -> blocked
+            self.assertFalse(ns["try_revive_dead_daemon"](str(tf)))
+            self.assertEqual(spawn_count["n"], 1)
+            # Simulate cooldown elapsed -> Attempt 2 spawns once
+            ns["_REVIVE_STATE"]["last_at"] -= 15.0
+            ns["try_revive_dead_daemon"](str(tf))
+            self.assertEqual(spawn_count["n"], 2)
+            # Simulate cooldown elapsed again -> Attempt 3 blocked by MAX_REVIVE_ATTEMPTS=2
+            ns["_REVIVE_STATE"]["last_at"] -= 15.0
+            self.assertFalse(ns["try_revive_dead_daemon"](str(tf)))
+            self.assertEqual(spawn_count["n"], 2)
+
+        # 2. Trust checks: uid=0 non-world-writable allowed; world-writable or untrusted uid rejected
+        my_uid = os.getuid()
+        real_stat = os.stat
+
+        def fake_stat_uid0(path):
+            st = real_stat(path)
+            if str(path) in (str(fake_orch), str(fake_py)):
+                return types.SimpleNamespace(st_mode=st.st_mode & ~0o002, st_uid=0)
+            return st
+
+        with patch.object(ns["os"], "stat", side_effect=fake_stat_uid0):
+            self.assertTrue(ns["_is_trusted_path"](str(fake_orch), my_uid, require_exec=False))
+            self.assertTrue(ns["_is_trusted_path"](str(fake_py), my_uid, require_exec=True))
+
+        def fake_stat_world_writable(path):
+            st = real_stat(path)
+            return types.SimpleNamespace(st_mode=st.st_mode | 0o002, st_uid=0)
+
+        with patch.object(ns["os"], "stat", side_effect=fake_stat_world_writable):
+            self.assertFalse(ns["_is_trusted_path"](str(fake_orch), my_uid, require_exec=False))
+
+        def fake_stat_other_uid(path):
+            st = real_stat(path)
+            return types.SimpleNamespace(st_mode=st.st_mode & ~0o002, st_uid=my_uid + 12345)
+
+        with patch.object(ns["os"], "stat", side_effect=fake_stat_other_uid):
+            self.assertFalse(ns["_is_trusted_path"](str(fake_orch), my_uid, require_exec=False))
 
 
 if __name__ == "__main__":

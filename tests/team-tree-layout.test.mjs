@@ -1,0 +1,401 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import {
+  COMPACT_LAYOUT_PRESET,
+  OVERLAY_LAYOUT_PRESET,
+  computeAdaptiveCompactOptions,
+  getTeamAncestorChain,
+  layoutTeamTree,
+  resolveDefaultTopologyExpanded
+} from '../desktop/src/renderer/lib/teamTreeLayout.ts'
+
+function makeNode(id, alias, parentKey, depth, agent = 'Codex', project = '/workspace/OneCode') {
+  return {
+    sessionKey: `local\u001f${agent}\u001f${id}`,
+    host: 'local',
+    agent,
+    sessionId: id,
+    alias,
+    parentKey,
+    depth,
+    project,
+    allowSubspawn: depth < 2,
+    addedAt: 1000 + depth
+  }
+}
+
+function assertNoNodeOverlap(nodes) {
+  for (let i = 0; i < nodes.length; i++) {
+    const a = nodes[i]
+    for (let j = i + 1; j < nodes.length; j++) {
+      const b = nodes[j]
+      const overlapX = a.x < b.x + b.width && a.x + a.width > b.x
+      const overlapY = a.y < b.y + b.height && a.y + a.height > b.y
+      assert.equal(
+        overlapX && overlapY,
+        false,
+        `Nodes "${a.node.alias}" and "${b.node.alias}" overlap: (${a.x},${a.y},${a.width},${a.height}) vs (${b.x},${b.y},${b.width},${b.height})`
+      )
+    }
+  }
+}
+
+test('empty team produces empty layout and zero stats', () => {
+  const res = layoutTeamTree({ rootKey: '', nodes: [] })
+  assert.deepEqual(res.nodes, [])
+  assert.deepEqual(res.edges, [])
+  assert.deepEqual(res.flatRows, [])
+  assert.equal(res.width, 0)
+  assert.equal(res.height, 0)
+  assert.equal(res.rootKey, null)
+  assert.equal(res.stats.totalNodes, 0)
+  assert.equal(res.stats.visibleNodes, 0)
+  assert.equal(res.stats.maxDepth, 0)
+  assert.equal(res.matchedCount, 0)
+  assert.equal(res.activePathNodeKeys.size, 0)
+  assert.equal(res.activePathEdgeIds.size, 0)
+})
+
+test('single Lead team places root cleanly with zero edges', () => {
+  const lead = makeNode('lead-0', 'Lead', null, 0, 'Antigravity')
+  const res = layoutTeamTree(
+    { rootKey: lead.sessionKey, nodes: [lead] },
+    { selectedKey: lead.sessionKey }
+  )
+  assert.equal(res.nodes.length, 1)
+  assert.equal(res.edges.length, 0)
+  assert.equal(res.rootKey, lead.sessionKey)
+  assert.equal(res.nodes[0].x, COMPACT_LAYOUT_PRESET.padX)
+  assert.equal(res.nodes[0].y, COMPACT_LAYOUT_PRESET.padY)
+  assert.equal(res.nodes[0].width, COMPACT_LAYOUT_PRESET.leadWidth)
+  assert.equal(res.nodes[0].isSelected, true)
+  assert.equal(res.nodes[0].onActivePath, true)
+  assert.equal(res.width, COMPACT_LAYOUT_PRESET.padX * 2 + COMPACT_LAYOUT_PRESET.leadWidth)
+  assert.equal(res.height, COMPACT_LAYOUT_PRESET.padY * 2 + COMPACT_LAYOUT_PRESET.nodeHeight)
+  assert.equal(res.stats.maxDepth, 0)
+})
+
+test('3-level small team lays out LR columns within 410px width and highlights active ancestor path', () => {
+  const lead = makeNode('l0', 'Lead', null, 0, 'Antigravity')
+  const w1 = makeNode('w1', 'code-impl', lead.sessionKey, 1, 'Codex')
+  const s1 = makeNode('s1', 'bench-verify', w1.sessionKey, 2, 'DeepSeek Harness')
+  const s2 = makeNode('s2', 'edge-tests', w1.sessionKey, 2, 'Antigravity')
+  const w2 = makeNode('w2', 'ui-review', lead.sessionKey, 1, 'Claude Code')
+
+  const team = { rootKey: lead.sessionKey, nodes: [lead, w1, s1, s2, w2] }
+  const res = layoutTeamTree(team, {
+    selectedKey: s2.sessionKey,
+    runningKeys: new Set([w1.sessionKey, s1.sessionKey]),
+    pendingQuestionKeys: new Set([w2.sessionKey])
+  })
+
+  assert.equal(res.nodes.length, 5)
+  assert.equal(res.edges.length, 4)
+  assert.equal(res.stats.maxDepth, 2)
+  assert.equal(res.stats.runningCount, 2)
+  assert.equal(res.stats.questionCount, 1)
+  assert.ok(res.width <= 410, `expected 3-level compact width <= 410, got ${res.width}`)
+  assertNoNodeOverlap(res.nodes)
+
+  const byKey = new Map(res.nodes.map((n) => [n.key, n]))
+  const nLead = byKey.get(lead.sessionKey)
+  const nW1 = byKey.get(w1.sessionKey)
+  const nS1 = byKey.get(s1.sessionKey)
+  const nS2 = byKey.get(s2.sessionKey)
+  const nW2 = byKey.get(w2.sessionKey)
+
+  // Strictly increasing X by depth
+  assert.ok(nLead.x < nW1.x)
+  assert.ok(nW1.x < nS1.x)
+  assert.equal(nS1.x, nS2.x)
+  assert.equal(nW1.x, nW2.x)
+
+  // Parent vertically centered between its children
+  assert.equal(nW1.y, (nS1.y + nS2.y) / 2)
+  assert.equal(nLead.y, (nW1.y + nW2.y) / 2)
+
+  // Cubic Bezier SVG paths
+  for (const edge of res.edges) {
+    assert.match(edge.path, /^M [\d.]+ [\d.]+ C [\d.]+ [\d.]+, [\d.]+ [\d.]+, [\d.]+ [\d.]+$/)
+  }
+
+  // Active ancestor path: Lead -> w1 -> s2 only
+  assert.deepEqual(
+    Array.from(res.activePathNodeKeys).sort(),
+    [lead.sessionKey, w1.sessionKey, s2.sessionKey].sort()
+  )
+  assert.deepEqual(
+    Array.from(res.activePathEdgeIds).sort(),
+    [`${lead.sessionKey}->${w1.sessionKey}`, `${w1.sessionKey}->${s2.sessionKey}`].sort()
+  )
+  assert.equal(nW2.onActivePath, false)
+  assert.equal(nS1.onActivePath, false)
+
+  // Ancestor chain helper matches Lead -> w1 -> s2 order
+  assert.deepEqual(
+    getTeamAncestorChain(team, s2.sessionKey).map((n) => n.sessionKey),
+    [lead.sessionKey, w1.sessionKey, s2.sessionKey]
+  )
+})
+
+test('25-node large 3-level team has zero overlap and stays <= 410px in compact preset', () => {
+  const lead = makeNode('lead', 'Lead', null, 0, 'Antigravity')
+  const nodes = [lead]
+  const agents = ['Codex', 'DeepSeek Harness', 'Antigravity', 'Claude Code']
+
+  for (let i = 1; i <= 6; i++) {
+    const worker = makeNode(`w-${i}`, `worker-${i}`, lead.sessionKey, 1, agents[i % agents.length])
+    nodes.push(worker)
+    for (let j = 1; j <= 3; j++) {
+      const sub = makeNode(`s-${i}-${j}`, `sub-${i}-${j}`, worker.sessionKey, 2, agents[(i + j) % agents.length])
+      nodes.push(sub)
+    }
+  }
+  assert.equal(nodes.length, 25)
+
+  const compactRes = layoutTeamTree(
+    { rootKey: lead.sessionKey, nodes },
+    { selectedKey: nodes[nodes.length - 1].sessionKey }
+  )
+  assert.equal(compactRes.nodes.length, 25)
+  assert.equal(compactRes.edges.length, 24)
+  assert.equal(compactRes.stats.totalNodes, 25)
+  assert.equal(compactRes.stats.visibleNodes, 25)
+  assert.ok(compactRes.width <= 410, `expected compact width <= 410, got ${compactRes.width}`)
+  assertNoNodeOverlap(compactRes.nodes)
+
+  const overlayRes = layoutTeamTree(
+    { rootKey: lead.sessionKey, nodes },
+    { layout: OVERLAY_LAYOUT_PRESET }
+  )
+  assert.equal(overlayRes.nodes.length, 25)
+  assert.equal(overlayRes.nodes[0].height, OVERLAY_LAYOUT_PRESET.nodeHeight)
+  assertNoNodeOverlap(overlayRes.nodes)
+})
+
+test('adaptive compact layout fits narrow (360px) and standard (420-680px) split panes without horizontal overflow', () => {
+  const lead = makeNode('l0', 'Lead', null, 0)
+  const w1 = makeNode('w1', 'worker-a', lead.sessionKey, 1)
+  const s1 = makeNode('s1', 'sub-a1', w1.sessionKey, 2)
+  const team = { rootKey: lead.sessionKey, nodes: [lead, w1, s1] }
+
+  for (const width of [360, 400, 420, 480, 560, 680]) {
+    const opts = computeAdaptiveCompactOptions(width, 2)
+    const res = layoutTeamTree(team, { layout: opts })
+    assert.ok(res.width <= width, `3-level width ${res.width} exceeded container width ${width}`)
+    assertNoNodeOverlap(res.nodes)
+  }
+
+  for (const width of [360, 460, 620]) {
+    const opts = computeAdaptiveCompactOptions(width, 1)
+    const res = layoutTeamTree({ rootKey: lead.sessionKey, nodes: [lead, w1] }, { layout: opts })
+    assert.ok(res.width <= width, `2-level width ${res.width} exceeded container width ${width}`)
+  }
+})
+
+test('branch collapse hides descendants and bubbles subtreeTotal / subtreeRunning / subtreeQuestions upward', () => {
+  const lead = makeNode('l0', 'Lead', null, 0)
+  const w1 = makeNode('w1', 'backend-worker', lead.sessionKey, 1)
+  const s1 = makeNode('s1', 'db-migration', w1.sessionKey, 2)
+  const s2 = makeNode('s2', 'auth-fix', w1.sessionKey, 2)
+  const s3 = makeNode('s3', 'cache-bench', w1.sessionKey, 2)
+  const w2 = makeNode('w2', 'docs-worker', lead.sessionKey, 1)
+
+  const team = { rootKey: lead.sessionKey, nodes: [lead, w1, s1, s2, s3, w2] }
+  const res = layoutTeamTree(team, {
+    selectedKey: s2.sessionKey,
+    runningKeys: new Set([s1.sessionKey]),
+    pendingQuestionKeys: new Set([s2.sessionKey]),
+    collapsedKeys: new Set([w1.sessionKey])
+  })
+
+  // s1, s2, s3 hidden while totalNodes stays 6
+  assert.equal(res.stats.totalNodes, 6)
+  assert.equal(res.stats.visibleNodes, 3)
+  assert.equal(res.nodes.length, 3)
+  assert.equal(res.edges.length, 2)
+
+  const nW1 = res.nodes.find((n) => n.key === w1.sessionKey)
+  assert.equal(nW1.collapsed, true)
+  assert.equal(nW1.directChildCount, 3)
+  assert.equal(nW1.visibleChildCount, 0)
+  assert.equal(nW1.isRunning, false)
+  assert.equal(nW1.hasQuestion, false)
+  assert.equal(nW1.subtreeTotal, 3)
+  assert.equal(nW1.subtreeRunning, 1)
+  assert.equal(nW1.subtreeQuestions, 1)
+  assert.equal(nW1.onActivePath, true)
+
+  // Incoming edge Lead -> w1 bubbles both running & question status and stays on active path
+  const edgeToW1 = res.edges.find((e) => e.toKey === w1.sessionKey)
+  assert.equal(edgeToW1.isRunning, true)
+  assert.equal(edgeToW1.hasQuestion, true)
+  assert.equal(edgeToW1.onActivePath, true)
+  assert.ok(res.activePathEdgeIds.has(`${lead.sessionKey}->${w1.sessionKey}`))
+})
+
+test('status filter and search preserve ancestor chain and surface collapsed matching descendants', () => {
+  const lead = makeNode('l0', 'Lead', null, 0, 'Antigravity')
+  const w1 = makeNode('w1', 'api-worker', lead.sessionKey, 1, 'Codex', '/repo/api')
+  const s1 = makeNode('s1', 'ws-reconnect', w1.sessionKey, 2, 'DeepSeek Harness', '/repo/api')
+  const w2 = makeNode('w2', 'idle-worker', lead.sessionKey, 1, 'Claude Code', '/repo/docs')
+
+  const team = { rootKey: lead.sessionKey, nodes: [lead, w1, s1, w2] }
+
+  const qRes = layoutTeamTree(team, {
+    pendingQuestionKeys: new Set([s1.sessionKey]),
+    collapsedKeys: new Set([w1.sessionKey]),
+    filter: 'question'
+  })
+  assert.deepEqual(
+    qRes.nodes.map((n) => n.key),
+    [lead.sessionKey, w1.sessionKey, s1.sessionKey]
+  )
+  assert.equal(qRes.matchedCount, 1)
+
+  const emptyQRes = layoutTeamTree(team, {
+    pendingQuestionKeys: new Set(),
+    filter: 'question'
+  })
+  assert.equal(emptyQRes.matchedCount, 0)
+
+  const searchRes = layoutTeamTree(team, {
+    collapsedKeys: new Set([w1.sessionKey]),
+    searchQuery: 'reconnect'
+  })
+  assert.deepEqual(
+    searchRes.nodes.map((n) => n.key),
+    [lead.sessionKey, w1.sessionKey, s1.sessionKey]
+  )
+  assert.equal(searchRes.matchedCount, 1)
+
+  // Host matching (including Lead & Workers) and zero-match search
+  const remoteLead = { ...lead, host: 'gpu-cluster-01' }
+  const hostTeam = { rootKey: remoteLead.sessionKey, nodes: [remoteLead, w1, s1, w2] }
+  const hostLeadMatch = layoutTeamTree(hostTeam, { searchQuery: 'gpu-cluster-01' })
+  assert.equal(hostLeadMatch.matchedCount, 1)
+  assert.deepEqual(hostLeadMatch.nodes.map((n) => n.key), [remoteLead.sessionKey])
+
+  const noMatch = layoutTeamTree(hostTeam, { searchQuery: 'does-not-exist-xyz' })
+  assert.equal(noMatch.matchedCount, 0)
+})
+
+test('anchorRootTopThreshold keeps small teams and overlay centered, while anchoring large inline trees near top', () => {
+  // Small 5-node team (height <= 220): stays centered even with anchorRootTopThreshold=220
+  const sLead = makeNode('sl0', 'Lead', null, 0)
+  const sw1 = makeNode('sw1', 'w1', sLead.sessionKey, 1)
+  const ss1 = makeNode('ss1', 's1', sw1.sessionKey, 2)
+  const ss2 = makeNode('ss2', 's2', sw1.sessionKey, 2)
+  const sw2 = makeNode('sw2', 'w2', sLead.sessionKey, 1)
+  const smallTeam = { rootKey: sLead.sessionKey, nodes: [sLead, sw1, ss1, ss2, sw2] }
+  const smallCentered = layoutTeamTree(smallTeam)
+  const smallInline = layoutTeamTree(smallTeam, { anchorRootTopThreshold: 220 })
+  assert.ok(smallInline.height <= 220)
+  assert.equal(
+    smallInline.nodes.find((n) => n.key === sLead.sessionKey).y,
+    smallCentered.nodes.find((n) => n.key === sLead.sessionKey).y
+  )
+
+  // Large 18-node team (height > 220): overlay stays centered, inline anchors Lead near top aligned with first L1
+  const lead = makeNode('lg0', 'Lead', null, 0)
+  const nodes = [lead]
+  const l1Keys = []
+  for (let i = 1; i <= 6; i++) {
+    const w = makeNode(`lg-w${i}`, `worker-${i}`, lead.sessionKey, 1)
+    nodes.push(w)
+    l1Keys.push(w.sessionKey)
+    for (let j = 1; j <= (i <= 5 ? 2 : 1); j++) {
+      nodes.push(makeNode(`lg-s${i}-${j}`, `sub-${i}-${j}`, w.sessionKey, 2))
+    }
+  }
+  const largeTeam = { rootKey: lead.sessionKey, nodes }
+
+  const overlayRes = layoutTeamTree(largeTeam, { layout: OVERLAY_LAYOUT_PRESET })
+  const ovByKey = new Map(overlayRes.nodes.map((n) => [n.key, n]))
+  assert.equal(
+    ovByKey.get(lead.sessionKey).y,
+    (ovByKey.get(l1Keys[0]).y + ovByKey.get(l1Keys[l1Keys.length - 1]).y) / 2
+  )
+
+  const inlineRes = layoutTeamTree(largeTeam, { anchorRootTopThreshold: 220 })
+  assert.ok(inlineRes.height > 220)
+  assertNoNodeOverlap(inlineRes.nodes)
+  const inByKey = new Map(inlineRes.nodes.map((n) => [n.key, n]))
+  const inLead = inByKey.get(lead.sessionKey)
+  const inFirstL1 = inByKey.get(l1Keys[0])
+  assert.equal(inLead.y, inFirstL1.y)
+  assert.ok(inLead.y <= Math.floor(220 * 0.45))
+  // Outgoing edges from Lead start from the anchored Lead center
+  const leadEdges = inlineRes.edges.filter((e) => e.fromKey === lead.sessionKey)
+  assert.equal(leadEdges.length, 6)
+  for (const e of leadEdges) {
+    assert.equal(e.y1, inLead.y + inLead.height / 2)
+  }
+
+  // Extreme heavy first branch (10 L2 children under first L1): Lead clamps to upper viewport <= floor(220 * 0.45)
+  const hLead = makeNode('h0', 'Lead', null, 0)
+  const hw1 = makeNode('hw1', 'heavy-w1', hLead.sessionKey, 1)
+  const heavyNodes = [hLead, hw1]
+  for (let j = 1; j <= 10; j++) {
+    heavyNodes.push(makeNode(`hs-${j}`, `heavy-sub-${j}`, hw1.sessionKey, 2))
+  }
+  const heavyRes = layoutTeamTree({ rootKey: hLead.sessionKey, nodes: heavyNodes }, { anchorRootTopThreshold: 220 })
+  assertNoNodeOverlap(heavyRes.nodes)
+  const hLeadNode = heavyRes.nodes.find((n) => n.key === hLead.sessionKey)
+  assert.equal(hLeadNode.y, Math.floor(220 * 0.45))
+})
+
+test('smart default expansion policy auto-expands <= 6 nodes and respects saved user preference', () => {
+  assert.equal(resolveDefaultTopologyExpanded(1, null), true)
+  assert.equal(resolveDefaultTopologyExpanded(6, null), true)
+  assert.equal(resolveDefaultTopologyExpanded(7, null), false)
+  assert.equal(resolveDefaultTopologyExpanded(23, null), false)
+  assert.equal(resolveDefaultTopologyExpanded(23, 'expanded'), true)
+  assert.equal(resolveDefaultTopologyExpanded(3, 'collapsed'), false)
+})
+
+test('handles orphan nodes, cycles, duplicate keys, and picks latest dispatch per node', () => {
+  const lead = makeNode('l0', 'Lead', null, 0)
+  const orphan = makeNode('orphan-1', 'orphan-worker', 'missing-parent-key', 1)
+  const cycA = makeNode('cyc-a', 'cycle-a', 'local\u001fCodex\u001fcyc-b', 1)
+  const cycB = makeNode('cyc-b', 'cycle-b', 'local\u001fCodex\u001fcyc-a', 2)
+
+  const team = {
+    rootKey: lead.sessionKey,
+    nodes: [lead, orphan, orphan, cycA, cycB],
+    dispatches: [
+      {
+        id: 'd1',
+        fromAlias: 'Lead',
+        fromKey: lead.sessionKey,
+        toAlias: orphan.alias,
+        toKey: orphan.sessionKey,
+        turn: 1,
+        text: 'older',
+        status: 'completed',
+        replySummary: 'old summary',
+        startedAt: 100
+      },
+      {
+        id: 'd2',
+        fromAlias: 'Lead',
+        fromKey: lead.sessionKey,
+        toAlias: orphan.alias,
+        toKey: orphan.sessionKey,
+        turn: 2,
+        text: 'newer',
+        status: 'running',
+        replySummary: 'latest summary',
+        startedAt: 200
+      }
+    ]
+  }
+
+  const res = layoutTeamTree(team)
+  assert.equal(res.nodes.length, 4)
+  assertNoNodeOverlap(res.nodes)
+  const positionedOrphan = res.nodes.find((n) => n.key === orphan.sessionKey)
+  assert.equal(positionedOrphan.parentKey, lead.sessionKey)
+  assert.equal(positionedOrphan.latestDispatch?.id, 'd2')
+  assert.equal(positionedOrphan.latestDispatch?.replySummary, 'latest summary')
+})

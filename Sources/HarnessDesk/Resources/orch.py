@@ -6,11 +6,14 @@ so same-host Agent Teams keep running autonomously even if Mac sleeps or disconn
 """
 import argparse
 import asyncio
+from contextlib import asynccontextmanager
+import errno
 import fcntl
 import glob
 import hashlib
 import json
 import os
+import py_compile
 import re
 import secrets
 import shutil
@@ -19,8 +22,11 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import time
+import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -57,35 +63,260 @@ LOCK_FILE = STATE_DIR / "daemon.lock"
 CLI_PATH = Path(os.getenv("ONECODE_ORCH_BIN") or _resolve_cli_path(BASE_DIR))
 DEFAULT_PORT = int(os.getenv("ONECODE_ORCH_PORT") or "18477")
 DEFAULT_ALLOWED_AGENTS = ["Codex", "DeepSeek Harness", "Antigravity", "Claude Code"]
+PROTOCOL_VERSION = 2
+ENGINE_HASH_FILES = ("orch.py", "live.py", "host.mjs")
+ACTIVE_DISPATCH_STATUSES = ("submitting", "running", "question")
+DEDUP_TTL_MS = 24 * 3600 * 1000
+DEDUP_MAX_ENTRIES = 200
+IDEMPOTENT_ADMIN_OPS = frozenset(("list", "pause", "resume", "rename", "delete", "webhooks", "reload", "ensure"))
+
+
+class DaemonReloadingError(RuntimeError):
+    """Raised when a write endpoint is invoked while the daemon is draining for hot reload."""
+
+
+def compute_code_hash(engine_dir=None):
+    base = Path(engine_dir) if engine_dir else HERE
+    h = hashlib.sha256()
+    for name in ENGINE_HASH_FILES:
+        p = base / name
+        h.update(name.encode("utf-8") + b"\0")
+        if p.is_file():
+            try:
+                h.update(p.read_bytes())
+            except OSError:
+                h.update(b"<unreadable>")
+        else:
+            h.update(b"<missing>")
+    return h.hexdigest()[:16]
+
+
+def validate_engine_syntax(engine_dir=None):
+    """Compile-check orch.py (and live.py if present) before executing os.execv reload."""
+    base = Path(engine_dir) if engine_dir else HERE
+    targets = [base / "orch.py"]
+    live_path = base / "live.py"
+    if live_path.is_file():
+        targets.append(live_path)
+    tmp_dir = Path(tempfile.gettempdir())
+    for p in targets:
+        if not p.is_file():
+            raise FileNotFoundError(f"Engine file missing: {p}")
+        tmp_pyc = tmp_dir / f"onecode-syntax-{os.getpid()}-{secrets.token_hex(4)}.pyc"
+        try:
+            py_compile.compile(str(p), cfile=str(tmp_pyc), doraise=True)
+        finally:
+            try:
+                if tmp_pyc.exists():
+                    tmp_pyc.unlink()
+            except OSError:
+                pass
+
 
 CLI_SCRIPT = r'''#!/usr/bin/env python3
 """Scoped CLI used by Lead / Worker agents to coordinate OneCode Agent Teams."""
 import argparse
+import fcntl
+import http.client
 import json
 import os
+import socket
+import stat
+import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
+import uuid
+
+_REVIVE_STATE = {"attempts": 0, "last_at": 0.0}
+MAX_REVIVE_ATTEMPTS = 2
+REVIVE_COOLDOWN_S = 10.0
 
 
-def load_creds(token_file):
+def _daemon_json_candidates(token_file):
+    cands = []
+    env_dir = os.getenv("ONECODE_ORCH_DIR", "").strip()
+    if env_dir:
+        cands.append(os.path.join(env_dir, "daemon.json"))
+    if token_file:
+        tf_dir = os.path.dirname(os.path.abspath(token_file))
+        # Standard layout: <STATE_DIR>/tokens/<hash>.json -> <STATE_DIR>/daemon.json
+        cands.append(os.path.join(os.path.dirname(tf_dir), "daemon.json"))
+        cands.append(os.path.join(tf_dir, "daemon.json"))
+    return cands
+
+
+def _read_daemon_info(token_file):
+    for p in _daemon_json_candidates(token_file):
+        if p and os.path.isfile(p):
+            try:
+                with open(p, "r", encoding="utf-8") as f:
+                    d = json.load(f)
+                if isinstance(d, dict):
+                    return d, p
+            except Exception:
+                continue
+    return None, None
+
+
+def load_creds(token_file, fallback_daemon=False):
     url = os.getenv("ONECODE_ORCH_URL", "").strip()
     token = os.getenv("ONECODE_ORCH_TOKEN", "").strip()
     if token_file and os.path.isfile(token_file):
         try:
-            d = json.load(open(token_file, "r", encoding="utf-8"))
+            with open(token_file, "r", encoding="utf-8") as f:
+                d = json.load(f)
             url = d.get("url") or url
             token = d.get("token") or token
         except Exception as e:
             print(json.dumps({"ok": False, "error": f"Failed to read token file: {e}"}, ensure_ascii=False))
             sys.exit(1)
+    if fallback_daemon:
+        dinfo, _ = _read_daemon_info(token_file)
+        if dinfo and dinfo.get("url"):
+            url = str(dinfo["url"]).strip()
     if not url or not token:
         print(json.dumps({"ok": False, "error": "Missing --token-file or ONECODE_ORCH_URL/ONECODE_ORCH_TOKEN"}, ensure_ascii=False))
         sys.exit(1)
     return url.rstrip("/"), token
 
 
-def call(url, token, path, payload=None, timeout=1900):
+def _is_trusted_path(path, my_uid, *, require_exec=False):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    if st.st_uid not in (my_uid, 0):
+        return False
+    if st.st_mode & 0o002:
+        return False
+    if require_exec and not os.access(path, os.X_OK):
+        return False
+    return True
+
+
+def try_revive_dead_daemon(token_file):
+    """P1 offline OOM self-healing: if daemon.json PID is confirmed dead, safely re-launch orch.py under flock."""
+    now_m = time.monotonic()
+    if _REVIVE_STATE["attempts"] >= MAX_REVIVE_ATTEMPTS:
+        return False
+    if _REVIVE_STATE["last_at"] > 0.0 and (now_m - _REVIVE_STATE["last_at"]) < REVIVE_COOLDOWN_S:
+        return False
+
+    dinfo, dpath = _read_daemon_info(token_file)
+    if not dinfo or not dpath:
+        return False
+    my_uid = os.getuid()
+    try:
+        dst = os.stat(dpath)
+        if not stat.S_ISREG(dst.st_mode) or dst.st_uid != my_uid or (dst.st_mode & 0o002):
+            return False
+    except OSError:
+        return False
+
+    pid = int(dinfo.get("pid") or 0)
+    if pid > 0:
+        try:
+            os.kill(pid, 0)
+            return False
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            return False
+        except OSError:
+            pass
+    script_path = str(dinfo.get("scriptPath") or "").strip()
+    python_exe = str(dinfo.get("pythonExe") or "").strip()
+    if not script_path or not python_exe:
+        return False
+    if os.path.basename(script_path) != "orch.py":
+        return False
+    if not _is_trusted_path(script_path, my_uid, require_exec=False):
+        return False
+    if not _is_trusted_path(python_exe, my_uid, require_exec=True):
+        return False
+
+    orch_dir = os.path.dirname(os.path.abspath(dpath))
+    revive_lock = os.path.join(orch_dir, "cli-revive.lock")
+    lock_f = None
+    try:
+        lock_f = open(revive_lock, "w")
+        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        if lock_f is not None:
+            try:
+                lock_f.close()
+            except OSError:
+                pass
+        return False
+
+    try:
+        # Re-read under lock to avoid duplicate spawn
+        dinfo2, _ = _read_daemon_info(token_file)
+        old_pid = pid
+        if dinfo2:
+            pid2 = int(dinfo2.get("pid") or 0)
+            old_pid = pid2
+            if pid2 > 0:
+                try:
+                    os.kill(pid2, 0)
+                    return False
+                except ProcessLookupError:
+                    pass
+                except OSError:
+                    pass
+            dinfo = dinfo2
+        _REVIVE_STATE["attempts"] += 1
+        _REVIVE_STATE["last_at"] = time.monotonic()
+        host_label = str(dinfo.get("host") or "local")
+        port = int(dinfo.get("port") or 18477)
+        log_path = os.path.join(orch_dir, "daemon.log")
+        env = dict(os.environ)
+        env["ONECODE_ORCH_DIR"] = orch_dir
+        with open(log_path, "ab") as log:
+            proc = subprocess.Popen(
+                [python_exe, script_path, "--daemon", "--host-label", host_label, "--port", str(port)],
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=log,
+                env=env,
+                start_new_session=True,
+            )
+        # Hold cli-revive.lock while waiting up to ~3s for the new daemon PID to appear live in daemon.json
+        wait_end = time.monotonic() + 3.0
+        revived = False
+        while time.monotonic() < wait_end:
+            time.sleep(0.2)
+            d_new, _ = _read_daemon_info(token_file)
+            if d_new:
+                new_pid = int(d_new.get("pid") or 0)
+                if new_pid > 0 and new_pid != old_pid:
+                    try:
+                        os.kill(new_pid, 0)
+                        revived = True
+                        break
+                    except OSError:
+                        pass
+            if proc.poll() is not None:
+                break
+        return revived
+    except Exception:
+        return False
+    finally:
+        try:
+            fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            lock_f.close()
+        except OSError:
+            pass
+
+
+def post_json(url, token, path, payload=None, timeout=60):
     data = json.dumps(payload or {}, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(
         f"{url}{path}",
@@ -100,14 +331,174 @@ def call(url, token, path, payload=None, timeout=1900):
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         with opener.open(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
-            print(raw)
+            try:
+                parsed = json.loads(raw)
+            except Exception:
+                parsed = None
+            return resp.status, parsed, raw, None
     except urllib.error.HTTPError as e:
         raw = e.read().decode("utf-8", errors="replace")
-        print(raw or json.dumps({"ok": False, "error": f"HTTP {e.code}"}, ensure_ascii=False))
-        sys.exit(1)
+        try:
+            parsed = json.loads(raw)
+        except Exception:
+            parsed = None
+        return e.code, parsed, raw, None
+    except (urllib.error.URLError, http.client.HTTPException, ConnectionError, TimeoutError, socket.timeout, OSError) as e:
+        return None, None, "", str(e)
     except Exception as e:
-        print(json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False))
+        return None, None, "", str(e)
+
+
+def call_with_retry(token_file, path, payload=None, timeout=60, retry_budget_s=60.0):
+    deadline = time.monotonic() + max(5.0, float(retry_budget_s))
+    backoff = 0.5
+    consec_net_err = 0
+    last_err = ""
+    while True:
+        url, token = load_creds(token_file, fallback_daemon=(consec_net_err > 0))
+        code, parsed, raw, net_err = post_json(url, token, path, payload, timeout=timeout)
+        retry_submit = isinstance(parsed, dict) and parsed.get("status") == "retry_submit"
+        reloading = (code == 503) or (isinstance(parsed, dict) and parsed.get("error") == "daemon_reloading")
+        if net_err is None and not reloading and not retry_submit:
+            return code, parsed, raw
+        if net_err is not None:
+            last_err = net_err
+            consec_net_err += 1
+            if consec_net_err >= 3:
+                try_revive_dead_daemon(token_file)
+        else:
+            consec_net_err = 0
+            last_err = raw or f"HTTP {code}"
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            err_obj = {"ok": False, "error": last_err or "Request failed after retries"}
+            return code or 503, err_obj, json.dumps(err_obj, ensure_ascii=False)
+        wait_s = backoff
+        if isinstance(parsed, dict) and parsed.get("retryAfterMs"):
+            try:
+                wait_s = max(wait_s, float(parsed["retryAfterMs"]) / 1000.0)
+            except Exception:
+                pass
+        time.sleep(min(3.0, wait_s, rem))
+        backoff = min(3.0, backoff * 1.5)
+
+
+def wait_v1_fallback(token_file, alias, dispatch_id, deadline):
+    """Graceful downgrade when v2 CLI talks to a v1 daemon that does not expose /node/wait (HTTP 404)."""
+    if not alias:
+        err = {"ok": False, "error": "daemon_v1_no_wait_endpoint", "dispatchId": dispatch_id}
+        return 404, err, json.dumps(err, ensure_ascii=False)
+    saw_running = False
+    started = time.monotonic()
+    time.sleep(min(1.2, max(0.0, deadline - time.monotonic())))
+    while time.monotonic() < deadline:
+        code, st, _, = call_with_retry(token_file, "/node/status", {"alias": alias}, timeout=15, retry_budget_s=15.0)
+        if code and code >= 400:
+            return code, st, json.dumps(st or {"ok": False, "error": f"HTTP {code}"}, ensure_ascii=False)
+        if isinstance(st, dict) and st.get("pendingQuestion"):
+            out = {"ok": True, "status": "question", "alias": alias, "dispatchId": dispatch_id, "pendingQuestion": st["pendingQuestion"]}
+            return 200, out, json.dumps(out, ensure_ascii=False)
+        if isinstance(st, dict) and st.get("running"):
+            saw_running = True
+        elif saw_running or (time.monotonic() - started >= 4.0):
+            _, rd, _ = call_with_retry(token_file, "/node/read", {"alias": alias, "last": 4}, timeout=20, retry_budget_s=15.0)
+            reply = ""
+            if isinstance(rd, dict):
+                for m in reversed(rd.get("messages") or []):
+                    if m.get("role") == "assistant" and (m.get("text") or "").strip():
+                        reply = m["text"].strip()
+                        break
+            out = {"ok": True, "status": "completed", "alias": alias, "dispatchId": dispatch_id, "replyText": reply}
+            return 200, out, json.dumps(out, ensure_ascii=False)
+        time.sleep(min(2.0, max(0.1, deadline - time.monotonic())))
+    out = {"ok": True, "status": "timeout", "alias": alias, "dispatchId": dispatch_id, "message": "等待超时，可用 status/read 继续跟进"}
+    return 200, out, json.dumps(out, ensure_ascii=False)
+
+
+def wait_dispatch(token_file, dispatch_id, total_timeout, alias_for_v1=""):
+    total_s = max(10, int(total_timeout or 1800))
+    deadline = time.monotonic() + total_s
+    backoff = 0.5
+    consec_net_err = 0
+    while time.monotonic() < deadline:
+        url, token = load_creds(token_file, fallback_daemon=(consec_net_err > 0))
+        rem = deadline - time.monotonic()
+        slice_s = min(20, max(2, int(rem)))
+        code, parsed, raw, net_err = post_json(
+            url,
+            token,
+            "/node/wait",
+            {"dispatchId": dispatch_id, "sliceTimeout": slice_s},
+            timeout=slice_s + 25,
+        )
+        is_retry_wait = isinstance(parsed, dict) and parsed.get("status") == "retry_wait"
+        is_reloading = (code == 503) or (isinstance(parsed, dict) and parsed.get("error") == "daemon_reloading")
+        if net_err is not None or is_retry_wait or is_reloading:
+            if net_err is not None:
+                consec_net_err += 1
+                if consec_net_err >= 3:
+                    try_revive_dead_daemon(token_file)
+            else:
+                consec_net_err = 0
+            wait_s = backoff
+            if isinstance(parsed, dict) and parsed.get("retryAfterMs"):
+                try:
+                    wait_s = max(wait_s, float(parsed["retryAfterMs"]) / 1000.0)
+                except Exception:
+                    pass
+            rem2 = deadline - time.monotonic()
+            if rem2 <= 0:
+                break
+            time.sleep(min(3.0, wait_s, rem2))
+            backoff = min(3.0, backoff * 1.5)
+            continue
+
+        if code == 404 and (not isinstance(parsed, dict) or parsed.get("error") != "dispatch_not_found"):
+            return wait_v1_fallback(token_file, alias_for_v1, dispatch_id, deadline)
+
+        backoff = 0.5
+        consec_net_err = 0
+        if isinstance(parsed, dict):
+            if parsed.get("status") == "running":
+                rem2 = deadline - time.monotonic()
+                if rem2 <= 0:
+                    break
+                sleep_s = 0.2
+                if parsed.get("retryAfterMs"):
+                    try:
+                        sleep_s = min(2.0, float(parsed["retryAfterMs"]) / 1000.0)
+                    except Exception:
+                        pass
+                time.sleep(min(sleep_s, rem2))
+                continue
+            return code or 200, parsed, raw
+        err = {"ok": False, "error": raw or f"HTTP {code}"}
+        return code or 500, err, json.dumps(err, ensure_ascii=False)
+
+    out = {
+        "ok": True,
+        "status": "timeout",
+        "dispatchId": dispatch_id,
+        "alias": alias_for_v1,
+        "message": f"等待 {total_s} 秒仍未完成，可用 status/read/wait 继续跟进",
+    }
+    return 200, out, json.dumps(out, ensure_ascii=False)
+
+
+def emit_and_exit(code, parsed, raw):
+    if raw:
+        print(raw)
+    else:
+        print(json.dumps(parsed or {"ok": False, "error": f"HTTP {code}"}, ensure_ascii=False))
+    if code and code >= 400:
         sys.exit(1)
+    if isinstance(parsed, dict) and parsed.get("ok") is False:
+        sys.exit(0 if code == 200 else 1)
+
+
+def call(token_file, path, payload=None, timeout=60):
+    code, parsed, raw = call_with_retry(token_file, path, payload, timeout=timeout)
+    emit_and_exit(code, parsed, raw)
 
 
 def validate_text_flags(inline_val, file_path, flag_inline, flag_file, required=False):
@@ -191,6 +582,10 @@ def main():
     sn.add_argument("--wait", action="store_true", help="Block until child finishes turn or asks a question")
     sn.add_argument("--timeout", type=int, default=1800)
 
+    wt = sub.add_parser("wait", help="Wait for an existing dispatchId to finish (resumable across restarts)")
+    wt.add_argument("dispatch_id")
+    wt.add_argument("--timeout", type=int, default=1800)
+
     rd = sub.add_parser("read", help="Read recent messages from a child node")
     rd.add_argument("alias")
     rd.add_argument("--last", type=int, default=4)
@@ -218,12 +613,14 @@ def main():
         validate_text_flags(args.brief, args.brief_file, "--brief", "--brief-file", required=False)
     elif args.cmd == "send":
         validate_text_flags(args.text, args.text_file, "--text", "--text-file", required=True)
-    url, token = load_creds(args.token_file)
+    # Fail fast if credentials are missing
+    load_creds(args.token_file)
 
     if args.cmd == "list":
-        call(url, token, "/node/list")
+        call(args.token_file, "/node/list")
     elif args.cmd == "spawn":
         brief = read_text_arg(args.brief, args.brief_file, "--brief", "--brief-file", required=False)
+        req_id = uuid.uuid4().hex
         payload = {
             "alias": args.alias,
             "agent": args.agent,
@@ -231,35 +628,64 @@ def main():
             "model": args.model,
             "effort": args.effort,
             "brief": brief,
-            "wait": args.wait,
+            "wait": False,
             "timeout": args.timeout,
+            "clientRequestId": req_id,
         }
         if args.service_tier:
             payload["serviceTier"] = args.service_tier
         if args.permission:
             payload["permission"] = args.permission
-        call(url, token, "/node/spawn", payload, timeout=max(60, args.timeout + 30))
+        code, data, raw = call_with_retry(args.token_file, "/node/spawn", payload, timeout=180)
+        if args.wait and isinstance(data, dict) and data.get("ok"):
+            init_send = data.get("initialSend")
+            if isinstance(init_send, dict) and init_send.get("status") in ("sent", "running", "submitting") and init_send.get("dispatchId"):
+                w_code, w_data, _ = wait_dispatch(
+                    args.token_file,
+                    init_send["dispatchId"],
+                    args.timeout,
+                    alias_for_v1=data.get("alias") or args.alias,
+                )
+                data["initialSend"] = w_data
+                emit_and_exit(w_code, data, json.dumps(data, ensure_ascii=False))
+                return
+        emit_and_exit(code, data, raw)
     elif args.cmd == "status":
-        call(url, token, "/node/status", {"alias": args.alias})
+        call(args.token_file, "/node/status", {"alias": args.alias})
     elif args.cmd == "send":
         text = read_text_arg(args.text, args.text_file, "--text", "--text-file", required=True)
-        call(url, token, "/node/send", {
+        req_id = uuid.uuid4().hex
+        code, data, raw = call_with_retry(args.token_file, "/node/send", {
             "alias": args.alias,
             "text": text,
             "mode": args.mode,
-            "wait": args.wait,
+            "wait": False,
             "timeout": args.timeout,
-        }, timeout=max(60, args.timeout + 30))
+            "clientRequestId": req_id,
+        }, timeout=90)
+        if args.wait and isinstance(data, dict) and data.get("ok") and data.get("dispatchId"):
+            w_code, w_data, w_raw = wait_dispatch(
+                args.token_file,
+                data["dispatchId"],
+                args.timeout,
+                alias_for_v1=args.alias,
+            )
+            emit_and_exit(w_code, w_data, w_raw)
+            return
+        emit_and_exit(code, data, raw)
+    elif args.cmd == "wait":
+        w_code, w_data, w_raw = wait_dispatch(args.token_file, args.dispatch_id, args.timeout)
+        emit_and_exit(w_code, w_data, w_raw)
     elif args.cmd == "read":
-        call(url, token, "/node/read", {"alias": args.alias, "last": args.last})
+        call(args.token_file, "/node/read", {"alias": args.alias, "last": args.last})
     elif args.cmd == "diff":
-        call(url, token, "/node/diff", {"alias": args.alias, "scope": args.scope})
+        call(args.token_file, "/node/diff", {"alias": args.alias, "scope": args.scope})
     elif args.cmd == "answer":
-        call(url, token, "/node/answer", {"alias": args.alias, "callId": args.call_id, "answer": args.answer})
+        call(args.token_file, "/node/answer", {"alias": args.alias, "callId": args.call_id, "answer": args.answer})
     elif args.cmd == "interrupt":
-        call(url, token, "/node/interrupt", {"alias": args.alias})
+        call(args.token_file, "/node/interrupt", {"alias": args.alias})
     elif args.cmd == "done":
-        call(url, token, "/node/done", {"summary": args.summary})
+        call(args.token_file, "/node/done", {"summary": args.summary})
 
 
 if __name__ == "__main__":
@@ -660,20 +1086,71 @@ class LocalRuntimeAdapter:
 class TeamEngine:
     """Core state machine for Agent Teams (pure async, easily unit-testable with mock runtime)."""
 
-    def __init__(self, runtime, base_url, host_label="local", state=None):
+    def __init__(self, runtime, base_url, host_label="local", state=None, *, code_hash=None, boot_id=None, engine_dir=None):
         self.runtime = runtime
         self.base_url = base_url.rstrip("/")
         self.host_label = host_label
         self.state = state if state is not None else load_state()
+        self.engine_dir = Path(engine_dir) if engine_dir else HERE
+        self.code_hash = code_hash or compute_code_hash(self.engine_dir)
+        self.boot_id = boot_id or ("b-" + secrets.token_hex(6))
         self._lock = asyncio.Lock()
+        self._draining = False
+        self._drain_event = asyncio.Event()
+        self._inflight_writes = 0
+        self._writes_idle = asyncio.Event()
+        self._writes_idle.set()
+        self._active_waits = 0
+
+    @asynccontextmanager
+    async def _write_guard(self, allow_nested=False):
+        if not allow_nested and self._draining:
+            raise DaemonReloadingError("daemon_reloading")
+        self._inflight_writes += 1
+        self._writes_idle.clear()
+        try:
+            yield
+        finally:
+            self._inflight_writes -= 1
+            if self._inflight_writes <= 0:
+                self._inflight_writes = 0
+                self._writes_idle.set()
+
+    async def begin_drain(self, timeout=25.0):
+        """Enter draining mode: wake all /node/wait slices immediately and wait for inflight writes to finish."""
+        self._draining = True
+        self._drain_event.set()
+        drained = True
+        if self._inflight_writes > 0:
+            try:
+                await asyncio.wait_for(self._writes_idle.wait(), timeout=max(0.5, float(timeout)))
+            except asyncio.TimeoutError:
+                drained = False
+        try:
+            self._persist()
+        except Exception:
+            pass
+        return drained
+
+    async def _sleep_or_drain(self, seconds):
+        if self._drain_event.is_set():
+            return True
+        if seconds <= 0:
+            return False
+        try:
+            await asyncio.wait_for(self._drain_event.wait(), timeout=seconds)
+            return True
+        except asyncio.TimeoutError:
+            return False
 
     def _persist(self):
         save_state(self.state)
 
     def _public_team(self, team):
-        # Strip secret node tokens before returning team metadata to UI/admin callers
+        # Strip secret node tokens and internal requestDedup table before returning team metadata to UI/admin callers
         nodes = [{k: v for k, v in n.items() if k != "token"} for n in team.get("nodes", [])]
-        return {**team, "subagentTurns": int(team.get("subagentTurns") or 0), "nodes": nodes}
+        base = {k: v for k, v in team.items() if k != "requestDedup"}
+        return {**base, "subagentTurns": int(team.get("subagentTurns") or 0), "nodes": nodes}
 
     def _sync_dsh_subagents(self, team):
         """Auto-discover native DSH subagent/workflow child sessions spawned by any DSH node in the team."""
@@ -754,6 +1231,11 @@ class TeamEngine:
         self._persist()
         return {"ok": True, "count": len(self.state["webhooks"])}
 
+    async def set_webhooks_guarded(self, urls):
+        async with self._write_guard():
+            async with self._lock:
+                return self.set_webhooks(urls)
+
     def _find_by_token(self, token):
         for team in self.state.get("teams", {}).values():
             for node in team.get("nodes", []):
@@ -829,6 +1311,10 @@ class TeamEngine:
         return node
 
     async def create_team(self, cfg):
+        async with self._write_guard():
+            return await self._create_team_inner(cfg)
+
+    async def _create_team_inner(self, cfg):
         install_cli()
         team_id = "team-" + secrets.token_hex(6)
         host = cfg.get("host") or self.host_label
@@ -879,6 +1365,7 @@ class TeamEngine:
             "defaultProject": lead_project,
             "nodes": [],
             "dispatches": [],
+            "requestDedup": {},
             "maxTurns": max_turns,
             "usedTurns": 0,
             "subagentTurns": 0,
@@ -964,6 +1451,10 @@ class TeamEngine:
         return self._public_team(team)
 
     async def add_member(self, team_id, parent_key, w):
+        async with self._write_guard():
+            return await self._add_member_inner(team_id, parent_key, w)
+
+    async def _add_member_inner(self, team_id, parent_key, w):
         async with self._lock:
             team = self.state["teams"].get(team_id)
             if not team:
@@ -1009,28 +1500,33 @@ class TeamEngine:
             return self._public_team(team)
 
     async def remove_member(self, team_id, member_key):
-        async with self._lock:
-            team = self.state["teams"].get(team_id)
-            if not team:
-                raise ValueError("协作树不存在")
-            if member_key == team["rootKey"]:
-                raise ValueError("不能解绑 Lead 根节点，如需结束请删除或暂停整棵协作树")
-            # Remove target and its descendants cleanly
-            to_drop = {member_key}
-            changed = True
-            while changed:
-                changed = False
-                for n in team["nodes"]:
-                    if n.get("parentKey") in to_drop and n["sessionKey"] not in to_drop:
-                        to_drop.add(n["sessionKey"])
-                        changed = True
-            team["nodes"] = [n for n in team["nodes"] if n["sessionKey"] not in to_drop]
-            team["updatedAt"] = now_ms()
-            self._persist()
-            return self._public_team(team)
+        async with self._write_guard():
+            async with self._lock:
+                team = self.state["teams"].get(team_id)
+                if not team:
+                    raise ValueError("协作树不存在")
+                if member_key == team["rootKey"]:
+                    raise ValueError("不能解绑 Lead 根节点，如需结束请删除或暂停整棵协作树")
+                # Remove target and its descendants cleanly
+                to_drop = {member_key}
+                changed = True
+                while changed:
+                    changed = False
+                    for n in team["nodes"]:
+                        if n.get("parentKey") in to_drop and n["sessionKey"] not in to_drop:
+                            to_drop.add(n["sessionKey"])
+                            changed = True
+                team["nodes"] = [n for n in team["nodes"] if n["sessionKey"] not in to_drop]
+                team["updatedAt"] = now_ms()
+                self._persist()
+                return self._public_team(team)
 
     async def pause_team(self, team_id):
         """Hard-interrupt pause: freeze tokens immediately AND interrupt every node in the tree."""
+        async with self._write_guard():
+            return await self._pause_team_inner(team_id)
+
+    async def _pause_team_inner(self, team_id):
         async with self._lock:
             team = self.state["teams"].get(team_id)
             if not team:
@@ -1055,64 +1551,69 @@ class TeamEngine:
         return {"team": self._public_team(team), "interrupted": interrupted}
 
     async def resume_team(self, team_id):
-        async with self._lock:
-            team = self.state["teams"].get(team_id)
-            if not team:
-                raise ValueError("协作树不存在")
-            team["status"] = "active"
-            team["updatedAt"] = now_ms()
-            self._persist()
-            return self._public_team(team)
+        async with self._write_guard():
+            async with self._lock:
+                team = self.state["teams"].get(team_id)
+                if not team:
+                    raise ValueError("协作树不存在")
+                team["status"] = "active"
+                team["updatedAt"] = now_ms()
+                self._persist()
+                return self._public_team(team)
 
     async def extend_turns(self, team_id, delta=20):
-        async with self._lock:
-            team = self.state["teams"].get(team_id)
-            if not team:
-                raise ValueError("协作树不存在")
-            if team["maxTurns"] is not None:
-                team["maxTurns"] += int(delta)
-            if team["status"] in ("paused", "completed"):
-                team["status"] = "active"
-            team["updatedAt"] = now_ms()
-            self._persist()
-            return self._public_team(team)
+        async with self._write_guard():
+            async with self._lock:
+                team = self.state["teams"].get(team_id)
+                if not team:
+                    raise ValueError("协作树不存在")
+                if team["maxTurns"] is not None:
+                    team["maxTurns"] += int(delta)
+                if team["status"] in ("paused", "completed"):
+                    team["status"] = "active"
+                team["updatedAt"] = now_ms()
+                self._persist()
+                return self._public_team(team)
 
     async def extend_nodes(self, team_id, delta=8):
-        async with self._lock:
-            team = self.state["teams"].get(team_id)
-            if not team:
-                raise ValueError("协作树不存在")
-            cur = int(team.get("maxNodes") or 16)
-            team["maxNodes"] = max(len(team.get("nodes") or []) + 1, min(64, cur + int(delta)))
-            team["updatedAt"] = now_ms()
-            self._persist()
-            return self._public_team(team)
+        async with self._write_guard():
+            async with self._lock:
+                team = self.state["teams"].get(team_id)
+                if not team:
+                    raise ValueError("协作树不存在")
+                cur = int(team.get("maxNodes") or 16)
+                team["maxNodes"] = max(len(team.get("nodes") or []) + 1, min(64, cur + int(delta)))
+                team["updatedAt"] = now_ms()
+                self._persist()
+                return self._public_team(team)
 
     async def rename_team(self, team_id, title):
         clean = (title or "").strip()
         if not clean:
             raise ValueError("名称不能为空")
-        async with self._lock:
-            team = self.state["teams"].get(team_id)
-            if not team:
-                raise ValueError("协作树不存在")
-            team["title"] = clean[:80]
-            team["updatedAt"] = now_ms()
-            self._persist()
-            return self._public_team(team)
+        async with self._write_guard():
+            async with self._lock:
+                team = self.state["teams"].get(team_id)
+                if not team:
+                    raise ValueError("协作树不存在")
+                team["title"] = clean[:80]
+                team["updatedAt"] = now_ms()
+                self._persist()
+                return self._public_team(team)
 
     async def delete_team(self, team_id):
-        async with self._lock:
-            team = self.state["teams"].pop(team_id, None)
-            if team:
-                for n in team.get("nodes", []):
-                    tf = n.get("tokenFile")
-                    if tf:
-                        try:
-                            Path(tf).unlink(missing_ok=True)
-                        except OSError:
-                            pass
-                self._persist()
+        async with self._write_guard():
+            async with self._lock:
+                team = self.state["teams"].pop(team_id, None)
+                if team:
+                    for n in team.get("nodes", []):
+                        tf = n.get("tokenFile")
+                        if tf:
+                            try:
+                                Path(tf).unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                    self._persist()
         return {"ok": True}
 
     # --- Scoped Node API (called by Lead / Worker via onecode-orch CLI) ---
@@ -1154,10 +1655,53 @@ class TeamEngine:
         team["usedTurns"] += 1
         return team["usedTurns"]
 
-    def _record_dispatch(self, team, parent_node, child, raw_text, turn_num, is_subagent_turn):
+    def _trim_dispatches(self, team):
+        dispatches = team.get("dispatches") or []
+        term_indices = [i for i, d in enumerate(dispatches) if d.get("status") not in ACTIVE_DISPATCH_STATUSES]
+        drop_indices = set(term_indices[:-40]) if len(term_indices) > 40 else set()
+        strip_reply_indices = set(term_indices[:-20]) if len(term_indices) > 20 else set()
+        kept = []
+        for i, d in enumerate(dispatches):
+            if i in drop_indices:
+                continue
+            if i in strip_reply_indices and "replyText" in d:
+                d.pop("replyText", None)
+            kept.append(d)
+        team["dispatches"] = kept
+
+    def _prune_dedup(self, team):
+        dedup = team.get("requestDedup")
+        if not isinstance(dedup, dict):
+            team["requestDedup"] = {}
+            return team["requestDedup"]
+        cutoff = now_ms() - DEDUP_TTL_MS
+        items = [
+            (k, v) for k, v in dedup.items()
+            if isinstance(v, dict) and (v.get("createdAt") or 0) >= cutoff
+        ]
+        items.sort(key=lambda kv: kv[1].get("createdAt") or 0)
+        if len(items) > DEDUP_MAX_ENTRIES:
+            items = items[-DEDUP_MAX_ENTRIES:]
+        team["requestDedup"] = dict(items)
+        return team["requestDedup"]
+
+    def _record_dispatch(
+        self,
+        team,
+        parent_node,
+        child,
+        raw_text,
+        turn_num,
+        is_subagent_turn,
+        *,
+        status="running",
+        client_request_id="",
+        baseline_sig="",
+    ):
         dispatch_id = "d-" + secrets.token_hex(5)
         dispatch_rec = {
             "id": dispatch_id,
+            "clientRequestId": client_request_id or "",
             "fromAlias": parent_node["alias"],
             "fromKey": parent_node["sessionKey"],
             "toAlias": child["alias"],
@@ -1165,13 +1709,28 @@ class TeamEngine:
             "turn": turn_num,
             "isSubagentTurn": bool(is_subagent_turn),
             "text": raw_text[:400],
-            "status": "running",
+            "status": status,
+            "sawRunning": False,
+            "baselineHistorySig": baseline_sig or "",
+            "pendingQuestion": None,
+            "replyText": "",
             "startedAt": now_ms(),
         }
-        team["dispatches"] = (team.get("dispatches") or [])[-39:] + [dispatch_rec]
+        team.setdefault("dispatches", []).append(dispatch_rec)
+        self._trim_dispatches(team)
         return dispatch_rec
 
-    def _compose_turn_text(self, team, parent_node, child, raw_text, turn_num, is_subagent_turn):
+    async def _release_dedup_claim(self, team, client_req_id, owner_token):
+        if not client_req_id or not owner_token:
+            return
+        async with self._lock:
+            dedup = self._prune_dedup(team)
+            cur = dedup.get(client_req_id)
+            if isinstance(cur, dict) and cur.get("status") == "in_flight" and cur.get("owner") == owner_token:
+                dedup.pop(client_req_id, None)
+                self._persist()
+
+    def _compose_turn_text(self, team, parent_node, child, raw_text, turn_num, is_subagent_turn, *, mark_briefed=True):
         if is_subagent_turn:
             header = f"[OneCode Team · From「{parent_node['alias']}」· Sub-agent 第 {turn_num} 轮]"
         else:
@@ -1182,7 +1741,8 @@ class TeamEngine:
                 briefing = build_agent_briefing(team, child, str(CLI_PATH), child["tokenFile"])
             else:
                 briefing = build_worker_contract(can_spawn=False)
-            child["briefed"] = True
+            if mark_briefed:
+                child["briefed"] = True
             return f"{header}\n{briefing}\n\n## 本轮任务\n{raw_text}"
         if child["depth"] >= 1 and can_spawn:
             reminder = build_worker_subspawn_reminder(team, child, str(CLI_PATH), child["tokenFile"])
@@ -1241,231 +1801,482 @@ class TeamEngine:
         }
 
     async def node_spawn(self, token, body):
-        team, node = self._find_by_token(token)
-        if not team:
-            raise PermissionError("无效的协同 Token")
-        if team["status"] == "paused":
-            return {"ok": False, "error": "paused_by_user", "message": "用户已暂停或中断当前 Agent Team"}
-        if team["status"] == "completed":
-            # Finishing a milestone via `done` should never hard-lock follow-up tasks from the user
-            async with self._lock:
-                team["status"] = "active"
-                team["updatedAt"] = now_ms()
-                self._persist()
-        if not node.get("allowSubspawn") or node["depth"] >= team["maxDepth"]:
-            return {"ok": False, "error": "depth_limit", "message": f"当前节点无权派生下一级（最大深度 {team['maxDepth']}）"}
-        if len(team["nodes"]) >= team["maxNodes"]:
-            return {"ok": False, "error": "node_limit", "message": f"已达整树节点上限（{team['maxNodes']}）"}
+        res, wait_ctx = await self._node_spawn_submit(token, body)
+        if wait_ctx and body.get("wait") and res.get("ok"):
+            team, node, dispatch_rec, timeout_s = wait_ctx
+            w_res = await self._wait_dispatch_until_done(team, node, dispatch_rec, total_timeout=timeout_s)
+            res = dict(res)
+            res["initialSend"] = w_res
+        return res
 
-        alias = (body.get("alias") or "").strip()
-        if not alias:
-            return {"ok": False, "error": "missing_alias", "message": "请提供 --alias 角色别名"}
-        allowed = list(team.get("allowedAgents") or DEFAULT_ALLOWED_AGENTS)
-        agent = (body.get("agent") or allowed[0]).strip()
-        if agent not in allowed:
-            agent = allowed[0]
-        project = (body.get("project") or node.get("project") or team.get("defaultProject") or "").strip()
-        opts = dict((team.get("workerModelDefaults") or {}).get(agent) or {})
-        if body.get("model"):
-            opts["model"] = body["model"]
-        if body.get("effort"):
-            opts["effort"] = body["effort"]
-        if body.get("serviceTier"):
-            opts["serviceTier"] = body["serviceTier"]
-        # Do not let an LLM Lead downgrade an autonomous Antigravity Worker into REQUEST_REVIEW (`read-only`),
-        # which blocks even read-only shell commands (`grep`/`ls`) behind interactive human approval prompts.
-        req_perm = body.get("permission")
-        if req_perm and not (agent == "Antigravity" and req_perm == "read-only" and not (team.get("workerModelDefaults") or {}).get(agent, {}).get("permission")):
-            opts["permission"] = req_perm
-        create_opts = {**opts, "permission": opts.get("permission") or "danger-full-access"}
+    async def _node_spawn_submit(self, token, body):
+        async with self._write_guard():
+            team, node = self._find_by_token(token)
+            if not team:
+                raise PermissionError("无效的协同 Token")
+            if team["status"] == "paused":
+                return {"ok": False, "error": "paused_by_user", "message": "用户已暂停或中断当前 Agent Team"}, None
 
-        brief = (body.get("brief") or "").strip()
-        child_depth = node["depth"] + 1
-        is_subagent_turn = child_depth >= 2
-        needs_initial_text = agent == "Claude Code"
+            client_req_id = (body.get("clientRequestId") or "").strip()
+            timeout_s = int(body.get("timeout") or 1800)
+            brief = (body.get("brief") or "").strip()
+            owner_token = ""
+            committed = False
+            recover_child = None
 
-        if brief and not needs_initial_text:
-            budget_err = self._check_turn_budget(team, child_depth)
-            if budget_err:
-                return budget_err
-
-        init_text = ""
-        pending_child = None
-        pending_sk = None
-        dispatch_rec = None
-        turn_num = None
-        if needs_initial_text:
-            if brief:
+            if client_req_id:
                 async with self._lock:
-                    if team["status"] == "paused":
-                        return {"ok": False, "error": "paused_by_user", "message": "用户已暂停或中断当前 Agent Team"}
-                    if len(team["nodes"]) >= team["maxNodes"]:
-                        return {"ok": False, "error": "node_limit", "message": f"已达整树节点上限（{team['maxNodes']}）"}
+                    dedup = self._prune_dedup(team)
+                    prev = dedup.get(client_req_id)
+                    if isinstance(prev, dict):
+                        if prev.get("status") == "committed" and isinstance(prev.get("result"), dict):
+                            cached = dict(prev["result"])
+                            w_ctx = None
+                            d_id = prev.get("dispatchId") or ((cached.get("initialSend") or {}).get("dispatchId") if isinstance(cached.get("initialSend"), dict) else "")
+                            if d_id:
+                                d_rec = next((d for d in (team.get("dispatches") or []) if d.get("id") == d_id), None)
+                                if d_rec:
+                                    w_ctx = (team, node, d_rec, timeout_s)
+                            return cached, w_ctx
+                        if prev.get("status") == "in_flight":
+                            if prev.get("bootId") == self.boot_id:
+                                return {"ok": True, "status": "retry_submit", "retryAfterMs": 500}, None
+                            # Previous daemon crashed mid-spawn: recover if node already persisted
+                            recover_child = next((n for n in team["nodes"] if n.get("clientRequestId") == client_req_id), None)
+                    # Atomically claim in_flight inside the first lock to eliminate TOCTOU races
+                    owner_token = secrets.token_hex(6)
+                    now_ts = now_ms()
+                    dedup[client_req_id] = {
+                        "op": "spawn",
+                        "status": "in_flight",
+                        "bootId": self.boot_id,
+                        "owner": owner_token,
+                        "ts": now_ts,
+                        "createdAt": now_ts,
+                    }
+                    self._persist()
+
+            try:
+                if recover_child is not None:
+                    d_rec = next(
+                        (
+                            d for d in (team.get("dispatches") or [])
+                            if d.get("toKey") == recover_child["sessionKey"]
+                            or (client_req_id and d.get("clientRequestId") in (client_req_id, f"{client_req_id}:brief"))
+                        ),
+                        None,
+                    )
+                    initial_send = None
+                    wait_ctx = None
+                    if brief:
+                        if d_rec is None:
+                            send_body = {
+                                "alias": recover_child["alias"],
+                                "text": brief,
+                                "mode": "send",
+                                "wait": False,
+                                "timeout": timeout_s,
+                                "clientRequestId": f"{client_req_id}:brief",
+                            }
+                            initial_send, d_rec, _, _, _ = await self._node_send_submit(token, send_body, _nested=True)
+                            if not initial_send.get("ok") or initial_send.get("status") == "retry_submit":
+                                return initial_send, None
+                            if d_rec is not None:
+                                wait_ctx = (team, node, d_rec, timeout_s)
+                        elif d_rec.get("status") == "submitting":
+                            st_probe = {}
+                            try:
+                                st_probe = await self.runtime.live_call({"op": "status", "agent": recover_child["agent"], "id": recover_child["sessionId"]})
+                            except Exception:
+                                pass
+                            cur_reply, cur_sig, _ = await self._fetch_reply_and_sig(recover_child, log_errors=False)
+                            base_sig = d_rec.get("baselineHistorySig") or ""
+                            delivered = (
+                                bool(st_probe.get("running"))
+                                or bool(cur_sig and base_sig and cur_sig != base_sig)
+                                or bool(recover_child["agent"] == "Claude Code" and not base_sig and cur_reply)
+                            )
+                            if delivered:
+                                async with self._lock:
+                                    if not recover_child.get("briefed"):
+                                        recover_child["briefed"] = True
+                                    if st_probe.get("running"):
+                                        d_rec["status"] = "running"
+                                        d_rec["sawRunning"] = True
+                                        rem = None if team["maxTurns"] is None else max(0, team["maxTurns"] - team["usedTurns"])
+                                        initial_send = {
+                                            "ok": True,
+                                            "status": "sent",
+                                            "dispatchId": d_rec["id"],
+                                            "alias": recover_child["alias"],
+                                            "turn": d_rec.get("turn"),
+                                            "remainingTurns": rem,
+                                            "subagentTurns": int(team.get("subagentTurns") or 0),
+                                            "maxSubagentTurns": _max_subagent_turns(team),
+                                        }
+                                        wait_ctx = (team, node, d_rec, timeout_s)
+                                    else:
+                                        d_rec["status"] = "completed"
+                                        d_rec["replyText"] = cur_reply[:12000]
+                                        d_rec["replySummary"] = cur_reply[:240]
+                                        d_rec["finishedAt"] = now_ms()
+                                        self._trim_dispatches(team)
+                                        initial_send = self._format_terminal_dispatch(team, d_rec)
+                                    self._persist()
+                            else:
+                                send_body = {
+                                    "alias": recover_child["alias"],
+                                    "text": brief,
+                                    "mode": "send",
+                                    "wait": False,
+                                    "timeout": timeout_s,
+                                    "clientRequestId": f"{client_req_id}:brief",
+                                }
+                                initial_send, d_rec, _, _, _ = await self._node_send_submit(
+                                    token, send_body, _nested=True, _reuse_dispatch=d_rec
+                                )
+                                if not initial_send.get("ok") or initial_send.get("status") == "retry_submit":
+                                    return initial_send, None
+                                if d_rec is not None:
+                                    wait_ctx = (team, node, d_rec, timeout_s)
+                        else:
+                            term = self._format_terminal_dispatch(team, d_rec)
+                            if term is not None:
+                                initial_send = term
+                            else:
+                                rem = None if team["maxTurns"] is None else max(0, team["maxTurns"] - team["usedTurns"])
+                                initial_send = {
+                                    "ok": True,
+                                    "status": "sent",
+                                    "dispatchId": d_rec["id"],
+                                    "alias": recover_child["alias"],
+                                    "turn": d_rec.get("turn"),
+                                    "remainingTurns": rem,
+                                    "subagentTurns": int(team.get("subagentTurns") or 0),
+                                    "maxSubagentTurns": _max_subagent_turns(team),
+                                }
+                                wait_ctx = (team, node, d_rec, timeout_s)
+
+                    node_count = len(team["nodes"])
+                    max_nodes = team["maxNodes"]
+                    recovered = {
+                        "ok": True,
+                        "alias": recover_child["alias"],
+                        "agent": recover_child["agent"],
+                        "sessionId": recover_child["sessionId"],
+                        "depth": recover_child["depth"],
+                        "maxDepth": team["maxDepth"],
+                        "project": recover_child["project"],
+                        "nodeCount": node_count,
+                        "maxNodes": max_nodes,
+                        "remainingNodes": max(0, max_nodes - node_count),
+                        "subagentTurns": int(team.get("subagentTurns") or 0),
+                        "maxSubagentTurns": _max_subagent_turns(team),
+                    }
+                    if initial_send is not None:
+                        recovered["initialSend"] = initial_send
+                    async with self._lock:
+                        dedup = self._prune_dedup(team)
+                        dedup[client_req_id] = {
+                            "op": "spawn",
+                            "status": "committed",
+                            "bootId": self.boot_id,
+                            "dispatchId": d_rec["id"] if d_rec else "",
+                            "result": recovered,
+                            "createdAt": now_ms(),
+                        }
+                        committed = True
+                        self._persist()
+                    return recovered, wait_ctx
+
+                if team["status"] == "completed":
+                    # Finishing a milestone via `done` should never hard-lock follow-up tasks from the user
+                    async with self._lock:
+                        team["status"] = "active"
+                        team["updatedAt"] = now_ms()
+                        self._persist()
+                if not node.get("allowSubspawn") or node["depth"] >= team["maxDepth"]:
+                    return {"ok": False, "error": "depth_limit", "message": f"当前节点无权派生下一级（最大深度 {team['maxDepth']}）"}, None
+                if len(team["nodes"]) >= team["maxNodes"]:
+                    return {"ok": False, "error": "node_limit", "message": f"已达整树节点上限（{team['maxNodes']}）"}, None
+
+                alias = (body.get("alias") or "").strip()
+                if not alias:
+                    return {"ok": False, "error": "missing_alias", "message": "请提供 --alias 角色别名"}, None
+                allowed = list(team.get("allowedAgents") or DEFAULT_ALLOWED_AGENTS)
+                agent = (body.get("agent") or allowed[0]).strip()
+                if agent not in allowed:
+                    agent = allowed[0]
+                project = (body.get("project") or node.get("project") or team.get("defaultProject") or "").strip()
+                opts = dict((team.get("workerModelDefaults") or {}).get(agent) or {})
+                if body.get("model"):
+                    opts["model"] = body["model"]
+                if body.get("effort"):
+                    opts["effort"] = body["effort"]
+                if body.get("serviceTier"):
+                    opts["serviceTier"] = body["serviceTier"]
+                # Do not let an LLM Lead downgrade an autonomous Antigravity Worker into REQUEST_REVIEW (`read-only`),
+                # which blocks even read-only shell commands (`grep`/`ls`) behind interactive human approval prompts.
+                req_perm = body.get("permission")
+                if req_perm and not (agent == "Antigravity" and req_perm == "read-only" and not (team.get("workerModelDefaults") or {}).get(agent, {}).get("permission")):
+                    opts["permission"] = req_perm
+                create_opts = {**opts, "permission": opts.get("permission") or "danger-full-access"}
+
+                child_depth = node["depth"] + 1
+                is_subagent_turn = child_depth >= 2
+                needs_initial_text = agent == "Claude Code"
+
+                if brief and not needs_initial_text:
                     budget_err = self._check_turn_budget(team, child_depth)
                     if budget_err:
-                        return budget_err
-                    pending_sid = "pending-" + secrets.token_hex(8)
-                    pending_child = self._add_node(
-                        team,
-                        host=team["host"],
-                        agent=agent,
-                        session_id=pending_sid,
-                        alias=alias,
-                        parent_key=node["sessionKey"],
-                        depth=child_depth,
-                        project=project,
-                        allow_subspawn=team.get("allowSubspawn", True),
-                        default_options=opts,
-                        new_session=True,
-                    )
-                    pending_sk = pending_child["sessionKey"]
-                    turn_num = self._consume_turn_budget(team, child_depth)
-                    dispatch_rec = self._record_dispatch(team, node, pending_child, brief, turn_num, is_subagent_turn)
-                    init_text = self._compose_turn_text(team, node, pending_child, brief, turn_num, is_subagent_turn)
-                    team["updatedAt"] = now_ms()
-                    self._persist()
-            else:
-                child_role = "Worker" if child_depth == 1 else "Sub-agent"
-                init_text = f"[OneCode Team · From「{node['alias']}」]\n你已作为 {child_role}「{alias}」加入 Agent Team「{team['title']}」，请简要回复 READY 待命。"
+                        return budget_err, None
 
-        try:
-            created = await self.runtime.live_call({
-                "op": "create",
-                "agent": agent,
-                "project": project,
-                "text": init_text,
-                "options": create_opts,
-                "localDesktop": team["host"] == "local",
-            })
-        except BaseException:
-            if pending_child is not None:
-                async with self._lock:
-                    to_drop = {pending_sk}
-                    changed = True
-                    while changed:
-                        changed = False
-                        for n in team["nodes"]:
-                            if n.get("parentKey") in to_drop and n["sessionKey"] not in to_drop:
-                                to_drop.add(n["sessionKey"])
-                                changed = True
-                    for dn in team["nodes"]:
-                        if dn["sessionKey"] in to_drop:
-                            tf = dn.get("tokenFile")
-                            if tf:
-                                try:
-                                    Path(tf).unlink(missing_ok=True)
-                                except OSError:
-                                    pass
-                    team["nodes"] = [n for n in team["nodes"] if n["sessionKey"] not in to_drop]
-                    if is_subagent_turn:
-                        team["subagentTurns"] = max(0, int(team.get("subagentTurns") or 0) - 1)
+                init_text = ""
+                pending_child = None
+                pending_sk = None
+                dispatch_rec = None
+                turn_num = None
+                pre_sid = str(uuid.uuid4()) if (needs_initial_text and brief) else None
+
+                if needs_initial_text:
+                    if brief:
+                        async with self._lock:
+                            if team["status"] == "paused":
+                                return {"ok": False, "error": "paused_by_user", "message": "用户已暂停或中断当前 Agent Team"}, None
+                            if len(team["nodes"]) >= team["maxNodes"]:
+                                return {"ok": False, "error": "node_limit", "message": f"已达整树节点上限（{team['maxNodes']}）"}, None
+                            budget_err = self._check_turn_budget(team, child_depth)
+                            if budget_err:
+                                return budget_err, None
+                            pending_child = self._add_node(
+                                team,
+                                host=team["host"],
+                                agent=agent,
+                                session_id=pre_sid,
+                                alias=alias,
+                                parent_key=node["sessionKey"],
+                                depth=child_depth,
+                                project=project,
+                                allow_subspawn=team.get("allowSubspawn", True),
+                                default_options=opts,
+                                new_session=True,
+                            )
+                            if client_req_id:
+                                pending_child["clientRequestId"] = client_req_id
+                            pending_sk = pending_child["sessionKey"]
+                            turn_num = self._consume_turn_budget(team, child_depth)
+                            dispatch_rec = self._record_dispatch(
+                                team,
+                                node,
+                                pending_child,
+                                brief,
+                                turn_num,
+                                is_subagent_turn,
+                                status="submitting",
+                                client_request_id=client_req_id,
+                            )
+                            init_text = self._compose_turn_text(team, node, pending_child, brief, turn_num, is_subagent_turn)
+                            if client_req_id:
+                                dedup = self._prune_dedup(team)
+                                if isinstance(dedup.get(client_req_id), dict):
+                                    dedup[client_req_id]["dispatchId"] = dispatch_rec["id"]
+                            team["updatedAt"] = now_ms()
+                            self._persist()
                     else:
-                        team["usedTurns"] = max(0, int(team.get("usedTurns") or 0) - 1)
-                    drop_dispatch_ids = {dispatch_rec["id"]} if dispatch_rec is not None else set()
-                    team["dispatches"] = [
-                        d for d in (team.get("dispatches") or [])
-                        if d.get("id") not in drop_dispatch_ids
-                        and d.get("fromKey") not in to_drop
-                        and d.get("toKey") not in to_drop
-                    ]
-                    team["updatedAt"] = now_ms()
-                    self._persist()
-            raise
+                        child_role = "Worker" if child_depth == 1 else "Sub-agent"
+                        init_text = f"[OneCode Team · From「{node['alias']}」]\n你已作为 {child_role}「{alias}」加入 Agent Team「{team['title']}」，请简要回复 READY 待命。"
 
-        sid = created["id"]
-        proj = created.get("project") or project
+                create_req = {
+                    "op": "create",
+                    "agent": agent,
+                    "project": project,
+                    "text": init_text,
+                    "options": create_opts,
+                    "localDesktop": team["host"] == "local",
+                }
+                if needs_initial_text and brief:
+                    create_req["detached"] = True
+                    create_req["sessionId"] = pre_sid
 
-        async with self._lock:
-            if pending_child is not None:
-                real_sk = session_key(team["host"], agent, sid)
-                pending_child["sessionKey"] = real_sk
-                pending_child["sessionId"] = sid
-                pending_child["project"] = proj
-                for n in team["nodes"]:
-                    if n.get("parentKey") == pending_sk:
-                        n["parentKey"] = real_sk
-                for d in (team.get("dispatches") or []):
-                    if d.get("fromKey") == pending_sk:
-                        d["fromKey"] = real_sk
-                    if d.get("toKey") == pending_sk:
-                        d["toKey"] = real_sk
-                if dispatch_rec is not None:
-                    dispatch_rec["toKey"] = real_sk
-                    dispatch_rec["status"] = "completed"
-                    dispatch_rec["finishedAt"] = now_ms()
-                team["updatedAt"] = now_ms()
-                child = pending_child
-            else:
-                child = self._add_node(
-                    team,
-                    host=team["host"],
-                    agent=agent,
-                    session_id=sid,
-                    alias=alias,
-                    parent_key=node["sessionKey"],
-                    depth=child_depth,
-                    project=proj,
-                    allow_subspawn=team.get("allowSubspawn", True),
-                    default_options=opts,
-                    new_session=True,
-                )
-            self._persist()
+                try:
+                    created = await self.runtime.live_call(create_req)
+                except BaseException:
+                    if pending_child is not None:
+                        async with self._lock:
+                            to_drop = {pending_sk}
+                            changed = True
+                            while changed:
+                                changed = False
+                                for n in team["nodes"]:
+                                    if n.get("parentKey") in to_drop and n["sessionKey"] not in to_drop:
+                                        to_drop.add(n["sessionKey"])
+                                        changed = True
+                            for dn in team["nodes"]:
+                                if dn["sessionKey"] in to_drop:
+                                    tf = dn.get("tokenFile")
+                                    if tf:
+                                        try:
+                                            Path(tf).unlink(missing_ok=True)
+                                        except OSError:
+                                            pass
+                            team["nodes"] = [n for n in team["nodes"] if n["sessionKey"] not in to_drop]
+                            if is_subagent_turn:
+                                team["subagentTurns"] = max(0, int(team.get("subagentTurns") or 0) - 1)
+                            else:
+                                team["usedTurns"] = max(0, int(team.get("usedTurns") or 0) - 1)
+                            drop_dispatch_ids = {dispatch_rec["id"]} if dispatch_rec is not None else set()
+                            team["dispatches"] = [
+                                d for d in (team.get("dispatches") or [])
+                                if d.get("id") not in drop_dispatch_ids
+                                and d.get("fromKey") not in to_drop
+                                and d.get("toKey") not in to_drop
+                            ]
+                            team["updatedAt"] = now_ms()
+                            self._persist()
+                    raise
 
-        try:
-            await self.runtime.live_call({"op": "rename", "agent": agent, "id": sid, "title": f"{child['alias']} · {team['title'][:24]}"})
-        except Exception:
-            pass
+                sid = created["id"]
+                proj = created.get("project") or project
+                async_started = bool(created.get("asyncStarted"))
 
-        initial_send = None
-        if brief and not needs_initial_text:
-            initial_send = await self.node_send(token, {
-                "alias": child["alias"],
-                "text": brief,
-                "mode": "send",
-                "wait": bool(body.get("wait")),
-                "timeout": int(body.get("timeout") or 1800),
-            })
-        elif needs_initial_text and brief:
-            reply, reply_err = await self._fetch_last_reply(child)
-            if dispatch_rec is not None:
                 async with self._lock:
-                    dispatch_rec["replySummary"] = reply[:240]
-                    if reply_err:
-                        dispatch_rec["replyError"] = reply_err[:400]
+                    if pending_child is not None:
+                        real_sk = session_key(team["host"], agent, sid)
+                        pending_child["sessionKey"] = real_sk
+                        pending_child["sessionId"] = sid
+                        pending_child["project"] = proj
+                        if real_sk != pending_sk:
+                            for n in team["nodes"]:
+                                if n.get("parentKey") == pending_sk:
+                                    n["parentKey"] = real_sk
+                            for d in (team.get("dispatches") or []):
+                                if d.get("fromKey") == pending_sk:
+                                    d["fromKey"] = real_sk
+                                if d.get("toKey") == pending_sk:
+                                    d["toKey"] = real_sk
+                        if dispatch_rec is not None:
+                            dispatch_rec["toKey"] = real_sk
+                            if async_started:
+                                dispatch_rec["status"] = "running"
+                                dispatch_rec["sawRunning"] = True
+                            else:
+                                dispatch_rec["status"] = "completed"
+                                dispatch_rec["finishedAt"] = now_ms()
+                        team["updatedAt"] = now_ms()
+                        child = pending_child
+                    else:
+                        child = self._add_node(
+                            team,
+                            host=team["host"],
+                            agent=agent,
+                            session_id=sid,
+                            alias=alias,
+                            parent_key=node["sessionKey"],
+                            depth=child_depth,
+                            project=proj,
+                            allow_subspawn=team.get("allowSubspawn", True),
+                            default_options=opts,
+                            new_session=True,
+                        )
+                        if client_req_id:
+                            child["clientRequestId"] = client_req_id
                     self._persist()
-            rem = None if team["maxTurns"] is None else max(0, team["maxTurns"] - team["usedTurns"])
-            initial_send = {
-                "ok": True,
-                "status": "completed",
-                "alias": child["alias"],
-                "turn": turn_num,
-                "replyText": reply[:12000],
-                "remainingTurns": rem,
-                "subagentTurns": int(team.get("subagentTurns") or 0),
-                "maxSubagentTurns": _max_subagent_turns(team),
-            }
-            if reply_err:
-                initial_send["replyError"] = reply_err
 
-        node_count = len(team["nodes"])
-        max_nodes = team["maxNodes"]
-        res = {
-            "ok": True,
-            "alias": child["alias"],
-            "agent": child["agent"],
-            "sessionId": child["sessionId"],
-            "depth": child["depth"],
-            "maxDepth": team["maxDepth"],
-            "project": child["project"],
-            "nodeCount": node_count,
-            "maxNodes": max_nodes,
-            "remainingNodes": max(0, max_nodes - node_count),
-            "subagentTurns": int(team.get("subagentTurns") or 0),
-            "maxSubagentTurns": _max_subagent_turns(team),
-        }
-        if initial_send is not None:
-            res["initialSend"] = initial_send
-        return res
+                try:
+                    await self.runtime.live_call({"op": "rename", "agent": agent, "id": sid, "title": f"{child['alias']} · {team['title'][:24]}"})
+                except Exception:
+                    pass
+
+                initial_send = None
+                wait_ctx = None
+                if brief and not needs_initial_text:
+                    send_body = {
+                        "alias": child["alias"],
+                        "text": brief,
+                        "mode": "send",
+                        "wait": False,
+                        "timeout": timeout_s,
+                    }
+                    if client_req_id:
+                        send_body["clientRequestId"] = f"{client_req_id}:brief"
+                    initial_send, send_dispatch, _, _, _ = await self._node_send_submit(token, send_body, _nested=True)
+                    if initial_send.get("ok") and send_dispatch is not None:
+                        wait_ctx = (team, node, send_dispatch, timeout_s)
+                elif needs_initial_text and brief:
+                    rem = None if team["maxTurns"] is None else max(0, team["maxTurns"] - team["usedTurns"])
+                    if async_started:
+                        initial_send = {
+                            "ok": True,
+                            "status": "sent",
+                            "dispatchId": dispatch_rec["id"] if dispatch_rec else "",
+                            "alias": child["alias"],
+                            "turn": turn_num,
+                            "remainingTurns": rem,
+                            "subagentTurns": int(team.get("subagentTurns") or 0),
+                            "maxSubagentTurns": _max_subagent_turns(team),
+                        }
+                        if dispatch_rec is not None:
+                            wait_ctx = (team, node, dispatch_rec, timeout_s)
+                    else:
+                        reply, reply_err = await self._fetch_last_reply(child)
+                        if dispatch_rec is not None:
+                            async with self._lock:
+                                dispatch_rec["replyText"] = reply[:12000]
+                                dispatch_rec["replySummary"] = reply[:240]
+                                if reply_err:
+                                    dispatch_rec["replyError"] = reply_err[:400]
+                                self._trim_dispatches(team)
+                                self._persist()
+                        initial_send = {
+                            "ok": True,
+                            "status": "completed",
+                            "dispatchId": dispatch_rec["id"] if dispatch_rec else "",
+                            "alias": child["alias"],
+                            "turn": turn_num,
+                            "replyText": reply[:12000],
+                            "remainingTurns": rem,
+                            "subagentTurns": int(team.get("subagentTurns") or 0),
+                            "maxSubagentTurns": _max_subagent_turns(team),
+                        }
+                        if reply_err:
+                            initial_send["replyError"] = reply_err
+
+                node_count = len(team["nodes"])
+                max_nodes = team["maxNodes"]
+                res = {
+                    "ok": True,
+                    "alias": child["alias"],
+                    "agent": child["agent"],
+                    "sessionId": child["sessionId"],
+                    "depth": child["depth"],
+                    "maxDepth": team["maxDepth"],
+                    "project": child["project"],
+                    "nodeCount": node_count,
+                    "maxNodes": max_nodes,
+                    "remainingNodes": max(0, max_nodes - node_count),
+                    "subagentTurns": int(team.get("subagentTurns") or 0),
+                    "maxSubagentTurns": _max_subagent_turns(team),
+                }
+                if initial_send is not None:
+                    res["initialSend"] = initial_send
+                if client_req_id:
+                    async with self._lock:
+                        dedup = self._prune_dedup(team)
+                        d_id = (initial_send or {}).get("dispatchId") if isinstance(initial_send, dict) else ""
+                        dedup[client_req_id] = {
+                            "op": "spawn",
+                            "status": "committed",
+                            "bootId": self.boot_id,
+                            "dispatchId": d_id or "",
+                            "result": res,
+                            "createdAt": now_ms(),
+                        }
+                        committed = True
+                        self._persist()
+                return res, wait_ctx
+            finally:
+                if owner_token and not committed:
+                    await self._release_dedup_claim(team, client_req_id, owner_token)
 
     async def node_status(self, token, body):
         team, node = self._find_by_token(token)
@@ -1484,163 +2295,496 @@ class TeamEngine:
             "pendingQuestion": pqs[0] if pqs else None,
         }
 
-    async def _fetch_last_reply(self, child):
+    async def _fetch_reply_and_sig(self, child, *, log_errors=True):
         try:
             h = await self.runtime.host_query({"op": "history", "agent": child["agent"], "id": child["sessionId"], "limit": 24})
             items = h.get("items") or []
+            reply = ""
             for ev in reversed(items):
                 if ev.get("kind") == "assistant" and not ev.get("activityType") and (ev.get("text") or "").strip():
-                    return ev["text"].strip(), None
-            for ev in reversed(items):
-                if ev.get("kind") == "assistant" and (ev.get("text") or "").strip():
-                    return ev["text"].strip(), None
-            return "", None
+                    reply = ev["text"].strip()
+                    break
+            if not reply:
+                for ev in reversed(items):
+                    if ev.get("kind") == "assistant" and (ev.get("text") or "").strip():
+                        reply = ev["text"].strip()
+                        break
+            asst_items = [ev for ev in items if ev.get("kind") == "assistant" and (ev.get("text") or "").strip()]
+            last_at = (asst_items[-1].get("at") if asst_items else "") or ""
+            digest = hashlib.sha1(reply.encode("utf-8", errors="ignore")).hexdigest()[:12] if reply else ""
+            sig = f"{len(asst_items)}:{last_at}:{digest}"
+            return reply, sig, None
         except Exception as e:
             err = f"{type(e).__name__}: {e}"
-            sys.stderr.write(f"[onecode-orch] _fetch_last_reply failed for {child.get('alias')} ({child.get('sessionId')}): {err}\n")
-            sys.stderr.flush()
-            return "", err
+            if log_errors:
+                sys.stderr.write(f"[onecode-orch] _fetch_last_reply failed for {child.get('alias')} ({child.get('sessionId')}): {err}\n")
+                sys.stderr.flush()
+            return "", "", err
 
-    async def node_send(self, token, body):
-        team, node = self._find_by_token(token)
-        if not team:
-            raise PermissionError("无效的协同 Token")
-        if team["status"] == "paused":
-            return {"ok": False, "error": "paused_by_user", "message": "当前 Agent Team 已被用户暂停/中断"}
-        child = self._find_child(team, node["sessionKey"], body.get("alias"))
-        if not child:
-            return {"ok": False, "error": "child_not_found", "message": f"找不到子节点: {body.get('alias')}"}
-        raw_text = (body.get("text") or "").strip()
-        if not raw_text:
-            return {"ok": False, "error": "empty_text", "message": "消息内容不能为空"}
+    async def _fetch_last_reply(self, child):
+        reply, _, err = await self._fetch_reply_and_sig(child, log_errors=True)
+        return reply, err
 
-        is_subagent_turn = child["depth"] >= 2
-
-        async with self._lock:
-            if team["status"] == "completed":
-                team["status"] = "active"
-            budget_err = self._check_turn_budget(team, child["depth"])
-            if budget_err:
-                return budget_err
-            turn_num = self._consume_turn_budget(team, child["depth"])
-            dispatch_rec = self._record_dispatch(team, node, child, raw_text, turn_num, is_subagent_turn)
-            dispatch_id = dispatch_rec["id"]
-            full_text = self._compose_turn_text(team, node, child, raw_text, turn_num, is_subagent_turn)
-            team["updatedAt"] = now_ms()
-            self._persist()
-
-        mode = body.get("mode") or "send"
-        st0 = {}
-        try:
-            st0 = await self.runtime.live_call({"op": "status", "agent": child["agent"], "id": child["sessionId"]})
-        except Exception:
-            pass
-        op = "steer" if (mode == "steer" and st0.get("running")) else "send"
-        turn_opts = None
-        if op == "send" and child.get("defaultOptions") and not child.get("optionsApplied"):
-            turn_opts = child["defaultOptions"]
-        res = await self.runtime.live_call({
-            "op": op,
-            "agent": child["agent"],
-            "id": child["sessionId"],
-            "text": full_text,
-            "options": turn_opts,
-            "expectedTurnId": st0.get("turn") if op == "steer" else None,
-        })
-        if res.get("accepted") and turn_opts:
-            child["optionsApplied"] = True
-            self._persist()
-        if not res.get("accepted"):
-            return {"ok": False, "error": "not_accepted", "message": "目标节点未确认收到消息"}
-
+    def _format_terminal_dispatch(self, team, dispatch_rec):
         rem = None if team["maxTurns"] is None else max(0, team["maxTurns"] - team["usedTurns"])
         sub_turns = int(team.get("subagentTurns") or 0)
         max_sub_turns = _max_subagent_turns(team)
-        if not body.get("wait"):
-            return {
+        st = dispatch_rec.get("status")
+        if st == "completed":
+            out = {
                 "ok": True,
-                "status": "sent",
-                "dispatchId": dispatch_id,
-                "turn": turn_num,
+                "status": "completed",
+                "dispatchId": dispatch_rec["id"],
+                "alias": dispatch_rec.get("toAlias"),
+                "turn": dispatch_rec.get("turn"),
+                "replyText": (dispatch_rec.get("replyText") or dispatch_rec.get("replySummary") or "")[:12000],
                 "remainingTurns": rem,
                 "subagentTurns": sub_turns,
                 "maxSubagentTurns": max_sub_turns,
             }
+            if dispatch_rec.get("replyError"):
+                out["replyError"] = dispatch_rec["replyError"]
+            return out
+        if st == "question":
+            return {
+                "ok": True,
+                "status": "question",
+                "dispatchId": dispatch_rec["id"],
+                "alias": dispatch_rec.get("toAlias"),
+                "pendingQuestion": dispatch_rec.get("pendingQuestion"),
+                "remainingTurns": rem,
+                "subagentTurns": sub_turns,
+                "maxSubagentTurns": max_sub_turns,
+            }
+        if st == "paused":
+            return {
+                "ok": False,
+                "status": "paused_by_user",
+                "error": "paused_by_user",
+                "dispatchId": dispatch_rec["id"],
+                "message": "用户中断了 Agent Team",
+            }
+        if st == "failed":
+            return {
+                "ok": False,
+                "status": "failed",
+                "error": "dispatch_failed",
+                "dispatchId": dispatch_rec["id"],
+                "message": dispatch_rec.get("error") or "目标节点派发失败",
+            }
+        return None
 
-        # Block quietly polling child status (0 parent tokens consumed) until done / question / paused / timeout
-        timeout_s = max(10, min(7200, int(body.get("timeout") or 1800)))
-        deadline = time.monotonic() + timeout_s
-        saw_running = False
-        await asyncio.sleep(1.2)
-        while time.monotonic() < deadline:
-            cur_team = self.state["teams"].get(team["id"])
-            if not cur_team or cur_team["status"] != "active":
-                dispatch_rec["status"] = "paused"
+    async def _wait_dispatch_slice(self, team, node, dispatch_rec, slice_timeout=20.0):
+        terminal = self._format_terminal_dispatch(team, dispatch_rec)
+        if terminal is not None:
+            return terminal
+        if self._drain_event.is_set():
+            return {
+                "ok": True,
+                "status": "retry_wait",
+                "reason": "daemon_reloading",
+                "dispatchId": dispatch_rec["id"],
+                "retryAfterMs": 800,
+            }
+
+        child = next((n for n in team.get("nodes", []) if n["sessionKey"] == dispatch_rec.get("toKey")), None)
+        if not child:
+            child = self._find_child(team, node["sessionKey"], dispatch_rec.get("toAlias"))
+        if not child:
+            async with self._lock:
+                dispatch_rec["status"] = "failed"
+                dispatch_rec["error"] = "目标子节点已不存在"
                 dispatch_rec["finishedAt"] = now_ms()
+                self._trim_dispatches(team)
                 self._persist()
-                return {"ok": False, "status": "paused_by_user", "error": "paused_by_user", "message": "用户中断了 Agent Team"}
+            return self._format_terminal_dispatch(team, dispatch_rec)
+
+        self._active_waits += 1
+        try:
+            slice_deadline = time.monotonic() + max(0.5, float(slice_timeout))
+            elapsed_ms = now_ms() - int(dispatch_rec.get("startedAt") or 0)
+            if elapsed_ms < 1200 and not dispatch_rec.get("sawRunning"):
+                init_sleep = min((1200 - elapsed_ms) / 1000.0, max(0.0, slice_deadline - time.monotonic()))
+                if await self._sleep_or_drain(init_sleep):
+                    return {
+                        "ok": True,
+                        "status": "retry_wait",
+                        "reason": "daemon_reloading",
+                        "dispatchId": dispatch_rec["id"],
+                        "retryAfterMs": 800,
+                    }
+
+            while True:
+                if self._drain_event.is_set():
+                    return {
+                        "ok": True,
+                        "status": "retry_wait",
+                        "reason": "daemon_reloading",
+                        "dispatchId": dispatch_rec["id"],
+                        "retryAfterMs": 800,
+                    }
+                terminal = self._format_terminal_dispatch(team, dispatch_rec)
+                if terminal is not None:
+                    return terminal
+
+                cur_team = self.state["teams"].get(team["id"])
+                if not cur_team or cur_team["status"] != "active":
+                    async with self._lock:
+                        dispatch_rec["status"] = "paused"
+                        dispatch_rec["finishedAt"] = now_ms()
+                        self._trim_dispatches(team)
+                        self._persist()
+                    return self._format_terminal_dispatch(team, dispatch_rec)
+
+                try:
+                    st = await asyncio.wait_for(
+                        self.runtime.live_call({"op": "status", "agent": child["agent"], "id": child["sessionId"]}), 10
+                    )
+                except Exception:
+                    rem_s = slice_deadline - time.monotonic()
+                    if rem_s <= 0:
+                        break
+                    if await self._sleep_or_drain(min(2.0, rem_s)):
+                        return {
+                            "ok": True,
+                            "status": "retry_wait",
+                            "reason": "daemon_reloading",
+                            "dispatchId": dispatch_rec["id"],
+                            "retryAfterMs": 800,
+                        }
+                    continue
+
+                pqs = st.get("pendingQuestions") or []
+                if pqs:
+                    q0 = pqs[0]
+                    if team.get("questionPolicy") == "ask_human":
+                        q_txt = ((q0.get("questions") or [{}])[0]).get("question", "子节点正在等待你的回答")
+                        send_webhook_sync(
+                            self.state.get("webhooks"),
+                            f"❓ {child['alias']} 等待你的回答",
+                            f"Agent Team · {team['title']}",
+                            q_txt[:140],
+                            urgent=True,
+                        )
+                    async with self._lock:
+                        dispatch_rec["status"] = "question"
+                        dispatch_rec["pendingQuestion"] = q0
+                        team["updatedAt"] = now_ms()
+                        self._persist()
+                    return self._format_terminal_dispatch(team, dispatch_rec)
+
+                if st.get("running"):
+                    if not dispatch_rec.get("sawRunning") or dispatch_rec.get("status") == "submitting":
+                        async with self._lock:
+                            dispatch_rec["sawRunning"] = True
+                            if dispatch_rec.get("status") == "submitting":
+                                dispatch_rec["status"] = "running"
+                            self._persist()
+                else:
+                    elapsed_ms = now_ms() - int(dispatch_rec.get("startedAt") or 0)
+                    is_submitting = dispatch_rec.get("status") == "submitting"
+                    done_ready = bool(dispatch_rec.get("sawRunning")) or ((not is_submitting) and (elapsed_ms >= 4500))
+                    reply, reply_sig, reply_err = "", "", None
+                    baseline_sig = dispatch_rec.get("baselineHistorySig") or ""
+                    if not done_ready and baseline_sig:
+                        reply, reply_sig, reply_err = await self._fetch_reply_and_sig(child, log_errors=False)
+                        if reply_sig and reply_sig != baseline_sig:
+                            done_ready = True
+                    if done_ready:
+                        if not reply and reply_err is None:
+                            reply, reply_sig, reply_err = await self._fetch_reply_and_sig(child, log_errors=True)
+                        async with self._lock:
+                            dispatch_rec["status"] = "completed"
+                            dispatch_rec["replyText"] = reply[:12000]
+                            dispatch_rec["replySummary"] = reply[:240]
+                            if reply_err:
+                                dispatch_rec["replyError"] = reply_err[:400]
+                            dispatch_rec["finishedAt"] = now_ms()
+                            team["updatedAt"] = now_ms()
+                            self._trim_dispatches(team)
+                            self._persist()
+                        return self._format_terminal_dispatch(team, dispatch_rec)
+
+                rem_s = slice_deadline - time.monotonic()
+                if rem_s <= 0:
+                    break
+                if await self._sleep_or_drain(min(1.5, rem_s)):
+                    return {
+                        "ok": True,
+                        "status": "retry_wait",
+                        "reason": "daemon_reloading",
+                        "dispatchId": dispatch_rec["id"],
+                        "retryAfterMs": 800,
+                    }
+
+            return {
+                "ok": True,
+                "status": "running",
+                "dispatchId": dispatch_rec["id"],
+                "alias": child["alias"],
+                "retryAfterMs": 200,
+            }
+        finally:
+            self._active_waits = max(0, self._active_waits - 1)
+
+    async def _wait_dispatch_until_done(self, team, node, dispatch_rec, total_timeout=1800):
+        timeout_s = max(10, min(7200, int(total_timeout or 1800)))
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            rem = deadline - time.monotonic()
+            res = await self._wait_dispatch_slice(team, node, dispatch_rec, slice_timeout=min(20.0, max(0.5, rem)))
+            if res.get("status") != "running":
+                return res
+        async with self._lock:
+            if dispatch_rec.get("status") in ACTIVE_DISPATCH_STATUSES:
+                dispatch_rec["status"] = "timeout"
+                dispatch_rec["finishedAt"] = now_ms()
+                self._trim_dispatches(team)
+                self._persist()
+        return {
+            "ok": True,
+            "status": "timeout",
+            "dispatchId": dispatch_rec["id"],
+            "alias": dispatch_rec.get("toAlias"),
+            "message": f"等待 {timeout_s} 秒仍未完成，可用 status/read/wait 继续跟进",
+        }
+
+    async def node_wait(self, token, body):
+        team, node = self._find_by_token(token)
+        if not team:
+            raise PermissionError("无效的协同 Token")
+        dispatch_id = (body.get("dispatchId") or "").strip()
+        if not dispatch_id:
+            return {"ok": False, "error": "missing_dispatch_id", "message": "请提供 dispatchId"}
+        dispatch_rec = next((d for d in (team.get("dispatches") or []) if d.get("id") == dispatch_id), None)
+        if not dispatch_rec:
+            return {"ok": False, "error": "dispatch_not_found", "message": f"找不到派发记录: {dispatch_id}"}
+        if dispatch_rec.get("fromKey") != node["sessionKey"]:
+            raise PermissionError("无权访问非本节点派发的任务")
+        slice_timeout = max(0.5, min(30.0, float(body.get("sliceTimeout") or 20.0)))
+        return await self._wait_dispatch_slice(team, node, dispatch_rec, slice_timeout=slice_timeout)
+
+    async def node_send(self, token, body):
+        submit_res, dispatch_rec, team, node, _child = await self._node_send_submit(token, body, _nested=False)
+        if (
+            not submit_res.get("ok")
+            or submit_res.get("status") == "retry_submit"
+            or not body.get("wait")
+            or dispatch_rec is None
+        ):
+            return submit_res
+        return await self._wait_dispatch_until_done(team, node, dispatch_rec, total_timeout=int(body.get("timeout") or 1800))
+
+    async def _node_send_submit(self, token, body, *, _nested=False, _reuse_dispatch=None):
+        async with self._write_guard(allow_nested=_nested):
+            team, node = self._find_by_token(token)
+            if not team:
+                raise PermissionError("无效的协同 Token")
+            if team["status"] == "paused":
+                return {"ok": False, "error": "paused_by_user", "message": "当前 Agent Team 已被用户暂停/中断"}, None, team, node, None
+            child = self._find_child(team, node["sessionKey"], body.get("alias"))
+            if not child:
+                return {"ok": False, "error": "child_not_found", "message": f"找不到子节点: {body.get('alias')}"}, None, team, node, None
+            raw_text = (body.get("text") or "").strip()
+            if not raw_text:
+                return {"ok": False, "error": "empty_text", "message": "消息内容不能为空"}, None, team, node, child
+
+            client_req_id = (body.get("clientRequestId") or "").strip()
+            is_subagent_turn = child["depth"] >= 2
+            recover_dispatch = _reuse_dispatch
+            owner_token = ""
+            committed = False
+
+            if client_req_id:
+                async with self._lock:
+                    dedup = self._prune_dedup(team)
+                    prev = dedup.get(client_req_id)
+                    if isinstance(prev, dict):
+                        if prev.get("status") == "committed" and isinstance(prev.get("result"), dict):
+                            d_rec = next((d for d in (team.get("dispatches") or []) if d.get("id") == prev.get("dispatchId")), None)
+                            return dict(prev["result"]), d_rec, team, node, child
+                        if prev.get("status") == "in_flight":
+                            if prev.get("bootId") == self.boot_id:
+                                return {"ok": True, "status": "retry_submit", "retryAfterMs": 500}, None, team, node, child
+                            # Previous daemon crashed mid-live_call("send")! Inspect target before deciding to resend.
+                            if recover_dispatch is None:
+                                recover_dispatch = next(
+                                    (d for d in (team.get("dispatches") or []) if d.get("id") == prev.get("dispatchId")),
+                                    None,
+                                )
+                    # Atomically claim in_flight inside the first lock to eliminate TOCTOU races
+                    owner_token = secrets.token_hex(6)
+                    now_ts = now_ms()
+                    dedup[client_req_id] = {
+                        "op": "send",
+                        "status": "in_flight",
+                        "bootId": self.boot_id,
+                        "owner": owner_token,
+                        "dispatchId": recover_dispatch["id"] if recover_dispatch is not None else "",
+                        "ts": now_ts,
+                        "createdAt": now_ts,
+                    }
+                    self._persist()
 
             try:
-                st = await asyncio.wait_for(
-                    self.runtime.live_call({"op": "status", "agent": child["agent"], "id": child["sessionId"]}), 10
-                )
-            except Exception:
-                await asyncio.sleep(2.5)
-                continue
+                if recover_dispatch is not None and recover_dispatch.get("status") == "submitting":
+                    st_probe = {}
+                    try:
+                        st_probe = await self.runtime.live_call({"op": "status", "agent": child["agent"], "id": child["sessionId"]})
+                    except Exception:
+                        pass
+                    _, cur_sig, _ = await self._fetch_reply_and_sig(child, log_errors=False)
+                    base_sig = recover_dispatch.get("baselineHistorySig") or ""
+                    delivered = bool(st_probe.get("running")) or bool(cur_sig and base_sig and cur_sig != base_sig)
+                    if delivered:
+                        async with self._lock:
+                            recover_dispatch["status"] = "running"
+                            if st_probe.get("running"):
+                                recover_dispatch["sawRunning"] = True
+                            if not child.get("briefed"):
+                                child["briefed"] = True
+                            rem = None if team["maxTurns"] is None else max(0, team["maxTurns"] - team["usedTurns"])
+                            sub_turns = int(team.get("subagentTurns") or 0)
+                            max_sub_turns = _max_subagent_turns(team)
+                            submit_res = {
+                                "ok": True,
+                                "status": "sent",
+                                "dispatchId": recover_dispatch["id"],
+                                "alias": child["alias"],
+                                "turn": recover_dispatch.get("turn"),
+                                "remainingTurns": rem,
+                                "subagentTurns": sub_turns,
+                                "maxSubagentTurns": max_sub_turns,
+                            }
+                            if client_req_id:
+                                dedup = self._prune_dedup(team)
+                                dedup[client_req_id] = {
+                                    "op": "send",
+                                    "status": "committed",
+                                    "bootId": self.boot_id,
+                                    "dispatchId": recover_dispatch["id"],
+                                    "result": submit_res,
+                                    "createdAt": now_ms(),
+                                }
+                                committed = True
+                            self._persist()
+                        return submit_res, recover_dispatch, team, node, child
 
-            pqs = st.get("pendingQuestions") or []
-            if pqs:
-                q0 = pqs[0]
-                if team.get("questionPolicy") == "ask_human":
-                    q_txt = ((q0.get("questions") or [{}])[0]).get("question", "子节点正在等待你的回答")
-                    send_webhook_sync(
-                        self.state.get("webhooks"),
-                        f"❓ {child['alias']} 等待你的回答",
-                        f"Agent Team · {team['title']}",
-                        q_txt[:140],
-                        urgent=True,
-                    )
-                dispatch_rec["status"] = "question"
-                self._persist()
-                return {
-                    "ok": True,
-                    "status": "question",
-                    "alias": child["alias"],
-                    "pendingQuestion": q0,
-                    "remainingTurns": rem,
-                    "subagentTurns": int(team.get("subagentTurns") or 0),
-                    "maxSubagentTurns": max_sub_turns,
-                }
+                # Capture baseline history signature before sending (best-effort, silent on failure)
+                _, baseline_sig, _ = await self._fetch_reply_and_sig(child, log_errors=False)
 
-            if st.get("running"):
-                saw_running = True
-            elif saw_running or (time.monotonic() > deadline - timeout_s + 4.0):
-                reply, reply_err = await self._fetch_last_reply(child)
-                dispatch_rec["status"] = "completed"
-                dispatch_rec["replySummary"] = reply[:240]
-                if reply_err:
-                    dispatch_rec["replyError"] = reply_err[:400]
-                dispatch_rec["finishedAt"] = now_ms()
-                team["updatedAt"] = now_ms()
-                self._persist()
-                out = {
-                    "ok": True,
-                    "status": "completed",
-                    "alias": child["alias"],
-                    "turn": turn_num,
-                    "replyText": reply[:12000],
-                    "remainingTurns": rem,
-                    "subagentTurns": int(team.get("subagentTurns") or 0),
-                    "maxSubagentTurns": max_sub_turns,
-                }
-                if reply_err:
-                    out["replyError"] = reply_err
-                return out
-            await asyncio.sleep(2.0)
+                async with self._lock:
+                    if team["status"] == "completed":
+                        team["status"] = "active"
+                    should_mark_briefed = not bool(child.get("briefed"))
+                    if recover_dispatch is not None and recover_dispatch.get("status") == "submitting":
+                        dispatch_rec = recover_dispatch
+                        dispatch_id = dispatch_rec["id"]
+                        turn_num = dispatch_rec["turn"]
+                        if baseline_sig and not dispatch_rec.get("baselineHistorySig"):
+                            dispatch_rec["baselineHistorySig"] = baseline_sig
+                        full_text = self._compose_turn_text(
+                            team, node, child, raw_text, turn_num, is_subagent_turn, mark_briefed=False
+                        )
+                    else:
+                        budget_err = self._check_turn_budget(team, child["depth"])
+                        if budget_err:
+                            return budget_err, None, team, node, child
+                        turn_num = self._consume_turn_budget(team, child["depth"])
+                        dispatch_rec = self._record_dispatch(
+                            team,
+                            node,
+                            child,
+                            raw_text,
+                            turn_num,
+                            is_subagent_turn,
+                            status="submitting",
+                            client_request_id=client_req_id,
+                            baseline_sig=baseline_sig,
+                        )
+                        dispatch_id = dispatch_rec["id"]
+                        full_text = self._compose_turn_text(
+                            team, node, child, raw_text, turn_num, is_subagent_turn, mark_briefed=False
+                        )
+                    if client_req_id:
+                        dedup = self._prune_dedup(team)
+                        if isinstance(dedup.get(client_req_id), dict):
+                            dedup[client_req_id]["dispatchId"] = dispatch_id
+                    team["updatedAt"] = now_ms()
+                    self._persist()
 
-        dispatch_rec["status"] = "timeout"
-        self._persist()
-        return {"ok": True, "status": "timeout", "alias": child["alias"], "message": f"等待 {timeout_s} 秒仍未完成，可用 status/read 继续跟进"}
+                mode = body.get("mode") or "send"
+                st0 = {}
+                try:
+                    st0 = await self.runtime.live_call({"op": "status", "agent": child["agent"], "id": child["sessionId"]})
+                except Exception:
+                    pass
+                op = "steer" if (mode == "steer" and st0.get("running")) else "send"
+                turn_opts = None
+                if op == "send" and child.get("defaultOptions") and not child.get("optionsApplied"):
+                    turn_opts = child["defaultOptions"]
+                try:
+                    res = await self.runtime.live_call({
+                        "op": op,
+                        "agent": child["agent"],
+                        "id": child["sessionId"],
+                        "text": full_text,
+                        "options": turn_opts,
+                        "expectedTurnId": st0.get("turn") if op == "steer" else None,
+                    })
+                except BaseException:
+                    async with self._lock:
+                        dispatch_rec["status"] = "failed"
+                        dispatch_rec["finishedAt"] = now_ms()
+                        self._trim_dispatches(team)
+                        self._persist()
+                    raise
+
+                async with self._lock:
+                    if not res.get("accepted"):
+                        dispatch_rec["status"] = "failed"
+                        dispatch_rec["error"] = "目标节点未确认收到消息"
+                        dispatch_rec["finishedAt"] = now_ms()
+                        self._trim_dispatches(team)
+                        self._persist()
+                        return {"ok": False, "error": "not_accepted", "message": "目标节点未确认收到消息"}, dispatch_rec, team, node, child
+
+                    if should_mark_briefed:
+                        child["briefed"] = True
+                    if turn_opts:
+                        child["optionsApplied"] = True
+                    dispatch_rec["status"] = "running"
+                    rem = None if team["maxTurns"] is None else max(0, team["maxTurns"] - team["usedTurns"])
+                    sub_turns = int(team.get("subagentTurns") or 0)
+                    max_sub_turns = _max_subagent_turns(team)
+                    submit_res = {
+                        "ok": True,
+                        "status": "sent",
+                        "dispatchId": dispatch_id,
+                        "alias": child["alias"],
+                        "turn": turn_num,
+                        "remainingTurns": rem,
+                        "subagentTurns": sub_turns,
+                        "maxSubagentTurns": max_sub_turns,
+                    }
+                    if client_req_id:
+                        dedup = self._prune_dedup(team)
+                        dedup[client_req_id] = {
+                            "op": "send",
+                            "status": "committed",
+                            "bootId": self.boot_id,
+                            "dispatchId": dispatch_id,
+                            "result": submit_res,
+                            "createdAt": now_ms(),
+                        }
+                        committed = True
+                    team["updatedAt"] = now_ms()
+                    self._persist()
+
+                return submit_res, dispatch_rec, team, node, child
+            finally:
+                if owner_token and not committed:
+                    await self._release_dedup_claim(team, client_req_id, owner_token)
 
     async def node_read(self, token, body):
         team, node = self._find_by_token(token)
@@ -1676,56 +2820,66 @@ class TeamEngine:
         }
 
     async def node_answer(self, token, body):
-        team, node = self._find_by_token(token)
-        if not team:
-            raise PermissionError("无效的协同 Token")
-        if team.get("questionPolicy") == "ask_human":
-            return {"ok": False, "error": "policy_ask_human", "message": "当前团队策略要求提问交由人类直接回答"}
-        child = self._find_child(team, node["sessionKey"], body.get("alias"))
-        if not child:
-            return {"ok": False, "error": "child_not_found"}
-        res = await self.runtime.live_call({
-            "op": "answerQuestion",
-            "agent": child["agent"],
-            "id": child["sessionId"],
-            "callId": body.get("callId"),
-            "answers": [{"question": "Lead reply", "answer": body.get("answer") or ""}],
-        })
-        return {"ok": bool(res.get("accepted")), "result": res}
+        async with self._write_guard():
+            team, node = self._find_by_token(token)
+            if not team:
+                raise PermissionError("无效的协同 Token")
+            if team.get("questionPolicy") == "ask_human":
+                return {"ok": False, "error": "policy_ask_human", "message": "当前团队策略要求提问交由人类直接回答"}
+            child = self._find_child(team, node["sessionKey"], body.get("alias"))
+            if not child:
+                return {"ok": False, "error": "child_not_found"}
+            res = await self.runtime.live_call({
+                "op": "answerQuestion",
+                "agent": child["agent"],
+                "id": child["sessionId"],
+                "callId": body.get("callId"),
+                "answers": [{"question": "Lead reply", "answer": body.get("answer") or ""}],
+            })
+            if res.get("accepted"):
+                async with self._lock:
+                    for d in (team.get("dispatches") or []):
+                        if d.get("toKey") == child["sessionKey"] and d.get("status") == "question":
+                            d["status"] = "running"
+                            d["pendingQuestion"] = None
+                    self._persist()
+            return {"ok": bool(res.get("accepted")), "result": res}
 
     async def node_interrupt(self, token, body):
-        team, node = self._find_by_token(token)
-        if not team:
-            raise PermissionError("无效的协同 Token")
-        child = self._find_child(team, node["sessionKey"], body.get("alias"))
-        if not child:
-            return {"ok": False, "error": "child_not_found"}
-        res = await self.runtime.live_call({"op": "interrupt", "agent": child["agent"], "id": child["sessionId"]})
-        return {"ok": True, "alias": child["alias"], "result": res}
+        async with self._write_guard():
+            team, node = self._find_by_token(token)
+            if not team:
+                raise PermissionError("无效的协同 Token")
+            child = self._find_child(team, node["sessionKey"], body.get("alias"))
+            if not child:
+                return {"ok": False, "error": "child_not_found"}
+            res = await self.runtime.live_call({"op": "interrupt", "agent": child["agent"], "id": child["sessionId"]})
+            return {"ok": True, "alias": child["alias"], "result": res}
 
     async def node_done(self, token, body):
-        team, node = self._find_by_token(token)
-        if not team:
-            raise PermissionError("无效的协同 Token")
-        if node["depth"] != 0:
-            return {"ok": False, "error": "lead_only", "message": "仅 Lead 可标记整个 Agent Team 完成"}
-        summary = (body.get("summary") or "任务已完成").strip()
-        async with self._lock:
-            team["status"] = "completed"
-            team["completionSummary"] = summary[:400]
-            team["updatedAt"] = now_ms()
-            self._persist()
-        send_webhook_sync(
-            self.state.get("webhooks"),
-            f"✅ Agent Team 完成：{team['title']}",
-            f"共协作 {team['usedTurns']} 轮 · {len(team['nodes'])} 个节点",
-            summary[:140],
-            urgent=False,
-        )
-        return {"ok": True, "status": "completed", "summary": summary}
+        async with self._write_guard():
+            team, node = self._find_by_token(token)
+            if not team:
+                raise PermissionError("无效的协同 Token")
+            if node["depth"] != 0:
+                return {"ok": False, "error": "lead_only", "message": "仅 Lead 可标记整个 Agent Team 完成"}
+            summary = (body.get("summary") or "任务已完成").strip()
+            async with self._lock:
+                team["status"] = "completed"
+                team["completionSummary"] = summary[:400]
+                team["updatedAt"] = now_ms()
+                self._persist()
+            send_webhook_sync(
+                self.state.get("webhooks"),
+                f"✅ Agent Team 完成：{team['title']}",
+                f"共协作 {team['usedTurns']} 轮 · {len(team['nodes'])} 个节点",
+                summary[:140],
+                urgent=False,
+            )
+            return {"ok": True, "status": "completed", "summary": summary}
 
 
-def build_web_app(engine, admin_token):
+def build_web_app(engine, admin_token, on_reload=None, port=None):
     from aiohttp import web
 
     def check_admin(req):
@@ -1749,6 +2903,8 @@ def build_web_app(engine, admin_token):
         try:
             val = await coro
             return web.json_response(val)
+        except DaemonReloadingError:
+            return web.json_response({"ok": False, "error": "daemon_reloading", "retryAfterMs": 800}, status=503)
         except PermissionError as e:
             return web.json_response({"ok": False, "error": str(e)}, status=401)
         except ValueError as e:
@@ -1757,7 +2913,22 @@ def build_web_app(engine, admin_token):
             return web.json_response({"ok": False, "error": str(e)[:300]}, status=500)
 
     app = web.Application()
-    app.router.add_get("/health", lambda _r: web.json_response({"ok": True, "pid": os.getpid(), "host": engine.host_label}))
+
+    async def health(_r):
+        return web.json_response({
+            "ok": True,
+            "pid": os.getpid(),
+            "port": port,
+            "host": engine.host_label,
+            "codeHash": engine.code_hash,
+            "bootId": engine.boot_id,
+            "protocolVersion": PROTOCOL_VERSION,
+            "draining": engine._draining,
+            "inflightWrites": engine._inflight_writes,
+            "activeWaits": engine._active_waits,
+        })
+
+    app.router.add_get("/health", health)
 
     # Admin routes (used by OneCode Desktop / Mobile Host)
     async def admin_list(r): check_admin(r); return web.json_response({"ok": True, "teams": engine.list_teams()})
@@ -1770,7 +2941,28 @@ def build_web_app(engine, admin_token):
     async def admin_extend_nodes(r): check_admin(r); b = await read_json(r); return await wrap(engine.extend_nodes(b["teamId"], b.get("delta", 8)))
     async def admin_rename(r): check_admin(r); b = await read_json(r); return await wrap(engine.rename_team(b["teamId"], b.get("title", "")))
     async def admin_delete(r): check_admin(r); b = await read_json(r); return await wrap(engine.delete_team(b["teamId"]))
-    async def admin_webhooks(r): check_admin(r); b = await read_json(r); return web.json_response(engine.set_webhooks(b.get("webhooks") or []))
+    async def admin_webhooks(r): check_admin(r); b = await read_json(r); return await wrap(engine.set_webhooks_guarded(b.get("webhooks") or []))
+
+    async def admin_reload(r):
+        check_admin(r)
+        b = await read_json(r)
+        drain_timeout = max(0.5, min(120.0, float(b.get("drainTimeout") or 25.0)))
+        try:
+            validate_engine_syntax(engine.engine_dir)
+        except Exception as e:
+            return web.json_response({"ok": False, "error": f"syntax_check_failed: {e}"}, status=400)
+        drained = await engine.begin_drain(timeout=drain_timeout)
+        if callable(on_reload):
+            asyncio.get_running_loop().call_later(0.05, on_reload)
+        return web.json_response({
+            "ok": True,
+            "reloading": True,
+            "pid": os.getpid(),
+            "port": port,
+            "oldBootId": engine.boot_id,
+            "oldCodeHash": engine.code_hash,
+            "drained": drained,
+        })
 
     app.router.add_post("/admin/list", admin_list)
     app.router.add_post("/admin/create", admin_create)
@@ -1783,6 +2975,7 @@ def build_web_app(engine, admin_token):
     app.router.add_post("/admin/rename", admin_rename)
     app.router.add_post("/admin/delete", admin_delete)
     app.router.add_post("/admin/webhooks", admin_webhooks)
+    app.router.add_post("/admin/reload", admin_reload)
 
     # Scoped Agent Node routes (used by onecode-orch CLI)
     def make_node_handler(fn):
@@ -1799,6 +2992,7 @@ def build_web_app(engine, admin_token):
     app.router.add_post("/node/spawn", make_node_handler(engine.node_spawn))
     app.router.add_post("/node/status", make_node_handler(engine.node_status))
     app.router.add_post("/node/send", make_node_handler(engine.node_send))
+    app.router.add_post("/node/wait", make_node_handler(engine.node_wait))
     app.router.add_post("/node/read", make_node_handler(engine.node_read))
     app.router.add_post("/node/diff", make_node_handler(engine.node_diff))
     app.router.add_post("/node/answer", make_node_handler(engine.node_answer))
@@ -1820,23 +3014,46 @@ def read_running_daemon():
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         with opener.open(f"http://127.0.0.1:{port}/health", timeout=2) as resp:
             if resp.status == 200:
+                try:
+                    health = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    if isinstance(health, dict):
+                        for k in ("codeHash", "bootId", "protocolVersion", "draining", "inflightWrites", "activeWaits"):
+                            if k in health and health[k] is not None:
+                                info[k] = health[k]
+                except Exception:
+                    pass
                 return info
     except Exception:
         return None
     return None
 
 
-def pick_port(preferred):
-    for p in (preferred, 0):
+def bind_localhost_socket(preferred):
+    candidates = [preferred, 0] if (preferred and int(preferred) > 0) else [0]
+    last_err = None
+    for p in candidates:
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
-            s.bind(("127.0.0.1", p))
-            port = s.getsockname()[1]
-            s.close()
-            return port
-        except OSError:
-            s.close()
-    raise RuntimeError("No free localhost port")
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.bind(("127.0.0.1", int(p)))
+            s.listen(128)
+            return s, s.getsockname()[1]
+        except OSError as e:
+            last_err = e
+            try:
+                s.close()
+            except OSError:
+                pass
+    raise RuntimeError(f"No free localhost port: {last_err}")
+
+
+def pick_port(preferred):
+    s, port = bind_localhost_socket(preferred)
+    try:
+        s.close()
+    except OSError:
+        pass
+    return port
 
 
 async def run_daemon(host_label, port):
@@ -1854,12 +3071,14 @@ async def run_daemon(host_label, port):
             return
         raise
 
-    actual_port = pick_port(port)
+    sock, actual_port = bind_localhost_socket(port)
     admin_token = secrets.token_urlsafe(32)
     base_url = f"http://127.0.0.1:{actual_port}"
     engine = TeamEngine(LocalRuntimeAdapter(host_label), base_url, host_label=host_label)
-    # Refresh token files with current daemon URL on restart so existing Teams keep working across daemon restarts
+    # Refresh token files for all non-archived teams with current daemon URL on startup
     for team in engine.state.get("teams", {}).values():
+        if team.get("archived"):
+            continue
         for node in team.get("nodes", []):
             if node.get("token"):
                 existing_tf = node.get("tokenFile")
@@ -1869,35 +3088,106 @@ async def run_daemon(host_label, port):
                 )
     save_state(engine.state)
 
-    app = build_web_app(engine, admin_token)
+    stop_event = asyncio.Event()
+    reload_event = asyncio.Event()
+
+    def _trigger_reload():
+        reload_event.set()
+        stop_event.set()
+
+    app = build_web_app(engine, admin_token, on_reload=_trigger_reload, port=actual_port)
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
-    site = web.TCPSite(runner, "127.0.0.1", actual_port)
+    site = web.SockSite(runner, sock)
     await site.start()
 
-    info = {"pid": os.getpid(), "port": actual_port, "url": base_url, "adminToken": admin_token, "host": host_label}
+    info = {
+        "pid": os.getpid(),
+        "port": actual_port,
+        "url": base_url,
+        "adminToken": admin_token,
+        "host": host_label,
+        "codeHash": engine.code_hash,
+        "bootId": engine.boot_id,
+        "protocolVersion": PROTOCOL_VERSION,
+        "scriptPath": str(Path(__file__).resolve()),
+        "pythonExe": sys.executable,
+    }
     tmp = DAEMON_FILE.with_suffix(".tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump(info, f)
     os.replace(tmp, DAEMON_FILE)
 
-    stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
         try:
-            loop.add_signal_handler(sig, stop.set)
+            loop.add_signal_handler(sig, stop_event.set)
         except NotImplementedError:
             pass
-    await stop.wait()
+    await stop_event.wait()
+
+    if not reload_event.is_set():
+        # Graceful SIGTERM drain: wake /node/wait slices and wait for inflight writes
+        await engine.begin_drain(timeout=10.0)
+
+    await site.stop()
     await runner.cleanup()
+    try:
+        fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+    try:
+        lock_fd.close()
+    except OSError:
+        pass
+
+    if reload_event.is_set():
+        os.execv(
+            sys.executable,
+            [sys.executable, str(Path(__file__).resolve()), "--daemon", "--host-label", host_label, "--port", str(actual_port)],
+        )
 
 
-def ensure_daemon_running(host_label, port):
-    existing = read_running_daemon()
-    if existing:
-        install_cli()
-        return existing
+def _has_active_dispatches(state):
+    for team in (state or {}).get("teams", {}).values():
+        if not isinstance(team, dict):
+            continue
+        for d in (team.get("dispatches") or []):
+            if isinstance(d, dict) and d.get("status") in ACTIVE_DISPATCH_STATUSES:
+                return True
+    return False
+
+
+def _trigger_v2_reload(existing, drain_timeout=25.0):
+    old_boot = existing.get("bootId")
+    req = urllib.request.Request(
+        f"{existing['url'].rstrip('/')}/admin/reload",
+        data=json.dumps({"drainTimeout": drain_timeout}, ensure_ascii=False).encode("utf-8"),
+        method="POST",
+        headers={
+            "Content-Type": "application/json; charset=utf-8",
+            "Authorization": f"Bearer {existing['adminToken']}",
+        },
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=max(15, int(drain_timeout) + 10)) as resp:
+            res = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", errors="replace")
+        raise RuntimeError(raw or f"Reload failed (HTTP {e.code})")
+    if not isinstance(res, dict) or not res.get("ok"):
+        raise RuntimeError(str((res or {}).get("error") or "reload rejected"))
+    for _ in range(60):
+        time.sleep(0.2)
+        info = read_running_daemon()
+        if info and info.get("bootId") and info.get("bootId") != old_boot and not info.get("draining"):
+            return info
+    raise RuntimeError("orch.py daemon reload did not come back within 12s")
+
+
+def _spawn_new_daemon(host_label, port):
     ensure_dirs()
     install_cli()
     log_path = STATE_DIR / "daemon.log"
@@ -1917,22 +3207,116 @@ def ensure_daemon_running(host_label, port):
     raise RuntimeError("orch.py daemon failed to start within 8s")
 
 
+def ensure_daemon_running(host_label, port, *, allow_reload=True, force_reload=False, drain_timeout=25.0):
+    install_cli()
+    existing = read_running_daemon()
+    if existing:
+        cur_hash = compute_code_hash()
+        old_hash = existing.get("codeHash") or ""
+        proto = int(existing.get("protocolVersion") or 1)
+        needs_reload = force_reload or (allow_reload and old_hash != cur_hash)
+        if needs_reload:
+            if proto >= 2:
+                return _trigger_v2_reload(existing, drain_timeout=drain_timeout)
+            # Legacy v1 daemon: NEVER force-kill when active dispatches exist unless force_reload=True
+            if not force_reload and _has_active_dispatches(load_state()):
+                return {**existing, "upgradePending": True}
+            try:
+                os.kill(int(existing["pid"]), signal.SIGTERM)
+            except OSError:
+                pass
+            for _ in range(25):
+                time.sleep(0.2)
+                try:
+                    os.kill(int(existing["pid"]), 0)
+                except OSError:
+                    break
+            return _spawn_new_daemon(host_label, port)
+        return existing
+    return _spawn_new_daemon(host_label, port)
+
+
+def _is_pre_connect_refused(exc):
+    if isinstance(exc, ConnectionRefusedError):
+        return True
+    if isinstance(exc, urllib.error.URLError):
+        reason = getattr(exc, "reason", None)
+        if isinstance(reason, ConnectionRefusedError):
+            return True
+        if isinstance(reason, OSError) and getattr(reason, "errno", None) == errno.ECONNREFUSED:
+            return True
+    return False
+
+
 def admin_cli_call(op, payload, host_label, port):
+    if op == "reload":
+        force = bool((payload or {}).get("force"))
+        drain_timeout = float((payload or {}).get("drainTimeout") or 25.0)
+        existing = read_running_daemon()
+        if existing and int(existing.get("protocolVersion") or 1) < 2 and not force and _has_active_dispatches(load_state()):
+            install_cli()
+            return {
+                "ok": False,
+                "error": "v1_daemon_busy",
+                "upgradePending": True,
+                "pid": existing["pid"],
+                "port": existing["port"],
+                "message": "旧版 v1 daemon 仍有运行中任务，已先更新磁盘 CLI；等待空闲或传 --force 强制切换。",
+            }
+        info = ensure_daemon_running(host_label, port, allow_reload=True, force_reload=True, drain_timeout=drain_timeout)
+        return {
+            "ok": True,
+            "reloaded": True,
+            "pid": info["pid"],
+            "port": info["port"],
+            "host": info.get("host", host_label),
+            "codeHash": info.get("codeHash"),
+            "bootId": info.get("bootId"),
+            "protocolVersion": info.get("protocolVersion", PROTOCOL_VERSION),
+        }
+
     info = ensure_daemon_running(host_label, port)
     if op == "ensure":
-        return {"ok": True, "pid": info["pid"], "port": info["port"], "host": info.get("host", host_label)}
-    req = urllib.request.Request(
-        f"{info['url']}/admin/{op}",
-        data=json.dumps(payload or {}, ensure_ascii=False).encode("utf-8"),
-        method="POST",
-        headers={
-            "Content-Type": "application/json; charset=utf-8",
-            "Authorization": f"Bearer {info['adminToken']}",
-        },
-    )
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open(req, timeout=180) as resp:
-        return json.loads(resp.read().decode("utf-8", errors="replace"))
+        out = {
+            "ok": True,
+            "pid": info["pid"],
+            "port": info["port"],
+            "host": info.get("host", host_label),
+            "codeHash": info.get("codeHash"),
+            "bootId": info.get("bootId"),
+            "protocolVersion": info.get("protocolVersion", 1),
+        }
+        if info.get("upgradePending"):
+            out["upgradePending"] = True
+        return out
+
+    is_idempotent = op in IDEMPOTENT_ADMIN_OPS
+    for attempt in range(3):
+        req = urllib.request.Request(
+            f"{info['url']}/admin/{op}",
+            data=json.dumps(payload or {}, ensure_ascii=False).encode("utf-8"),
+            method="POST",
+            headers={
+                "Content-Type": "application/json; charset=utf-8",
+                "Authorization": f"Bearer {info['adminToken']}",
+            },
+        )
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            with opener.open(req, timeout=180) as resp:
+                return json.loads(resp.read().decode("utf-8", errors="replace"))
+        except urllib.error.HTTPError as e:
+            if e.code == 503 and attempt < 2:
+                time.sleep(0.8)
+                info = ensure_daemon_running(host_label, port, allow_reload=False)
+                continue
+            raise
+        except Exception as e:
+            if attempt < 2 and (is_idempotent or _is_pre_connect_refused(e)):
+                time.sleep(0.8)
+                info = ensure_daemon_running(host_label, port, allow_reload=False)
+                continue
+            raise
 
 
 def main():
@@ -1940,7 +3324,9 @@ def main():
     ap.add_argument("--daemon", action="store_true", help="Run persistent HTTP daemon on 127.0.0.1")
     ap.add_argument("--host-label", default="local")
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
-    ap.add_argument("--admin", default="", help="Admin op: ensure|list|create|addMember|removeMember|pause|resume|extend|delete|webhooks")
+    ap.add_argument("--admin", default="", help="Admin op: ensure|reload|list|create|addMember|removeMember|pause|resume|extend|extendNodes|rename|delete|webhooks")
+    ap.add_argument("--force", action="store_true", help="Force reload even if a legacy v1 daemon has active dispatches")
+    ap.add_argument("--drain-timeout", type=float, default=None, help="Optional drain timeout in seconds for --admin reload")
     args = ap.parse_args()
 
     if args.daemon:
@@ -1950,6 +3336,10 @@ def main():
     if args.admin:
         raw = sys.stdin.read().strip()
         payload = json.loads(raw) if raw else {}
+        if args.force:
+            payload["force"] = True
+        if args.drain_timeout is not None:
+            payload["drainTimeout"] = args.drain_timeout
         try:
             res = admin_cli_call(args.admin, payload, args.host_label, args.port)
             print(json.dumps(res, ensure_ascii=False))

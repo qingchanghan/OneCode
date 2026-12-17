@@ -11,7 +11,8 @@ export const WorkerSessionPane: React.FC<{
   team: AgentTeam
   selectedWorkerKey: string | null
   onSelectWorker: (key: string) => void
-}> = ({ team, selectedWorkerKey, onSelectWorker }) => {
+  onSelectLead?: () => void
+}> = ({ team, selectedWorkerKey, onSelectWorker, onSelectLead }) => {
   const {
     sessions,
     historyCache,
@@ -148,6 +149,7 @@ export const WorkerSessionPane: React.FC<{
         team={team}
         selectedWorkerKey={activeNode?.sessionKey || null}
         onSelectWorker={onSelectWorker}
+        onSelectLead={onSelectLead}
       />
 
       {!workerSession ? (

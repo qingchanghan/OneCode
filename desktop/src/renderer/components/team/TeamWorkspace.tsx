@@ -1,9 +1,10 @@
 import React, { useMemo, useState } from 'react'
-import { ChevronRight, Columns2, Play, Plus, RefreshCw, Square, Users, X } from 'lucide-react'
-import { machineLabel, sessionKey, type AgentTeam, type Session, type TeamNode } from '@shared/types'
+import { Columns2, Play, Plus, RefreshCw, Square, X } from 'lucide-react'
+import { machineLabel, sessionKey, type AgentTeam, type TeamNode } from '@shared/types'
 import { shortTitle } from '@shared/format'
 import { useWorkspaceStore } from '../../stores/workspace'
-import { AccentSpinner, AgentMark } from '../AgentMark'
+import { getTeamAncestorChain } from '../../lib/teamTreeLayout'
+import { MobileTeamTopologyBar, TeamTopologyHeader } from './TeamTopologyGraph'
 
 const DEFAULT_WORKER_AGENTS = ['Codex', 'DeepSeek Harness', 'Antigravity', 'Claude Code'] as const
 
@@ -13,16 +14,7 @@ export function findTeamForSession(teams: AgentTeam[], key: string | null): Agen
 }
 
 export function getTeamNodePath(team: AgentTeam, targetKey: string): TeamNode[] {
-  const byKey = new Map(team.nodes.map((n) => [n.sessionKey, n]))
-  const chain: TeamNode[] = []
-  let cur: TeamNode | undefined = byKey.get(targetKey)
-  const seen = new Set<string>()
-  while (cur && !seen.has(cur.sessionKey)) {
-    seen.add(cur.sessionKey)
-    chain.unshift(cur)
-    cur = cur.parentKey ? byKey.get(cur.parentKey) : undefined
-  }
-  return chain
+  return getTeamAncestorChain(team, targetKey)
 }
 
 export const TeamControlBar: React.FC<{
@@ -352,141 +344,20 @@ export const MobileTeamStrip: React.FC<{
   team: AgentTeam
   currentKey: string
   onSelectKey: (key: string) => void
-}> = ({ team, currentKey, onSelectKey }) => {
-  const { runningKeys, pendingQuestionKeys } = useWorkspaceStore()
-  return (
-    <div
-      data-no-swipe-back="true"
-      className="px-3 py-1.5 border-b flex items-center gap-1.5 overflow-x-auto shrink-0"
-      style={{ borderColor: 'var(--border)', background: 'var(--shelf)' }}
-    >
-      {team.nodes.map((n) => {
-        const active = n.sessionKey === currentKey
-        const isRun = runningKeys.has(n.sessionKey)
-        const hasQ = pendingQuestionKeys.has(n.sessionKey)
-        const prefix = n.depth === 0 ? 'Lead' : n.depth === 1 ? 'Worker' : `L${n.depth}`
-        return (
-          <button
-            key={n.sessionKey}
-            onClick={() => onSelectKey(n.sessionKey)}
-            className="px-2.5 h-7 rounded-full text-[11.5px] font-medium inline-flex items-center gap-1.5 shrink-0 border transition-colors"
-            style={{
-              background: active ? 'var(--accent)' : hasQ ? 'rgba(233,163,76,0.14)' : 'var(--raised)',
-              borderColor: active ? 'var(--accent)' : hasQ ? 'var(--warn)' : 'var(--border)',
-              color: active ? 'var(--accent-fg)' : hasQ ? 'var(--warn)' : 'var(--text-2)'
-            }}
-          >
-            {isRun && <AccentSpinner size={9} stroke={1.6} />}
-            {hasQ && !isRun && <span className="font-bold">?</span>}
-            <span>{n.depth === 0 ? 'Lead' : `${prefix} · ${n.alias}`}</span>
-          </button>
-        )
-      })}
-    </div>
-  )
-}
+}> = ({ team, currentKey, onSelectKey }) => (
+  <MobileTeamTopologyBar team={team} currentKey={currentKey} onSelectKey={onSelectKey} />
+)
 
 export const WorkerDeckHeader: React.FC<{
   team: AgentTeam
   selectedWorkerKey: string | null
   onSelectWorker: (key: string) => void
-}> = ({ team, selectedWorkerKey, onSelectWorker }) => {
-  const { runningKeys, pendingQuestionKeys } = useWorkspaceStore()
-  const workers = team.nodes.filter((n) => n.depth === 1)
-  const activeNode = team.nodes.find((n) => n.sessionKey === selectedWorkerKey) || workers[0] || null
-  const breadcrumb = activeNode ? getTeamNodePath(team, activeNode.sessionKey) : []
-  const subAgentsOfActive = activeNode ? team.nodes.filter((n) => n.parentKey === activeNode.sessionKey) : []
-
-  return (
-    <div className="shrink-0">
-      {/* Level-1 Worker tabs */}
-      <div
-        className="h-[38px] px-2.5 border-b flex items-center gap-1.5 overflow-x-auto"
-        style={{ borderColor: 'var(--border)', background: 'var(--shelf)' }}
-      >
-        {workers.length === 0 ? (
-          <span className="text-[11.5px] inline-flex items-center gap-1.5 px-1" style={{ color: 'var(--text-3)' }}>
-            <Users size={12} />
-            <span>等待 Lead 自主创建 Worker…</span>
-          </span>
-        ) : (
-          workers.map((w) => {
-            const subs = team.nodes.filter((n) => n.parentKey === w.sessionKey)
-            const active =
-              activeNode?.sessionKey === w.sessionKey ||
-              breadcrumb.some((b) => b.sessionKey === w.sessionKey)
-            const isRun = runningKeys.has(w.sessionKey)
-            const hasQ = pendingQuestionKeys.has(w.sessionKey)
-            return (
-              <button
-                key={w.sessionKey}
-                onClick={() => onSelectWorker(w.sessionKey)}
-                className="h-[26px] px-2.5 rounded-[7px] text-[11.5px] inline-flex items-center gap-1.5 shrink-0 border transition-colors"
-                style={{
-                  background: active ? 'var(--raised)' : 'transparent',
-                  borderColor: active ? 'var(--border-strong)' : 'transparent',
-                  color: active ? 'var(--text-1)' : 'var(--text-2)',
-                  fontWeight: active ? 600 : 400
-                }}
-              >
-                <AgentMark agent={w.agent} size={13} />
-                <span className="max-w-[120px] truncate">{w.alias}</span>
-                {isRun && <AccentSpinner size={9.5} stroke={1.6} />}
-                {hasQ && <span className="font-bold text-[11px]" style={{ color: 'var(--warn)' }}>?</span>}
-                {subs.length > 0 && (
-                  <span
-                    className="px-1 rounded-[4px] text-[9.5px] font-semibold"
-                    style={{ background: 'var(--subtle)', color: 'var(--text-3)' }}
-                  >
-                    +{subs.length} Sub
-                  </span>
-                )}
-              </button>
-            )
-          })
-        )}
-      </div>
-
-      {/* Recursive Breadcrumb & Sub-agent quick jump */}
-      {activeNode && (
-        <div
-          className="min-h-[28px] px-3 py-1 border-b flex items-center justify-between gap-2 text-[11px] flex-wrap"
-          style={{ borderColor: 'var(--border)', background: 'var(--canvas)', color: 'var(--text-3)' }}
-        >
-          <div className="flex items-center gap-1 flex-wrap">
-            {breadcrumb.map((b, idx) => (
-              <React.Fragment key={b.sessionKey}>
-                {idx > 0 && <ChevronRight size={10} />}
-                <button
-                  onClick={() => b.depth > 0 && onSelectWorker(b.sessionKey)}
-                  className="px-1.5 py-0.5 rounded-[4px]"
-                  style={{
-                    background: b.sessionKey === activeNode.sessionKey ? 'var(--accent-soft)' : 'transparent',
-                    color: b.sessionKey === activeNode.sessionKey ? 'var(--accent)' : 'var(--text-2)',
-                    fontWeight: b.sessionKey === activeNode.sessionKey ? 600 : 400
-                  }}
-                >
-                  {b.depth === 0 ? 'Lead' : b.alias}
-                  {b.depth >= 2 ? ` (Sub·L${b.depth})` : b.depth === 1 ? ' (Worker)' : ''}
-                </button>
-              </React.Fragment>
-            ))}
-            {subAgentsOfActive.map((sub) => (
-              <button
-                key={sub.sessionKey}
-                onClick={() => onSelectWorker(sub.sessionKey)}
-                className="ml-1 px-1.5 py-0.5 rounded-[4px] border inline-flex items-center gap-1 hover:bg-[var(--hover)]"
-                style={{ borderColor: 'var(--border-strong)', color: 'var(--accent)' }}
-              >
-                <span>↳ Sub: {sub.alias}</span>
-              </button>
-            ))}
-          </div>
-          <span className="truncate font-mono text-[10.5px]">
-            {activeNode.agent} · {machineLabel(activeNode.host)}
-          </span>
-        </div>
-      )}
-    </div>
-  )
-}
+  onSelectLead?: () => void
+}> = ({ team, selectedWorkerKey, onSelectWorker, onSelectLead }) => (
+  <TeamTopologyHeader
+    team={team}
+    selectedWorkerKey={selectedWorkerKey}
+    onSelectWorker={onSelectWorker}
+    onSelectLead={onSelectLead}
+  />
+)

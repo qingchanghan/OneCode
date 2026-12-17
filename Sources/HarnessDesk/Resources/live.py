@@ -16,6 +16,7 @@ import shutil
 import sqlite3
 import ssl
 import sys
+import threading
 import time
 import uuid
 from urllib.parse import urlsplit, parse_qs
@@ -1792,6 +1793,14 @@ async def antigravity(req, reuse_http=False):
             await session.close()
 
 
+def _write_stdin_and_close(stream, payload):
+    try:
+        stream.write(payload)
+        stream.flush()
+    finally:
+        stream.close()
+
+
 async def new_cli_session(req):
     agent, cwd, text = req["agent"], req["project"], req.get("text", "")
     if not isinstance(text,str) or not text.strip(): raise NativeError("这个 Agent 需要首条消息来创建会话")
@@ -1799,8 +1808,59 @@ async def new_cli_session(req):
     exe = shutil.which(name) or str(Path.home()/".local"/"bin"/name)
     if not os.access(exe, os.X_OK):
         raise NativeError("所选机器未安装可用的 " + name + " CLI")
+    if agent == "Claude Code" and req.get("detached"):
+        sid = str(req.get("sessionId") or uuid.uuid4()).strip() or str(uuid.uuid4())
+        args = [exe, "-p", "--session-id", sid, "--output-format", "json"]
+        data = text.encode()
+        pf = cli_pid_file(agent, sid)
+        log_path = cli_runs_dir()/(pf.stem + ".log")
+        log = open(log_path, "wb")
+        proc = None
+        reaper_started = False
+        try:
+            proc = subprocess.Popen(args, cwd=cwd, stdin=subprocess.PIPE, stdout=log, stderr=log, start_new_session=True)
+            pf.write_text(str(proc.pid))
+            loop = asyncio.get_running_loop()
+            await loop.run_in_executor(None, _write_stdin_and_close, proc.stdin, data)
+            probe_steps = max(1, int(req.get("probeSteps") or 6))
+            probe_interval = float(req.get("probeInterval") or 0.5)
+            for _ in range(probe_steps):
+                if proc.poll() is not None: break
+                await asyncio.sleep(probe_interval)
+            if proc.poll() is not None:
+                try: log.close()
+                except Exception: pass
+                try:
+                    if pf.is_file() and pf.read_text(encoding="utf-8", errors="ignore").strip() == str(proc.pid):
+                        pf.unlink()
+                except OSError: pass
+                reaper_started = True
+                err_msg = cli_failed(agent, log_path)
+                if proc.returncode or err_msg:
+                    folder = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home()/".claude")/"projects"
+                    if any(folder.glob("*/"+sid+".jsonl")):
+                        return {"id":sid, "asyncStarted":True, "notice":err_msg or "会话已建立，Claude Code 未完成首轮。请在这台机器上检查 Claude 登录和模型配置。"}
+                    raise NativeError(err_msg or ("Claude Code 未确认创建（退出码 %d），请检查原生登录和模型配置" % proc.returncode))
+                return {"id":sid, "asyncStarted":True}
+            _reap_detached_process(proc, pf, log)
+            reaper_started = True
+            return {"id":sid, "asyncStarted":True}
+        except BaseException:
+            if not reaper_started:
+                if proc is not None and proc.poll() is None:
+                    _reap_detached_process(proc, pf, log)
+                    reaper_started = True
+                else:
+                    try: log.close()
+                    except Exception: pass
+                    if proc is not None:
+                        try:
+                            if pf.is_file() and pf.read_text(encoding="utf-8", errors="ignore").strip() == str(proc.pid):
+                                pf.unlink()
+                        except OSError: pass
+            raise
     if agent == "Claude Code":
-        sid = str(uuid.uuid4())
+        sid = str(req.get("sessionId") or uuid.uuid4()).strip() or str(uuid.uuid4())
         args = [exe, "-p", "--session-id", sid, "--output-format", "json"]
         data = text.encode()
     else:
@@ -1853,12 +1913,64 @@ def cli_runs_dir():
 def cli_pid_file(agent, sid):
     return cli_runs_dir()/(("claude-" if agent == "Claude Code" else "agy-") + re.sub(r"[^A-Za-z0-9_.:-]", "_", sid) + ".pid")
 
-def cli_running(agent, sid):
+def _reap_detached_process(proc, pid_file, log_handle):
+    """Reap a detached CLI child process so long-lived daemons (orch.py) never accumulate zombies or leak log FDs."""
+    def _wait():
+        try:
+            proc.wait()
+        except Exception:
+            pass
+        finally:
+            try:
+                log_handle.close()
+            except Exception:
+                pass
+            try:
+                if pid_file.is_file() and pid_file.read_text(encoding="utf-8", errors="ignore").strip() == str(proc.pid):
+                    pid_file.unlink()
+            except OSError:
+                pass
+    threading.Thread(target=_wait, daemon=True).start()
+
+def _pid_is_zombie(pid):
     try:
-        pid = int(cli_pid_file(agent, sid).read_text().strip())
+        waited_pid, _ = os.waitpid(pid, os.WNOHANG)
+        if waited_pid == pid:
+            return True
+    except (ChildProcessError, OSError):
+        pass
+    proc_stat = Path(f"/proc/{pid}/stat")
+    try:
+        if proc_stat.is_file():
+            raw = proc_stat.read_text(encoding="utf-8", errors="ignore")
+            rparen = raw.rfind(")")
+            if rparen != -1:
+                fields = raw[rparen + 2:].split()
+                if fields and fields[0] == "Z":
+                    return True
+    except OSError:
+        pass
+    return False
+
+def cli_running(agent, sid):
+    pf = cli_pid_file(agent, sid)
+    try:
+        pid = int(pf.read_text().strip())
+    except (OSError, ValueError):
+        return None
+    if pid <= 0:
+        return None
+    if _pid_is_zombie(pid):
+        try:
+            if pf.is_file() and pf.read_text(encoding="utf-8", errors="ignore").strip() == str(pid):
+                pf.unlink()
+        except OSError:
+            pass
+        return None
+    try:
         os.kill(pid, 0)
         return pid
-    except (OSError, ValueError):
+    except OSError:
         return None
 
 def cli_exe(agent):
@@ -1900,19 +2012,49 @@ async def cli_session(req):
         raw = sid.split(":", 1)[1] if sid.startswith(("antigravity-cli:", "antigravity:")) else sid
         args = [exe, "--conversation", raw, "--input-format", "stream-json", "--output-format", "stream-json"]
         data, cwd = (json.dumps({"event":"user","message":{"content":text}})+"\n").encode(), str(Path.home())
-    log_path = cli_runs_dir()/(cli_pid_file(agent, sid).stem + ".log")
+    pf = cli_pid_file(agent, sid)
+    log_path = cli_runs_dir()/(pf.stem + ".log")
     log = open(log_path, "wb")
-    proc = subprocess.Popen(args, cwd=cwd, stdin=subprocess.PIPE, stdout=log, stderr=log, start_new_session=True)
-    proc.stdin.write(data); proc.stdin.close()
-    cli_pid_file(agent, sid).write_text(str(proc.pid))
-    # Login and configuration problems end the CLI within a second or two; report them instead of
-    # pretending the message went through.
-    for _ in range(12):
-        await asyncio.sleep(0.5)
-        if proc.poll() is not None: break
-    if proc.poll() is not None and (proc.returncode or cli_failed(agent, log_path)):
-        raise NativeError(cli_failed(agent, log_path) or (agent + " 没有完成这一轮（退出码 %d），请在这台机器上检查 CLI" % proc.returncode))
-    return {"accepted":True}
+    proc = None
+    reaper_started = False
+    try:
+        proc = subprocess.Popen(args, cwd=cwd, stdin=subprocess.PIPE, stdout=log, stderr=log, start_new_session=True)
+        pf.write_text(str(proc.pid))
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(None, _write_stdin_and_close, proc.stdin, data)
+        # Login and configuration problems end the CLI within a second or two; report them instead of
+        # pretending the message went through.
+        for _ in range(12):
+            await asyncio.sleep(0.5)
+            if proc.poll() is not None: break
+        if proc.poll() is not None:
+            try: log.close()
+            except Exception: pass
+            try:
+                if pf.is_file() and pf.read_text(encoding="utf-8", errors="ignore").strip() == str(proc.pid):
+                    pf.unlink()
+            except OSError: pass
+            reaper_started = True
+            if proc.returncode or cli_failed(agent, log_path):
+                raise NativeError(cli_failed(agent, log_path) or (agent + " 没有完成这一轮（退出码 %d），请在这台机器上检查 CLI" % proc.returncode))
+            return {"accepted":True}
+        _reap_detached_process(proc, pf, log)
+        reaper_started = True
+        return {"accepted":True}
+    except BaseException:
+        if not reaper_started:
+            if proc is not None and proc.poll() is None:
+                _reap_detached_process(proc, pf, log)
+                reaper_started = True
+            else:
+                try: log.close()
+                except Exception: pass
+                if proc is not None:
+                    try:
+                        if pf.is_file() and pf.read_text(encoding="utf-8", errors="ignore").strip() == str(proc.pid):
+                            pf.unlink()
+                    except OSError: pass
+        raise
 
 def cli_failed(agent, log_path):
     """The CLI's own error from its output, phrased for the user; empty when it succeeded."""

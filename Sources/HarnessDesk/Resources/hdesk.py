@@ -92,7 +92,36 @@ printf '},"watch":%s}\n' "$(grep -q watch_code "$root/mobile/host.py" && echo tr
                    " >/dev/null 2>&1 &)")
         subprocess.run(ssh(host, "sh", "-c", shlex.quote(restart)), capture_output=True, timeout=60)
         restarted = True
-    return {"host": host, "running": True, "root": root, "args": state.get("args"), "updated": changed, "restarted": restarted}
+    orch_reloaded = False
+    orch_trigger_files = {
+        "Sources/HarnessDesk/Resources/orch.py",
+        "Sources/HarnessDesk/Resources/live.py",
+        "Sources/HarnessDesk/Resources/host.mjs",
+    }
+    if any(f in orch_trigger_files for f in changed):
+        reload_probe = (
+            "python3 -c \"import json,os,subprocess,sys; "
+            "cands=[os.path.expanduser('~/.onecode/orch/daemon.json'),"
+            "os.path.expanduser('~/.local/share/onecode/orch/daemon.json'),"
+            "f'/tmp/onecode-{os.getuid()}/orch/daemon.json'];\n"
+            "for p in cands:\n"
+            "  if not os.path.isfile(p): continue\n"
+            "  try:\n"
+            "    with open(p,'r',encoding='utf-8') as f: d=json.load(f)\n"
+            "  except Exception: continue\n"
+            "  if int(d.get('protocolVersion') or 1) < 2: continue\n"
+            "  py=d.get('pythonExe') or sys.executable; sc=d.get('scriptPath') or ''\n"
+            "  if not (sc and os.path.isfile(sc)): continue\n"
+            "  env=dict(os.environ); env['ONECODE_ORCH_DIR']=os.path.dirname(os.path.abspath(p))\n"
+            "  r=subprocess.run([py,sc,'--admin','reload','--drain-timeout','15','--host-label',str(d.get('host') or 'local'),'--port',str(int(d.get('port') or 18477))],input=b'{}',stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=env,timeout=30)\n"
+            "  if r.returncode==0: print('RELOADED'); break\""
+        )
+        try:
+            rr = subprocess.run(ssh(host, "sh", "-c", shlex.quote(reload_probe)), capture_output=True, timeout=40)
+            orch_reloaded = rr.returncode == 0 and b"RELOADED" in (rr.stdout or b"")
+        except Exception:
+            orch_reloaded = False
+    return {"host": host, "running": True, "root": root, "args": state.get("args"), "updated": changed, "restarted": restarted, "orchReloaded": orch_reloaded}
 
 def query(host, request):
     encoded = base64.b64encode(json.dumps(request).encode()).decode()

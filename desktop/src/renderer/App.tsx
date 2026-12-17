@@ -44,6 +44,7 @@ import { NewChatPage } from './components/NewChatPage'
 import { MobileNavStack, MobileSwipeBackSheet } from './components/MobileNavStack'
 import { AddHostModal, PairingModal, QuickSwitcherModal, SettingsModal } from './components/Modals'
 import { NewTeamModal } from './components/team/NewTeamModal'
+import { dismissActiveTeamTopologySheet } from './components/team/TeamTopologyGraph'
 import { findTeamForSession, MobileTeamStrip, TeamControlBar } from './components/team/TeamWorkspace'
 import { WorkerSessionPane } from './components/team/WorkerSessionPane'
 
@@ -111,8 +112,26 @@ const ConversationWorkspace: React.FC<{ session: Session; mobile?: boolean; onBa
   const [findOpen, setFindOpen] = useState(false)
   const [findQuery, setFindQuery] = useState('')
   const [menuOpen, setMenuOpen] = useState(false)
+  const [leadHighlight, setLeadHighlight] = useState(false)
   const menuRef = useRef<HTMLDivElement>(null)
   const loadingOlderRef = useRef(false)
+  const leadHighlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  useEffect(() => {
+    return () => {
+      if (leadHighlightTimerRef.current) clearTimeout(leadHighlightTimerRef.current)
+    }
+  }, [])
+
+  const handleSelectLead = useCallback(() => {
+    if (!activeTeam) return
+    if (key !== activeTeam.rootKey) {
+      selectSessionByKey(activeTeam.rootKey)
+    }
+    setLeadHighlight(true)
+    if (leadHighlightTimerRef.current) clearTimeout(leadHighlightTimerRef.current)
+    leadHighlightTimerRef.current = setTimeout(() => setLeadHighlight(false), 750)
+  }, [activeTeam, key, selectSessionByKey])
 
   useEffect(() => {
     const close = (e: MouseEvent): void => {
@@ -747,7 +766,12 @@ const ConversationWorkspace: React.FC<{ session: Session; mobile?: boolean; onBa
 
           {/* Main Area: Single Transcript OR Left-Lead + Right-Multi-Worker Split View */}
           <div className="flex-1 min-h-0 flex overflow-hidden">
-            <div className="flex-1 min-w-0 flex flex-col min-h-0">
+            <div
+              className="flex-1 min-w-0 flex flex-col min-h-0 transition-shadow duration-300"
+              style={{
+                boxShadow: leadHighlight ? 'inset 0 0 0 2px var(--accent)' : undefined
+              }}
+            >
               {/* Transcript */}
               <TranscriptPanel
                 session={session}
@@ -800,6 +824,7 @@ const ConversationWorkspace: React.FC<{ session: Session; mobile?: boolean; onBa
                   team={activeTeam}
                   selectedWorkerKey={activeWorkerKey}
                   onSelectWorker={(wk) => setActiveWorkerKey(wk)}
+                  onSelectLead={handleSelectLead}
                 />
               </div>
             )}
@@ -1041,39 +1066,166 @@ export const App: React.FC = () => {
         } else if (cmd === 'demoTeam') {
           // Non-destructive visual tour preview using real sessions in the sidebar
           const list = st.sessions
-          if (list.length >= 2) {
+          if (list.length >= 1) {
+            const mode = arg === 'large' ? 'large' : 'small'
             const leadS = list[0]
-            const w1 = list[1]
-            const w2 = list[2] || list[1]
+            const w1 = list[1] || list[0]
+            const now = Date.now()
             const lk = sessionKey(leadS)
-            const w1k = sessionKey(w1)
-            const w2k = sessionKey(w2)
-            upsertTeam({
-              id: 'tour-demo-team',
-              title: shortTitle(leadS),
-              host: leadS.host,
-              rootKey: lk,
-              status: 'active',
-              workerMode: 'auto',
-              allowedAgents: ['Codex', 'DeepSeek Harness', 'Claude Code'],
-              defaultProject: leadS.project,
-              nodes: [
-                { sessionKey: lk, host: leadS.host, agent: leadS.agent, sessionId: leadS.id, alias: 'Lead', parentKey: null, depth: 0, project: leadS.project, allowSubspawn: true, addedAt: Date.now() },
-                { sessionKey: w1k, host: w1.host, agent: w1.agent, sessionId: w1.id, alias: 'code-impl', parentKey: lk, depth: 1, project: w1.project, allowSubspawn: true, addedAt: Date.now() },
-                ...(w2k !== w1k ? [{ sessionKey: w2k, host: w2.host, agent: w2.agent, sessionId: w2.id, alias: 'bench-verify', parentKey: w1k, depth: 2, project: w2.project, allowSubspawn: false, addedAt: Date.now() }] : [])
-              ],
-              maxTurns: 30,
-              usedTurns: 9,
-              maxDepth: 2,
-              maxNodes: 8,
-              allowSubspawn: true,
-              questionPolicy: 'parent_first',
-              createdAt: Date.now(),
-              updatedAt: Date.now()
+            const host = leadS.host
+            const proj = leadS.project || '/workspace/OneCode'
+            const mkKey = (agent: string, sid: string): string => `${host}\u001f${agent}\u001f${sid}`
+            const mkNode = (
+              sid: string,
+              alias: string,
+              agent: string,
+              parentKey: string | null,
+              depth: number,
+              useSession?: Session
+            ) => ({
+              sessionKey: useSession ? sessionKey(useSession) : mkKey(agent, sid),
+              host: useSession ? useSession.host : host,
+              agent: useSession ? useSession.agent : agent,
+              sessionId: useSession ? useSession.id : sid,
+              alias,
+              parentKey,
+              depth,
+              project: useSession?.project || proj,
+              allowSubspawn: depth < 2,
+              addedAt: now
             })
-            setTeamSplitEnabled(true)
-            selectSessionByKey(lk)
-            setActiveWorkerKey(w1k)
+
+            st.removeTeamLocal('tour-demo-team')
+            st.removeTeamLocal('tour-demo-team-small')
+            st.removeTeamLocal('tour-demo-team-large')
+
+            if (mode === 'large') {
+              const leadNode = mkNode(leadS.id, 'Lead', leadS.agent, null, 0, leadS)
+              const wCore = mkNode(
+                w1.id !== leadS.id ? w1.id : 'tour-lg-w1',
+                'core-runtime',
+                w1.id !== leadS.id ? w1.agent : 'Codex',
+                lk,
+                1,
+                w1.id !== leadS.id ? w1 : undefined
+              )
+              const wUi = mkNode('tour-lg-w2', 'ui-topology', 'Antigravity', lk, 1)
+              const wApi = mkNode('tour-lg-w3', 'api-bridge', 'DeepSeek Harness', lk, 1)
+              const wBench = mkNode('tour-lg-w4', 'bench-suite', 'Codex', lk, 1)
+              const wQa = mkNode('tour-lg-w5', 'qa-review', 'Claude Code', lk, 1)
+              const wDocs = mkNode('tour-lg-w6', 'docs-release', 'Antigravity', lk, 1)
+
+              const sSched = mkNode('tour-lg-s1', 'scheduler-fix', 'Codex', wCore.sessionKey, 2)
+              const sLock = mkNode('tour-lg-s2', 'lock-audit', 'DeepSeek Harness', wCore.sessionKey, 2)
+              const sOom = mkNode('tour-lg-s3', 'oom-guard', 'Codex', wCore.sessionKey, 2)
+              const sSvg = mkNode('tour-lg-s4', 'svg-layout', 'Antigravity', wUi.sessionKey, 2)
+              const sMob = mkNode('tour-lg-s5', 'mobile-sheet', 'Antigravity', wUi.sessionKey, 2)
+              const sWs = mkNode('tour-lg-s6', 'ws-reconnect', 'DeepSeek Harness', wApi.sessionKey, 2)
+              const sSchema = mkNode('tour-lg-s7', 'payload-schema', 'Codex', wApi.sessionKey, 2)
+              const sP99 = mkNode('tour-lg-s8', 'latency-p99', 'Codex', wBench.sessionKey, 2)
+              const sMem = mkNode('tour-lg-s9', 'mem-profile', 'DeepSeek Harness', wBench.sessionKey, 2)
+              const sReg = mkNode('tour-lg-s10', 'regression-check', 'Claude Code', wQa.sessionKey, 2)
+              const sA11y = mkNode('tour-lg-s11', 'a11y-audit', 'Antigravity', wQa.sessionKey, 2)
+
+              const nodes = [
+                leadNode,
+                wCore,
+                sSched,
+                sLock,
+                sOom,
+                wUi,
+                sSvg,
+                sMob,
+                wApi,
+                sWs,
+                sSchema,
+                wBench,
+                sP99,
+                sMem,
+                wQa,
+                sReg,
+                sA11y,
+                wDocs
+              ]
+              upsertTeam({
+                id: 'tour-demo-team-large',
+                title: `${shortTitle(leadS)} · Large`,
+                host,
+                rootKey: lk,
+                status: 'active',
+                workerMode: 'auto',
+                allowedAgents: ['Codex', 'DeepSeek Harness', 'Antigravity', 'Claude Code'],
+                defaultProject: proj,
+                nodes,
+                dispatches: [
+                  { id: 'd-lg-1', fromAlias: 'Lead', fromKey: lk, toAlias: wCore.alias, toKey: wCore.sessionKey, turn: 14, text: '重构并发调度锁并回归测试', status: 'running', replySummary: '正在执行并发调度压测与死锁检测', startedAt: now - 50_000 },
+                  { id: 'd-lg-2', fromAlias: wCore.alias, fromKey: wCore.sessionKey, toAlias: sSched.alias, toKey: sSched.sessionKey, turn: 15, isSubagentTurn: true, text: '修复任务队列饥饿问题', status: 'running', replySummary: '已定位 FIFO 抢占竞态，补齐单测中', startedAt: now - 30_000 },
+                  { id: 'd-lg-3', fromAlias: 'Lead', fromKey: lk, toAlias: wUi.alias, toKey: wUi.sessionKey, turn: 16, text: '实现三态树形拓扑图与移动端抽屉', status: 'completed', replySummary: '已完成 LR SVG 布局与 Bottom Sheet', startedAt: now - 40_000, finishedAt: now - 10_000 },
+                  { id: 'd-lg-4', fromAlias: wApi.alias, fromKey: wApi.sessionKey, toAlias: sWs.alias, toKey: sWs.sessionKey, turn: 17, isSubagentTurn: true, text: '确认断线重连退避上限策略', status: 'question', replySummary: '是否将最大退避上限设为 30s？', startedAt: now - 20_000 },
+                  { id: 'd-lg-5', fromAlias: wQa.alias, fromKey: wQa.sessionKey, toAlias: sA11y.alias, toKey: sA11y.sessionKey, turn: 18, isSubagentTurn: true, text: '核查键盘焦点与对比度', status: 'question', replySummary: '需确认亮色模式下警告边框对比度标准', startedAt: now - 12_000 }
+                ],
+                maxTurns: 60,
+                usedTurns: 21,
+                subagentTurns: 11,
+                maxDepth: 2,
+                maxNodes: 24,
+                allowSubspawn: true,
+                questionPolicy: 'parent_first',
+                createdAt: now - 600_000,
+                updatedAt: now
+              })
+              setRunningKeys([wCore.sessionKey, sSched.sessionKey, sSvg.sessionKey, sReg.sessionKey])
+              setPendingQuestionKeys([sWs.sessionKey, sA11y.sessionKey])
+              setTeamSplitEnabled(true)
+              selectSessionByKey(lk)
+              setActiveWorkerKey(wCore.sessionKey)
+              setMobileScreen('chat')
+            } else {
+              const leadNode = mkNode(leadS.id, 'Lead', leadS.agent, null, 0, leadS)
+              const wImpl = mkNode(
+                w1.id !== leadS.id ? w1.id : 'tour-sm-w1',
+                'code-impl',
+                w1.id !== leadS.id ? w1.agent : 'Codex',
+                lk,
+                1,
+                w1.id !== leadS.id ? w1 : undefined
+              )
+              const sBench = mkNode('tour-sm-s1', 'bench-verify', 'DeepSeek Harness', wImpl.sessionKey, 2)
+              const sTests = mkNode('tour-sm-s2', 'edge-tests', 'Antigravity', wImpl.sessionKey, 2)
+              const wReview = mkNode('tour-sm-w2', 'ui-review', 'Claude Code', lk, 1)
+
+              upsertTeam({
+                id: 'tour-demo-team-small',
+                title: shortTitle(leadS),
+                host,
+                rootKey: lk,
+                status: 'active',
+                workerMode: 'auto',
+                allowedAgents: ['Codex', 'DeepSeek Harness', 'Antigravity', 'Claude Code'],
+                defaultProject: proj,
+                nodes: [leadNode, wImpl, sBench, sTests, wReview],
+                dispatches: [
+                  { id: 'd-sm-1', fromAlias: 'Lead', fromKey: lk, toAlias: wImpl.alias, toKey: wImpl.sessionKey, turn: 7, text: '实现核心拓扑图与布局算法', status: 'running', replySummary: '正在完成内联 LR 树图渲染', startedAt: now - 40_000 },
+                  { id: 'd-sm-2', fromAlias: wImpl.alias, fromKey: wImpl.sessionKey, toAlias: sBench.alias, toKey: sBench.sessionKey, turn: 8, isSubagentTurn: true, text: '验证 25 节点布局性能与无重叠', status: 'running', replySummary: '25 节点布局耗时 < 0.2ms', startedAt: now - 25_000 },
+                  { id: 'd-sm-3', fromAlias: 'Lead', fromKey: lk, toAlias: wReview.alias, toKey: wReview.sessionKey, turn: 9, text: '确认小队默认展开阈值', status: 'question', replySummary: '确认是否保持 ≤6 节点默认展开？', startedAt: now - 15_000 }
+                ],
+                maxTurns: 30,
+                usedTurns: 9,
+                subagentTurns: 4,
+                maxDepth: 2,
+                maxNodes: 8,
+                allowSubspawn: true,
+                questionPolicy: 'parent_first',
+                createdAt: now - 300_000,
+                updatedAt: now
+              })
+              setRunningKeys([wImpl.sessionKey, sBench.sessionKey])
+              setPendingQuestionKeys([wReview.sessionKey])
+              setTeamSplitEnabled(true)
+              selectSessionByKey(lk)
+              setActiveWorkerKey(wImpl.sessionKey)
+              setMobileScreen('chat')
+            }
           }
         }
       })
@@ -1098,6 +1250,9 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (!isMobile) return
     window.__onecodeBack = () => {
+      if (dismissActiveTeamTopologySheet()) {
+        return 'handled'
+      }
       const st = useWorkspaceStore.getState()
       if (st.settingsOpen) {
         st.setSettingsOpen(false)

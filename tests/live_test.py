@@ -414,5 +414,163 @@ class AntigravityQuotaTest(unittest.TestCase):
         self.assertEqual(info_fb["limits"][0]["usedPercent"], 60)
 
 
+class ClaudeCodeDetachedAndZombieTest(unittest.TestCase):
+    def test_claude_code_detached_create_process_group_and_reaper(self):
+        import subprocess
+        import time
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            runs_dir = td_path / "cli-runs"
+            runs_dir.mkdir()
+            pgid_file = td_path / "pgid.txt"
+            fake_claude = td_path / "claude"
+            fake_claude.write_text(
+                f"#!{sys.executable}\n"
+                "import os, sys, time\n"
+                "_ = sys.stdin.read()\n"
+                f"open({str(pgid_file)!r}, 'w').write(f'{{os.getpid()}}:{{os.getpgrp()}}')\n"
+                "time.sleep(1.0)\n"
+                "print('{\"type\":\"result\",\"is_error\":false,\"session_id\":\"cc-det-1\"}')\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_claude, 0o755)
+
+            with (
+                patch.object(live.shutil, "which", return_value=str(fake_claude)),
+                patch.object(live, "cli_runs_dir", return_value=runs_dir),
+            ):
+                t0 = time.monotonic()
+                res = asyncio.run(live.new_cli_session({
+                    "agent": "Claude Code",
+                    "project": td,
+                    "text": "initial task",
+                    "detached": True,
+                    "sessionId": "cc-det-1",
+                    "probeSteps": 2,
+                    "probeInterval": 0.1,
+                }))
+                elapsed = time.monotonic() - t0
+                self.assertEqual(res["id"], "cc-det-1")
+                self.assertTrue(res["asyncStarted"])
+                self.assertLess(elapsed, 0.8)
+
+                pid = live.cli_running("Claude Code", "cc-det-1")
+                self.assertIsNotNone(pid)
+                # Wait briefly for pgid file to be written
+                for _ in range(20):
+                    if pgid_file.is_file() and pgid_file.read_text().strip():
+                        break
+                    time.sleep(0.05)
+                child_pid_s, child_pgid_s = pgid_file.read_text().strip().split(":")
+                self.assertEqual(int(child_pid_s), pid)
+                self.assertEqual(int(child_pgid_s), pid)
+                self.assertNotEqual(int(child_pgid_s), os.getpgrp())
+
+                # Wait for process to finish and background reaper to clean pid file & reap zombie
+                deadline = time.monotonic() + 4.0
+                while time.monotonic() < deadline and live.cli_running("Claude Code", "cc-det-1") is not None:
+                    time.sleep(0.1)
+                self.assertIsNone(live.cli_running("Claude Code", "cc-det-1"))
+                self.assertFalse(live.cli_pid_file("Claude Code", "cc-det-1").exists())
+
+    def test_cli_running_reaps_zombie_and_detached_fast_failure_raises(self):
+        import subprocess
+        import time
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            runs_dir = td_path / "cli-runs"
+            runs_dir.mkdir()
+            with patch.object(live, "cli_runs_dir", return_value=runs_dir):
+                # Create a genuine zombie direct child (never waited on)
+                zproc = subprocess.Popen([sys.executable, "-c", "pass"])
+                time.sleep(0.25)
+                pf = live.cli_pid_file("Claude Code", "cc-zombie-1")
+                pf.write_text(str(zproc.pid))
+                self.assertIsNone(live.cli_running("Claude Code", "cc-zombie-1"))
+                self.assertFalse(pf.exists())
+                # Ensure Popen object is finalized cleanly
+                try:
+                    zproc.wait(timeout=1)
+                except Exception:
+                    pass
+
+                # Fast auth failure in detached create must raise NativeError and unlink pid file
+                bad_claude = td_path / "claude"
+                bad_claude.write_text(
+                    f"#!{sys.executable}\n"
+                    "import sys\n"
+                    "_ = sys.stdin.read()\n"
+                    "print('{\"is_error\":true,\"result\":\"Please log in first\"}')\n"
+                    "sys.exit(1)\n",
+                    encoding="utf-8",
+                )
+                os.chmod(bad_claude, 0o755)
+                with patch.object(live.shutil, "which", return_value=str(bad_claude)):
+                    with self.assertRaises(live.NativeError) as ctx:
+                        asyncio.run(live.new_cli_session({
+                            "agent": "Claude Code",
+                            "project": td,
+                            "text": "hello",
+                            "detached": True,
+                            "sessionId": "cc-bad-1",
+                            "probeSteps": 6,
+                            "probeInterval": 0.1,
+                        }))
+                    self.assertIn("未登录", str(ctx.exception))
+                    self.assertFalse(live.cli_pid_file("Claude Code", "cc-bad-1").exists())
+
+    def test_claude_code_detached_cancel_during_probe_and_large_prompt(self):
+        import time
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            runs_dir = td_path / "cli-runs"
+            runs_dir.mkdir()
+            size_file = td_path / "stdin_len.txt"
+            fake_claude = td_path / "claude"
+            fake_claude.write_text(
+                f"#!{sys.executable}\n"
+                "import sys, time\n"
+                "data = sys.stdin.read()\n"
+                f"open({str(size_file)!r}, 'w').write(str(len(data)))\n"
+                "time.sleep(0.8)\n"
+                "print('{\"type\":\"result\",\"is_error\":false,\"session_id\":\"cc-cancel-1\"}')\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_claude, 0o755)
+
+            async def run():
+                big_prompt = "A" * 150000  # > 64KB pipe buffer
+                with (
+                    patch.object(live.shutil, "which", return_value=str(fake_claude)),
+                    patch.object(live, "cli_runs_dir", return_value=runs_dir),
+                ):
+                    task = asyncio.create_task(live.new_cli_session({
+                        "agent": "Claude Code",
+                        "project": td,
+                        "text": big_prompt,
+                        "detached": True,
+                        "sessionId": "cc-cancel-1",
+                        "probeSteps": 20,
+                        "probeInterval": 0.1,
+                    }))
+                    await asyncio.sleep(0.25)
+                    task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+                    # Child stays alive briefly in detached group, finishes writing size_file, and reaper cleans up cleanly
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline and live.cli_running("Claude Code", "cc-cancel-1") is not None:
+                        await asyncio.sleep(0.1)
+                    self.assertIsNone(live.cli_running("Claude Code", "cc-cancel-1"))
+                    self.assertFalse(live.cli_pid_file("Claude Code", "cc-cancel-1").exists())
+                    self.assertTrue(size_file.is_file())
+                    self.assertEqual(int(size_file.read_text().strip()), len(big_prompt))
+
+            asyncio.run(run())
+
+
 if __name__ == "__main__":
     unittest.main()
