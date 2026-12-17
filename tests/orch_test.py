@@ -394,6 +394,11 @@ class AgentTeamEngineTest(unittest.TestCase):
                     await post("send", alias="no-opts", text="go")
                     transport.check(FULL)
 
+                    # LLM Lead passing `--permission read-only` to autonomous Antigravity Worker must stay FULL (avoid approval deadlock)
+                    await post("spawn", alias="research-ro", agent=AGY, permission=REVIEW)
+                    await post("send", alias="research-ro", text="grep files")
+                    transport.check(FULL)
+
                     # Non-Antigravity agents must not get extra permission injected in turn options
                     for ag in ("Codex", "DeepSeek Harness"):
                         await post("spawn", alias=ag, agent=ag, brief="hi", model="test-m")
@@ -431,7 +436,7 @@ class AgentTeamEngineTest(unittest.TestCase):
             self.assertIn("代码 Review 默认多 Agent 交叉验证", lead_prompt)
             self.assertIn("至少派生 2 个不同 Agent / 异构模型", lead_prompt)
             self.assertIn("--service-tier", lead_prompt)
-            self.assertIn("--permission", lead_prompt)
+            self.assertIn("切勿降级权限", lead_prompt)
 
             lead_tok = eng.state["teams"][team["id"]]["nodes"][0]["token"]
             await eng.node_spawn(lead_tok, {"alias": "reviewer-a", "agent": "Codex", "brief": "Review module A", "wait": False})
