@@ -1,7 +1,66 @@
 import React from 'react'
 import { Gift, RefreshCw, X } from 'lucide-react'
-import type { AgentQuota, QuotaSnapshot } from '@shared/types'
+import type { AgentQuota, QuotaSnapshot, QuotaWindow } from '@shared/types'
 import { AccentSpinner, AgentMark } from './AgentMark'
+
+type DisplayQuotaWindow = QuotaWindow & {
+  group?: string | null
+  groupDetail?: string | null
+}
+
+function stripGroupPrefix(label: string, group?: string | null): string {
+  const g = (group || '').trim()
+  if (!g) return label
+  const prefix = `${g} · `
+  if (label.startsWith(prefix)) {
+    return label.slice(prefix.length).trim() || label
+  }
+  return label
+}
+
+function renderQuotaWindowRow(w: DisplayQuotaWindow, idx: number, displayLabel: string) {
+  const rem = Math.max(
+    0,
+    Math.min(100, typeof w.remainingPercent === 'number' ? w.remainingPercent : 100 - w.usedPercent)
+  )
+  const color = barColor(rem)
+  const resetText = formatResetCountdown(w.resetsAt)
+  return (
+    <div key={`${w.label}-${idx}`} className="space-y-1">
+      <div className="flex items-baseline justify-between gap-2 text-[11.5px]">
+        <div className="min-w-0 truncate">
+          <span className="font-medium" style={{ color: 'var(--text-1)' }}>
+            {displayLabel}
+          </span>
+          {w.detail && (
+            <span className="ml-1 text-[10.5px]" style={{ color: 'var(--text-3)' }}>
+              {w.detail}
+            </span>
+          )}
+        </div>
+        <div className="flex items-baseline gap-1.5 shrink-0 tabular-nums">
+          <span className="font-semibold" style={{ color }}>
+            余 {Math.round(rem)}%
+          </span>
+          {resetText && (
+            <span className="text-[10px]" style={{ color: 'var(--text-3)' }}>
+              {resetText}
+            </span>
+          )}
+        </div>
+      </div>
+      <div
+        className="w-full h-[5px] rounded-full overflow-hidden"
+        style={{ background: 'color-mix(in srgb, var(--border-strong) 70%, transparent)' }}
+      >
+        <div
+          className="h-full rounded-full transition-all duration-300"
+          style={{ width: `${Math.max(2, rem)}%`, background: color }}
+        />
+      </div>
+    </div>
+  )
+}
 
 function formatResetCountdown(resetsAt?: number | null): string {
   if (!resetsAt || !Number.isFinite(resetsAt)) return ''
@@ -53,7 +112,7 @@ export const QuotaPopover: React.FC<{
 
   return (
     <div
-      className="absolute left-2 bottom-11 w-[312px] max-w-[calc(100vw-20px)] rounded-[12px] p-2.5 z-50 border text-[12px] space-y-2"
+      className="absolute left-2 bottom-11 w-[312px] max-w-[calc(100vw-20px)] max-h-[75vh] overflow-y-auto rounded-[12px] p-2.5 z-50 border text-[12px] space-y-2"
       style={{
         background: 'var(--raised)',
         borderColor: 'var(--border-strong)',
@@ -132,53 +191,57 @@ export const QuotaPopover: React.FC<{
                 ) : null}
               </div>
 
-              {item.windows.length > 0 ? (
-                <div className="space-y-2">
-                  {item.windows.map((w, idx) => {
-                    const rem = Math.max(
-                      0,
-                      Math.min(100, typeof w.remainingPercent === 'number' ? w.remainingPercent : 100 - w.usedPercent)
-                    )
-                    const color = barColor(rem)
-                    const resetText = formatResetCountdown(w.resetsAt)
-                    return (
-                      <div key={`${w.label}-${idx}`} className="space-y-1">
-                        <div className="flex items-baseline justify-between gap-2 text-[11.5px]">
-                          <div className="min-w-0 truncate">
-                            <span className="font-medium" style={{ color: 'var(--text-1)' }}>
-                              {w.label}
-                            </span>
-                            {w.detail && (
-                              <span className="ml-1 text-[10.5px]" style={{ color: 'var(--text-3)' }}>
-                                {w.detail}
-                              </span>
-                            )}
-                          </div>
-                          <div className="flex items-baseline gap-1.5 shrink-0 tabular-nums">
-                            <span className="font-semibold" style={{ color }}>
-                              余 {Math.round(rem)}%
-                            </span>
-                            {resetText && (
-                              <span className="text-[10px]" style={{ color: 'var(--text-3)' }}>
-                                {resetText}
-                              </span>
-                            )}
-                          </div>
+              {item.windows.length > 0 ? (() => {
+                const displayWindows = item.windows as DisplayQuotaWindow[]
+                const hasGroups = displayWindows.some((w) => Boolean(w.group && w.group.trim()))
+                if (!hasGroups) {
+                  return (
+                    <div className="space-y-2">
+                      {displayWindows.map((w, idx) => renderQuotaWindowRow(w, idx, w.label))}
+                    </div>
+                  )
+                }
+                const grouped: Array<{ name: string; detail?: string | null; windows: DisplayQuotaWindow[] }> = []
+                const byName = new Map<string, { name: string; detail?: string | null; windows: DisplayQuotaWindow[] }>()
+                for (const w of displayWindows) {
+                  const gName = (w.group || '').trim() || '其他'
+                  let entry = byName.get(gName)
+                  if (!entry) {
+                    entry = { name: gName, detail: w.groupDetail || null, windows: [] }
+                    byName.set(gName, entry)
+                    grouped.push(entry)
+                  } else if (!entry.detail && w.groupDetail) {
+                    entry.detail = w.groupDetail
+                  }
+                  entry.windows.push(w)
+                }
+                return (
+                  <div className="space-y-2.5">
+                    {grouped.map((g, gIdx) => (
+                      <div
+                        key={`${g.name}-${gIdx}`}
+                        className={gIdx > 0 ? 'pt-2 border-t space-y-1.5' : 'space-y-1.5'}
+                        style={gIdx > 0 ? { borderColor: 'var(--border)' } : undefined}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span
+                            className="text-[11px] font-semibold tracking-tight truncate"
+                            style={{ color: 'var(--text-2)' }}
+                            title={g.detail || undefined}
+                          >
+                            {g.name}
+                          </span>
                         </div>
-                        <div
-                          className="w-full h-[5px] rounded-full overflow-hidden"
-                          style={{ background: 'color-mix(in srgb, var(--border-strong) 70%, transparent)' }}
-                        >
-                          <div
-                            className="h-full rounded-full transition-all duration-300"
-                            style={{ width: `${Math.max(2, rem)}%`, background: color }}
-                          />
+                        <div className="space-y-1.5">
+                          {g.windows.map((w, idx) =>
+                            renderQuotaWindowRow(w, idx, stripGroupPrefix(w.label, g.name))
+                          )}
                         </div>
                       </div>
-                    )
-                  })}
-                </div>
-              ) : (
+                    ))}
+                  </div>
+                )
+              })() : (
                 <div className="text-[11px] leading-snug" style={{ color: 'var(--text-3)' }}>
                   {item.note || '当前账号暂无周期额度限制数据'}
                 </div>

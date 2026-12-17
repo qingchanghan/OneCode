@@ -5,6 +5,8 @@ import { shortTitle } from '@shared/format'
 import { useWorkspaceStore } from '../../stores/workspace'
 import { AccentSpinner, AgentMark } from '../AgentMark'
 
+const DEFAULT_WORKER_AGENTS = ['Codex', 'DeepSeek Harness', 'Antigravity', 'Claude Code'] as const
+
 export function findTeamForSession(teams: AgentTeam[], key: string | null): AgentTeam | null {
   if (!key) return null
   return teams.find((t) => t.nodes.some((n) => n.sessionKey === key)) || null
@@ -50,6 +52,12 @@ export const TeamControlBar: React.FC<{
     const memberKeys = new Set(team.nodes.map((n) => n.sessionKey))
     return sessions.filter((s) => s.host === team.host && !memberKeys.has(sessionKey(s))).slice(0, 20)
   }, [sessions, team])
+
+  const workerAgents = useMemo(() => {
+    const allowed = (team.allowedAgents || []).map((a) => a.trim()).filter(Boolean)
+    return allowed.length > 0 ? Array.from(new Set(allowed)) : [...DEFAULT_WORKER_AGENTS]
+  }, [team.allowedAgents])
+  const selectedAgent = workerAgents.includes(newAgent) ? newAgent : workerAgents[0]
 
   const handleStop = async (): Promise<void> => {
     setBusy(true)
@@ -108,7 +116,7 @@ export const TeamControlBar: React.FC<{
         if (!hit) return
         member = { alias: newAlias.trim() || shortTitle(hit).slice(0, 14), agent: hit.agent, project: hit.project, sessionId: hit.id }
       } else {
-        member = { alias: newAlias.trim() || newAgent, agent: newAgent, project: team.defaultProject }
+        member = { alias: newAlias.trim() || selectedAgent, agent: selectedAgent, project: team.defaultProject }
       }
       const next = await window.onecode.addTeamMember({
         host: team.host,
@@ -154,6 +162,15 @@ export const TeamControlBar: React.FC<{
         </span>
         <span className="tabular-nums" style={{ color: 'var(--text-2)' }}>
           · 交互 <b>{team.usedTurns}{team.maxTurns != null ? ` / ${team.maxTurns}` : ''}</b> 轮
+          {team.subagentTurns != null && team.subagentTurns > 0 && (
+            <span
+              className="ml-1 text-[10.5px]"
+              style={{ color: 'var(--text-3)' }}
+              title="Sub-agent 独立交互轮数，不占用 Lead 主轮数预算"
+            >
+              (+{team.subagentTurns} 子轮)
+            </span>
+          )}
         </span>
         {msg && (
           <span className="px-1.5 py-0.5 rounded-[4px] text-[10.5px]" style={{ background: 'var(--ok-soft)', color: 'var(--ok)' }}>
@@ -295,14 +312,16 @@ export const TeamControlBar: React.FC<{
             </select>
             {!bindSid && (
               <select
-                value={newAgent}
+                value={selectedAgent}
                 onChange={(e) => setNewAgent(e.target.value)}
                 className="w-full h-7 px-2 rounded-[6px] border bg-transparent outline-none"
                 style={{ borderColor: 'var(--border-strong)', background: 'var(--subtle)' }}
               >
-                <option value="Codex">Codex</option>
-                <option value="DeepSeek Harness">DeepSeek Harness</option>
-                <option value="Claude Code">Claude Code</option>
+                {workerAgents.map((ag) => (
+                  <option key={ag} value={ag}>
+                    {ag}
+                  </option>
+                ))}
               </select>
             )}
           </div>

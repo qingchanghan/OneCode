@@ -10,6 +10,9 @@ import {
   type NativeInfo,
   type Owner,
   type Session,
+  collectTeamWorkerMatcher,
+  isSessionArchived,
+  isTeamWorkerSession,
   sessionKey
 } from '@shared/types'
 
@@ -45,6 +48,7 @@ interface WorkspaceState {
   unreadOnly: boolean
   showEmpty: boolean
   showHidden: boolean
+  archivedView: boolean
 
   trail: string[]
   cursor: number
@@ -90,6 +94,7 @@ interface WorkspaceState {
   setUnreadOnly: (v: boolean) => void
   setShowEmpty: (v: boolean) => void
   setShowHidden: (v: boolean) => void
+  setArchivedView: (v: boolean) => void
   setRightPane: (pane: RightPaneState) => void
   toggleRightPane: (kind: 'changes' | 'inspector') => void
   setRightPaneExpanded: (v: boolean) => void
@@ -98,6 +103,9 @@ interface WorkspaceState {
   openFilePreview: (target: FilePreviewTarget) => void
   togglePin: (key: string) => void
   toggleHidden: (key: string) => void
+  archiveSession: (session: Session) => void
+  unarchiveSession: (session: Session) => void
+  toggleArchive: (session: Session) => void
   markUnread: (key: string) => void
   markRead: (key: string) => void
   markAllRead: () => void
@@ -139,12 +147,33 @@ const DEFAULT_SETTINGS: AppSettings = {
   pins: [],
   hidden: [],
   unread: [],
+  archived: [],
+  unarchived: [],
   sidebarMode: 'recent',
   browseOrder: '机器|项目',
   newDraft: { host: 'local', agent: 'DeepSeek Harness', project: '', message: '' }
 }
 
 const recentCreated = new Map<string, { session: Session; at: number }>()
+
+function pickInitialSessionKey(
+  sessions: Session[],
+  settings: Pick<AppSettings, 'archived' | 'unarchived' | 'hidden'>,
+  teams: AgentTeam[]
+): string | null {
+  if (!sessions.length) return null
+  const archivedSet = new Set(settings.archived || [])
+  const unarchivedSet = new Set(settings.unarchived || [])
+  const hiddenSet = new Set(settings.hidden || [])
+  const workerMatcher = collectTeamWorkerMatcher(teams)
+  const preferred = sessions.find(
+    (s) =>
+      !isSessionArchived(s, archivedSet, unarchivedSet) &&
+      !hiddenSet.has(sessionKey(s)) &&
+      !isTeamWorkerSession(s, workerMatcher)
+  )
+  return preferred ? sessionKey(preferred) : sessionKey(sessions[0])
+}
 
 export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   bootstrapped: false,
@@ -172,6 +201,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   unreadOnly: false,
   showEmpty: false,
   showHidden: false,
+  archivedView: false,
 
   trail: [],
   cursor: -1,
@@ -206,13 +236,23 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           ? false
           : boot.systemDark
     document.documentElement.classList.toggle('dark', isDark)
-    const initialKey = boot.cachedSessions[0] ? sessionKey(boot.cachedSessions[0]) : null
+    const normalizedSettings: AppSettings = {
+      ...DEFAULT_SETTINGS,
+      ...boot.settings,
+      pins: Array.isArray(boot.settings.pins) ? boot.settings.pins : [],
+      hidden: Array.isArray(boot.settings.hidden) ? boot.settings.hidden : [],
+      unread: Array.isArray(boot.settings.unread) ? boot.settings.unread : [],
+      archived: Array.isArray(boot.settings.archived) ? boot.settings.archived : [],
+      unarchived: Array.isArray(boot.settings.unarchived) ? boot.settings.unarchived : [],
+      newDraft: { ...DEFAULT_SETTINGS.newDraft, ...(boot.settings.newDraft || {}) }
+    }
+    const initialKey = pickInitialSessionKey(boot.cachedSessions, normalizedSettings, get().teams)
     set({
       bootstrapped: true,
       dark: isDark,
-      settings: boot.settings,
-      sidebarWidth: boot.settings.sidebarWidth || 288,
-      rightPaneWidth: boot.settings.rightPaneWidth || 500,
+      settings: normalizedSettings,
+      sidebarWidth: normalizedSettings.sidebarWidth || 288,
+      rightPaneWidth: normalizedSettings.rightPaneWidth || 500,
       drafts: boot.drafts,
       sessions: boot.cachedSessions,
       runningKeys: new Set(boot.running),
@@ -221,7 +261,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       trail: initialKey ? [initialKey] : [],
       cursor: initialKey ? 0 : -1
     })
-    await get().refreshSessions()
+    await Promise.all([get().refreshSessions(), get().refreshTeams()])
   },
 
   refreshSessions: async () => {
@@ -244,19 +284,23 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       const mergedSessions = retained.length ? [...retained, ...idx.sessions] : idx.sessions
       const currentSelected = get().selectedKey
       const creating = get().creating
+      const stSettings = get().settings
+      const archivedSet = new Set(stSettings.archived || [])
+      const unarchivedSet = new Set(stSettings.unarchived || [])
+      const workerMatcher = collectTeamWorkerMatcher(get().teams)
       const nextSelected =
         currentSelected && mergedSessions.some((s) => sessionKey(s) === currentSelected)
           ? currentSelected
-          : mergedSessions[0]
-            ? sessionKey(mergedSessions[0])
-            : null
+          : pickInitialSessionKey(mergedSessions, stSettings, get().teams)
       // Independent OneCode-only unread tracking: mark background sessions unread if updated while not currently open.
       if (prevSessions.length > 0) {
-        const unreadSet = new Set(get().settings.unread || [])
+        const unreadSet = new Set(stSettings.unread || [])
         let unreadChanged = false
         for (const s of mergedSessions) {
           const k = sessionKey(s)
           if (!creating && k === currentSelected) continue
+          if (isSessionArchived(s, archivedSet, unarchivedSet)) continue
+          if (isTeamWorkerSession(s, workerMatcher)) continue
           const before = prevUpdated.get(k)
           if (before !== undefined && s.updated > before + 5_000 && !unreadSet.has(k)) {
             unreadSet.add(k)
@@ -267,19 +311,24 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           void get().updateSettings({ unread: [...unreadSet] })
         }
       }
+      let hostsExpanded = false
       set((st) => {
         const mergedHosts = Array.from(new Set([...st.settings.hosts, ...idx.online]))
+        hostsExpanded = mergedHosts.length !== st.settings.hosts.length
         return {
           sessions: mergedSessions,
           online: idx.online,
           warnings: idx.warnings,
           loadingSessions: false,
           selectedKey: nextSelected,
-          settings: mergedHosts.length !== st.settings.hosts.length ? { ...st.settings, hosts: mergedHosts } : st.settings,
+          settings: hostsExpanded ? { ...st.settings, hosts: mergedHosts } : st.settings,
           trail: st.trail.length === 0 && nextSelected ? [nextSelected] : st.trail,
           cursor: st.trail.length === 0 && nextSelected ? 0 : st.cursor
         }
       })
+      if (hostsExpanded) {
+        void get().refreshTeams()
+      }
     } catch (err) {
       set({
         warnings: [err instanceof Error ? err.message : String(err)],
@@ -395,6 +444,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   setUnreadOnly: (v) => set({ unreadOnly: v }),
   setShowEmpty: (v) => set({ showEmpty: v }),
   setShowHidden: (v) => set({ showHidden: v }),
+  setArchivedView: (v) => set({ archivedView: v }),
 
   setRightPane: (pane) => set({ rightPane: pane, rightPaneExpanded: false }),
   toggleRightPane: (kind) =>
@@ -413,15 +463,60 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   openFilePreview: (target) => set({ rightPane: { kind: 'file', target }, rightPaneExpanded: false }),
 
   togglePin: (key) => {
-    const pins = get().settings.pins
+    const pins = get().settings.pins || []
     const next = pins.includes(key) ? pins.filter((k) => k !== key) : [key, ...pins]
+    set((st) => ({ settings: { ...st.settings, pins: next } }))
     void get().updateSettings({ pins: next })
   },
 
   toggleHidden: (key) => {
-    const hidden = get().settings.hidden
+    const hidden = get().settings.hidden || []
     const next = hidden.includes(key) ? hidden.filter((k) => k !== key) : [...hidden, key]
     void get().updateSettings({ hidden: next })
+  },
+
+  archiveSession: (session) => {
+    const k = sessionKey(session)
+    const cur = get().settings
+    const nextArchived = [k, ...(cur.archived || []).filter((x) => x !== k)]
+    const nextUnarchived = (cur.unarchived || []).filter((x) => x !== k)
+    const nextPins = (cur.pins || []).filter((x) => x !== k)
+    const nextUnread = (cur.unread || []).filter((x) => x !== k)
+    const patch: Partial<AppSettings> = {
+      archived: nextArchived,
+      unarchived: nextUnarchived,
+      pins: nextPins,
+      unread: nextUnread
+    }
+    set((st) => ({ settings: { ...st.settings, ...patch } }))
+    void get().updateSettings(patch)
+  },
+
+  unarchiveSession: (session) => {
+    const k = sessionKey(session)
+    const cur = get().settings
+    const nextArchived = (cur.archived || []).filter((x) => x !== k)
+    const prevUnarchived = cur.unarchived || []
+    const nextUnarchived = session.archived === true
+      ? [k, ...prevUnarchived.filter((x) => x !== k)]
+      : prevUnarchived
+    const patch: Partial<AppSettings> = {
+      archived: nextArchived,
+      unarchived: nextUnarchived
+    }
+    set((st) => ({ settings: { ...st.settings, ...patch } }))
+    void get().updateSettings(patch)
+  },
+
+  toggleArchive: (session) => {
+    const st = get()
+    const archivedSet = new Set(st.settings.archived || [])
+    const unarchivedSet = new Set(st.settings.unarchived || [])
+    if (isSessionArchived(session, archivedSet, unarchivedSet)) {
+      st.unarchiveSession(session)
+    } else {
+      st.archiveSession(session)
+    }
   },
 
   markUnread: (key) => {
@@ -453,7 +548,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     if (!hosts.includes(host)) {
       await get().updateSettings({ hosts: [...hosts, host] })
     }
-    await get().refreshSessions()
+    await Promise.all([get().refreshSessions(), get().refreshTeams()])
   },
 
   removeHost: async (host) => {

@@ -247,6 +247,8 @@ export interface PickedAttachments {
 export interface QuotaWindow {
   label: string
   detail?: string | null
+  group?: string | null
+  groupDetail?: string | null
   usedPercent: number
   remainingPercent: number
   windowDurationMins?: number | null
@@ -405,6 +407,7 @@ export interface TeamDispatch {
   toAlias: string
   toKey: string
   turn: number
+  isSubagentTurn?: boolean
   text: string
   status: 'running' | 'completed' | 'question' | 'paused' | 'timeout'
   replySummary?: string
@@ -425,6 +428,7 @@ export interface AgentTeam {
   dispatches?: TeamDispatch[]
   maxTurns: number | null
   usedTurns: number
+  subagentTurns?: number
   maxDepth: number
   maxNodes: number
   allowSubspawn: boolean
@@ -476,6 +480,8 @@ export interface AppSettings {
   pins: string[]
   hidden: string[]
   unread: string[]
+  archived: string[]
+  unarchived?: string[]
   sidebarMode: 'recent' | 'grouped'
   browseOrder: string
   sidebarWidth?: number
@@ -512,4 +518,43 @@ export function canSteerSession(s: Session): boolean {
 
 export function isEmptySession(s: Session): boolean {
   return s.title.startsWith('新会话（尚无消息）')
+}
+
+export function isSessionArchived(
+  s: Pick<Session, 'host' | 'agent' | 'id' | 'archived'>,
+  archivedKeys: ReadonlySet<string>,
+  unarchivedKeys?: ReadonlySet<string>
+): boolean {
+  const k = sessionKey(s)
+  if (archivedKeys.has(k)) return true
+  if (s.archived === true && !(unarchivedKeys && unarchivedKeys.has(k))) return true
+  return false
+}
+
+export interface TeamWorkerMatcher {
+  keys: Set<string>
+  idPairs: Set<string>
+}
+
+export function collectTeamWorkerMatcher(teams: AgentTeam[]): TeamWorkerMatcher {
+  const keys = new Set<string>()
+  const idPairs = new Set<string>()
+  for (const t of teams || []) {
+    for (const n of t.nodes || []) {
+      if ((n.depth ?? 0) >= 1) {
+        const pair = `${n.agent}\u001f${n.sessionId}`
+        if (n.sessionKey) keys.add(n.sessionKey)
+        keys.add(`${t.host}\u001f${pair}`)
+        idPairs.add(pair)
+      }
+    }
+  }
+  return { keys, idPairs }
+}
+
+export function isTeamWorkerSession(
+  s: Pick<Session, 'host' | 'agent' | 'id'>,
+  matcher: TeamWorkerMatcher
+): boolean {
+  return matcher.keys.has(sessionKey(s)) || matcher.idPairs.has(`${s.agent}\u001f${s.id}`)
 }

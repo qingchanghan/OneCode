@@ -26,6 +26,8 @@ const PWA_DEFAULT_SETTINGS: AppSettings = {
   pins: [],
   hidden: [],
   unread: [],
+  archived: [],
+  unarchived: [],
   sidebarMode: 'recent',
   browseOrder: 'host,project,agent',
   newDraft: {
@@ -127,6 +129,8 @@ function loadSavedSettings(): AppSettings {
       return {
         ...PWA_DEFAULT_SETTINGS,
         ...parsed,
+        archived: Array.isArray(parsed.archived) ? parsed.archived : [],
+        unarchived: Array.isArray(parsed.unarchived) ? parsed.unarchived : [],
         newDraft: { ...PWA_DEFAULT_SETTINGS.newDraft, ...(parsed.newDraft || {}) }
       }
     }

@@ -167,7 +167,9 @@ final class MobileWebBridge: NSObject, ObservableObject, WKScriptMessageHandler,
 
     private func loadSettings() -> [String: Any] {
         if let data = UserDefaults.standard.data(forKey: Self.settingsKey),
-           let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+           var obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            if !(obj["archived"] is [Any]) { obj["archived"] = [] }
+            if !(obj["unarchived"] is [Any]) { obj["unarchived"] = [] }
             return obj
         }
         return [
@@ -184,6 +186,8 @@ final class MobileWebBridge: NSObject, ObservableObject, WKScriptMessageHandler,
             "pins": [],
             "hidden": [],
             "unread": [],
+            "archived": [],
+            "unarchived": [],
             "sidebarMode": "recent",
             "browseOrder": "机器|项目",
             "newDraft": ["host": "", "agent": "DeepSeek Harness", "project": "", "message": ""]

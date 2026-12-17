@@ -2,8 +2,10 @@
 import asyncio
 import base64
 import binascii
+from decimal import Decimal, ROUND_HALF_UP
 import errno
 import json
+import math
 import re
 import subprocess
 import signal
@@ -1073,7 +1075,7 @@ def antigravity_daemons():
         })
     return found
 
-def _agy_parse_models(user_status):
+def _agy_parse_models(user_status, quota_summary=None, current_model=None):
     """Build grouped OneCode ModelChoice list + (base, effort) -> placeholder map from Antigravity GetUserStatus."""
     cmcd = (user_status or {}).get("cascadeModelConfigData") or {}
     configs = cmcd.get("clientModelConfigs") or []
@@ -1157,6 +1159,11 @@ def _agy_parse_models(user_status):
 
     ut = (user_status or {}).get("userTier") or {}
     plan = ut.get("name") or (((user_status or {}).get("planStatus") or {}).get("planInfo") or {}).get("planName")
+    if quota_summary:
+        cur = current_model or next((m["model"] for m in models if m.get("isDefault")), models[0]["model"] if models else None)
+        summary_limits = _agy_limits_from_quota_summary(quota_summary, cur, models)
+        if summary_limits:
+            limits = summary_limits
     return models, pair_to_id, id_to_pair, _friendly_plan(plan), limits
 
 def _agy_resolve_placeholder(options, pair_to_id, default_placeholder="", id_to_pair=None):
@@ -1493,7 +1500,15 @@ async def antigravity(req, reuse_http=False):
 
         sid = _agy_raw_id(req.get("id") or "")
         if op == "info":
-            us = await rpc("GetUserStatus", {})
+            async def _opt_quota_summary():
+                try:
+                    return await rpc("RetrieveUserQuotaSummary", {}, timeout=6)
+                except Exception:
+                    return None
+            us, summary_res = await asyncio.gather(
+                rpc("GetUserStatus", {}),
+                _opt_quota_summary(),
+            )
             models, _, id_to_pair, plan, limits = _agy_parse_models(us.get("userStatus"))
             cur_model, cur_effort, cur_perm, context, activity = None, None, None, None, None
             if sid:
@@ -1570,6 +1585,9 @@ async def antigravity(req, reuse_http=False):
                 if d_mod:
                     cur_model = d_mod["model"]
                     cur_effort = d_mod.get("defaultEffort")
+            summary_limits = _agy_limits_from_quota_summary(summary_res, cur_model, models)
+            if summary_limits:
+                limits = summary_limits
             return {
                 "models": models,
                 "model": cur_model,
@@ -2028,20 +2046,150 @@ async def _collect_codex_quota(force_refresh=False):
         "fetchedAt": int(time.time()),
     }
 
-async def _collect_antigravity_quota(reuse_http=False):
-    rpc, session, close_after = await _agy_rpc_client(reuse_http=reuse_http)
-    if rpc is None:
+def _agy_quota_group_name(display_name, buckets=None):
+    raw = str(display_name or "").strip()
+    low = raw.lower()
+    if "gemini" in low:
+        return "Gemini"
+    if any(k in low for k in ("claude", "gpt", "3p")):
+        return "Claude / GPT"
+    if raw:
+        return raw
+    b_low = " ".join(str(b.get("bucketId") or "") for b in (buckets or []) if isinstance(b, dict)).lower()
+    if "gemini" in b_low:
+        return "Gemini"
+    if any(k in b_low for k in ("claude", "gpt", "3p")):
+        return "Claude / GPT"
+    return "模型额度"
+
+
+def _agy_classify_bucket(bucket):
+    win = str(bucket.get("window") or "").strip().lower()
+    bid = str(bucket.get("bucketId") or "").strip().lower()
+    dname = str(bucket.get("displayName") or "").strip().lower()
+    combined = f"{win} {bid} {dname}"
+    if (
+        win == "5h"
+        or "5h" in bid
+        or "5h" in dname
+        or "five hour" in combined
+        or "five-hour" in combined
+        or "5 hour" in combined
+        or "5-hour" in combined
+        or "5 小时" in combined
+    ):
+        return (0, "5 小时", 300)
+    if (
+        win == "weekly"
+        or "weekly" in bid
+        or "weekly" in dname
+        or "7d" in bid
+        or "7 day" in combined
+        or "7-day" in combined
+        or "每周" in combined
+    ):
+        return (1, "每周", 10080)
+    fallback_label = str(bucket.get("displayName") or bucket.get("window") or bucket.get("bucketId") or "周期额度").strip()
+    return (2, fallback_label, None)
+
+
+def _agy_pct_from_fraction(val):
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
         return None
-    try:
-        us = (await rpc("GetUserStatus", {}, timeout=6)).get("userStatus") or {}
-    except Exception:
+    f = float(val)
+    if not math.isfinite(f):
         return None
-    finally:
-        if close_after and session:
-            await session.close()
-    ut = us.get("userTier") or {}
-    plan = ut.get("name") or (((us.get("planStatus") or {}).get("planInfo") or {}).get("planName"))
-    configs = ((us.get("cascadeModelConfigData") or {}).get("clientModelConfigs")) or []
+    clamped = max(0.0, min(1.0, f))
+    rem_pct = float((Decimal(str(clamped)) * Decimal("100")).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP))
+    used_pct = float((Decimal("100") - Decimal(str(rem_pct))).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP))
+    return rem_pct, used_pct
+
+
+def _agy_parse_quota_summary(summary_res):
+    if not isinstance(summary_res, dict):
+        return [], [], None
+    payload = summary_res.get("response") if isinstance(summary_res.get("response"), dict) else summary_res
+    summary_note = str(payload.get("description") or summary_res.get("description") or "").strip() or None
+    raw_groups = payload.get("groups")
+    if not isinstance(raw_groups, list) or not raw_groups:
+        return [], [], summary_note
+
+    windows = []
+    grouped = []
+    for g in raw_groups:
+        if not isinstance(g, dict):
+            continue
+        raw_buckets = g.get("buckets")
+        if not isinstance(raw_buckets, list):
+            continue
+        group_name = _agy_quota_group_name(g.get("displayName"), raw_buckets)
+        group_desc = str(g.get("description") or "").strip() or None
+        parsed_buckets = []
+        for idx, b in enumerate(raw_buckets):
+            if not isinstance(b, dict):
+                continue
+            pcts = _agy_pct_from_fraction(b.get("remainingFraction"))
+            if pcts is None:
+                continue
+            rem_pct, used_pct = pcts
+            rank, win_label, win_mins = _agy_classify_bucket(b)
+            parsed_buckets.append((rank, idx, {
+                "label": f"{group_name} · {win_label}",
+                "group": group_name,
+                "groupDetail": group_desc,
+                "detail": None,
+                "usedPercent": used_pct,
+                "remainingPercent": rem_pct,
+                "windowDurationMins": win_mins,
+                "resetsAt": _parse_iso_ts(b.get("resetTime")),
+            }))
+        if not parsed_buckets:
+            continue
+        parsed_buckets.sort(key=lambda x: (x[0], x[1]))
+        g_windows = [x[2] for x in parsed_buckets]
+        windows.extend(g_windows)
+        grouped.append((group_name, g_windows))
+    return windows, grouped, summary_note
+
+
+def _agy_limits_from_quota_summary(summary_res, cur_model=None, models=None):
+    _, grouped, _ = _agy_parse_quota_summary(summary_res)
+    if not grouped:
+        return None
+    target_parts = []
+    if cur_model:
+        target_parts.append(str(cur_model))
+        if isinstance(models, list):
+            for m in models:
+                if isinstance(m, dict) and m.get("model") == cur_model and m.get("label"):
+                    target_parts.append(str(m["label"]))
+                    break
+    target = " ".join(target_parts).lower()
+
+    chosen = None
+    if target:
+        if "gemini" in target:
+            chosen = next((ws for gname, ws in grouped if gname == "Gemini" or "gemini" in gname.lower()), None)
+        elif any(k in target for k in ("claude", "gpt", "o1", "o3", "o4", "openai", "sonnet", "opus", "haiku", "3p")):
+            chosen = next((ws for gname, ws in grouped if gname == "Claude / GPT" or any(k in gname.lower() for k in ("claude", "gpt", "3p"))), None)
+        if chosen is None:
+            chosen = next((ws for gname, ws in grouped if gname.lower() in target), None)
+    if chosen is None:
+        chosen = grouped[0][1]
+
+    return [
+        {
+            "label": w["label"],
+            "usedPercent": w["usedPercent"],
+            "windowDurationMins": w["windowDurationMins"],
+            "resetsAt": w["resetsAt"],
+        }
+        for w in chosen
+    ]
+
+
+def _agy_parse_status_quota_windows(us):
+    configs = ((us or {}).get("cascadeModelConfigData") or {}).get("clientModelConfigs") or []
     buckets = {}
     order = []
     for mc in configs:
@@ -2050,7 +2198,7 @@ async def _collect_antigravity_quota(reuse_http=False):
         qi = mc.get("quotaInfo") or {}
         rem = qi.get("remainingFraction")
         rtime = qi.get("resetTime")
-        if not isinstance(rem, (int, float)):
+        if isinstance(rem, bool) or not isinstance(rem, (int, float)):
             continue
         key = (round(float(rem), 4), str(rtime or ""))
         if key not in buckets:
@@ -2070,8 +2218,10 @@ async def _collect_antigravity_quota(reuse_http=False):
             name = "Claude 5.5"
         else:
             name = labels[0].split("(")[0].strip() if labels else "模型额度"
-        rem_pct = round(max(0.0, min(100.0, b["rem"] * 100.0)), 1)
-        used_pct = round(max(0.0, 100.0 - rem_pct), 1)
+        pcts = _agy_pct_from_fraction(b["rem"])
+        if pcts is None:
+            continue
+        rem_pct, used_pct = pcts
         windows.append({
             "label": name,
             "detail": f"{len(labels)} 个模型共享" if len(labels) > 1 else None,
@@ -2079,13 +2229,44 @@ async def _collect_antigravity_quota(reuse_http=False):
             "remainingPercent": rem_pct,
             "resetsAt": _parse_iso_ts(b["reset"]),
         })
-    return {
+    return windows
+
+
+async def _collect_antigravity_quota(reuse_http=False):
+    rpc, session, close_after = await _agy_rpc_client(reuse_http=reuse_http)
+    if rpc is None:
+        return None
+    async def _safe_rpc(method):
+        try:
+            return await rpc(method, {}, timeout=6)
+        except Exception:
+            return None
+    try:
+        summary_res, status_res = await asyncio.gather(
+            _safe_rpc("RetrieveUserQuotaSummary"),
+            _safe_rpc("GetUserStatus"),
+        )
+    finally:
+        if close_after and session:
+            await session.close()
+    if summary_res is None and status_res is None:
+        return None
+    us = (status_res or {}).get("userStatus") or {}
+    ut = us.get("userTier") or {}
+    plan = ut.get("name") or (((us.get("planStatus") or {}).get("planInfo") or {}).get("planName"))
+    windows, _, summary_note = _agy_parse_quota_summary(summary_res)
+    if not windows and us:
+        windows = _agy_parse_status_quota_windows(us)
+    out = {
         "agent": "Antigravity",
         "plan": _friendly_plan(plan),
         "status": "ok" if windows else "empty",
         "windows": windows,
         "fetchedAt": int(time.time()),
     }
+    if not windows and summary_note:
+        out["note"] = summary_note
+    return out
 
 def _read_claude_credentials():
     cdir = Path(os.environ.get("CLAUDE_CONFIG_DIR") or (Path.home() / ".claude"))

@@ -1,5 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
+  Archive,
+  ArchiveRestore,
   ChevronLeft,
   ChevronRight,
   EyeOff,
@@ -8,6 +10,7 @@ import {
   Folder,
   Gauge,
   Laptop,
+  MoreHorizontal,
   PanelLeft,
   Pencil,
   Pin,
@@ -23,10 +26,14 @@ import {
 } from 'lucide-react'
 import {
   SUPPORTED_AGENTS,
+  collectTeamWorkerMatcher,
   folderName,
   isEmptySession,
+  isSessionArchived,
+  isTeamWorkerSession,
   machineLabel,
   sessionKey,
+  type AgentTeam,
   type GlobalSearchHit,
   type QuotaSnapshot,
   type Session
@@ -69,6 +76,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef, mobile = false
     unreadOnly,
     showEmpty,
     showHidden,
+    archivedView,
     cursor,
     trail,
     runningKeys,
@@ -94,8 +102,12 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef, mobile = false
     setUnreadOnly,
     setShowEmpty,
     setShowHidden,
+    setArchivedView,
     togglePin,
     toggleHidden,
+    archiveSession,
+    unarchiveSession,
+    toggleArchive,
     markUnread,
     markRead,
     markAllRead,
@@ -172,6 +184,14 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef, mobile = false
         setHostsOpen(false)
         setQuotasOpen(true)
         void fetchQuotas()
+      } else if (cmd === 'archived') {
+        setArchivedView(true)
+      } else if (cmd === 'recent') {
+        setArchivedView(false)
+        void updateSettings({ sidebarMode: 'recent' })
+      } else if (cmd === 'grouped') {
+        setArchivedView(false)
+        void updateSettings({ sidebarMode: 'grouped' })
       }
     })
   }, [settings.hosts.join(',')])
@@ -193,19 +213,94 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef, mobile = false
 
   const hasNewChatDraft = Boolean(settings.newDraft.message?.trim())
   const hasMultipleHosts = settings.hosts.length > 1
-  const hiddenSet = useMemo(() => new Set(settings.hidden), [settings.hidden])
-  const pinSet = useMemo(() => new Set(settings.pins), [settings.pins])
+  const trimmedSearch = search.trim()
+  const hiddenSet = useMemo(() => new Set(settings.hidden || []), [settings.hidden])
+  const pinSet = useMemo(() => new Set(settings.pins || []), [settings.pins])
   const unreadSet = useMemo(() => new Set(settings.unread || []), [settings.unread])
+  const archivedSet = useMemo(() => new Set(settings.archived || []), [settings.archived])
+  const unarchivedSet = useMemo(() => new Set(settings.unarchived || []), [settings.unarchived])
+  const workerMatcher = useMemo(() => collectTeamWorkerMatcher(teams), [teams])
+  const sessionByKey = useMemo(() => {
+    const map = new Map<string, Session>()
+    for (const s of sessions) map.set(sessionKey(s), s)
+    return map
+  }, [sessions])
+
   const unreadCount = useMemo(
-    () => sessions.filter((s) => unreadSet.has(sessionKey(s)) && !hiddenSet.has(sessionKey(s))).length,
-    [sessions, unreadSet, hiddenSet]
+    () =>
+      sessions.filter((s) => {
+        const k = sessionKey(s)
+        return (
+          unreadSet.has(k) &&
+          !hiddenSet.has(k) &&
+          !isSessionArchived(s, archivedSet, unarchivedSet) &&
+          !isTeamWorkerSession(s, workerMatcher)
+        )
+      }).length,
+    [sessions, unreadSet, hiddenSet, archivedSet, unarchivedSet, workerMatcher]
   )
+  const activeRunningCount = useMemo(() => {
+    if (runningKeys.size === 0) return 0
+    const archivedTeamNodeKeys = new Set<string>()
+    const activeTeamNodeKeys = new Set<string>()
+    for (const team of teams) {
+      const leadSess = sessionByKey.get(team.rootKey)
+      const teamIsArchived = leadSess
+        ? isSessionArchived(leadSess, archivedSet, unarchivedSet)
+        : archivedSet.has(team.rootKey) && !unarchivedSet.has(team.rootKey)
+      for (const n of team.nodes) {
+        if (teamIsArchived) archivedTeamNodeKeys.add(n.sessionKey)
+        else activeTeamNodeKeys.add(n.sessionKey)
+      }
+    }
+    let count = 0
+    for (const k of runningKeys) {
+      if (archivedTeamNodeKeys.has(k)) continue
+      const sess = sessionByKey.get(k)
+      if (sess) {
+        if (isSessionArchived(sess, archivedSet, unarchivedSet)) continue
+        if (isTeamWorkerSession(sess, workerMatcher) && !activeTeamNodeKeys.has(k)) continue
+        count += 1
+      } else if (activeTeamNodeKeys.has(k)) {
+        count += 1
+      }
+    }
+    return count
+  }, [runningKeys, teams, sessionByKey, archivedSet, unarchivedSet, workerMatcher])
+
   const activeFilters = Boolean(hostFilter || agentFilter || runningOnly || unreadOnly)
+
+  const archivedAll = useMemo(() => {
+    const order = new Map<string, number>()
+    ;(settings.archived || []).forEach((k, idx) => order.set(k, idx))
+    return sessions
+      .filter((s) => !isTeamWorkerSession(s, workerMatcher) && isSessionArchived(s, archivedSet, unarchivedSet))
+      .sort((a, b) => {
+        const ka = sessionKey(a)
+        const kb = sessionKey(b)
+        const ia = order.has(ka) ? order.get(ka)! : Number.MAX_SAFE_INTEGER
+        const ib = order.has(kb) ? order.get(kb)! : Number.MAX_SAFE_INTEGER
+        if (ia !== ib) return ia - ib
+        return (b.updated || 0) - (a.updated || 0)
+      })
+  }, [sessions, settings.archived, workerMatcher, archivedSet, unarchivedSet])
+
+  const archivedCount = archivedAll.length
+
+  const archivedFiltered = useMemo(() => {
+    return archivedAll.filter((s) => {
+      if (hostFilter && s.host !== hostFilter) return false
+      if (agentFilter && s.agent !== agentFilter) return false
+      return matchesSessionQuery(s, search)
+    })
+  }, [archivedAll, hostFilter, agentFilter, search])
 
   const filtered = useMemo(() => {
     const hourAgo = Date.now() - 3_600_000
-    const searching = Boolean(search.trim())
+    const searching = Boolean(trimmedSearch)
     return sessions.filter((s) => {
+      if (isTeamWorkerSession(s, workerMatcher)) return false
+      if (isSessionArchived(s, archivedSet, unarchivedSet)) return false
       const k = sessionKey(s)
       const isSelected = k === selectedKey
       if (!showHidden && !searching && hiddenSet.has(k) && !isSelected) return false
@@ -216,18 +311,103 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef, mobile = false
       if (agentFilter && s.agent !== agentFilter) return false
       return matchesSessionQuery(s, search)
     })
-  }, [sessions, search, selectedKey, showHidden, hiddenSet, showEmpty, runningOnly, unreadOnly, unreadSet, runningKeys, hostFilter, agentFilter])
+  }, [
+    sessions,
+    workerMatcher,
+    archivedSet,
+    unarchivedSet,
+    search,
+    trimmedSearch,
+    selectedKey,
+    showHidden,
+    hiddenSet,
+    showEmpty,
+    runningOnly,
+    unreadOnly,
+    unreadSet,
+    runningKeys,
+    hostFilter,
+    agentFilter
+  ])
 
   const pinnedRows = useMemo(() => {
-    if (search.trim()) return []
+    if (archivedView || trimmedSearch) return []
     const byKey = new Map(filtered.map((s) => [sessionKey(s), s]))
-    return settings.pins.map((k) => byKey.get(k)).filter((s): s is Session => Boolean(s))
-  }, [filtered, settings.pins, search])
+    return (settings.pins || []).map((k) => byKey.get(k)).filter((s): s is Session => Boolean(s))
+  }, [archivedView, filtered, settings.pins, trimmedSearch])
+
+  const pinnedKeySet = useMemo(() => new Set(pinnedRows.map((s) => sessionKey(s))), [pinnedRows])
+
+  const recentRows = useMemo(() => {
+    if (pinnedKeySet.size === 0) return filtered
+    return filtered.filter((s) => !pinnedKeySet.has(sessionKey(s)))
+  }, [filtered, pinnedKeySet])
 
   const groupedTree = useMemo(() => {
-    if (settings.sidebarMode !== 'grouped') return []
+    if (archivedView || settings.sidebarMode !== 'grouped') return []
     return groupSessions(filtered, settings.browseOrder)
-  }, [filtered, settings.sidebarMode, settings.browseOrder])
+  }, [archivedView, filtered, settings.sidebarMode, settings.browseOrder])
+
+  const { activeTeams, archivedTeams } = useMemo(() => {
+    const q = trimmedSearch.toLowerCase()
+    const queryParts = q ? q.split(/\s+/) : []
+    const matchesTeam = (team: AgentTeam): boolean => {
+      if (!q) return true
+      const leadSess = sessionByKey.get(team.rootKey)
+      if (leadSess && matchesSessionQuery(leadSess, trimmedSearch)) return true
+      const hay = [
+        team.title,
+        team.host,
+        machineLabel(team.host),
+        team.defaultProject || '',
+        team.defaultProject ? folderName(team.defaultProject) : '',
+        ...team.nodes.map((n) => {
+          const ns = sessionByKey.get(n.sessionKey)
+          return `${n.alias} ${n.agent} ${n.project || ''} ${ns?.title || ''}`
+        })
+      ]
+        .join(' ')
+        .toLowerCase()
+      return queryParts.every((part) => hay.includes(part))
+    }
+
+    const activeList: AgentTeam[] = []
+    const archivedList: AgentTeam[] = []
+    for (const team of teams) {
+      if (hostFilter && team.host !== hostFilter) continue
+      if (agentFilter && !team.nodes.some((n) => n.agent === agentFilter)) continue
+      if (q && !matchesTeam(team)) continue
+      const leadSess = sessionByKey.get(team.rootKey)
+      const teamIsArchived = leadSess
+        ? isSessionArchived(leadSess, archivedSet, unarchivedSet)
+        : archivedSet.has(team.rootKey) && !unarchivedSet.has(team.rootKey)
+      if (teamIsArchived) {
+        archivedList.push(team)
+      } else {
+        if (runningOnly && !team.nodes.some((n) => runningKeys.has(n.sessionKey))) continue
+        activeList.push(team)
+      }
+    }
+    return { activeTeams: activeList, archivedTeams: archivedList }
+  }, [teams, hostFilter, agentFilter, trimmedSearch, runningOnly, runningKeys, sessionByKey, archivedSet, unarchivedSet])
+
+  const archivedTeamRootKeys = useMemo(() => new Set(archivedTeams.map((t) => t.rootKey)), [archivedTeams])
+
+  const archivedStandaloneRows = useMemo(() => {
+    if (archivedTeamRootKeys.size === 0) return archivedFiltered
+    return archivedFiltered.filter((s) => !archivedTeamRootKeys.has(sessionKey(s)))
+  }, [archivedFiltered, archivedTeamRootKeys])
+
+  const archivedVisibleCount = useMemo(() => {
+    const keys = new Set(archivedFiltered.map((s) => sessionKey(s)))
+    for (const t of archivedTeams) keys.add(t.rootKey)
+    return keys.size
+  }, [archivedFiltered, archivedTeams])
+
+  const archivedSearchMatchCount = useMemo(() => {
+    if (!trimmedSearch) return 0
+    return archivedVisibleCount
+  }, [trimmedSearch, archivedVisibleCount])
 
   const runBodySearch = async (query: string): Promise<void> => {
     setBodySearching(true)
@@ -257,26 +437,44 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef, mobile = false
     }
   }
 
-  const renderRow = (s: Session, prefix: string, indent = 0): React.ReactNode => {
+  const renderRow = (
+    s: Session,
+    prefix: string,
+    indent = 0,
+    opts?: { showPinIndicator?: boolean; archivedMode?: boolean }
+  ): React.ReactNode => {
     const k = sessionKey(s)
     const active = !mobile && !creating && k === selectedKey
     const isRunning = runningKeys.has(k)
     const hasQuestion = pendingQuestionKeys.has(k)
     const isUnread = !active && unreadSet.has(k)
     const hasDraft = Boolean(drafts[k]?.trim() || draftImages[k]?.length)
+    const isPinned = pinSet.has(k)
+    const isRowArchived = opts?.archivedMode ?? isSessionArchived(s, archivedSet, unarchivedSet)
+    const showPinBadge = Boolean(opts?.showPinIndicator && isPinned && !isRowArchived)
+
     return (
-      <button
+      <div
         key={`${prefix}:${k}`}
+        role="button"
+        tabIndex={0}
         onClick={() => {
           triggerHaptic('light')
           selectSession(s)
           onSelectMobile?.()
         }}
+        onKeyDown={(e) => {
+          if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+            e.preventDefault()
+            selectSession(s)
+            onSelectMobile?.()
+          }
+        }}
         onContextMenu={(e) => {
           e.preventDefault()
           setCtxMenu({ x: e.clientX, y: e.clientY, session: s })
         }}
-        className={`w-full flex items-center gap-2.5 px-2.5 rounded-[10px] text-left transition-colors cursor-default select-none group ${
+        className={`relative w-full flex items-center gap-2 px-2.5 rounded-[10px] text-left transition-colors cursor-default select-none group ${
           mobile ? 'min-h-[46px] py-1.5' : 'h-[34px]'
         }`}
         style={{
@@ -300,8 +498,17 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef, mobile = false
         >
           {shortTitle(s)}
         </span>
-        <span className="flex items-center gap-1.5 shrink-0">
-          {isUnread && !isRunning && (
+        <span
+          className={`flex items-center gap-1.5 shrink-0 ${
+            !mobile ? 'transition-opacity group-hover:opacity-0' : ''
+          }`}
+        >
+          {showPinBadge && (
+            <span title="已置顶" className="inline-flex items-center shrink-0" style={{ color: 'var(--accent)' }}>
+              <Pin size={10.5} />
+            </span>
+          )}
+          {isUnread && !isRunning && !isRowArchived && (
             <span
               title="OneCode 本机未读"
               className="w-2 h-2 rounded-full shrink-0"
@@ -330,7 +537,108 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef, mobile = false
             </span>
           )}
         </span>
-      </button>
+
+        {/* Desktop hover quick actions (floating overlay, zero layout jitter) */}
+        {!mobile && (
+          <span
+            className="absolute right-1.5 top-1/2 -translate-y-1/2 flex items-center gap-0.5 p-0.5 rounded-[7px] border opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto has-[:focus-visible]:opacity-100 has-[:focus-visible]:pointer-events-auto transition-opacity"
+            style={{
+              background: 'var(--raised)',
+              borderColor: 'var(--border)',
+              boxShadow: '0 2px 6px rgba(0,0,0,0.08)'
+            }}
+          >
+            {!isRowArchived && (
+              <button
+                type="button"
+                title={isPinned ? '取消置顶' : '置顶会话'}
+                aria-label={isPinned ? '取消置顶' : '置顶会话'}
+                onClick={(e) => {
+                  e.stopPropagation()
+                  togglePin(k)
+                }}
+                className="w-[22px] h-[22px] rounded-[5px] flex items-center justify-center transition-colors hover:bg-[var(--hover)]"
+                style={{
+                  color: isPinned ? 'var(--accent)' : 'var(--text-2)',
+                  background: isPinned ? 'var(--accent-soft)' : undefined
+                }}
+              >
+                <Pin size={12} />
+              </button>
+            )}
+            <button
+              type="button"
+              title={isRowArchived ? '取消归档' : '归档会话'}
+              aria-label={isRowArchived ? '取消归档' : '归档会话'}
+              onClick={(e) => {
+                e.stopPropagation()
+                if (isRowArchived) unarchiveSession(s)
+                else archiveSession(s)
+              }}
+              className={`${
+                isRowArchived ? 'h-[22px] px-1.5 gap-1 text-[11px] font-medium' : 'w-[22px] h-[22px]'
+              } rounded-[5px] flex items-center justify-center transition-colors hover:bg-[var(--hover)]`}
+              style={{
+                color: isRowArchived ? 'var(--accent)' : 'var(--text-2)',
+                background: isRowArchived ? 'var(--accent-soft)' : undefined
+              }}
+            >
+              {isRowArchived ? (
+                <>
+                  <ArchiveRestore size={12} />
+                  <span>恢复</span>
+                </>
+              ) : (
+                <Archive size={12} />
+              )}
+            </button>
+          </span>
+        )}
+
+        {/* Mobile quick actions: restore button (archived view) + compact "⋯" menu trigger */}
+        {mobile && (
+          <span className="flex items-center gap-1 shrink-0 ml-0.5">
+            {isRowArchived && (
+              <button
+                type="button"
+                title="取消归档"
+                aria-label="取消归档"
+                onMouseDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation()
+                  triggerHaptic('light')
+                  unarchiveSession(s)
+                }}
+                className="h-7 px-2 rounded-[7px] flex items-center gap-1 text-[11px] font-medium active:brightness-95"
+                style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+              >
+                <ArchiveRestore size={13} />
+                <span>恢复</span>
+              </button>
+            )}
+            <button
+              type="button"
+              title="更多操作"
+              aria-label="更多操作"
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation()
+                triggerHaptic('light')
+                const rect = e.currentTarget.getBoundingClientRect()
+                setCtxMenu((prev) =>
+                  prev && sessionKey(prev.session) === k
+                    ? null
+                    : { x: rect.right - 176, y: rect.bottom + 4, session: s }
+                )
+              }}
+              className="w-7 h-7 rounded-[7px] flex items-center justify-center active:bg-[var(--hover)]"
+              style={{ color: 'var(--text-3)' }}
+            >
+              <MoreHorizontal size={15} />
+            </button>
+          </span>
+        )}
+      </div>
     )
   }
 
@@ -373,14 +681,261 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef, mobile = false
         {!collapsed && (
           <div>
             {node.children?.map((c) => renderGroupNode(c, depth + 1))}
-            {node.sessions?.map((s) => renderRow(s, node.id, depth + 1))}
+            {node.sessions?.map((s) => renderRow(s, node.id, depth + 1, { showPinIndicator: true }))}
           </div>
         )}
       </div>
     )
   }
 
-  const trimmedSearch = search.trim()
+  const renderTeamsSection = (
+    teamList: AgentTeam[],
+    sectionId: string,
+    title: string,
+    isArchivedSection: boolean
+  ): React.ReactNode => {
+    if (teamList.length === 0) return null
+    const forceExpand = Boolean(trimmedSearch)
+    const sectionCollapsed = !forceExpand && collapsedGroups.has(sectionId)
+
+    return (
+      <div className="mb-2.5 space-y-1.5">
+        <button
+          type="button"
+          onClick={() => toggleCollapsedGroup(sectionId)}
+          className="w-full px-2 py-1 rounded-[6px] flex items-center gap-1.5 text-[11px] font-semibold hover:bg-[var(--hover)]"
+          style={{ color: isArchivedSection ? 'var(--text-2)' : 'var(--accent)' }}
+        >
+          <ChevronRight
+            size={11}
+            style={{
+              transform: sectionCollapsed ? undefined : 'rotate(90deg)',
+              transition: 'transform 120ms ease'
+            }}
+          />
+          <Users size={11} />
+          <span>
+            {title} ({teamList.length})
+          </span>
+        </button>
+        {!sectionCollapsed &&
+          teamList.map((team) => {
+            const leadNode = team.nodes.find((n) => n.depth === 0) || team.nodes[0]
+            const leadSession = sessionByKey.get(team.rootKey)
+            const teamDisplayName = leadSession ? shortTitle(leadSession) : team.title
+            const nodeKeys = new Set(team.nodes.map((n) => n.sessionKey))
+            const childrenByParent = new Map<string, typeof team.nodes>()
+            for (const n of team.nodes) {
+              if (leadNode && n.sessionKey === leadNode.sessionKey) continue
+              const parentKey = n.parentKey && nodeKeys.has(n.parentKey) ? n.parentKey : leadNode?.sessionKey
+              if (parentKey) {
+                const arr = childrenByParent.get(parentKey) || []
+                arr.push(n)
+                childrenByParent.set(parentKey, arr)
+              }
+            }
+
+            const getSubtreeStatus = (rootSessionKey: string): { count: number; hasQ: boolean; runCount: number } => {
+              let count = 0
+              let hasQ = false
+              let runCount = 0
+              const visited = new Set<string>([rootSessionKey])
+              const stack = [...(childrenByParent.get(rootSessionKey) || [])]
+              while (stack.length > 0) {
+                const cur = stack.pop()!
+                if (visited.has(cur.sessionKey)) continue
+                visited.add(cur.sessionKey)
+                count += 1
+                if (pendingQuestionKeys.has(cur.sessionKey)) hasQ = true
+                if (runningKeys.has(cur.sessionKey)) runCount += 1
+                const nextKids = childrenByParent.get(cur.sessionKey)
+                if (nextKids?.length) stack.push(...nextKids)
+              }
+              return { count, hasQ, runCount }
+            }
+
+            const renderTeamBranch = (node: (typeof team.nodes)[number]): React.ReactNode => {
+              const kids = childrenByParent.get(node.sessionKey) || []
+              const hasKids = kids.length > 0
+              const isLead = node.depth === 0
+              const collapseKey = isLead ? `team:${team.id}` : `teamnode:${team.id}:${node.sessionKey}`
+              const nodeCollapsed = !forceExpand && hasKids && collapsedGroups.has(collapseKey)
+              const toggleNode = (): void => toggleCollapsedGroup(collapseKey)
+              const isSelected = isLead
+                ? selectedKey === node.sessionKey
+                : activeWorkerKey === node.sessionKey || selectedKey === node.sessionKey
+              const isRun = runningKeys.has(node.sessionKey)
+              const hasQ = pendingQuestionKeys.has(node.sessionKey)
+              const sub = hasKids ? getSubtreeStatus(node.sessionKey) : { count: 0, hasQ: false, runCount: 0 }
+              const effectiveHasQ = hasQ || (nodeCollapsed && sub.hasQ)
+              const effectiveIsRun = isRun || (nodeCollapsed && sub.runCount > 0)
+              const targetSess = isLead ? leadSession : sessionByKey.get(node.sessionKey)
+
+              const activateNode = (): void => {
+                triggerHaptic('light')
+                if (mobile) {
+                  selectSessionByKey(node.sessionKey)
+                  onSelectMobile?.()
+                } else if (isLead) {
+                  setTeamSplitEnabled(true)
+                  selectSessionByKey(node.sessionKey)
+                } else {
+                  setTeamSplitEnabled(true)
+                  if (selectedKey !== team.rootKey) selectSessionByKey(team.rootKey)
+                  setActiveWorkerKey(node.sessionKey)
+                }
+              }
+
+              return (
+                <div key={node.sessionKey}>
+                  <div
+                    role="button"
+                    tabIndex={0}
+                    onContextMenu={(e) => {
+                      if (targetSess) {
+                        e.preventDefault()
+                        setCtxMenu({ x: e.clientX, y: e.clientY, session: targetSess })
+                      }
+                    }}
+                    onClick={activateNode}
+                    onKeyDown={(e) => {
+                      if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+                        e.preventDefault()
+                        activateNode()
+                      }
+                    }}
+                    className={`group/teamrow relative w-full flex items-center gap-1.5 px-2 rounded-[7px] text-left transition-colors cursor-default hover:bg-[var(--hover)] ${
+                      mobile ? 'min-h-[38px] py-1' : 'h-[29px]'
+                    }`}
+                    style={{
+                      paddingLeft: isLead ? 6 : 8 + node.depth * 13,
+                      background: isSelected ? 'var(--selected)' : undefined
+                    }}
+                  >
+                    {(isLead || hasKids) && (
+                      <button
+                        type="button"
+                        title={nodeCollapsed ? '展开成员' : '收起成员'}
+                        aria-label={nodeCollapsed ? '展开成员' : '收起成员'}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          if (hasKids) toggleNode()
+                        }}
+                        className="w-4 h-4 rounded-[4px] flex items-center justify-center shrink-0 hover:bg-[var(--hover)]"
+                        style={{ color: 'var(--text-3)', opacity: hasKids ? 1 : 0.35 }}
+                      >
+                        <ChevronRight
+                          size={11}
+                          style={{
+                            transform: nodeCollapsed || !hasKids ? undefined : 'rotate(90deg)',
+                            transition: 'transform 120ms ease'
+                          }}
+                        />
+                      </button>
+                    )}
+                    <AgentMark agent={node.agent} size={13} />
+                    <span
+                      className="text-[12px] truncate flex-1"
+                      style={{
+                        color: isSelected ? 'var(--text-1)' : 'var(--text-2)',
+                        fontWeight: isLead || isSelected ? 600 : 400
+                      }}
+                    >
+                      {isLead ? teamDisplayName : node.alias}
+                    </span>
+                    {nodeCollapsed && sub.count > 0 && (
+                      <button
+                        type="button"
+                        title={`点击展开 ${sub.count} 个成员`}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          toggleNode()
+                        }}
+                        className="px-1.5 py-0.5 rounded-full text-[9.5px] font-medium tabular-nums shrink-0 transition-colors hover:brightness-110"
+                        style={{ background: 'var(--subtle)', color: 'var(--text-2)' }}
+                      >
+                        +{sub.count}
+                      </button>
+                    )}
+                    {isLead ? (
+                      <span
+                        className="px-1.5 py-0.5 rounded-[4px] text-[9.5px] font-semibold shrink-0"
+                        style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+                      >
+                        Lead
+                      </span>
+                    ) : node.depth >= 2 ? (
+                      <span
+                        className="px-1 rounded-[4px] text-[9.5px] font-medium shrink-0"
+                        style={{ background: 'var(--subtle)', color: 'var(--text-3)' }}
+                      >
+                        L{node.depth}
+                      </span>
+                    ) : null}
+                    {effectiveHasQ && (
+                      <span
+                        title={hasQ ? '等待回答' : '下属 Worker 有待回答问题'}
+                        className="px-1 py-0.5 rounded-[4px] text-[10px] font-semibold shrink-0"
+                        style={{ background: 'rgba(233,163,76,0.18)', color: 'var(--warn)' }}
+                      >
+                        ?
+                      </span>
+                    )}
+                    {effectiveIsRun && (
+                      <span
+                        title={isRun ? '正在回复' : `有 ${sub.runCount} 个下属 Worker 正在回复`}
+                        className="inline-flex items-center shrink-0"
+                      >
+                        <AccentSpinner size={9.5} stroke={1.6} />
+                      </span>
+                    )}
+                    {isLead && isArchivedSection && leadSession && (
+                      <button
+                        type="button"
+                        title="取消归档"
+                        aria-label="取消归档"
+                        onMouseDown={(e) => e.stopPropagation()}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          triggerHaptic('light')
+                          unarchiveSession(leadSession)
+                        }}
+                        className={`w-[22px] h-[22px] rounded-[5px] flex items-center justify-center shrink-0 transition-opacity hover:bg-[var(--hover)] ${
+                          mobile ? 'opacity-100' : 'opacity-0 group-hover/teamrow:opacity-100'
+                        }`}
+                        style={{ color: 'var(--accent)', background: 'var(--accent-soft)' }}
+                      >
+                        <ArchiveRestore size={12} />
+                      </button>
+                    )}
+                  </div>
+                  {!nodeCollapsed && hasKids && (
+                    <div className="space-y-0.5">{kids.map((k) => renderTeamBranch(k))}</div>
+                  )}
+                </div>
+              )
+            }
+
+            return (
+              <div
+                key={team.id}
+                className="p-1 rounded-[10px] border space-y-0.5"
+                style={{
+                  background: isArchivedSection
+                    ? 'var(--subtle)'
+                    : 'color-mix(in srgb, var(--accent-soft) 24%, transparent)',
+                  borderColor: isArchivedSection
+                    ? 'var(--border)'
+                    : 'color-mix(in srgb, var(--accent) 24%, var(--border))'
+                }}
+              >
+                {leadNode && renderTeamBranch(leadNode)}
+              </div>
+            )
+          })}
+      </div>
+    )
+  }
 
   return (
     <aside
@@ -528,7 +1083,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef, mobile = false
             ref={searchInputRef}
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="搜索会话"
+            placeholder={archivedView ? '搜索已归档会话' : '搜索会话'}
             className="flex-1 min-w-0 bg-transparent outline-none text-[12.5px]"
             style={{ color: 'var(--text-1)' }}
           />
@@ -543,26 +1098,54 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef, mobile = false
           ) : null}
         </div>
 
-        {/* Mode toggle + Filter menu */}
+        {/* Mode toggle (最近 / 分组 / 归档) + Filter menu */}
         <div className="flex items-center gap-1.5 pt-0.5">
           <div
-            className="flex-1 grid grid-cols-2 p-[2px] rounded-[7px]"
+            className="flex-1 grid grid-cols-3 p-[2px] rounded-[7px]"
             style={{ background: 'var(--subtle)' }}
           >
-            {(['recent', 'grouped'] as const).map((m) => {
-              const active = settings.sidebarMode === m
+            {(
+              [
+                { id: 'recent', label: '最近' },
+                { id: 'grouped', label: '分组' },
+                { id: 'archived', label: '归档' }
+              ] as const
+            ).map((tab) => {
+              const active =
+                tab.id === 'archived'
+                  ? archivedView
+                  : !archivedView && settings.sidebarMode === tab.id
               return (
                 <button
-                  key={m}
-                  onClick={() => void updateSettings({ sidebarMode: m })}
-                  className="h-[24px] rounded-[5px] text-[12px] font-medium transition-colors"
+                  key={tab.id}
+                  type="button"
+                  onClick={() => {
+                    if (tab.id === 'archived') {
+                      setArchivedView(true)
+                    } else {
+                      setArchivedView(false)
+                      void updateSettings({ sidebarMode: tab.id })
+                    }
+                  }}
+                  className="h-[24px] rounded-[5px] text-[12px] font-medium transition-colors flex items-center justify-center gap-1 px-1"
                   style={{
                     background: active ? 'var(--raised)' : 'transparent',
                     color: active ? 'var(--text-1)' : 'var(--text-2)',
                     boxShadow: active ? '0 1px 2px rgba(0,0,0,0.08)' : undefined
                   }}
                 >
-                  {m === 'recent' ? '最近' : '分组'}
+                  <span>{tab.label}</span>
+                  {tab.id === 'archived' && archivedCount > 0 && (
+                    <span
+                      className="text-[10.5px] tabular-nums px-1 rounded-[4px] leading-[15px]"
+                      style={{
+                        background: active ? 'var(--accent-soft)' : 'var(--hover)',
+                        color: active ? 'var(--accent)' : 'var(--text-3)'
+                      }}
+                    >
+                      {archivedCount}
+                    </span>
+                  )}
                 </button>
               )
             })}
@@ -590,7 +1173,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef, mobile = false
                   onClick={() => setRunningOnly(!runningOnly)}
                   className="w-full px-2.5 py-1.5 rounded-[6px] flex items-center justify-between hover:bg-[var(--hover)]"
                 >
-                  <span>只看回复中（{runningKeys.size}）</span>
+                  <span>只看回复中（{activeRunningCount}）</span>
                   {runningOnly && <span style={{ color: 'var(--accent)' }}>✓</span>}
                 </button>
                 <button
@@ -656,13 +1239,26 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef, mobile = false
                   <span>显示已隐藏（{settings.hidden.length}）</span>
                   {showHidden && <span style={{ color: 'var(--accent)' }}>✓</span>}
                 </button>
+                <button
+                  onClick={() => {
+                    setArchivedView(!archivedView)
+                    setFilterOpen(false)
+                  }}
+                  className="w-full px-2.5 py-1 rounded-[6px] flex items-center justify-between hover:bg-[var(--hover)]"
+                >
+                  <span className="flex items-center gap-1.5">
+                    <Archive size={12} style={{ color: 'var(--text-2)' }} />
+                    <span>查看已归档（{archivedCount}）</span>
+                  </span>
+                  {archivedView && <span style={{ color: 'var(--accent)' }}>✓</span>}
+                </button>
               </div>
             )}
           </div>
         </div>
 
         {/* Grouping order tabs when in grouped mode */}
-        {settings.sidebarMode === 'grouped' && (
+        {!archivedView && settings.sidebarMode === 'grouped' && (
           <div className="flex items-center gap-1 overflow-x-auto pt-0.5 pb-0.5">
             {BROWSE_ORDERS.map((o) => {
               const on = settings.browseOrder === o.id
@@ -685,7 +1281,8 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef, mobile = false
         )}
 
         {/* Quick 1-click "? 待回答 (N)", "回复中 (N)" & "未读 (N)" status pills */}
-        {(pendingQuestionKeys.size > 0 || runningKeys.size > 0 || runningOnly || unreadCount > 0 || unreadOnly) && (
+        {!archivedView &&
+          (pendingQuestionKeys.size > 0 || activeRunningCount > 0 || runningOnly || unreadCount > 0 || unreadOnly) && (
           <div className="pt-0.5 pb-0.5 flex items-center gap-1.5 flex-wrap">
             {pendingQuestionKeys.size > 0 && (
               <button
@@ -709,7 +1306,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef, mobile = false
                 <span className="tabular-nums">{pendingQuestionKeys.size}</span>
               </button>
             )}
-            {(runningKeys.size > 0 || runningOnly) && (
+            {(activeRunningCount > 0 || runningOnly) && (
               <button
                 onClick={() => setRunningOnly(!runningOnly)}
                 className="inline-flex items-center gap-1.5 px-2.5 h-[24px] rounded-full text-[11.5px] font-medium border transition-colors"
@@ -719,13 +1316,13 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef, mobile = false
                   borderColor: runningOnly ? 'color-mix(in srgb, var(--accent) 45%, transparent)' : 'transparent'
                 }}
               >
-                {runningKeys.size > 0 ? (
+                {activeRunningCount > 0 ? (
                   <AccentSpinner size={9.5} stroke={1.5} />
                 ) : (
                   <span className="w-1.5 h-1.5 rounded-full" style={{ background: 'var(--text-3)' }} />
                 )}
                 <span>回复中</span>
-                <span className="tabular-nums font-semibold">{runningKeys.size}</span>
+                <span className="tabular-nums font-semibold">{activeRunningCount}</span>
               </button>
             )}
             {(unreadCount > 0 || unreadOnly) && (
@@ -749,209 +1346,154 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef, mobile = false
 
       {/* Scrollable session list */}
       <div className="flex-1 overflow-y-auto px-2 py-2 space-y-0.5">
-        {/* Agent Teams collapsible Lead -> Worker -> Sub-agent tree cards */}
-        {teams.length > 0 && !search.trim() && (
-          <div className="mb-2.5 space-y-1.5">
-            <button
-              type="button"
-              onClick={() => toggleCollapsedGroup('section:teams')}
-              className="w-full px-2 py-1 rounded-[6px] flex items-center gap-1.5 text-[11px] font-semibold hover:bg-[var(--hover)]"
-              style={{ color: 'var(--accent)' }}
-            >
-              <ChevronRight
-                size={11}
-                style={{
-                  transform: collapsedGroups.has('section:teams') ? undefined : 'rotate(90deg)',
-                  transition: 'transform 120ms ease'
-                }}
-              />
-              <Users size={11} />
-              <span>Agent Teams ({teams.length})</span>
-            </button>
-            {!collapsedGroups.has('section:teams') &&
-              teams.map((team) => {
-                const collapsed = collapsedGroups.has(`team:${team.id}`)
-                const toggleTeam = (): void => toggleCollapsedGroup(`team:${team.id}`)
-              const leadNode = team.nodes.find((n) => n.depth === 0)
-              const leadSession = sessions.find((s) => sessionKey(s) === team.rootKey)
-              const teamDisplayName = leadSession ? shortTitle(leadSession) : team.title
-              const childrenByParent = new Map<string, typeof team.nodes>()
-              for (const n of team.nodes) {
-                if (n.parentKey) {
-                  const arr = childrenByParent.get(n.parentKey) || []
-                  arr.push(n)
-                  childrenByParent.set(n.parentKey, arr)
-                }
-              }
-              const renderTeamBranch = (node: (typeof team.nodes)[number]): React.ReactNode => {
-                const kids = childrenByParent.get(node.sessionKey) || []
-                const isLead = node.depth === 0
-                const isSelected = isLead ? selectedKey === node.sessionKey : activeWorkerKey === node.sessionKey || selectedKey === node.sessionKey
-                const isRun = runningKeys.has(node.sessionKey)
-                const hasQ = pendingQuestionKeys.has(node.sessionKey)
-                return (
-                  <div key={node.sessionKey}>
-                    <button
-                      onContextMenu={(e) => {
-                        const targetSess = isLead
-                          ? leadSession
-                          : sessions.find((s) => sessionKey(s) === node.sessionKey)
-                        if (targetSess) {
-                          e.preventDefault()
-                          setCtxMenu({ x: e.clientX, y: e.clientY, session: targetSess })
-                        }
-                      }}
-                      onClick={() => {
-                        if (mobile) {
-                          selectSessionByKey(node.sessionKey)
-                          onSelectMobile?.()
-                        } else if (isLead) {
-                          setTeamSplitEnabled(true)
-                          selectSessionByKey(node.sessionKey)
-                        } else {
-                          setTeamSplitEnabled(true)
-                          if (selectedKey !== team.rootKey) selectSessionByKey(team.rootKey)
-                          setActiveWorkerKey(node.sessionKey)
-                        }
-                      }}
-                      className="w-full flex items-center gap-1.5 px-2 h-[29px] rounded-[7px] text-left transition-colors hover:bg-[var(--hover)]"
-                      style={{
-                        paddingLeft: isLead ? 6 : 8 + node.depth * 13,
-                        background: isSelected ? 'var(--selected)' : undefined
-                      }}
-                    >
-                      {isLead && (
-                        <span
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            toggleTeam()
-                          }}
-                          className="w-4 h-4 flex items-center justify-center shrink-0"
-                          style={{ color: 'var(--text-3)' }}
-                        >
-                          <ChevronRight size={11} style={{ transform: collapsed ? undefined : 'rotate(90deg)' }} />
-                        </span>
-                      )}
-                      <AgentMark agent={node.agent} size={13} />
-                      <span
-                        className="text-[12px] truncate flex-1"
-                        style={{
-                          color: isSelected ? 'var(--text-1)' : 'var(--text-2)',
-                          fontWeight: isLead || isSelected ? 600 : 400
-                        }}
-                      >
-                        {isLead ? teamDisplayName : node.alias}
-                      </span>
-                      {isLead && collapsed && team.nodes.length > 1 && (
-                        <span
-                          className="px-1.5 py-0.5 rounded-full text-[9.5px] tabular-nums shrink-0"
-                          style={{ background: 'var(--subtle)', color: 'var(--text-3)' }}
-                        >
-                          +{team.nodes.length - 1}
-                        </span>
-                      )}
-                      {isLead ? (
-                        <span
-                          className="px-1.5 py-0.5 rounded-[4px] text-[9.5px] font-semibold shrink-0"
-                          style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
-                        >
-                          Lead
-                        </span>
-                      ) : node.depth >= 2 ? (
-                        <span
-                          className="px-1 rounded-[4px] text-[9.5px] font-medium shrink-0"
-                          style={{ background: 'var(--subtle)', color: 'var(--text-3)' }}
-                        >
-                          L{node.depth}
-                        </span>
-                      ) : null}
-                      {hasQ ? (
-                        <span className="px-1 py-0.5 rounded-[4px] text-[10px] font-semibold shrink-0" style={{ background: 'rgba(233,163,76,0.18)', color: 'var(--warn)' }}>
-                          ?
-                        </span>
-                      ) : isRun ? (
-                        <AccentSpinner size={9.5} stroke={1.6} />
-                      ) : null}
-                    </button>
-                    {!collapsed && kids.length > 0 && (
-                      <div className="space-y-0.5">{kids.map((k) => renderTeamBranch(k))}</div>
-                    )}
-                  </div>
-                )
-              }
-              return (
-                <div
-                  key={team.id}
-                  className="p-1 rounded-[10px] border space-y-0.5"
-                  style={{
-                    background: 'color-mix(in srgb, var(--accent-soft) 24%, transparent)',
-                    borderColor: 'color-mix(in srgb, var(--accent) 24%, var(--border))'
-                  }}
-                >
-                  {leadNode && renderTeamBranch(leadNode)}
-                </div>
-              )
-            })}
-          </div>
-        )}
-
-        {settings.sidebarMode === 'recent' ? (
+        {archivedView ? (
           <>
-            {pinnedRows.length > 0 && (
-              <div className="mb-2">
-                <div className="px-2.5 py-1 flex items-center gap-1 text-[11px] font-medium" style={{ color: 'var(--text-3)' }}>
-                  <Pin size={10} />
-                  <span>置顶</span>
-                </div>
-                {pinnedRows.map((s) => renderRow(s, 'pin'))}
+            {/* Archived view header */}
+            <div className="px-2.5 py-1 mb-1 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-[11.5px] font-semibold" style={{ color: 'var(--text-2)' }}>
+                <Archive size={12.5} style={{ color: 'var(--accent)' }} />
+                <span>已归档会话（{archivedVisibleCount}）</span>
+              </div>
+            </div>
+
+            {/* Archived Agent Teams (when Lead is archived) */}
+            {renderTeamsSection(archivedTeams, 'section:archived-teams', '已归档 Agent Teams', true)}
+
+            {/* Archived sessions list (deduplicated against archived Team Leads) */}
+            {archivedStandaloneRows.length > 0 && (
+              <div className="space-y-0.5">
+                {archivedStandaloneRows.map((s) => renderRow(s, 'archived', 0, { archivedMode: true }))}
               </div>
             )}
-            {TIME_BUCKETS.map((b) => {
-              const rows = filtered.slice(0, recentLimit).filter((s) => bucketOf(s.updated) === b.id)
-              if (!rows.length) return null
-              return (
-                <div key={b.id} className="mb-2">
-                  <div className="px-2.5 py-1 text-[11px] font-medium" style={{ color: 'var(--text-3)' }}>
-                    {b.label}
-                  </div>
-                  {rows.map((s) => renderRow(s, b.id))}
+
+            {/* Archived empty state */}
+            {archivedStandaloneRows.length === 0 && archivedTeams.length === 0 && !loadingSessions && (
+              <div className="py-10 px-4 text-center flex flex-col items-center gap-2.5">
+                <div
+                  className="w-10 h-10 rounded-full flex items-center justify-center"
+                  style={{ background: 'var(--subtle)', color: 'var(--text-3)' }}
+                >
+                  <Archive size={18} />
                 </div>
-              )
-            })}
-            {filtered.length > recentLimit && (
-              <button
-                onClick={() => setRecentLimit((n) => n + 120)}
-                className="w-full py-2 text-[12px] hover:underline"
-                style={{ color: 'var(--text-3)' }}
-              >
-                显示更多（剩余 {filtered.length - recentLimit} 条）
-              </button>
+                <div className="text-[13px] font-medium" style={{ color: 'var(--text-2)' }}>
+                  {trimmedSearch
+                    ? `已归档会话中没有匹配「${trimmedSearch}」`
+                    : hostFilter || agentFilter
+                      ? '当前筛选条件下没有已归档会话'
+                      : '暂无已归档会话'}
+                </div>
+                <div className="text-[11.5px] leading-relaxed max-w-[215px]" style={{ color: 'var(--text-3)' }}>
+                  {trimmedSearch || hostFilter || agentFilter
+                    ? '可调整搜索词或筛选条件，或切换回活跃会话列表查看'
+                    : '在会话行悬停点击归档图标，或右键选择「归档会话」，即可将暂不需要的会话收纳于此'}
+                </div>
+              </div>
             )}
           </>
         ) : (
-          groupedTree.map((n) => renderGroupNode(n, 0))
-        )}
+          <>
+            {/* Agent Teams collapsible Lead -> Worker -> Sub-agent tree cards */}
+            {renderTeamsSection(activeTeams, 'section:teams', 'Agent Teams', false)}
 
-        {filtered.length === 0 && !loadingSessions && (
-          <div className="py-8 px-3 text-center flex flex-col items-center gap-2">
-            <Search size={18} style={{ color: 'var(--text-3)' }} />
-            <div className="text-[12.5px]" style={{ color: 'var(--text-2)' }}>
-              {runningOnly
-                ? '当前没有正在回复的会话'
-                : trimmedSearch
-                  ? `标题和项目中没有匹配「${trimmedSearch}」`
-                  : '没有会话'}
-            </div>
-            {runningOnly && (
+            {/* Collapsible Pinned section (shown in both Recent and Grouped modes, hidden during search) */}
+            {!trimmedSearch && pinnedRows.length > 0 && (
+              <div className="mb-2">
+                <button
+                  type="button"
+                  onClick={() => toggleCollapsedGroup('section:pinned')}
+                  className="w-full px-2 py-1 rounded-[6px] flex items-center gap-1.5 text-[11px] font-semibold hover:bg-[var(--hover)]"
+                  style={{ color: 'var(--text-2)' }}
+                >
+                  <ChevronRight
+                    size={11}
+                    style={{
+                      transform: collapsedGroups.has('section:pinned') ? undefined : 'rotate(90deg)',
+                      transition: 'transform 120ms ease'
+                    }}
+                  />
+                  <Pin size={10.5} style={{ color: 'var(--accent)' }} />
+                  <span>置顶（{pinnedRows.length}）</span>
+                </button>
+                {!collapsedGroups.has('section:pinned') && (
+                  <div className="space-y-0.5 mt-0.5">
+                    {pinnedRows.map((s) => renderRow(s, 'pin'))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {settings.sidebarMode === 'recent' ? (
+              <>
+                {TIME_BUCKETS.map((b) => {
+                  const rows = recentRows.slice(0, recentLimit).filter((s) => bucketOf(s.updated) === b.id)
+                  if (!rows.length) return null
+                  return (
+                    <div key={b.id} className="mb-2">
+                      <div className="px-2.5 py-1 text-[11px] font-medium" style={{ color: 'var(--text-3)' }}>
+                        {b.label}
+                      </div>
+                      {rows.map((s) => renderRow(s, b.id, 0, { showPinIndicator: Boolean(trimmedSearch) }))}
+                    </div>
+                  )
+                })}
+                {recentRows.length > recentLimit && (
+                  <button
+                    onClick={() => setRecentLimit((n) => n + 120)}
+                    className="w-full py-2 text-[12px] hover:underline"
+                    style={{ color: 'var(--text-3)' }}
+                  >
+                    显示更多（剩余 {recentRows.length - recentLimit} 条）
+                  </button>
+                )}
+              </>
+            ) : (
+              groupedTree.map((n) => renderGroupNode(n, 0))
+            )}
+
+            {filtered.length === 0 && activeTeams.length === 0 && !loadingSessions && (
+              <div className="py-8 px-3 text-center flex flex-col items-center gap-2">
+                <Search size={18} style={{ color: 'var(--text-3)' }} />
+                <div className="text-[12.5px]" style={{ color: 'var(--text-2)' }}>
+                  {runningOnly
+                    ? '当前没有正在回复的会话'
+                    : trimmedSearch
+                      ? `标题和项目中没有匹配「${trimmedSearch}」`
+                      : '没有会话'}
+                </div>
+                {runningOnly && (
+                  <button
+                    onClick={() => setRunningOnly(false)}
+                    className="px-2.5 py-1 rounded-[6px] text-[12px] border"
+                    style={{ borderColor: 'var(--border-strong)', color: 'var(--text-1)' }}
+                  >
+                    显示全部会话
+                  </button>
+                )}
+              </div>
+            )}
+
+            {/* Jump banner when active search has archived matches */}
+            {trimmedSearch && archivedSearchMatchCount > 0 && (
               <button
-                onClick={() => setRunningOnly(false)}
-                className="px-2.5 py-1 rounded-[6px] text-[12px] border"
-                style={{ borderColor: 'var(--border-strong)', color: 'var(--text-1)' }}
+                type="button"
+                onClick={() => setArchivedView(true)}
+                className="w-full mt-1.5 px-2.5 py-2 rounded-[8px] border flex items-center justify-between gap-2 text-[12px] font-medium text-left transition-colors hover:bg-[var(--hover)]"
+                style={{
+                  background: 'var(--subtle)',
+                  borderColor: 'var(--border)',
+                  color: 'var(--text-2)'
+                }}
               >
-                显示全部会话
+                <span className="flex items-center gap-1.5 min-w-0 truncate">
+                  <Archive size={13} className="shrink-0" style={{ color: 'var(--accent)' }} />
+                  <span className="truncate">已归档中有 {archivedSearchMatchCount} 条匹配</span>
+                </span>
+                <span className="shrink-0 font-semibold" style={{ color: 'var(--accent)' }}>
+                  → 查看
+                </span>
               </button>
             )}
-          </div>
+          </>
         )}
 
         {/* Cross-session full-text search */}
@@ -1178,13 +1720,13 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef, mobile = false
         )}
       </div>
 
-      {/* Right-click context menu */}
+      {/* Right-click / mobile "⋯" context menu */}
       {ctxMenu && (
         <div
           className="fixed w-[176px] rounded-[9px] p-1 z-50 border text-[12.5px]"
           style={{
-            left: Math.min(ctxMenu.x, window.innerWidth - 190),
-            top: Math.min(ctxMenu.y, window.innerHeight - 200),
+            left: Math.max(8, Math.min(ctxMenu.x, window.innerWidth - 190)),
+            top: Math.max(8, Math.min(ctxMenu.y, window.innerHeight - 256)),
             background: 'var(--raised)',
             borderColor: 'var(--border-strong)',
             boxShadow: 'var(--shadow-float)'
@@ -1227,9 +1769,28 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef, mobile = false
             }}
             className="w-full px-2.5 py-1.5 rounded-[6px] flex items-center gap-2 hover:bg-[var(--hover)]"
           >
-            <Pin size={13} />
+            <Pin size={13} style={{ color: pinSet.has(sessionKey(ctxMenu.session)) ? 'var(--accent)' : undefined }} />
             <span>{pinSet.has(sessionKey(ctxMenu.session)) ? '取消置顶' : '置顶会话'}</span>
           </button>
+          {(() => {
+            const isArch = isSessionArchived(ctxMenu.session, archivedSet, unarchivedSet)
+            return (
+              <button
+                onClick={() => {
+                  toggleArchive(ctxMenu.session)
+                  setCtxMenu(null)
+                }}
+                className="w-full px-2.5 py-1.5 rounded-[6px] flex items-center gap-2 hover:bg-[var(--hover)]"
+              >
+                {isArch ? (
+                  <ArchiveRestore size={13} style={{ color: 'var(--accent)' }} />
+                ) : (
+                  <Archive size={13} />
+                )}
+                <span>{isArch ? '取消归档' : '归档会话'}</span>
+              </button>
+            )
+          })()}
           <button
             onClick={() => {
               setRenaming(ctxMenu.session)

@@ -56,6 +56,7 @@ TOKENS_DIR = STATE_DIR / "tokens"
 LOCK_FILE = STATE_DIR / "daemon.lock"
 CLI_PATH = Path(os.getenv("ONECODE_ORCH_BIN") or _resolve_cli_path(BASE_DIR))
 DEFAULT_PORT = int(os.getenv("ONECODE_ORCH_PORT") or "18477")
+DEFAULT_ALLOWED_AGENTS = ["Codex", "DeepSeek Harness", "Antigravity", "Claude Code"]
 
 CLI_SCRIPT = r'''#!/usr/bin/env python3
 """Scoped CLI used by Lead / Worker agents to coordinate OneCode Agent Teams."""
@@ -109,6 +110,55 @@ def call(url, token, path, payload=None, timeout=1900):
         sys.exit(1)
 
 
+def validate_text_flags(inline_val, file_path, flag_inline, flag_file, required=False):
+    if inline_val is not None and file_path is not None:
+        print(json.dumps({
+            "ok": False,
+            "error": f"Cannot specify both {flag_inline} and {flag_file}; please pass only one",
+        }, ensure_ascii=False))
+        sys.exit(2)
+    if required and inline_val is None and file_path is None:
+        print(json.dumps({
+            "ok": False,
+            "error": f"Missing {flag_inline} or {flag_file}",
+        }, ensure_ascii=False))
+        sys.exit(2)
+
+
+def read_text_arg(inline_val, file_path, flag_inline, flag_file, required=False):
+    validate_text_flags(inline_val, file_path, flag_inline, flag_file, required=required)
+    if file_path is not None:
+        try:
+            if file_path == "-":
+                if hasattr(sys.stdin, "buffer") and sys.stdin.buffer is not None:
+                    text = sys.stdin.buffer.read().decode("utf-8")
+                else:
+                    text = sys.stdin.read()
+            else:
+                with open(file_path, "r", encoding="utf-8") as f:
+                    text = f.read()
+        except Exception as e:
+            print(json.dumps({
+                "ok": False,
+                "error": f"Failed to read {flag_file} ({file_path}): {e}",
+            }, ensure_ascii=False))
+            sys.exit(1)
+        if not text.strip():
+            print(json.dumps({
+                "ok": False,
+                "error": f"{flag_file} content is empty",
+            }, ensure_ascii=False))
+            sys.exit(2)
+        return text
+    if required and not (inline_val or "").strip():
+        print(json.dumps({
+            "ok": False,
+            "error": f"{flag_inline} content is empty",
+        }, ensure_ascii=False))
+        sys.exit(2)
+    return inline_val or ""
+
+
 def main():
     p = argparse.ArgumentParser(prog="onecode-orch", description="OneCode Agent Team coordinator CLI")
     p.add_argument("--token-file", default=os.getenv("ONECODE_ORCH_TOKEN_FILE", ""))
@@ -125,7 +175,8 @@ def main():
     sp.add_argument("--effort", default="", help="Optional reasoning effort")
     sp.add_argument("--service-tier", dest="service_tier", default="", help="Optional Codex speed tier (priority / ultrafast / __standard)")
     sp.add_argument("--permission", default="", help="Optional permission preset (danger-full-access / workspace-write / read-only)")
-    sp.add_argument("--brief", default="", help="Optional initial task prompt sent right away")
+    sp.add_argument("--brief", default=None, help="Optional initial task prompt sent right away (mutually exclusive with --brief-file)")
+    sp.add_argument("--brief-file", dest="brief_file", default=None, help="Read initial task prompt from file path or '-' for stdin (mutually exclusive with --brief)")
     sp.add_argument("--wait", action="store_true", help="Wait for initial brief completion")
     sp.add_argument("--timeout", type=int, default=1800)
 
@@ -134,7 +185,8 @@ def main():
 
     sn = sub.add_parser("send", help="Send an instruction to a child node")
     sn.add_argument("alias")
-    sn.add_argument("--text", required=True, help="Message text")
+    sn.add_argument("--text", default=None, help="Message text (mutually exclusive with --text-file)")
+    sn.add_argument("--text-file", dest="text_file", default=None, help="Read message text from file path or '-' for stdin (mutually exclusive with --text)")
     sn.add_argument("--mode", choices=["send", "steer"], default="send")
     sn.add_argument("--wait", action="store_true", help="Block until child finishes turn or asks a question")
     sn.add_argument("--timeout", type=int, default=1800)
@@ -162,18 +214,23 @@ def main():
     if not args.cmd:
         p.print_help()
         sys.exit(2)
+    if args.cmd == "spawn":
+        validate_text_flags(args.brief, args.brief_file, "--brief", "--brief-file", required=False)
+    elif args.cmd == "send":
+        validate_text_flags(args.text, args.text_file, "--text", "--text-file", required=True)
     url, token = load_creds(args.token_file)
 
     if args.cmd == "list":
         call(url, token, "/node/list")
     elif args.cmd == "spawn":
+        brief = read_text_arg(args.brief, args.brief_file, "--brief", "--brief-file", required=False)
         payload = {
             "alias": args.alias,
             "agent": args.agent,
             "project": args.project,
             "model": args.model,
             "effort": args.effort,
-            "brief": args.brief,
+            "brief": brief,
             "wait": args.wait,
             "timeout": args.timeout,
         }
@@ -185,9 +242,10 @@ def main():
     elif args.cmd == "status":
         call(url, token, "/node/status", {"alias": args.alias})
     elif args.cmd == "send":
+        text = read_text_arg(args.text, args.text_file, "--text", "--text-file", required=True)
         call(url, token, "/node/send", {
             "alias": args.alias,
-            "text": args.text,
+            "text": text,
             "mode": args.mode,
             "wait": args.wait,
             "timeout": args.timeout,
@@ -247,9 +305,9 @@ def token_file_for(team_id, node_key):
     return TOKENS_DIR / f"{h}.json"
 
 
-def write_node_token_file(team_id, node_key, url, token, alias):
+def write_node_token_file(team_id, node_key, url, token, alias, target_path=None):
     ensure_dirs()
-    tf = token_file_for(team_id, node_key)
+    tf = Path(target_path) if target_path else token_file_for(team_id, node_key)
     tmp = tf.with_suffix(".tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -268,6 +326,9 @@ def load_state():
         data.setdefault("version", 1)
         data.setdefault("webhooks", [])
         data.setdefault("teams", {})
+        for t in data["teams"].values():
+            if isinstance(t, dict):
+                t.setdefault("subagentTurns", 0)
         return data
     except Exception:
         return {"version": 1, "webhooks": [], "teams": {}}
@@ -333,6 +394,23 @@ def send_webhook_sync(urls, title, subtitle, body, urgent=False):
             pass
 
 
+def _max_subagent_turns(team):
+    max_turns = team.get("maxTurns")
+    if max_turns is None:
+        return None
+    return max(20, int(max_turns) * 2)
+
+
+def _pick_example_agent(team, node):
+    allowed = list(team.get("allowedAgents") or DEFAULT_ALLOWED_AGENTS)
+    node_agent = (node.get("agent") or "").strip()
+    if node_agent and node_agent in allowed:
+        return node_agent
+    if allowed:
+        return allowed[0]
+    return "Codex"
+
+
 def build_worker_contract(can_spawn=False):
     lines = [
         "[Worker 协作约定]",
@@ -341,39 +419,83 @@ def build_worker_contract(can_spawn=False):
         "3. 遇到环境冲突、共享机器/GPU 占用、需求歧义或高风险不可逆操作时，立即暂停并说明原因，等待 Lead 指示，不要盲猜硬跑。",
     ]
     if can_spawn:
-        lines.append("4. 仅在子任务高度独立且收益明确时再 `spawn` Sub-agent，避免无意义套娃消耗预算。")
+        lines.extend([
+            "4. Sub-agent 派生决策矩阵（你的 Sub-agent 轮数独立计数，不消耗 Lead 主轮数）：",
+            "   - 推荐并行派生 Sub-agent：当任务包含 >=2 个互不依赖的只读调研/多日志/多 coredump/跨模块代码审计分支，或包含互不重叠文件的并行子任务、且节点余量充足时，主动并行 `spawn` 临时 Sub-agent 扇出后由你汇总验收；优先使用 `onecode-orch spawn`（而非 Agent 内部私自子代理工具），保证协作树可见、支持跨异构 Agent 且可统一管理。",
+            "   - 保持自行完成（不要套娃）：单文件/小范围改动、强串行共享资源（如单套 GPU 复现、真机安装）、或节点余量紧张时，直接自行高质量完成。",
+        ])
     return "\n".join(lines)
+
+
+def build_worker_subspawn_reminder(team, node, cli_path, token_file):
+    depth = node["depth"]
+    max_depth = team["maxDepth"]
+    nodes = team.get("nodes") or []
+    max_nodes = team["maxNodes"]
+    remaining_nodes = max(0, max_nodes - len(nodes))
+    if remaining_nodes <= 0:
+        return ""
+    example_agent = _pick_example_agent(team, node)
+    cmd = f"{cli_path} --token-file {token_file}"
+    return (
+        f"[协作提醒: depth={depth}/{max_depth}, remainingNodes={remaining_nodes}/{max_nodes}，"
+        f"遇 >=2 个独立分支可并行派生 Sub-agent（不扣 Lead 主轮数）: "
+        f"`{cmd} spawn --alias <角色> --agent \"{example_agent}\" --brief-file <任务文件或-> --wait`]"
+    )
 
 
 def build_agent_briefing(team, node, cli_path, token_file, user_task=""):
     depth = node["depth"]
     max_depth = team["maxDepth"]
-    can_spawn = node.get("allowSubspawn", True) and depth < max_depth
-    direct_children = [n for n in team["nodes"] if n.get("parentKey") == node["sessionKey"]]
+    can_spawn = bool(node.get("allowSubspawn", True)) and depth < max_depth
+    nodes = team.get("nodes") or []
+    node_count = len(nodes)
+    max_nodes = team["maxNodes"]
+    remaining_nodes = max(0, max_nodes - node_count)
+    used_turns = int(team.get("usedTurns") or 0)
+    max_turns = team.get("maxTurns")
+    subagent_turns = int(team.get("subagentTurns") or 0)
+    max_subagent_turns = _max_subagent_turns(team)
+    direct_children = [n for n in nodes if n.get("parentKey") == node["sessionKey"]]
     role_title = "Lead" if depth == 0 else ("Worker" if depth == 1 else "Sub-agent")
     cmd = f"{cli_path} --token-file {token_file}"
+    example_agent = _pick_example_agent(team, node)
 
+    if max_turns is None:
+        main_budget_desc = f"无上限（主轮数已用 {used_turns} 轮）"
+    else:
+        main_budget_desc = f"{used_turns}/{max_turns} 轮（剩余 {max(0, max_turns - used_turns)} 轮）"
+
+    depth_extra = f"可再派生 {max_depth - depth} 层" if can_spawn else "不可再派生"
     lines = [
         f"[OneCode Agent Team · 角色: {role_title} ({node['alias']})]",
         f"团队名称: {team['title']}",
-        f"团队轮数预算: {team['maxTurns'] if team['maxTurns'] is not None else '无上限'} 轮（最大层级深度: {max_depth}，最大节点数: {team['maxNodes']}）",
+        f"当前层级: depth={depth}/{max_depth}（{depth_extra}，maxDepth={max_depth}） | 当前节点余量: remainingNodes={remaining_nodes}/{max_nodes}（nodeCount={node_count}, maxNodes={max_nodes}）",
+        f"主轮数预算: {main_budget_desc}",
+    ]
+    if depth == 0 or can_spawn:
+        sub_cap = f"{subagent_turns}/{max_subagent_turns} 轮" if max_subagent_turns is not None else f"无上限（已用 {subagent_turns} 轮）"
+        lines.append(f"Sub-agent 轮数独立计数（depth>=2 派发仅计入 subagentTurns={subagent_turns}，不扣减 Lead 主轮数）: {sub_cap}")
+    lines.extend([
         "",
         "你已接入 OneCode Agent Team 协调工具，可直接通过终端命令调度你名下的节点（严禁猜测或访问未授权的其他会话）：",
         f"- 查看当前名下节点: `{cmd} list`",
-        f"- 给节点派发指令并等待回复（不消耗你的 Token，推荐放后台任务或设长超时）:",
+        "- 给节点派发指令并等待回复（不消耗你的 Token，推荐放后台任务或设长超时；多行/长指令推荐 `--text-file <文件或->` 免引号转义）:",
         f"  `{cmd} send <别名> --text \"你的明确指令\" [--mode send|steer] --wait --timeout 1800`",
-        f"- 查看节点状态 / 最近回复 / Git Diff / 打断:",
+        f"  或从文件/stdin 派发: `{cmd} send <别名> --text-file <指令文件或-> [--mode send|steer] --wait --timeout 1800`",
+        "- 查看节点状态 / 最近回复 / Git Diff / 打断:",
         f"  `{cmd} status <别名>` | `{cmd} read <别名> --last 4` | `{cmd} diff <别名>` | `{cmd} interrupt <别名>`",
-    ]
+    ])
     if team.get("questionPolicy") == "parent_first":
         lines.append(f"- 若子节点返回 `status: \"question\"`，你有权直接代答（不确定再向用户确认）: `{cmd} answer <别名> --call-id <callId> --answer \"你的回答\"`")
     if can_spawn:
-        allowed = ", ".join(team.get("allowedAgents") or ["Codex", "DeepSeek Harness", "Antigravity", "Claude Code"])
+        allowed = ", ".join(team.get("allowedAgents") or DEFAULT_ALLOWED_AGENTS)
         default_proj = team.get("defaultProject") or node.get("project") or ""
         next_role = "Worker" if depth == 0 else "Sub-agent"
         lines.append(
-            f"- 按需动态派生新的 {next_role}（可用 Agent: {allowed}；默认目录: {default_proj or '当前目录'}；可选 `--model` / `--effort` / `--service-tier`；所有派生节点默认自动具备完全访问权限，做只读调研/Review 时只需在 `--brief` 中要求不改文件即可，切勿降级权限导致节点卡在审批弹窗；请务必用此命令而不是在终端裸跑 claude/codex/agy CLI，这样所有 {next_role} 才会出现在用户的 OneCode 协作树与分屏面板中）:\n"
-            f"  `{cmd} spawn --alias <英文或中文角色名> --agent \"Codex\" --project \"{default_proj}\" [--model <模型>] [--effort <强度>] [--service-tier <档位>] --brief \"自包含的首轮任务\" [--wait]`"
+            f"- 按需动态派生新的 {next_role}（可用 Agent: {allowed}；默认目录: {default_proj or '当前目录'}；可选 `--model` / `--effort` / `--service-tier`；多行/长任务推荐 `--brief-file <文件或->` 免引号转义；所有派生节点默认自动具备完全访问权限，做只读调研/Review 时只需在 `--brief` / `--brief-file` 中要求不改文件即可，切勿降级权限导致节点卡在审批弹窗；请务必用此命令而不是在终端裸跑 claude/codex/agy CLI，这样所有 {next_role} 才会出现在用户的 OneCode 协作树与分屏面板中）:\n"
+            f"  `{cmd} spawn --alias <英文或中文角色名> --agent \"{example_agent}\" --project \"{default_proj}\" [--model <模型>] [--effort <强度>] [--service-tier <档位>] --brief \"自包含的首轮任务\" [--wait]`\n"
+            f"  或从文件/stdin 读取任务: `{cmd} spawn --alias <英文或中文角色名> --agent \"{example_agent}\" --project \"{default_proj}\" --brief-file <任务文件或-> [--wait]`"
         )
     if depth == 0:
         lines.append(f"- 当全部目标验收达标准备收尾汇报时，请调用: `{cmd} done --summary \"简明成果与验证摘要\"`")
@@ -383,7 +505,8 @@ def build_agent_briefing(team, node, cli_path, token_file, user_task=""):
             "",
             "## 默认协作纪律",
             "1. Lead 专注组织、拆解与验收，不下场包办具体工作：你的核心职责是把握全局目标、拆解子任务、为每个 Worker 划清单一明确的职责与文件边界、并行调度协调与最终质量把关；具体的深度代码检索、编码修改、测试/压测运行与独立 Review 应交由各专业 Worker 执行，避免自己陷入冗长执行细节消耗主上下文（仅做轻量全局摸底、关键分歧核实与最终汇总）。",
-            "2. 职责单一明确、指令自包含：按需派生各司其职的 Worker（如实现、测试/压测、只读 Review），每个 `--brief` / `send` 一次写清「目标、文件/模块边界、验收标准、期望回报格式」，避免多轮拉扯浪费预算。",
+            "2. 职责单一明确、分层授权与指令自包含：按需派生各司其职的 Worker（如实现、测试/压测、只读 Review），每个 `--brief` / `--brief-file` / `send` 一次写清「目标、文件/模块边界、验收标准、期望回报格式」，避免多轮拉扯浪费预算。",
+            "   - 分工颗粒度与派生授权：轻量独立叶子任务直接扁平拆给 Worker；遇到复杂复合子域（如多文件/多 coredump/多模块并行审计子系统）时，可整块授权给 Domain Worker 允许其自主派生 Sub-agent 分治（Sub-agent 轮数独立计数，不扣减 Lead 主轮数）。**不要无故在指令中对 Worker 下「禁止派生」令**（仅在共享 GPU / 独占分支等真实资源互斥场景才限制派生）。",
             "3. 文件写入防冲突：同一工作目录下禁止多个 Worker 并发修改同一组文件，严禁擅自 `git reset --hard`、切分支或清理他人未提交改动；需要并行大改时明确划分互不重叠的文件清单，或为各 Worker 分配独立目录 / `git worktree`。",
             "4. 独立任务并行推进：互不依赖的子任务（如多模块调研、多 Agent 独立 Review）优先并行派发（可不带 `--wait` 发出后配合 `status` / `read` 回收，或并行后台等待），发现节点跑偏或卡死及时 `interrupt` 并纠偏。",
             "5. 代码 Review 默认多 Agent 交叉验证 & 先核验再验收：",
@@ -550,7 +673,7 @@ class TeamEngine:
     def _public_team(self, team):
         # Strip secret node tokens before returning team metadata to UI/admin callers
         nodes = [{k: v for k, v in n.items() if k != "token"} for n in team.get("nodes", [])]
-        return {**team, "nodes": nodes}
+        return {**team, "subagentTurns": int(team.get("subagentTurns") or 0), "nodes": nodes}
 
     def _sync_dsh_subagents(self, team):
         """Auto-discover native DSH subagent/workflow child sessions spawned by any DSH node in the team."""
@@ -721,7 +844,7 @@ class TeamEngine:
         max_nodes = max(2, min(64, int(cfg.get("maxNodes", 16))))
         allow_subspawn = cfg.get("allowSubspawn", True)
         worker_mode = cfg.get("workerMode") or "auto"
-        allowed_agents = cfg.get("allowedAgents") or ["Codex", "DeepSeek Harness", "Claude Code"]
+        allowed_agents = list(cfg.get("allowedAgents") or DEFAULT_ALLOWED_AGENTS)
         worker_model_defaults = cfg.get("workerModelDefaults") or {}
         question_policy = cfg.get("questionPolicy") or "parent_first"
         title = (cfg.get("title") or "").strip() or (cfg.get("task") or "Agent Team").strip().splitlines()[0][:48]
@@ -758,6 +881,7 @@ class TeamEngine:
             "dispatches": [],
             "maxTurns": max_turns,
             "usedTurns": 0,
+            "subagentTurns": 0,
             "maxDepth": max_depth,
             "maxNodes": max_nodes,
             "allowSubspawn": bool(allow_subspawn),
@@ -993,6 +1117,79 @@ class TeamEngine:
 
     # --- Scoped Node API (called by Lead / Worker via onecode-orch CLI) ---
 
+    def _check_turn_budget(self, team, child_depth):
+        if child_depth >= 2:
+            sub_turns = int(team.get("subagentTurns") or 0)
+            max_sub = _max_subagent_turns(team)
+            if max_sub is not None and sub_turns >= max_sub:
+                return {
+                    "ok": False,
+                    "status": "subagent_turn_budget_exhausted",
+                    "error": "subagent_turn_budget_exhausted",
+                    "subagentTurns": sub_turns,
+                    "maxSubagentTurns": max_sub,
+                    "message": f"已达 Sub-agent 独立轮数上限（{sub_turns}/{max_sub}），请先收敛汇总或由用户续轮。",
+                }
+            return None
+        if team["maxTurns"] is not None and team["usedTurns"] >= team["maxTurns"]:
+            send_webhook_sync(
+                self.state.get("webhooks"),
+                f"Agent Team 达到轮数上限：{team['title']}",
+                f"已完成 {team['usedTurns']}/{team['maxTurns']} 轮协作",
+                "请打开 OneCode 查看成果，或点「+ 续 20 轮」继续推进。",
+                urgent=True,
+            )
+            return {
+                "ok": False,
+                "status": "budget_exceeded",
+                "error": "budget_exceeded",
+                "message": f"已达协作轮数上限（{team['usedTurns']}/{team['maxTurns']}），请向用户汇总当前进展并等待续轮。",
+            }
+        return None
+
+    def _consume_turn_budget(self, team, child_depth):
+        if child_depth >= 2:
+            team["subagentTurns"] = int(team.get("subagentTurns") or 0) + 1
+            return team["subagentTurns"]
+        team["usedTurns"] += 1
+        return team["usedTurns"]
+
+    def _record_dispatch(self, team, parent_node, child, raw_text, turn_num, is_subagent_turn):
+        dispatch_id = "d-" + secrets.token_hex(5)
+        dispatch_rec = {
+            "id": dispatch_id,
+            "fromAlias": parent_node["alias"],
+            "fromKey": parent_node["sessionKey"],
+            "toAlias": child["alias"],
+            "toKey": child["sessionKey"],
+            "turn": turn_num,
+            "isSubagentTurn": bool(is_subagent_turn),
+            "text": raw_text[:400],
+            "status": "running",
+            "startedAt": now_ms(),
+        }
+        team["dispatches"] = (team.get("dispatches") or [])[-39:] + [dispatch_rec]
+        return dispatch_rec
+
+    def _compose_turn_text(self, team, parent_node, child, raw_text, turn_num, is_subagent_turn):
+        if is_subagent_turn:
+            header = f"[OneCode Team · From「{parent_node['alias']}」· Sub-agent 第 {turn_num} 轮]"
+        else:
+            header = f"[OneCode Team · From「{parent_node['alias']}」· 第 {turn_num} 轮]"
+        can_spawn = bool(child.get("allowSubspawn")) and child["depth"] < team["maxDepth"]
+        if not child.get("briefed"):
+            if can_spawn:
+                briefing = build_agent_briefing(team, child, str(CLI_PATH), child["tokenFile"])
+            else:
+                briefing = build_worker_contract(can_spawn=False)
+            child["briefed"] = True
+            return f"{header}\n{briefing}\n\n## 本轮任务\n{raw_text}"
+        if child["depth"] >= 1 and can_spawn:
+            reminder = build_worker_subspawn_reminder(team, child, str(CLI_PATH), child["tokenFile"])
+            if reminder:
+                return f"{header}\n{raw_text}\n\n{reminder}"
+        return f"{header}\n{raw_text}"
+
     async def node_list(self, token):
         team, node = self._find_by_token(token)
         if not team:
@@ -1019,6 +1216,10 @@ class TeamEngine:
                 "connected": bool(st.get("connected")),
                 "hasPendingQuestion": bool(pqs),
             })
+        node_count = len(team["nodes"])
+        max_nodes = team["maxNodes"]
+        remaining_nodes = max(0, max_nodes - node_count)
+        subagent_turns = int(team.get("subagentTurns") or 0)
         rem = None if team["maxTurns"] is None else max(0, team["maxTurns"] - team["usedTurns"])
         return {
             "ok": True,
@@ -1026,10 +1227,16 @@ class TeamEngine:
             "teamStatus": team["status"],
             "yourAlias": node["alias"],
             "yourDepth": node["depth"],
-            "canSpawn": bool(node.get("allowSubspawn")) and node["depth"] < team["maxDepth"] and len(team["nodes"]) < team["maxNodes"],
+            "maxDepth": team["maxDepth"],
+            "canSpawn": bool(node.get("allowSubspawn")) and node["depth"] < team["maxDepth"] and node_count < max_nodes,
+            "nodeCount": node_count,
+            "maxNodes": max_nodes,
+            "remainingNodes": remaining_nodes,
             "usedTurns": team["usedTurns"],
             "maxTurns": team["maxTurns"],
             "remainingTurns": rem,
+            "subagentTurns": subagent_turns,
+            "maxSubagentTurns": _max_subagent_turns(team),
             "children": out,
         }
 
@@ -1053,7 +1260,7 @@ class TeamEngine:
         alias = (body.get("alias") or "").strip()
         if not alias:
             return {"ok": False, "error": "missing_alias", "message": "请提供 --alias 角色别名"}
-        allowed = team.get("allowedAgents") or ["Codex", "DeepSeek Harness", "Antigravity", "Claude Code"]
+        allowed = list(team.get("allowedAgents") or DEFAULT_ALLOWED_AGENTS)
         agent = (body.get("agent") or allowed[0]).strip()
         if agent not in allowed:
             agent = allowed[0]
@@ -1073,69 +1280,191 @@ class TeamEngine:
         create_opts = {**opts, "permission": opts.get("permission") or "danger-full-access"}
 
         brief = (body.get("brief") or "").strip()
+        child_depth = node["depth"] + 1
+        is_subagent_turn = child_depth >= 2
         needs_initial_text = agent == "Claude Code"
-        init_text = ""
-        if needs_initial_text:
-            header = f"[OneCode Team · From「{node['alias']}」]"
-            body_text = brief if brief else f"你已作为 Worker「{alias}」加入 Agent Team「{team['title']}」，请简要回复 READY 待命。"
-            init_text = f"{header}\n{body_text}\n\n{build_worker_contract(can_spawn=False)}"
 
-        created = await self.runtime.live_call({
-            "op": "create",
-            "agent": agent,
-            "project": project,
-            "text": init_text,
-            "options": create_opts,
-            "localDesktop": team["host"] == "local",
-        })
+        if brief and not needs_initial_text:
+            budget_err = self._check_turn_budget(team, child_depth)
+            if budget_err:
+                return budget_err
+
+        init_text = ""
+        pending_child = None
+        pending_sk = None
+        dispatch_rec = None
+        turn_num = None
+        if needs_initial_text:
+            if brief:
+                async with self._lock:
+                    if team["status"] == "paused":
+                        return {"ok": False, "error": "paused_by_user", "message": "用户已暂停或中断当前 Agent Team"}
+                    if len(team["nodes"]) >= team["maxNodes"]:
+                        return {"ok": False, "error": "node_limit", "message": f"已达整树节点上限（{team['maxNodes']}）"}
+                    budget_err = self._check_turn_budget(team, child_depth)
+                    if budget_err:
+                        return budget_err
+                    pending_sid = "pending-" + secrets.token_hex(8)
+                    pending_child = self._add_node(
+                        team,
+                        host=team["host"],
+                        agent=agent,
+                        session_id=pending_sid,
+                        alias=alias,
+                        parent_key=node["sessionKey"],
+                        depth=child_depth,
+                        project=project,
+                        allow_subspawn=team.get("allowSubspawn", True),
+                        default_options=opts,
+                        new_session=True,
+                    )
+                    pending_sk = pending_child["sessionKey"]
+                    turn_num = self._consume_turn_budget(team, child_depth)
+                    dispatch_rec = self._record_dispatch(team, node, pending_child, brief, turn_num, is_subagent_turn)
+                    init_text = self._compose_turn_text(team, node, pending_child, brief, turn_num, is_subagent_turn)
+                    team["updatedAt"] = now_ms()
+                    self._persist()
+            else:
+                child_role = "Worker" if child_depth == 1 else "Sub-agent"
+                init_text = f"[OneCode Team · From「{node['alias']}」]\n你已作为 {child_role}「{alias}」加入 Agent Team「{team['title']}」，请简要回复 READY 待命。"
+
+        try:
+            created = await self.runtime.live_call({
+                "op": "create",
+                "agent": agent,
+                "project": project,
+                "text": init_text,
+                "options": create_opts,
+                "localDesktop": team["host"] == "local",
+            })
+        except BaseException:
+            if pending_child is not None:
+                async with self._lock:
+                    to_drop = {pending_sk}
+                    changed = True
+                    while changed:
+                        changed = False
+                        for n in team["nodes"]:
+                            if n.get("parentKey") in to_drop and n["sessionKey"] not in to_drop:
+                                to_drop.add(n["sessionKey"])
+                                changed = True
+                    for dn in team["nodes"]:
+                        if dn["sessionKey"] in to_drop:
+                            tf = dn.get("tokenFile")
+                            if tf:
+                                try:
+                                    Path(tf).unlink(missing_ok=True)
+                                except OSError:
+                                    pass
+                    team["nodes"] = [n for n in team["nodes"] if n["sessionKey"] not in to_drop]
+                    if is_subagent_turn:
+                        team["subagentTurns"] = max(0, int(team.get("subagentTurns") or 0) - 1)
+                    else:
+                        team["usedTurns"] = max(0, int(team.get("usedTurns") or 0) - 1)
+                    drop_dispatch_ids = {dispatch_rec["id"]} if dispatch_rec is not None else set()
+                    team["dispatches"] = [
+                        d for d in (team.get("dispatches") or [])
+                        if d.get("id") not in drop_dispatch_ids
+                        and d.get("fromKey") not in to_drop
+                        and d.get("toKey") not in to_drop
+                    ]
+                    team["updatedAt"] = now_ms()
+                    self._persist()
+            raise
+
         sid = created["id"]
         proj = created.get("project") or project
+
+        async with self._lock:
+            if pending_child is not None:
+                real_sk = session_key(team["host"], agent, sid)
+                pending_child["sessionKey"] = real_sk
+                pending_child["sessionId"] = sid
+                pending_child["project"] = proj
+                for n in team["nodes"]:
+                    if n.get("parentKey") == pending_sk:
+                        n["parentKey"] = real_sk
+                for d in (team.get("dispatches") or []):
+                    if d.get("fromKey") == pending_sk:
+                        d["fromKey"] = real_sk
+                    if d.get("toKey") == pending_sk:
+                        d["toKey"] = real_sk
+                if dispatch_rec is not None:
+                    dispatch_rec["toKey"] = real_sk
+                    dispatch_rec["status"] = "completed"
+                    dispatch_rec["finishedAt"] = now_ms()
+                team["updatedAt"] = now_ms()
+                child = pending_child
+            else:
+                child = self._add_node(
+                    team,
+                    host=team["host"],
+                    agent=agent,
+                    session_id=sid,
+                    alias=alias,
+                    parent_key=node["sessionKey"],
+                    depth=child_depth,
+                    project=proj,
+                    allow_subspawn=team.get("allowSubspawn", True),
+                    default_options=opts,
+                    new_session=True,
+                )
+            self._persist()
+
         try:
-            await self.runtime.live_call({"op": "rename", "agent": agent, "id": sid, "title": f"{alias} · {team['title'][:24]}"})
+            await self.runtime.live_call({"op": "rename", "agent": agent, "id": sid, "title": f"{child['alias']} · {team['title'][:24]}"})
         except Exception:
             pass
 
-        async with self._lock:
-            child = self._add_node(
-                team,
-                host=team["host"],
-                agent=agent,
-                session_id=sid,
-                alias=alias,
-                parent_key=node["sessionKey"],
-                depth=node["depth"] + 1,
-                project=proj,
-                allow_subspawn=team.get("allowSubspawn", True),
-                default_options=opts,
-                new_session=True,
-            )
-            if needs_initial_text and brief:
-                team["usedTurns"] += 1
-            self._persist()
-
-        res = {
-            "ok": True,
-            "alias": child["alias"],
-            "agent": child["agent"],
-            "sessionId": child["sessionId"],
-            "depth": child["depth"],
-            "project": child["project"],
-        }
+        initial_send = None
         if brief and not needs_initial_text:
-            send_res = await self.node_send(token, {
+            initial_send = await self.node_send(token, {
                 "alias": child["alias"],
                 "text": brief,
                 "mode": "send",
                 "wait": bool(body.get("wait")),
                 "timeout": int(body.get("timeout") or 1800),
             })
-            res["initialSend"] = send_res
         elif needs_initial_text and brief:
             reply, reply_err = await self._fetch_last_reply(child)
-            init_send = {"ok": True, "status": "completed", "alias": child["alias"], "replyText": reply[:12000]}
+            if dispatch_rec is not None:
+                async with self._lock:
+                    dispatch_rec["replySummary"] = reply[:240]
+                    if reply_err:
+                        dispatch_rec["replyError"] = reply_err[:400]
+                    self._persist()
+            rem = None if team["maxTurns"] is None else max(0, team["maxTurns"] - team["usedTurns"])
+            initial_send = {
+                "ok": True,
+                "status": "completed",
+                "alias": child["alias"],
+                "turn": turn_num,
+                "replyText": reply[:12000],
+                "remainingTurns": rem,
+                "subagentTurns": int(team.get("subagentTurns") or 0),
+                "maxSubagentTurns": _max_subagent_turns(team),
+            }
             if reply_err:
-                init_send["replyError"] = reply_err
-            res["initialSend"] = init_send
+                initial_send["replyError"] = reply_err
+
+        node_count = len(team["nodes"])
+        max_nodes = team["maxNodes"]
+        res = {
+            "ok": True,
+            "alias": child["alias"],
+            "agent": child["agent"],
+            "sessionId": child["sessionId"],
+            "depth": child["depth"],
+            "maxDepth": team["maxDepth"],
+            "project": child["project"],
+            "nodeCount": node_count,
+            "maxNodes": max_nodes,
+            "remainingNodes": max(0, max_nodes - node_count),
+            "subagentTurns": int(team.get("subagentTurns") or 0),
+            "maxSubagentTurns": _max_subagent_turns(team),
+        }
+        if initial_send is not None:
+            res["initialSend"] = initial_send
         return res
 
     async def node_status(self, token, body):
@@ -1185,53 +1514,20 @@ class TeamEngine:
         if not raw_text:
             return {"ok": False, "error": "empty_text", "message": "消息内容不能为空"}
 
+        is_subagent_turn = child["depth"] >= 2
+
         async with self._lock:
             if team["status"] == "completed":
                 team["status"] = "active"
-            if team["maxTurns"] is not None and team["usedTurns"] >= team["maxTurns"]:
-                send_webhook_sync(
-                    self.state.get("webhooks"),
-                    f"Agent Team 达到轮数上限：{team['title']}",
-                    f"已完成 {team['usedTurns']}/{team['maxTurns']} 轮协作",
-                    "请打开 OneCode 查看成果，或点「+ 续 20 轮」继续推进。",
-                    urgent=True,
-                )
-                return {
-                    "ok": False,
-                    "status": "budget_exceeded",
-                    "error": "budget_exceeded",
-                    "message": f"已达协作轮数上限（{team['usedTurns']}/{team['maxTurns']}），请向用户汇总当前进展并等待续轮。",
-                }
-            team["usedTurns"] += 1
-            turn_num = team["usedTurns"]
-            dispatch_id = "d-" + secrets.token_hex(5)
-            dispatch_rec = {
-                "id": dispatch_id,
-                "fromAlias": node["alias"],
-                "fromKey": node["sessionKey"],
-                "toAlias": child["alias"],
-                "toKey": child["sessionKey"],
-                "turn": turn_num,
-                "text": raw_text[:400],
-                "status": "running",
-                "startedAt": now_ms(),
-            }
-            team["dispatches"] = (team.get("dispatches") or [])[-39:] + [dispatch_rec]
+            budget_err = self._check_turn_budget(team, child["depth"])
+            if budget_err:
+                return budget_err
+            turn_num = self._consume_turn_budget(team, child["depth"])
+            dispatch_rec = self._record_dispatch(team, node, child, raw_text, turn_num, is_subagent_turn)
+            dispatch_id = dispatch_rec["id"]
+            full_text = self._compose_turn_text(team, node, child, raw_text, turn_num, is_subagent_turn)
             team["updatedAt"] = now_ms()
             self._persist()
-
-        # Attach first-turn discipline & optional sub-agent briefing exactly once per Worker
-        extra = ""
-        if not child.get("briefed"):
-            if child.get("allowSubspawn") and child["depth"] < team["maxDepth"]:
-                extra = "\n\n" + build_agent_briefing(team, child, str(CLI_PATH), child["tokenFile"])
-            else:
-                extra = "\n\n" + build_worker_contract(can_spawn=False)
-            child["briefed"] = True
-            self._persist()
-
-        header = f"[OneCode Team · From「{node['alias']}」· 第 {turn_num} 轮]"
-        full_text = f"{header}\n{raw_text}{extra}"
 
         mode = body.get("mode") or "send"
         st0 = {}
@@ -1258,8 +1554,18 @@ class TeamEngine:
             return {"ok": False, "error": "not_accepted", "message": "目标节点未确认收到消息"}
 
         rem = None if team["maxTurns"] is None else max(0, team["maxTurns"] - team["usedTurns"])
+        sub_turns = int(team.get("subagentTurns") or 0)
+        max_sub_turns = _max_subagent_turns(team)
         if not body.get("wait"):
-            return {"ok": True, "status": "sent", "dispatchId": dispatch_id, "turn": turn_num, "remainingTurns": rem}
+            return {
+                "ok": True,
+                "status": "sent",
+                "dispatchId": dispatch_id,
+                "turn": turn_num,
+                "remainingTurns": rem,
+                "subagentTurns": sub_turns,
+                "maxSubagentTurns": max_sub_turns,
+            }
 
         # Block quietly polling child status (0 parent tokens consumed) until done / question / paused / timeout
         timeout_s = max(10, min(7200, int(body.get("timeout") or 1800)))
@@ -1302,6 +1608,8 @@ class TeamEngine:
                     "alias": child["alias"],
                     "pendingQuestion": q0,
                     "remainingTurns": rem,
+                    "subagentTurns": int(team.get("subagentTurns") or 0),
+                    "maxSubagentTurns": max_sub_turns,
                 }
 
             if st.get("running"):
@@ -1322,6 +1630,8 @@ class TeamEngine:
                     "turn": turn_num,
                     "replyText": reply[:12000],
                     "remainingTurns": rem,
+                    "subagentTurns": int(team.get("subagentTurns") or 0),
+                    "maxSubagentTurns": max_sub_turns,
                 }
                 if reply_err:
                     out["replyError"] = reply_err
@@ -1552,7 +1862,11 @@ async def run_daemon(host_label, port):
     for team in engine.state.get("teams", {}).values():
         for node in team.get("nodes", []):
             if node.get("token"):
-                node["tokenFile"] = write_node_token_file(team["id"], node["sessionKey"], base_url, node["token"], node["alias"])
+                existing_tf = node.get("tokenFile")
+                target_tf = existing_tf if (existing_tf and Path(existing_tf).parent == TOKENS_DIR) else None
+                node["tokenFile"] = write_node_token_file(
+                    team["id"], node["sessionKey"], base_url, node["token"], node["alias"], target_path=target_tf
+                )
     save_state(engine.state)
 
     app = build_web_app(engine, admin_token)

@@ -33,6 +33,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   pins: [],
   hidden: [],
   unread: [],
+  archived: [],
+  unarchived: [],
   sidebarMode: 'recent',
   browseOrder: '机器|项目',
   rightPaneWidth: 500,
@@ -109,11 +111,14 @@ export class SettingsStore {
     try {
       if (fs.existsSync(this.filePath)) {
         const parsed = JSON.parse(fs.readFileSync(this.filePath, 'utf8')) as Partial<StoredState>
+        const rawSettings = parsed.settings || ({} as Partial<AppSettings>)
         return {
           settings: {
             ...DEFAULT_SETTINGS,
-            ...(parsed.settings || {}),
-            newDraft: { ...DEFAULT_SETTINGS.newDraft, ...(parsed.settings?.newDraft || {}) }
+            ...rawSettings,
+            archived: Array.isArray(rawSettings.archived) ? rawSettings.archived : [],
+            unarchived: Array.isArray(rawSettings.unarchived) ? rawSettings.unarchived : [],
+            newDraft: { ...DEFAULT_SETTINGS.newDraft, ...(rawSettings.newDraft || {}) }
           },
           drafts: parsed.drafts || {},
           cachedSessions: Array.isArray(parsed.cachedSessions) ? parsed.cachedSessions : [],

@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import {
+  Archive,
+  ArchiveRestore,
   ChevronLeft,
   Copy,
   Download,
@@ -11,6 +13,8 @@ import {
   MessageSquarePlus,
   MoreHorizontal,
   PanelLeft,
+  Pin,
+  PinOff,
   Search,
   Server,
   Terminal
@@ -18,7 +22,10 @@ import {
 import { isMobileShell, triggerHaptic } from './mobile-bridge'
 import {
   canControlSession,
+  collectTeamWorkerMatcher,
   folderName,
+  isSessionArchived,
+  isTeamWorkerSession,
   machineLabel,
   sessionKey,
   type Session
@@ -72,6 +79,9 @@ const ConversationWorkspace: React.FC<{ session: Session; mobile?: boolean; onBa
     setRightPaneWidth,
     setInspectorWidth,
     openFilePreview,
+    togglePin,
+    toggleArchive,
+    unarchiveSession,
     updateSettings,
     storeHistory,
     prependHistory,
@@ -82,6 +92,12 @@ const ConversationWorkspace: React.FC<{ session: Session; mobile?: boolean; onBa
 
   const activeTeam = findTeamForSession(teams, key)
   const showTeamSplit = Boolean(activeTeam && !mobile && teamSplitEnabled && !rightPane)
+  const isPinned = (settings.pins || []).includes(key)
+  const isArchived = isSessionArchived(
+    session,
+    new Set(settings.archived || []),
+    new Set(settings.unarchived || [])
+  )
 
   const cachedHistory = historyCache[key]?.data || null
   const owner = ownerCache[key] || null
@@ -449,14 +465,40 @@ const ConversationWorkspace: React.FC<{ session: Session; mobile?: boolean; onBa
 
             <div className="flex items-center gap-0.5 app-no-drag" ref={menuRef}>
               {!mobile && (
-                <button
-                  onClick={() => openNewInProject(session)}
-                  title="在此项目新建会话"
-                  className="w-8 h-8 rounded-[8px] flex items-center justify-center hover:bg-[var(--hover)]"
-                  style={{ color: 'var(--text-2)' }}
-                >
-                  <MessageSquarePlus size={15} />
-                </button>
+                <>
+                  <button
+                    onClick={() => togglePin(key)}
+                    title={isPinned ? '取消置顶' : '置顶会话'}
+                    aria-label={isPinned ? '取消置顶' : '置顶会话'}
+                    className="w-8 h-8 rounded-[8px] flex items-center justify-center hover:bg-[var(--hover)]"
+                    style={{
+                      color: isPinned ? 'var(--accent)' : 'var(--text-2)',
+                      background: isPinned ? 'var(--accent-soft)' : undefined
+                    }}
+                  >
+                    <Pin size={15} className={isPinned ? 'fill-current' : undefined} />
+                  </button>
+                  <button
+                    onClick={() => toggleArchive(session)}
+                    title={isArchived ? '取消归档' : '归档会话'}
+                    aria-label={isArchived ? '取消归档' : '归档会话'}
+                    className="w-8 h-8 rounded-[8px] flex items-center justify-center hover:bg-[var(--hover)]"
+                    style={{
+                      color: isArchived ? 'var(--accent)' : 'var(--text-2)',
+                      background: isArchived ? 'var(--accent-soft)' : undefined
+                    }}
+                  >
+                    {isArchived ? <ArchiveRestore size={15} /> : <Archive size={15} />}
+                  </button>
+                  <button
+                    onClick={() => openNewInProject(session)}
+                    title="在此项目新建会话"
+                    className="w-8 h-8 rounded-[8px] flex items-center justify-center hover:bg-[var(--hover)]"
+                    style={{ color: 'var(--text-2)' }}
+                  >
+                    <MessageSquarePlus size={15} />
+                  </button>
+                </>
               )}
               <button
                 onClick={() => {
@@ -535,6 +577,31 @@ const ConversationWorkspace: React.FC<{ session: Session; mobile?: boolean; onBa
                         <div className="my-1 border-t" style={{ borderColor: 'var(--border)' }} />
                       </>
                     )}
+                    <button
+                      onClick={() => {
+                        triggerHaptic('light')
+                        togglePin(key)
+                        setMenuOpen(false)
+                      }}
+                      className="w-full px-2.5 py-1.5 rounded-[6px] flex items-center gap-2 hover:bg-[var(--hover)]"
+                      style={{ color: isPinned ? 'var(--accent)' : undefined }}
+                    >
+                      {isPinned ? <PinOff size={13} /> : <Pin size={13} />}
+                      <span>{isPinned ? '取消置顶' : '置顶会话'}</span>
+                    </button>
+                    <button
+                      onClick={() => {
+                        triggerHaptic('light')
+                        toggleArchive(session)
+                        setMenuOpen(false)
+                      }}
+                      className="w-full px-2.5 py-1.5 rounded-[6px] flex items-center gap-2 hover:bg-[var(--hover)]"
+                      style={{ color: isArchived ? 'var(--accent)' : undefined }}
+                    >
+                      {isArchived ? <ArchiveRestore size={13} /> : <Archive size={13} />}
+                      <span>{isArchived ? '取消归档' : '归档会话'}</span>
+                    </button>
+                    <div className="my-1 border-t" style={{ borderColor: 'var(--border)' }} />
                     {session.host === 'local' && session.agent === 'Codex' && (
                       <>
                         <button
@@ -631,6 +698,38 @@ const ConversationWorkspace: React.FC<{ session: Session; mobile?: boolean; onBa
               </div>
             </div>
           </header>
+
+          {/* Archived Session Banner */}
+          {isArchived && (
+            <div
+              className={`${mobile ? 'px-3 py-2' : 'px-5 py-2'} border-b flex items-center justify-between gap-3 text-[12px] shrink-0`}
+              style={{
+                background: 'var(--shelf)',
+                borderColor: 'var(--border)',
+                color: 'var(--text-2)'
+              }}
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <Archive size={13.5} className="shrink-0" style={{ color: 'var(--accent)' }} />
+                <span className="truncate">此会话已归档，仅显示在归档列表中</span>
+              </div>
+              <button
+                onClick={() => {
+                  triggerHaptic('light')
+                  unarchiveSession(session)
+                }}
+                className="px-2.5 h-6 rounded-[6px] border text-[11.5px] font-medium inline-flex items-center gap-1.5 shrink-0 hover:bg-[var(--hover)] transition-colors"
+                style={{
+                  background: 'var(--raised)',
+                  borderColor: 'var(--border-strong)',
+                  color: 'var(--text-1)'
+                }}
+              >
+                <ArchiveRestore size={12} style={{ color: 'var(--accent)' }} />
+                <span>取消归档</span>
+              </button>
+            </div>
+          )}
 
           {/* Agent Team Control Bar + Mobile Horizontal Switcher */}
           {activeTeam && (
@@ -856,7 +955,19 @@ export const App: React.FC = () => {
       window.onecode.onDeltaPush((delta) => applyDelta(delta)),
       window.onecode.onRunningChange((keys) => setRunningKeys(keys)),
       window.onecode.onQuestionsChange((keys) => setPendingQuestionKeys(keys)),
-      window.onecode.onSessionFinished((k) => markUnread(k)),
+      window.onecode.onSessionFinished((k) => {
+        const st = useWorkspaceStore.getState()
+        const found = st.sessions.find((s) => sessionKey(s) === k)
+        if (found) {
+          const archivedSet = new Set(st.settings.archived || [])
+          const unarchivedSet = new Set(st.settings.unarchived || [])
+          if (isSessionArchived(found, archivedSet, unarchivedSet)) return
+          if (isTeamWorkerSession(found, collectTeamWorkerMatcher(st.teams))) return
+        } else if ((st.settings.archived || []).includes(k)) {
+          return
+        }
+        markUnread(k)
+      }),
       window.onecode.onOpenSession((k) => {
         const found = useWorkspaceStore.getState().sessions.find(
           (s) => sessionKey(s) === k || s.title.toLowerCase().includes(k.toLowerCase())
@@ -967,7 +1078,6 @@ export const App: React.FC = () => {
         }
       })
     ]
-    void refreshTeams()
     // Periodic quiet sidebar list & team sync every 20 s
     const refreshId = setInterval(() => {
       void refreshSessions()

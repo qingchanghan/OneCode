@@ -1,7 +1,14 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import QRCode from 'qrcode'
-import { Bell, Check, Copy, Plus, RefreshCw, Search, Server, Trash2, X } from 'lucide-react'
-import { folderName, machineLabel, sessionKey } from '@shared/types'
+import { Bell, Check, Copy, Pin, Plus, RefreshCw, Search, Server, Trash2, X } from 'lucide-react'
+import {
+  collectTeamWorkerMatcher,
+  folderName,
+  isSessionArchived,
+  isTeamWorkerSession,
+  machineLabel,
+  sessionKey
+} from '@shared/types'
 import { matchesSessionQuery, relativeStamp, shortTitle } from '@shared/format'
 import { isMobileShell } from '../mobile-bridge'
 import { useWorkspaceStore } from '../stores/workspace'
@@ -19,7 +26,8 @@ function detectProviderLabel(raw: string): string {
 }
 
 export const QuickSwitcherModal: React.FC = () => {
-  const { quickSwitcherOpen, setQuickSwitcherOpen, sessions, runningKeys, selectSession } = useWorkspaceStore()
+  const { quickSwitcherOpen, setQuickSwitcherOpen, sessions, settings, teams, runningKeys, selectSession } =
+    useWorkspaceStore()
   const [q, setQ] = useState('')
   const [idx, setIdx] = useState(0)
   const inputRef = useRef<HTMLInputElement>(null)
@@ -32,10 +40,46 @@ export const QuickSwitcherModal: React.FC = () => {
     }
   }, [quickSwitcherOpen])
 
-  const matches = useMemo(
-    () => sessions.filter((s) => matchesSessionQuery(s, q)).slice(0, 18),
-    [sessions, q]
+  const pinnedOrder = useMemo(
+    () => new Map((settings.pins || []).map((k, i) => [k, i])),
+    [settings.pins]
   )
+  const archivedSet = useMemo(() => new Set(settings.archived || []), [settings.archived])
+  const unarchivedSet = useMemo(() => new Set(settings.unarchived || []), [settings.unarchived])
+  const workerMatcher = useMemo(() => collectTeamWorkerMatcher(teams), [teams])
+
+  const matches = useMemo(() => {
+    const query = q.trim()
+    const nonWorkers = sessions.filter((s) => !isTeamWorkerSession(s, workerMatcher))
+    if (!query) {
+      const active = nonWorkers.filter((s) => !isSessionArchived(s, archivedSet, unarchivedSet))
+      const pinned: typeof active = []
+      const rest: typeof active = []
+      for (const s of active) {
+        if (pinnedOrder.has(sessionKey(s))) pinned.push(s)
+        else rest.push(s)
+      }
+      pinned.sort((a, b) => (pinnedOrder.get(sessionKey(a)) ?? 0) - (pinnedOrder.get(sessionKey(b)) ?? 0))
+      return [...pinned, ...rest].slice(0, 18)
+    }
+
+    const activePinned: typeof nonWorkers = []
+    const activeRest: typeof nonWorkers = []
+    const archivedHits: typeof nonWorkers = []
+    for (const s of nonWorkers) {
+      if (!matchesSessionQuery(s, query)) continue
+      const k = sessionKey(s)
+      if (isSessionArchived(s, archivedSet, unarchivedSet)) {
+        archivedHits.push(s)
+      } else if (pinnedOrder.has(k)) {
+        activePinned.push(s)
+      } else {
+        activeRest.push(s)
+      }
+    }
+    activePinned.sort((a, b) => (pinnedOrder.get(sessionKey(a)) ?? 0) - (pinnedOrder.get(sessionKey(b)) ?? 0))
+    return [...activePinned, ...activeRest, ...archivedHits].slice(0, 18)
+  }, [sessions, q, pinnedOrder, archivedSet, unarchivedSet, workerMatcher])
 
   if (!quickSwitcherOpen) return null
 
@@ -79,6 +123,8 @@ export const QuickSwitcherModal: React.FC = () => {
           {matches.map((s, i) => {
             const k = sessionKey(s)
             const active = i === idx
+            const isPinned = pinnedOrder.has(k)
+            const isArchived = isSessionArchived(s, archivedSet, unarchivedSet)
             return (
               <button
                 key={k}
@@ -92,7 +138,25 @@ export const QuickSwitcherModal: React.FC = () => {
               >
                 <AgentMark agent={s.agent} size={16} />
                 <div className="flex-1 min-w-0">
-                  <div className="text-[13px] font-medium truncate">{shortTitle(s)}</div>
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <span className="text-[13px] font-medium truncate">{shortTitle(s)}</span>
+                    {isPinned && !isArchived && (
+                      <Pin
+                        size={11}
+                        className="shrink-0 fill-current"
+                        style={{ color: 'var(--accent)' }}
+                        aria-label="已置顶"
+                      />
+                    )}
+                    {isArchived && (
+                      <span
+                        className="text-[10px] px-1.5 py-[1px] rounded-[4px] shrink-0 font-medium"
+                        style={{ background: 'var(--subtle)', color: 'var(--text-3)' }}
+                      >
+                        已归档
+                      </span>
+                    )}
+                  </div>
                   <div className="text-[11px] truncate" style={{ color: 'var(--text-3)' }}>
                     {machineLabel(s.host)} · {folderName(s.project)} · {s.agent}
                   </div>

@@ -34,7 +34,9 @@ function add(agent, id, title, project, time, file, archived = null, subagent = 
   if (locations.has(key)) return
   locations.set(key, file)
   catalog.push({ agent, id, title: String(title || id).slice(0, 180),
-    project: project || '', updated: Number(time) || 0, archived, subagent })
+    project: project || '', updated: Number(time) || 0,
+    archived: typeof archived === 'boolean' ? archived : null,
+    subagent: Boolean(subagent) })
 }
 function withDatabase(file, operation) {
   // Some retired WAL databases no longer have sidecars. Immutable reads are
@@ -325,7 +327,7 @@ async function scanAntigravity() {
       const id = product+':'+r.conversation_id
       seenIds.add(id)
       const file = path.join(dir,'brain',r.conversation_id,'.system_generated','logs','transcript_full.jsonl')
-      add('Antigravity',id,r.title,project,safeTime(r.last_modified_time ? r.last_modified_time.replace(' ','T').slice(0,23)+'Z' : ''),file,{subagent:Boolean(r.parent_conversation_id)})
+      add('Antigravity',id,r.title,project,safeTime(r.last_modified_time ? r.last_modified_time.replace(' ','T').slice(0,23)+'Z' : ''),file,null,Boolean(r.parent_conversation_id))
     }
   }
   // Merge live language_server trajectories not yet flushed into conversation_summaries.db (e.g. freshly created sessions)
