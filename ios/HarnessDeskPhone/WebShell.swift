@@ -62,6 +62,8 @@ final class MobileWebBridge: NSObject, ObservableObject, WKScriptMessageHandler,
     private var runningKeys: Set<String> = []
     private var pendingQuestionKeys: Set<String> = []
     private var notifiedQuestionIds: Set<String> = []
+    private var teamWorkerKeys: Set<String> = []
+    private var teamSilentQuestionWorkerKeys: Set<String> = []
     private var seededInitialQuestions = false
     private var sessionMetaByKey: [String: (title: String, host: String, agent: String, id: String)] = [:]
     private var imagePickerContinuation: CheckedContinuation<[[String: String]], Never>?
@@ -354,7 +356,7 @@ final class MobileWebBridge: NSObject, ObservableObject, WKScriptMessageHandler,
                     let dedupe = "\(k):\(callId)"
                     if !notifiedQuestionIds.contains(dedupe) {
                         notifiedQuestionIds.insert(dedupe)
-                        if seededInitialQuestions && notifyQuestions && k != visibleSessionKey {
+                        if seededInitialQuestions && notifyQuestions && k != visibleSessionKey && !teamSilentQuestionWorkerKeys.contains(k) {
                             let qText = (pq["question"] as? String) ?? "Agent 正在等待你的回答"
                             postLocalNotification(
                                 title: "❓ \(title)",
@@ -372,6 +374,7 @@ final class MobileWebBridge: NSObject, ObservableObject, WKScriptMessageHandler,
                 emit(event: "stream:questions", payload: Array(pendingQuestionKeys))
             }
             for prev in runningKeys where !nextRunning.contains(prev) && prev != visibleSessionKey {
+                if teamWorkerKeys.contains(prev) { continue }
                 emit(event: "stream:finished", payload: prev)
                 if notifyReplies, let meta = sessionMetaByKey[prev] {
                     postLocalNotification(
@@ -636,15 +639,33 @@ final class MobileWebBridge: NSObject, ObservableObject, WKScriptMessageHandler,
             guard let base = model.relay else { return [] }
             let routes = (try? await base.machines()) ?? []
             var allTeams: [[String: Any]] = []
+            var workers: Set<String> = []
+            var silentQWorkers: Set<String> = []
             for r in routes where r.online {
                 if let res = try? await base.routed(r.id).callRaw(["op": "team", "action": "list", "payload": [:]]) as? [String: Any],
                    let list = res["teams"] as? [[String: Any]] {
                     for var t in list {
                         t["host"] = r.name
                         allTeams.append(t)
+                        let parentFirst = ((t["questionPolicy"] as? String) ?? "parent_first") == "parent_first"
+                        if let nodes = t["nodes"] as? [[String: Any]] {
+                            for n in nodes where ((n["depth"] as? Int) ?? 0) >= 1 {
+                                if let sk = n["sessionKey"] as? String {
+                                    workers.insert(sk)
+                                    if parentFirst { silentQWorkers.insert(sk) }
+                                }
+                                if let ag = n["agent"] as? String, let sid = n["sessionId"] as? String {
+                                    let k = "\(r.name)\u{1F}\(ag)\u{1F}\(sid)"
+                                    workers.insert(k)
+                                    if parentFirst { silentQWorkers.insert(k) }
+                                }
+                            }
+                        }
                     }
                 }
             }
+            teamWorkerKeys = workers
+            teamSilentQuestionWorkerKeys = silentQWorkers
             return allTeams
 
         case "team:create", "team:addMember", "team:removeMember", "team:pause", "team:resume", "team:extend", "team:extendNodes", "team:rename", "team:delete":

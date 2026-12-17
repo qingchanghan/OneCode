@@ -3,7 +3,7 @@ import path from 'node:path'
 import { createRequire } from 'node:module'
 import { EventEmitter } from 'node:events'
 import { app, Notification } from 'electron'
-import { canControlSession, machineLabel, sessionKey, type History, type Session } from '@shared/types'
+import { canControlSession, machineLabel, sessionKey, type AgentTeam, type History, type Session } from '@shared/types'
 import { shortTitle } from '@shared/format'
 import type { HostConnectionPool } from './host-pool'
 import { dispatchWebhooks } from './notify-webhook'
@@ -49,6 +49,10 @@ export class RunWatcher extends EventEmitter {
   private tracked = new Map<string, Session>()
   private pendingQuestions = new Map<string, { callId: string; question: string }>()
   private notifiedQuestionIds = new Set<string>()
+  private workerKeys = new Set<string>()
+  private workerIdFallback = new Set<string>()
+  private silentQuestionWorkerKeys = new Set<string>()
+  private silentQuestionWorkerIds = new Set<string>()
   private visibleKey: string | null = null
   private timer: NodeJS.Timeout | null = null
   private seededInitialQuestions = false
@@ -108,6 +112,45 @@ export class RunWatcher extends EventEmitter {
 
   getPendingQuestionKeys(): string[] {
     return [...this.pendingQuestions.keys()]
+  }
+
+  setTeamTopology(teams: AgentTeam[]): void {
+    const workers = new Set<string>()
+    const workerIds = new Set<string>()
+    const silentQ = new Set<string>()
+    const silentQIds = new Set<string>()
+    for (const t of teams) {
+      const parentFirst = (t.questionPolicy || 'parent_first') === 'parent_first'
+      for (const n of t.nodes || []) {
+        // Only suppress notifications for Workers & Sub-agents (depth >= 1); Lead (depth === 0) always notifies!
+        if ((n.depth ?? 0) >= 1) {
+          const idPair = `${n.agent}\u001f${n.sessionId}`
+          if (n.sessionKey) workers.add(n.sessionKey)
+          workers.add(`${t.host}\u001f${idPair}`)
+          workerIds.add(idPair)
+          if (parentFirst) {
+            if (n.sessionKey) silentQ.add(n.sessionKey)
+            silentQ.add(`${t.host}\u001f${idPair}`)
+            silentQIds.add(idPair)
+          }
+        }
+      }
+    }
+    this.workerKeys = workers
+    this.workerIdFallback = workerIds
+    this.silentQuestionWorkerKeys = silentQ
+    this.silentQuestionWorkerIds = silentQIds
+  }
+
+  private isTeamWorker(session: Session): boolean {
+    return this.workerKeys.has(sessionKey(session)) || this.workerIdFallback.has(`${session.agent}\u001f${session.id}`)
+  }
+
+  private isSilentWorkerQuestion(session: Session): boolean {
+    return (
+      this.silentQuestionWorkerKeys.has(sessionKey(session)) ||
+      this.silentQuestionWorkerIds.has(`${session.agent}\u001f${session.id}`)
+    )
   }
 
   setVisible(key: string | null): void {
@@ -302,6 +345,8 @@ export class RunWatcher extends EventEmitter {
   }
 
   private async notifyFinished(session: Session, reply?: string): Promise<void> {
+    // Suppress notifications for Agent Team Workers / Sub-agents; only Lead (depth 0) & standalone sessions notify.
+    if (this.isTeamWorker(session)) return
     const key = sessionKey(session)
     if (!this.isActivelyViewing(key)) {
       this.emit('finished', key)
@@ -342,6 +387,8 @@ export class RunWatcher extends EventEmitter {
   }
 
   private async notifyQuestion(session: Session, question: string): Promise<void> {
+    // Under parent_first policy, Lead handles Worker questions automatically — avoid waking the human for Worker sub-questions.
+    if (this.isSilentWorkerQuestion(session)) return
     const key = sessionKey(session)
     const cfg = this.settings.getSettings()
     if (cfg.notifyQuestions === false) return

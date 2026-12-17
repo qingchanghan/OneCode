@@ -102,11 +102,23 @@ export function registerIpcHandlers(
   })
 
   // Agent Team (Lead / Worker / Sub-agent) orchestration across local & persistent remote daemons
-  ipcMain.handle('team:list', (_e, hosts?: string[]) => teams.listAllTeams(hosts || store.getSettings().hosts))
-  ipcMain.handle('team:create', (_e, input: TeamCreateInput) => teams.createTeam(input))
+  const syncTeamsToWatcher = async (hosts?: string[]) => {
+    const list = await teams.listAllTeams(hosts || store.getSettings().hosts)
+    watcher.setTeamTopology(list)
+    return list
+  }
+  // Seed worker topology immediately at startup so Worker completions never notify before first UI refresh
+  void syncTeamsToWatcher().catch(() => {})
+
+  ipcMain.handle('team:list', (_e, hosts?: string[]) => syncTeamsToWatcher(hosts))
+  ipcMain.handle('team:create', async (_e, input: TeamCreateInput) => {
+    const created = await teams.createTeam(input)
+    void syncTeamsToWatcher().catch(() => {})
+    return created
+  })
   ipcMain.handle(
     'team:addMember',
-    (
+    async (
       _e,
       p: {
         host: string
@@ -114,11 +126,17 @@ export function registerIpcHandlers(
         parentKey: string | null
         member: { alias: string; agent: string; project?: string; sessionId?: string; options?: Record<string, string> }
       }
-    ) => teams.addMember(p.host, p.teamId, p.parentKey, p.member)
+    ) => {
+      const updated = await teams.addMember(p.host, p.teamId, p.parentKey, p.member)
+      void syncTeamsToWatcher().catch(() => {})
+      return updated
+    }
   )
-  ipcMain.handle('team:removeMember', (_e, p: { host: string; teamId: string; sessionKey: string }) =>
-    teams.removeMember(p.host, p.teamId, p.sessionKey)
-  )
+  ipcMain.handle('team:removeMember', async (_e, p: { host: string; teamId: string; sessionKey: string }) => {
+    const updated = await teams.removeMember(p.host, p.teamId, p.sessionKey)
+    void syncTeamsToWatcher().catch(() => {})
+    return updated
+  })
   ipcMain.handle('team:pause', (_e, p: { host: string; teamId: string }) => teams.pauseTeam(p.host, p.teamId))
   ipcMain.handle('team:resume', (_e, p: { host: string; teamId: string }) => teams.resumeTeam(p.host, p.teamId))
   ipcMain.handle('team:extend', (_e, p: { host: string; teamId: string; delta?: number }) =>
