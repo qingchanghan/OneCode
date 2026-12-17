@@ -272,8 +272,9 @@ class AgentTeamEngineTest(unittest.TestCase):
 
             async def rpc(self, method, body, **kwargs):
                 if method == "GetUserStatus":
-                    model = {"label": "Gemini 4 Neon (XHigh)", "modelOrAlias": {"model": "MODEL_TEST"}}
-                    catalog = {"defaultOverrideModelConfig": model, "clientModelConfigs": [model]}
+                    model_high = {"label": "Gemini 4 Neon (High)", "modelOrAlias": {"model": "MODEL_HIGH"}}
+                    model_xhigh = {"label": "Gemini 4 Neon (XHigh)", "modelOrAlias": {"model": "MODEL_TEST"}}
+                    catalog = {"defaultOverrideModelConfig": model_high, "clientModelConfigs": [model_high, model_xhigh]}
                     return {"userStatus": {"cascadeModelConfigData": catalog}}
                 if method == "StartCascade":
                     return {"cascadeId": str(uuid4())}
@@ -305,7 +306,7 @@ class AgentTeamEngineTest(unittest.TestCase):
                 expected = "AGENT_PERMISSION_PRESET_" + PRESETS[permission] if permission else None
                 assert preset == expected, (preset, expected)
                 if permission:
-                    assert cfg["planModel"] == "MODEL_TEST"
+                    assert cfg["planModel"] in ("MODEL_TEST", "MODEL_HIGH")
 
         async def run():
             transport = FakeAgyTransport()
@@ -325,6 +326,17 @@ class AgentTeamEngineTest(unittest.TestCase):
                 transport.check(FULL)
                 await live.antigravity({"op": "send", "agent": AGY, "id": created["id"], "text": "turn 2"})
                 transport.check(FULL)
+
+                # 1b. Effort-only override (omitting `model`, e.g. user kept default Neon and picked xhigh) MUST resolve to MODEL_TEST (XHigh), NOT MODEL_HIGH!
+                created_eff = await live.antigravity({
+                    "op": "create", "agent": AGY, "project": "/tmp/repo", "text": "",
+                    "options": {"effort": "xhigh", "permission": FULL},
+                })
+                await live.antigravity({
+                    "op": "send", "agent": AGY, "id": created_eff["id"], "text": "use xhigh",
+                    "options": {"effort": "xhigh", "permission": FULL},
+                })
+                self.assertEqual(transport.requests[-1]["plannerConfig"]["planModel"], "MODEL_TEST")
 
                 # 2. Full Agent Team matrix: dynamic spawn, preset worker, bound existing, add_member, delayed, Lead
                 eng = self.orch.TeamEngine(transport, "http://localhost", state={"version": 1, "webhooks": [], "teams": {}})

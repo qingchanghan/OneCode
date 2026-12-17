@@ -1159,13 +1159,17 @@ def _agy_parse_models(user_status):
     plan = ut.get("name") or (((user_status or {}).get("planStatus") or {}).get("planInfo") or {}).get("planName")
     return models, pair_to_id, id_to_pair, _friendly_plan(plan), limits
 
-def _agy_resolve_placeholder(options, pair_to_id, default_placeholder=""):
+def _agy_resolve_placeholder(options, pair_to_id, default_placeholder="", id_to_pair=None):
     if not isinstance(options, dict):
         return default_placeholder
     mod = str(options.get("model") or "").strip()
     eff = str(options.get("effort") or "").strip().lower()
     if mod.startswith("MODEL_"):
         return mod
+    # Effort-only change (e.g. keeping default Gemini 4 Neon and switching effort to xhigh):
+    # derive base model from default/inherited placeholder before looking up (model, effort)!
+    if not mod and eff and isinstance(id_to_pair, dict) and default_placeholder in id_to_pair:
+        mod = id_to_pair[default_placeholder][0] or ""
     if (mod, eff) in pair_to_id:
         return pair_to_id[(mod, eff)]
     if mod:
@@ -1459,9 +1463,9 @@ async def antigravity(req, reuse_http=False):
             opts = req.get("options") or {}
             text = (req.get("text") or "").strip()
             us = await rpc("GetUserStatus", {})
-            _, pair_to_id, _, _, _ = _agy_parse_models(us.get("userStatus"))
+            _, pair_to_id, id_to_pair, _, _ = _agy_parse_models(us.get("userStatus"))
             default_id = (((us.get("userStatus") or {}).get("cascadeModelConfigData") or {}).get("defaultOverrideModelConfig") or {}).get("modelOrAlias", {}).get("model", "")
-            placeholder = _agy_resolve_placeholder(opts, pair_to_id, default_id)
+            placeholder = _agy_resolve_placeholder(opts, pair_to_id, default_id, id_to_pair)
             start_body = {
                 "source": "CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT",
                 "trajectoryType": "CORTEX_TRAJECTORY_TYPE_CASCADE",
@@ -1748,10 +1752,10 @@ async def antigravity(req, reuse_http=False):
             if opts.get("model") or opts.get("effort") or perm:
                 try:
                     us = await rpc("GetUserStatus", {})
-                    _, pair_to_id, _, _, _ = _agy_parse_models(us.get("userStatus"))
+                    _, pair_to_id, id_to_pair, _, _ = _agy_parse_models(us.get("userStatus"))
                     default_id = (((us.get("userStatus") or {}).get("cascadeModelConfigData") or {}).get("defaultOverrideModelConfig") or {}).get("modelOrAlias", {}).get("model", "")
                     fallback_id = inherited_model or default_id
-                    placeholder = _agy_resolve_placeholder(opts, pair_to_id, fallback_id)
+                    placeholder = _agy_resolve_placeholder(opts, pair_to_id, fallback_id, id_to_pair)
                 except NativeError:
                     placeholder = inherited_model
             send_body = {"cascadeId": sid, "items": items}
