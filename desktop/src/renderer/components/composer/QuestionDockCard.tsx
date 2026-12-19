@@ -205,7 +205,7 @@ export const QuestionDockCard: React.FC<QuestionDockCardProps> = ({
           type="button"
           disabled={submitting}
           onClick={() => onSkip(batch.callId)}
-          className="px-2.5 h-7 rounded-[7px] text-[12px] hover:bg-[var(--hover)] shrink-0"
+          className="px-2.5 h-7 rounded-[7px] text-[12px] whitespace-nowrap hover:bg-[var(--hover)] shrink-0"
           style={{ color: 'var(--text-2)' }}
         >
           跳过
@@ -214,7 +214,7 @@ export const QuestionDockCard: React.FC<QuestionDockCardProps> = ({
           type="button"
           disabled={submitting || !anyAnswered}
           onClick={handlePrimary}
-          className="px-3.5 h-7 rounded-[7px] text-[12px] font-medium inline-flex items-center gap-1.5 shrink-0 disabled:opacity-35 transition-opacity"
+          className="px-3.5 h-7 rounded-[7px] text-[12px] font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-35 transition-opacity"
           style={{ background: 'var(--accent)', color: 'var(--accent-fg)' }}
         >
           {submitting && <AccentSpinner size={10.5} />}

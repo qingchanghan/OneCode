@@ -136,12 +136,23 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
   const [permOpen, setPermOpen] = useState(false)
   const [attachMenuOpen, setAttachMenuOpen] = useState(false)
   const [mdMenuOpen, setMdMenuOpen] = useState(false)
+  const [popAlign, setPopAlign] = useState<'left' | 'right'>('left')
   const [zoomedImg, setZoomedImg] = useState<DraftImage | null>(null)
   const [dismissedQIds, setDismissedQIds] = useState<Set<string>>(new Set())
   const [answeringQ, setAnsweringQ] = useState(false)
   const [tourQuestion, setTourQuestion] = useState<PendingQuestionBatch | null>(null)
 
   const popRef = useRef<HTMLDivElement>(null)
+
+  const pickPopoverAlign = (triggerEl: HTMLElement, menuWidth = 256): 'left' | 'right' => {
+    const bar = popRef.current
+    if (!bar) return 'left'
+    const barRect = bar.getBoundingClientRect()
+    const btnRect = triggerEl.getBoundingClientRect()
+    const spaceRight = barRect.right - btnRect.left
+    const spaceLeft = btnRect.right - barRect.left
+    return spaceRight < menuWidth && spaceLeft > spaceRight ? 'right' : 'left'
+  }
 
   useEffect(() => {
     const close = (e: MouseEvent): void => {
@@ -709,9 +720,9 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
             )}
 
             {/* Bottom composer toolbar */}
-            <div className="flex items-center gap-1.5 relative">
+            <div className="flex flex-wrap items-center gap-x-1 gap-y-1.5 relative">
               {owner?.connected && (
-                <div className="relative">
+                <div className="relative shrink-0">
                   <button
                     onClick={() => {
                       if (mobile) {
@@ -720,16 +731,17 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
                         setEffortOpen(false)
                         setTierOpen(false)
                         setPermOpen(false)
+                        setMdMenuOpen(false)
                       } else {
                         void chooseFiles()
                       }
                     }}
                     disabled={sending}
                     title="上传文件或图片（也可直接 ⌘V 粘贴或拖入）"
-                    className="w-7 h-7 rounded-[7px] flex items-center justify-center hover:bg-[var(--hover)]"
+                    className="w-7 h-7 shrink-0 rounded-[7px] flex items-center justify-center hover:bg-[var(--hover)]"
                     style={{ color: 'var(--text-2)' }}
                   >
-                    <Plus size={15} />
+                    <Plus size={15} className="shrink-0" />
                   </button>
                   {mobile && attachMenuOpen && (
                     <div
@@ -745,9 +757,9 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
                           setAttachMenuOpen(false)
                           void chooseImages()
                         }}
-                        className="w-full px-2.5 py-2 rounded-[8px] flex items-center gap-2 hover:bg-[var(--hover)]"
+                        className="w-full px-2.5 py-2 rounded-[8px] flex items-center gap-2 whitespace-nowrap hover:bg-[var(--hover)]"
                       >
-                        <ImageIcon size={14} style={{ color: 'var(--accent)' }} />
+                        <ImageIcon size={14} className="shrink-0" style={{ color: 'var(--accent)' }} />
                         <span>选择照片</span>
                       </button>
                       <button
@@ -755,9 +767,9 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
                           setAttachMenuOpen(false)
                           void chooseFiles()
                         }}
-                        className="w-full px-2.5 py-2 rounded-[8px] flex items-center gap-2 hover:bg-[var(--hover)]"
+                        className="w-full px-2.5 py-2 rounded-[8px] flex items-center gap-2 whitespace-nowrap hover:bg-[var(--hover)]"
                       >
-                        <Paperclip size={14} style={{ color: 'var(--accent)' }} />
+                        <Paperclip size={14} className="shrink-0" style={{ color: 'var(--accent)' }} />
                         <span>选择文件</span>
                       </button>
                     </div>
@@ -766,18 +778,20 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
               )}
               {owner?.connected && canSteerSession(session) && (
                 <>
-
                   {/* Model picker */}
                   {info && info.models.length > 0 && (
-                    <div className="relative">
+                    <div className="relative shrink-0 max-w-full">
                       <button
                         disabled={owner.running}
-                        onClick={() => {
+                        onClick={(e) => {
                           const opening = !modelOpen
+                          if (opening) setPopAlign(pickPopoverAlign(e.currentTarget, 248))
                           setModelOpen(opening)
                           setEffortOpen(false)
                           setTierOpen(false)
                           setPermOpen(false)
+                          setAttachMenuOpen(false)
+                          setMdMenuOpen(false)
                           if (opening) {
                             void window.onecode
                               .getInfo({ host: session.host, agent: session.agent, id: session.id })
@@ -785,15 +799,17 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
                               .catch(() => {})
                           }
                         }}
-                        className="h-7 px-2 rounded-[7px] inline-flex items-center gap-1 text-[12px] hover:bg-[var(--hover)] disabled:opacity-50"
+                        className="h-7 px-2 rounded-[7px] inline-flex items-center gap-1 text-[12px] whitespace-nowrap shrink-0 max-w-[168px] hover:bg-[var(--hover)] disabled:opacity-50"
                         style={{ color: 'var(--text-2)' }}
                       >
-                        <span className="max-w-[140px] truncate">{activeModel?.label || info.model || '模型'}</span>
-                        <ChevronDown size={11} />
+                        <span className="max-w-[128px] sm:max-w-[140px] truncate">
+                          {activeModel?.label || info.model || '模型'}
+                        </span>
+                        <ChevronDown size={11} className="shrink-0" />
                       </button>
                       {modelOpen && (
                         <div
-                          className="absolute left-0 bottom-9 w-[240px] max-h-[300px] overflow-y-auto rounded-[10px] p-1.5 border z-50 text-[12px]"
+                          className={`absolute ${popAlign === 'right' ? 'right-0' : 'left-0'} bottom-9 w-[240px] max-w-[calc(100vw-36px)] max-h-[300px] overflow-y-auto rounded-[10px] p-1.5 border z-50 text-[12px]`}
                           style={{
                             background: 'var(--raised)',
                             borderColor: 'var(--border-strong)',
@@ -824,7 +840,7 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
                                     {m.model}
                                   </div>
                                 </div>
-                                {selected && <span style={{ color: 'var(--accent)' }}>✓</span>}
+                                {selected && <span className="shrink-0" style={{ color: 'var(--accent)' }}>✓</span>}
                               </button>
                             )
                           })}
@@ -835,25 +851,28 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
 
                   {/* Effort picker */}
                   {activeModel && activeModel.efforts.length > 0 && (
-                    <div className="relative">
+                    <div className="relative shrink-0">
                       <button
                         disabled={owner.running}
-                        onClick={() => {
+                        onClick={(e) => {
+                          if (!effortOpen) setPopAlign(pickPopoverAlign(e.currentTarget, 152))
                           setEffortOpen((v) => !v)
                           setModelOpen(false)
                           setTierOpen(false)
                           setPermOpen(false)
+                          setAttachMenuOpen(false)
+                          setMdMenuOpen(false)
                         }}
-                        className="h-7 px-2 rounded-[7px] inline-flex items-center gap-1 text-[12px] hover:bg-[var(--hover)] disabled:opacity-50"
+                        className="h-7 px-2 rounded-[7px] inline-flex items-center gap-1 text-[12px] whitespace-nowrap shrink-0 hover:bg-[var(--hover)] disabled:opacity-50"
                         style={{ color: 'var(--text-2)' }}
                       >
-                        <Gauge size={12} />
+                        <Gauge size={12} className="shrink-0" />
                         <span>{effortLabel(currentEffort) || '强度'}</span>
-                        <ChevronDown size={11} />
+                        <ChevronDown size={11} className="shrink-0" />
                       </button>
                       {effortOpen && (
                         <div
-                          className="absolute left-0 bottom-9 w-[140px] rounded-[10px] p-1 border z-50 text-[12px]"
+                          className={`absolute ${popAlign === 'right' ? 'right-0' : 'left-0'} bottom-9 w-[140px] max-w-[calc(100vw-36px)] rounded-[10px] p-1 border z-50 text-[12px]`}
                           style={{
                             background: 'var(--raised)',
                             borderColor: 'var(--border-strong)',
@@ -867,10 +886,10 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
                                 setOptions({ ...options, effort: eff })
                                 setEffortOpen(false)
                               }}
-                              className="w-full px-2.5 py-1.5 rounded-[6px] flex items-center justify-between hover:bg-[var(--hover)]"
+                              className="w-full px-2.5 py-1.5 rounded-[6px] flex items-center justify-between whitespace-nowrap hover:bg-[var(--hover)]"
                             >
                               <span>{effortLabel(eff)}</span>
-                              {currentEffort === eff && <span style={{ color: 'var(--accent)' }}>✓</span>}
+                              {currentEffort === eff && <span className="shrink-0" style={{ color: 'var(--accent)' }}>✓</span>}
                             </button>
                           ))}
                         </div>
@@ -880,29 +899,32 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
 
                   {/* Codex Speed / Service Tier picker (标准 / 快速 / 超快) */}
                   {availableTiers.length > 0 && (
-                    <div className="relative">
+                    <div className="relative shrink-0">
                       <button
                         disabled={owner.running}
-                        onClick={() => {
+                        onClick={(e) => {
+                          if (!tierOpen) setPopAlign(pickPopoverAlign(e.currentTarget, 256))
                           setTierOpen((v) => !v)
                           setModelOpen(false)
                           setEffortOpen(false)
                           setPermOpen(false)
+                          setAttachMenuOpen(false)
+                          setMdMenuOpen(false)
                         }}
                         title="切换模型响应速度（标准 / 快速 / 超快）"
-                        className="h-7 px-2 rounded-[7px] inline-flex items-center gap-1 text-[12px] font-medium hover:bg-[var(--hover)] disabled:opacity-50 transition-colors"
+                        className="h-7 px-2 rounded-[7px] inline-flex items-center gap-1 text-[12px] font-medium whitespace-nowrap shrink-0 hover:bg-[var(--hover)] disabled:opacity-50 transition-colors"
                         style={{
                           color: isFastTier ? 'var(--accent)' : 'var(--text-2)',
                           background: isFastTier ? 'var(--accent-soft)' : undefined
                         }}
                       >
-                        <Zap size={12} fill={isFastTier ? 'currentColor' : 'none'} />
+                        <Zap size={12} className="shrink-0" fill={isFastTier ? 'currentColor' : 'none'} />
                         <span>{speedTierMeta(currentTier).label}</span>
-                        <ChevronDown size={11} />
+                        <ChevronDown size={11} className="shrink-0" />
                       </button>
                       {tierOpen && (
                         <div
-                          className="absolute left-0 bottom-9 w-[248px] rounded-[11px] p-1.5 border z-50 text-[12px]"
+                          className={`absolute ${popAlign === 'right' ? 'right-0' : 'left-0'} bottom-9 w-[240px] sm:w-[248px] max-w-[calc(100vw-36px)] rounded-[11px] p-1.5 border z-50 text-[12px]`}
                           style={{
                             background: 'var(--raised)',
                             borderColor: 'var(--border-strong)',
@@ -945,17 +967,20 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
 
                   {/* Session Permission Mode picker (完全访问 / 工作区内修改 / 仅可查看 / 自动审查) */}
                   {supportsPermissionPicker && info && (
-                    <div className="relative">
+                    <div className="relative shrink-0">
                       <button
                         disabled={owner.running}
-                        onClick={() => {
+                        onClick={(e) => {
+                          if (!permOpen) setPopAlign(pickPopoverAlign(e.currentTarget, 256))
                           setPermOpen((v) => !v)
                           setModelOpen(false)
                           setEffortOpen(false)
                           setTierOpen(false)
+                          setAttachMenuOpen(false)
+                          setMdMenuOpen(false)
                         }}
                         title="查看或切换当前会话的权限模式（下条消息生效）"
-                        className="h-7 px-2 rounded-[7px] inline-flex items-center gap-1 text-[12px] font-medium hover:bg-[var(--hover)] disabled:opacity-50 transition-colors"
+                        className="h-7 px-2 rounded-[7px] inline-flex items-center gap-1 text-[12px] font-medium whitespace-nowrap shrink-0 hover:bg-[var(--hover)] disabled:opacity-50 transition-colors"
                         style={{
                           color:
                             currentPermission === 'danger-full-access'
@@ -971,13 +996,13 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
                                 : undefined
                         }}
                       >
-                        <Shield size={12} />
+                        <Shield size={12} className="shrink-0" />
                         <span>{activePermMeta?.short || '权限'}</span>
-                        <ChevronDown size={11} />
+                        <ChevronDown size={11} className="shrink-0" />
                       </button>
                       {permOpen && (
                         <div
-                          className="absolute left-0 bottom-9 w-[248px] rounded-[11px] p-1.5 border z-50 text-[12px]"
+                          className={`absolute ${popAlign === 'right' ? 'right-0' : 'left-0'} bottom-9 w-[240px] sm:w-[248px] max-w-[calc(100vw-36px)] rounded-[11px] p-1.5 border z-50 text-[12px]`}
                           style={{
                             background: 'var(--raised)',
                             borderColor: 'var(--border-strong)',
@@ -1024,114 +1049,122 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
                 </>
               )}
 
-              {/* Markdown format menu */}
-              <div className="relative">
-                <button
-                  onClick={() => setMdMenuOpen((v) => !v)}
-                  title="Markdown 格式（⌘B/⌘I/⌘E/⇧⌘C/⌘K/⇧⌘P）"
-                  className="h-6 px-1.5 rounded-[6px] font-mono text-[10.5px] font-semibold hover:bg-[var(--hover)]"
-                  style={{ background: 'var(--subtle)', color: 'var(--text-2)' }}
-                >
-                  M↓
-                </button>
-                {mdMenuOpen && (
-                  <div
-                    className="absolute left-0 bottom-8 w-[170px] rounded-[10px] p-1 border z-50 text-[12px]"
+              {/* Right action group: Markdown menu + Preview + Stop / Queue / Send */}
+              <div className="ml-auto flex items-center gap-1.5 shrink-0">
+                {/* Markdown format menu */}
+                <div className="relative shrink-0">
+                  <button
+                    onClick={() => {
+                      setMdMenuOpen((v) => !v)
+                      setModelOpen(false)
+                      setEffortOpen(false)
+                      setTierOpen(false)
+                      setPermOpen(false)
+                      setAttachMenuOpen(false)
+                    }}
+                    title="Markdown 格式（⌘B/⌘I/⌘E/⇧⌘C/⌘K/⇧⌘P）"
+                    className="h-6 px-1.5 rounded-[6px] font-mono text-[10.5px] font-semibold whitespace-nowrap shrink-0 hover:bg-[var(--hover)]"
+                    style={{ background: 'var(--subtle)', color: 'var(--text-2)' }}
+                  >
+                    M↓
+                  </button>
+                  {mdMenuOpen && (
+                    <div
+                      className="absolute right-0 bottom-8 w-[170px] max-w-[calc(100vw-36px)] rounded-[10px] p-1 border z-50 text-[12px]"
+                      style={{
+                        background: 'var(--raised)',
+                        borderColor: 'var(--border-strong)',
+                        boxShadow: 'var(--shadow-float)'
+                      }}
+                    >
+                      {(
+                        [
+                          ['bold', '加粗', '⌘B'],
+                          ['italic', '斜体', '⌘I'],
+                          ['code', '行内代码', '⌘E'],
+                          ['codeBlock', '代码块', '⇧⌘C'],
+                          ['link', '链接', '⌘K'],
+                          ['bullet', '无序列表', ''],
+                          ['quote', '引用块', ''],
+                          ['table', '插入表格', '']
+                        ] as Array<[MarkdownFormatOp, string, string]>
+                      ).map(([op, label, shortcut]) => (
+                        <button
+                          key={op}
+                          onClick={() => applyFormat(op)}
+                          className="w-full px-2.5 py-1.5 rounded-[6px] flex items-center justify-between whitespace-nowrap hover:bg-[var(--hover)]"
+                        >
+                          <span>{label}</span>
+                          {shortcut && <span style={{ color: 'var(--text-3)' }}>{shortcut}</span>}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {(hasText || previewing) && (
+                  <button
+                    onClick={() => setPreviewing((v) => !v)}
+                    className="h-6 px-2 rounded-[6px] inline-flex items-center gap-1 text-[11.5px] font-medium whitespace-nowrap shrink-0 hover:bg-[var(--hover)]"
                     style={{
-                      background: 'var(--raised)',
-                      borderColor: 'var(--border-strong)',
-                      boxShadow: 'var(--shadow-float)'
+                      color: previewing ? 'var(--accent)' : 'var(--text-2)',
+                      background: previewing ? 'var(--accent-soft)' : undefined
                     }}
                   >
-                    {(
-                      [
-                        ['bold', '加粗', '⌘B'],
-                        ['italic', '斜体', '⌘I'],
-                        ['code', '行内代码', '⌘E'],
-                        ['codeBlock', '代码块', '⇧⌘C'],
-                        ['link', '链接', '⌘K'],
-                        ['bullet', '无序列表', ''],
-                        ['quote', '引用块', ''],
-                        ['table', '插入表格', '']
-                      ] as Array<[MarkdownFormatOp, string, string]>
-                    ).map(([op, label, shortcut]) => (
-                      <button
-                        key={op}
-                        onClick={() => applyFormat(op)}
-                        className="w-full px-2.5 py-1.5 rounded-[6px] flex items-center justify-between hover:bg-[var(--hover)]"
-                      >
-                        <span>{label}</span>
-                        {shortcut && <span style={{ color: 'var(--text-3)' }}>{shortcut}</span>}
-                      </button>
-                    ))}
-                  </div>
+                    {previewing ? <Pencil size={11} className="shrink-0" /> : <Eye size={11} className="shrink-0" />}
+                    <span>{previewing ? '编辑' : '预览'}</span>
+                  </button>
+                )}
+
+                {owner?.running && owner.connected && (
+                  <button
+                    onClick={() => void interrupt()}
+                    disabled={stopping}
+                    title="停止当前轮（⌘.）"
+                    className="w-7 h-7 shrink-0 rounded-full flex items-center justify-center transition-colors"
+                    style={{
+                      background: !canSend ? 'var(--accent)' : 'transparent',
+                      color: !canSend ? 'var(--accent-fg)' : 'var(--text-1)',
+                      border: canSend ? '1px solid var(--border-strong)' : 'none'
+                    }}
+                  >
+                    {stopping ? <AccentSpinner size={11} /> : <Square size={10} fill="currentColor" />}
+                  </button>
+                )}
+
+                {owner?.running && session.agent === 'DeepSeek Harness' && (
+                  <button
+                    disabled={!canSend}
+                    onClick={() => void sendMessage('send')}
+                    title="不打断当前轮，在它结束后发送"
+                    className="px-2 h-7 shrink-0 whitespace-nowrap rounded-[7px] text-[12px] hover:bg-[var(--hover)] disabled:opacity-40"
+                    style={{ color: 'var(--text-2)' }}
+                  >
+                    排到下一轮
+                  </button>
+                )}
+
+                {!(owner?.running && owner.connected && !canSend) && (
+                  <button
+                    disabled={!canSend}
+                    onClick={() => void sendMessage(operation)}
+                    title={operation === 'steer' ? '引导当前轮' : '发送（Return）'}
+                    className="w-7 h-7 shrink-0 rounded-full flex items-center justify-center transition-all disabled:opacity-35"
+                    style={{
+                      background: canSend ? 'var(--accent)' : 'var(--subtle)',
+                      color: canSend ? 'var(--accent-fg)' : 'var(--text-3)'
+                    }}
+                  >
+                    {sending ? (
+                      <AccentSpinner size={11} />
+                    ) : operation === 'steer' ? (
+                      <CornerDownRight size={13} />
+                    ) : (
+                      <ArrowUp size={14} />
+                    )}
+                  </button>
                 )}
               </div>
-
-              {(hasText || previewing) && (
-                <button
-                  onClick={() => setPreviewing((v) => !v)}
-                  className="h-6 px-2 rounded-[6px] inline-flex items-center gap-1 text-[11.5px] font-medium hover:bg-[var(--hover)]"
-                  style={{
-                    color: previewing ? 'var(--accent)' : 'var(--text-2)',
-                    background: previewing ? 'var(--accent-soft)' : undefined
-                  }}
-                >
-                  {previewing ? <Pencil size={11} /> : <Eye size={11} />}
-                  <span>{previewing ? '编辑' : '预览'}</span>
-                </button>
-              )}
-
-              <div className="flex-1" />
-
-              {owner?.running && owner.connected && (
-                <button
-                  onClick={() => void interrupt()}
-                  disabled={stopping}
-                  title="停止当前轮（⌘.）"
-                  className="w-7 h-7 shrink-0 rounded-full flex items-center justify-center transition-colors"
-                  style={{
-                    background: !canSend ? 'var(--accent)' : 'transparent',
-                    color: !canSend ? 'var(--accent-fg)' : 'var(--text-1)',
-                    border: canSend ? '1px solid var(--border-strong)' : 'none'
-                  }}
-                >
-                  {stopping ? <AccentSpinner size={11} /> : <Square size={10} fill="currentColor" />}
-                </button>
-              )}
-
-              {owner?.running && session.agent === 'DeepSeek Harness' && (
-                <button
-                  disabled={!canSend}
-                  onClick={() => void sendMessage('send')}
-                  title="不打断当前轮，在它结束后发送"
-                  className="px-2 h-7 shrink-0 whitespace-nowrap rounded-[7px] text-[12px] hover:bg-[var(--hover)] disabled:opacity-40"
-                  style={{ color: 'var(--text-2)' }}
-                >
-                  排到下一轮
-                </button>
-              )}
-
-              {!(owner?.running && owner.connected && !canSend) && (
-                <button
-                  disabled={!canSend}
-                  onClick={() => void sendMessage(operation)}
-                  title={operation === 'steer' ? '引导当前轮' : '发送（Return）'}
-                  className="w-7 h-7 shrink-0 rounded-full flex items-center justify-center transition-all disabled:opacity-35"
-                  style={{
-                    background: canSend ? 'var(--accent)' : 'var(--subtle)',
-                    color: canSend ? 'var(--accent-fg)' : 'var(--text-3)'
-                  }}
-                >
-                  {sending ? (
-                    <AccentSpinner size={11} />
-                  ) : operation === 'steer' ? (
-                    <CornerDownRight size={13} />
-                  ) : (
-                    <ArrowUp size={14} />
-                  )}
-                </button>
-              )}
             </div>
           </div>
         ) : (

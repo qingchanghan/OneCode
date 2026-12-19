@@ -528,13 +528,13 @@ export const NewChatPage: React.FC<{ mobile?: boolean }> = ({ mobile = false }) 
                   <button
                     key={h}
                     onClick={() => switchHost(h)}
-                    className="h-8 px-3 rounded-full border inline-flex items-center gap-1.5 text-[12.5px] transition-all"
+                    className="h-8 px-3 rounded-full border inline-flex items-center gap-1.5 text-[12.5px] whitespace-nowrap shrink-0 transition-all"
                     style={{
                       background: selected ? 'var(--selected)' : 'var(--raised)',
                       borderColor: selected ? 'var(--accent)' : 'var(--border)'
                     }}
                   >
-                    <span className="w-1.5 h-1.5 rounded-full" style={{ background: isUp ? 'var(--ok)' : 'var(--text-3)' }} />
+                    <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ background: isUp ? 'var(--ok)' : 'var(--text-3)' }} />
                     <span>{machineLabel(h)}</span>
                   </button>
                 )
@@ -552,18 +552,18 @@ export const NewChatPage: React.FC<{ mobile?: boolean }> = ({ mobile = false }) 
               <div className="flex flex-wrap items-center gap-2">
                 {/* Permission Mode (defaults to Full Access / 完全权限) */}
                 <div
-                  className="h-8 px-2.5 rounded-[8px] border inline-flex items-center gap-1.5 text-[12.5px]"
+                  className="h-8 px-2.5 rounded-[8px] border inline-flex items-center gap-1.5 text-[12.5px] whitespace-nowrap shrink-0 max-w-full"
                   style={{
                     background: selectedPermission === 'danger-full-access' ? 'var(--warn-soft, rgba(233,163,76,0.14))' : 'var(--raised)',
                     borderColor: selectedPermission === 'danger-full-access' ? 'color-mix(in srgb, var(--warn) 45%, transparent)' : 'var(--border-strong)',
                     color: selectedPermission === 'danger-full-access' ? 'var(--warn)' : 'var(--text-1)'
                   }}
                 >
-                  <Shield size={12} />
+                  <Shield size={12} className="shrink-0" />
                   <select
                     value={selectedPermission}
                     onChange={(e) => setSelectedPermission(e.target.value as typeof selectedPermission)}
-                    className="bg-transparent font-medium outline-none"
+                    className="bg-transparent font-medium outline-none min-w-0"
                   >
                     <option value="danger-full-access">
                       {draft.agent === 'DeepSeek Harness' ? '完全权限（默认）' : '完全访问（默认）'}
@@ -578,10 +578,10 @@ export const NewChatPage: React.FC<{ mobile?: boolean }> = ({ mobile = false }) 
                   <>
                     {/* Model */}
                     <div
-                      className="h-8 px-2.5 rounded-[8px] border inline-flex items-center gap-1.5 text-[12.5px]"
+                      className="h-8 px-2.5 rounded-[8px] border inline-flex items-center gap-1.5 text-[12.5px] whitespace-nowrap shrink-0 max-w-full"
                       style={{ background: 'var(--raised)', borderColor: 'var(--border-strong)' }}
                     >
-                      <span className="text-[11px]" style={{ color: 'var(--text-3)' }}>模型</span>
+                      <span className="text-[11px] whitespace-nowrap shrink-0" style={{ color: 'var(--text-3)' }}>模型</span>
                       <select
                         value={activeModel ? `${activeModel.provider || ''}\u001f${activeModel.model}` : ''}
                         onChange={(e) => {
@@ -592,7 +592,7 @@ export const NewChatPage: React.FC<{ mobile?: boolean }> = ({ mobile = false }) 
                           if (m && selectedEffort && !m.efforts.includes(selectedEffort)) setSelectedEffort('')
                           if (m && selectedTier && selectedTier !== '__standard' && !m.tiers.includes(selectedTier)) setSelectedTier('')
                         }}
-                        className="bg-transparent font-medium outline-none max-w-[200px]"
+                        className="bg-transparent font-medium outline-none min-w-0 max-w-[180px] sm:max-w-[200px]"
                       >
                         {catalog.models.map((m) => (
                           <option key={`${m.provider || ''}/${m.model}`} value={`${m.provider || ''}\u001f${m.model}`}>
@@ -605,10 +605,10 @@ export const NewChatPage: React.FC<{ mobile?: boolean }> = ({ mobile = false }) 
                     {/* Reasoning Effort */}
                     {activeModel && activeModel.efforts.length > 0 && (
                       <div
-                        className="h-8 px-2.5 rounded-[8px] border inline-flex items-center gap-1.5 text-[12.5px]"
+                        className="h-8 px-2.5 rounded-[8px] border inline-flex items-center gap-1.5 text-[12.5px] whitespace-nowrap shrink-0"
                         style={{ background: 'var(--raised)', borderColor: 'var(--border-strong)' }}
                       >
-                        <Gauge size={12} style={{ color: 'var(--text-3)' }} />
+                        <Gauge size={12} className="shrink-0" style={{ color: 'var(--text-3)' }} />
                         <select
                           value={effectiveEffort}
                           onChange={(e) => setSelectedEffort(e.target.value)}
@@ -626,14 +626,14 @@ export const NewChatPage: React.FC<{ mobile?: boolean }> = ({ mobile = false }) 
                     {/* Codex Speed Tier (标准 / 快速 / 超快) */}
                     {availableTiers.length > 0 && (
                       <div
-                        className="h-8 px-2.5 rounded-[8px] border inline-flex items-center gap-1.5 text-[12.5px]"
+                        className="h-8 px-2.5 rounded-[8px] border inline-flex items-center gap-1.5 text-[12.5px] whitespace-nowrap shrink-0"
                         style={{
                           background: effectiveTier !== '__standard' ? 'var(--accent-soft)' : 'var(--raised)',
                           borderColor: effectiveTier !== '__standard' ? 'var(--accent)' : 'var(--border-strong)',
                           color: effectiveTier !== '__standard' ? 'var(--accent)' : 'var(--text-1)'
                         }}
                       >
-                        <Zap size={12} fill={effectiveTier !== '__standard' ? 'currentColor' : 'none'} />
+                        <Zap size={12} className="shrink-0" fill={effectiveTier !== '__standard' ? 'currentColor' : 'none'} />
                         <select
                           value={effectiveTier}
                           onChange={(e) => setSelectedTier(e.target.value)}
@@ -651,7 +651,7 @@ export const NewChatPage: React.FC<{ mobile?: boolean }> = ({ mobile = false }) 
                 )}
                 {!loadingCatalog && (!catalog || catalog.models.length === 0) && (
                   <div
-                    className="h-8 px-2.5 rounded-[8px] border inline-flex items-center gap-2 text-[12px]"
+                    className="min-h-8 px-2.5 py-1.5 rounded-[8px] border inline-flex flex-wrap items-center gap-2 text-[12px]"
                     style={{ background: 'var(--subtle)', borderColor: 'var(--border)', color: 'var(--text-2)' }}
                   >
                     <span>
@@ -663,7 +663,7 @@ export const NewChatPage: React.FC<{ mobile?: boolean }> = ({ mobile = false }) 
                     <button
                       type="button"
                       onClick={() => setCatalogTick((t) => t + 1)}
-                      className="px-2 h-5 rounded-[5px] text-[11px] font-medium hover:bg-[var(--hover)]"
+                      className="px-2 h-5 rounded-[5px] text-[11px] font-medium whitespace-nowrap shrink-0 hover:bg-[var(--hover)]"
                       style={{ background: 'var(--raised)', color: 'var(--accent)' }}
                     >
                       重新检测
@@ -683,7 +683,7 @@ export const NewChatPage: React.FC<{ mobile?: boolean }> = ({ mobile = false }) 
               className="h-9 px-3 rounded-[9px] border flex items-center gap-2"
               style={{ background: 'var(--raised)', borderColor: 'var(--border-strong)' }}
             >
-              <Folder size={14} style={{ color: 'var(--text-3)' }} />
+              <Folder size={14} className="shrink-0" style={{ color: 'var(--text-3)' }} />
               <input
                 value={localProject}
                 onCompositionStart={() => {
@@ -702,11 +702,11 @@ export const NewChatPage: React.FC<{ mobile?: boolean }> = ({ mobile = false }) 
                 }}
                 onBlur={() => persistDraftNow({ project: localProject })}
                 placeholder="绝对路径，或 ~/ 开头的路径"
-                className="flex-1 bg-transparent outline-none font-mono text-[12.5px]"
+                className="flex-1 min-w-0 bg-transparent outline-none font-mono text-[12.5px]"
               />
               <button
                 onClick={() => void chooseFolder()}
-                className="px-2.5 h-6 rounded-[6px] border text-[11.5px] hover:bg-[var(--hover)]"
+                className="px-2.5 h-6 rounded-[6px] border text-[11.5px] whitespace-nowrap shrink-0 hover:bg-[var(--hover)]"
                 style={{ borderColor: 'var(--border-strong)' }}
               >
                 浏览…
@@ -750,7 +750,7 @@ export const NewChatPage: React.FC<{ mobile?: boolean }> = ({ mobile = false }) 
               <div className="text-[12px] font-semibold" style={{ color: 'var(--text-2)' }}>
                 {needsMessage ? '首条消息' : '首条消息（可选）'}
               </div>
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-center gap-1.5 shrink-0">
                 {mobile && !needsMessage && (
                   <button
                     type="button"
@@ -760,10 +760,10 @@ export const NewChatPage: React.FC<{ mobile?: boolean }> = ({ mobile = false }) 
                         if (imgs.length) applyPicked({ images: imgs, files: [], skipped: [] })
                       })
                     }
-                    className="h-6 px-2 rounded-[6px] border inline-flex items-center gap-1 text-[11px] hover:bg-[var(--hover)]"
+                    className="h-6 px-2 rounded-[6px] border inline-flex items-center gap-1 text-[11px] whitespace-nowrap shrink-0 hover:bg-[var(--hover)]"
                     style={{ borderColor: 'var(--border-strong)', color: 'var(--text-2)' }}
                   >
-                    <ImageIcon size={11.5} />
+                    <ImageIcon size={11.5} className="shrink-0" />
                     <span>照片</span>
                   </button>
                 )}
@@ -772,10 +772,10 @@ export const NewChatPage: React.FC<{ mobile?: boolean }> = ({ mobile = false }) 
                   disabled={busy}
                   onClick={() => void window.onecode.pickFiles().then(applyPicked)}
                   title="添加文件或图片（也可直接 ⌘V 粘贴或拖入）"
-                  className="h-6 px-2 rounded-[6px] border inline-flex items-center gap-1 text-[11px] hover:bg-[var(--hover)]"
+                  className="h-6 px-2 rounded-[6px] border inline-flex items-center gap-1 text-[11px] whitespace-nowrap shrink-0 hover:bg-[var(--hover)]"
                   style={{ borderColor: 'var(--border-strong)', color: 'var(--text-2)' }}
                 >
-                  <Paperclip size={11.5} />
+                  <Paperclip size={11.5} className="shrink-0" />
                   <span>{mobile ? '文件' : '添加图片 / 文件'}</span>
                 </button>
               </div>
@@ -920,23 +920,29 @@ export const NewChatPage: React.FC<{ mobile?: boolean }> = ({ mobile = false }) 
           )}
 
           {/* Full target summary + submit */}
-          <div className="pt-1 flex items-center gap-3">
-            <div className="flex-1 min-w-0 flex items-center gap-1.5 text-[11.5px] font-mono truncate" style={{ color: 'var(--text-3)' }} title={localProject}>
+          <div className="pt-1 flex flex-wrap items-center gap-x-3 gap-y-2">
+            <div className="flex-1 min-w-[160px] flex items-center gap-1.5 text-[11.5px] font-mono truncate" style={{ color: 'var(--text-3)' }} title={localProject}>
               <Target size={12} className="shrink-0" />
               <span className="truncate">执行目标：{targetSummary}</span>
             </div>
-            <button onClick={closeNewChat} className="px-3.5 h-9 rounded-[8px] border text-[13px]" style={{ borderColor: 'var(--border-strong)' }}>
-              返回
-            </button>
-            <button
-              disabled={!canCreate}
-              onClick={() => void create()}
-              className="px-4 h-9 rounded-[8px] text-[13px] font-medium inline-flex items-center gap-2 disabled:opacity-40"
-              style={{ background: 'var(--accent)', color: 'var(--accent-fg)' }}
-            >
-              {busy && <AccentSpinner size={12} />}
-              <span>{hasMessage ? '创建并发送' : '创建会话'}</span>
-            </button>
+            <div className="ml-auto flex items-center gap-2 shrink-0">
+              <button
+                onClick={closeNewChat}
+                className="px-3.5 h-9 rounded-[8px] border text-[13px] whitespace-nowrap shrink-0"
+                style={{ borderColor: 'var(--border-strong)' }}
+              >
+                返回
+              </button>
+              <button
+                disabled={!canCreate}
+                onClick={() => void create()}
+                className="px-4 h-9 rounded-[8px] text-[13px] font-medium inline-flex items-center gap-2 whitespace-nowrap shrink-0 disabled:opacity-40"
+                style={{ background: 'var(--accent)', color: 'var(--accent-fg)' }}
+              >
+                {busy && <AccentSpinner size={12} />}
+                <span>{hasMessage ? '创建并发送' : '创建会话'}</span>
+              </button>
+            </div>
           </div>
         </div>
       </div>

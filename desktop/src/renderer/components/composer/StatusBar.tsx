@@ -125,32 +125,32 @@ export const StatusBar: React.FC<{ metrics?: SessionMetrics | null; agent: strin
       {/* DSH-style always-visible bottom summary strip: turns · TPS · tokens · cost · context */}
       <button
         onClick={() => setOpen((v) => !v)}
-        className="min-h-[22px] px-2.5 py-0.5 rounded-full inline-flex flex-wrap items-center justify-center gap-x-2.5 gap-y-0.5 text-[11.5px] hover:bg-[var(--hover)] tabular-nums transition-colors"
+        className="min-h-[22px] max-w-full px-2.5 py-0.5 rounded-full inline-flex flex-wrap items-center justify-center gap-x-2.5 gap-y-0.5 text-[11.5px] hover:bg-[var(--hover)] tabular-nums transition-colors"
         style={{ color: 'var(--text-3)' }}
       >
         {act?.turns != null && (
-          <span>
+          <span className="whitespace-nowrap shrink-0">
             {act.turns} 轮{act.steps ? ` · ${act.steps} 步` : ''}
           </span>
         )}
         {tps != null && (
-          <span>
+          <span className="whitespace-nowrap shrink-0">
             {tpsIsEstimate ? '≈' : ''}
             {Math.round(tps)} tok/s
           </span>
         )}
-        {tokens?.total != null && <span>{compactTokens(tokens.total)} tok</span>}
-        {cacheHit != null && <span>缓存命中 {fmtPercent(cacheHit)}</span>}
+        {tokens?.total != null && <span className="whitespace-nowrap shrink-0">{compactTokens(tokens.total)} tok</span>}
+        {cacheHit != null && <span className="whitespace-nowrap shrink-0">缓存命中 {fmtPercent(cacheHit)}</span>}
         {costVal != null ? (
-          <span>
+          <span className="whitespace-nowrap shrink-0">
             {hasUnpriced ? '≥ ' : ''}
             {formatCurrency(costVal, tokens?.currency)}
           </span>
         ) : isSubscription && tokens?.total != null ? (
-          <span>订阅制</span>
+          <span className="whitespace-nowrap shrink-0">订阅制</span>
         ) : null}
         {ratio != null && (
-          <span className="inline-flex items-center gap-1.5">
+          <span className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0">
             <ContextDonut ratio={ratio} size={12.5} />
             <span>
               {ctx?.source === 'composition' ? '≈' : ''}

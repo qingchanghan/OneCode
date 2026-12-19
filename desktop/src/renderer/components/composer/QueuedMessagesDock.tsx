@@ -58,7 +58,7 @@ export const QueuedMessagesDock: React.FC<QueuedMessagesDockProps> = ({
                 />
                 <button
                   onClick={() => commitEdit(item)}
-                  className="text-[11.5px] font-semibold px-1.5"
+                  className="text-[11.5px] font-semibold px-1.5 whitespace-nowrap shrink-0"
                   style={{ color: 'var(--accent)' }}
                 >
                   保存
@@ -68,7 +68,7 @@ export const QueuedMessagesDock: React.FC<QueuedMessagesDockProps> = ({
                     setEditingId(null)
                     setEditDraft('')
                   }}
-                  className="text-[11.5px] px-1"
+                  className="text-[11.5px] px-1 whitespace-nowrap shrink-0"
                   style={{ color: 'var(--text-3)' }}
                 >
                   取消
@@ -80,7 +80,7 @@ export const QueuedMessagesDock: React.FC<QueuedMessagesDockProps> = ({
                 {item.target === 'next-step' ? (
                   <span
                     title="当前步骤结束后立即注入当前轮（可在注入前编辑或删除）"
-                    className="px-1.5 py-0.5 rounded-[4px] text-[10px] font-medium shrink-0"
+                    className="px-1.5 py-0.5 rounded-[4px] text-[10px] font-medium whitespace-nowrap shrink-0"
                     style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
                   >
                     引导当前轮
@@ -88,7 +88,7 @@ export const QueuedMessagesDock: React.FC<QueuedMessagesDockProps> = ({
                 ) : (
                   <span
                     title="等待当前整轮结束后发送（点右侧 ↑ 可立即转为引导当前轮）"
-                    className="px-1.5 py-0.5 rounded-[4px] text-[10px] font-medium shrink-0"
+                    className="px-1.5 py-0.5 rounded-[4px] text-[10px] font-medium whitespace-nowrap shrink-0"
                     style={{ background: 'var(--subtle)', color: 'var(--text-3)' }}
                   >
                     排到下一轮
