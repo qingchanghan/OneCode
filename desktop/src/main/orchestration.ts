@@ -215,9 +215,13 @@ export class TeamManager {
     host: string,
     teamId: string,
     parentKey: string | null,
-    member: { alias: string; agent: string; project?: string; sessionId?: string; options?: Record<string, string> }
+    member: { alias: string; role?: string; agent: string; project?: string; sessionId?: string; options?: Record<string, string> }
   ): Promise<AgentTeam> {
     return this.callHostAdmin<AgentTeam>(host, 'addMember', { teamId, parentKey, member }, 120_000)
+  }
+
+  async updateMember(host: string, teamId: string, sessionKey: string, role: string): Promise<AgentTeam> {
+    return this.callHostAdmin<AgentTeam>(host, 'updateMember', { teamId, sessionKey, role }, 20_000)
   }
 
   async removeMember(host: string, teamId: string, sessionKey: string): Promise<AgentTeam> {

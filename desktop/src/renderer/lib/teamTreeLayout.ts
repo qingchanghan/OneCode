@@ -29,6 +29,8 @@ export interface TreeLayoutOptions {
   padY?: number
 }
 
+export const COMPACT_ROLE_NODE_HEIGHT = 40
+
 /**
  * Default inline compact preset:
  * 3-level width = 10*2 + 74 + 20 + 138 + 20 + 138 = 410px (fits typical 420-680px split pane with zero horizontal scroll).
@@ -43,11 +45,11 @@ export const COMPACT_LAYOUT_PRESET: Required<TreeLayoutOptions> = {
   padY: 8
 }
 
-/** Spacious overlay preset for 12-25+ node inspection with project + latest dispatch preview. */
+/** Spacious overlay preset for 12-25+ node inspection with role + project/latest dispatch preview. */
 export const OVERLAY_LAYOUT_PRESET: Required<TreeLayoutOptions> = {
-  leadWidth: 116,
-  nodeWidth: 204,
-  nodeHeight: 54,
+  leadWidth: 120,
+  nodeWidth: 210,
+  nodeHeight: 66,
   colGap: 36,
   rowGap: 10,
   padX: 20,
@@ -87,6 +89,8 @@ export interface PositionedTreeNode extends SubtreeSummary {
   onActivePath: boolean
   /** Latest recorded dispatch targeting this node */
   latestDispatch: TeamDispatch | null
+  /** Trimmed single-line responsibility description for this node (empty string if unset) */
+  role: string
   /** Normalized epoch ms of this node's own most recent activity */
   lastActiveAt: number
   x: number
@@ -152,6 +156,8 @@ export interface TeamTreeLayoutResult {
   rootKey: string | null
   /** Exact count of nodes matching current filter + searchQuery across the full tree (including Lead). */
   matchedCount: number
+  /** True when at least one node in the team has a non-empty trimmed role description. */
+  hasAnyRole: boolean
   activePathNodeKeys: Set<string>
   activePathEdgeIds: Set<string>
   stats: TeamTreeStats
@@ -170,6 +176,11 @@ function clamp(val: number, min: number, max: number): number {
 export function normalizeEpochMs(ts: number | null | undefined): number {
   if (typeof ts !== 'number' || !Number.isFinite(ts) || ts <= 0) return 0
   return ts < 1e12 ? ts * 1000 : ts
+}
+
+/** Trims a node role string; empty or non-string values normalize to empty string. */
+export function normalizeNodeRole(role: string | null | undefined): string {
+  return typeof role === 'string' ? role.trim() : ''
 }
 
 /**
@@ -258,10 +269,12 @@ export function resolveDefaultTopologyExpanded(
  */
 export function computeAdaptiveCompactOptions(
   containerWidth: number,
-  maxDepth: number
+  maxDepth: number,
+  hasRoles = false
 ): Required<TreeLayoutOptions> {
+  const nodeHeight = hasRoles ? COMPACT_ROLE_NODE_HEIGHT : COMPACT_LAYOUT_PRESET.nodeHeight
   if (!Number.isFinite(containerWidth) || containerWidth <= 0) {
-    return { ...COMPACT_LAYOUT_PRESET }
+    return { ...COMPACT_LAYOUT_PRESET, nodeHeight }
   }
   const available = Math.max(336, Math.floor(containerWidth - 12))
   if (maxDepth <= 1) {
@@ -271,6 +284,7 @@ export function computeAdaptiveCompactOptions(
     const nodeWidth = clamp(available - padX * 2 - leadWidth - colGap, 140, 220)
     return {
       ...COMPACT_LAYOUT_PRESET,
+      nodeHeight,
       padX,
       leadWidth,
       colGap,
@@ -285,6 +299,7 @@ export function computeAdaptiveCompactOptions(
       const nodeWidth = clamp(Math.floor((available - padX * 2 - leadWidth - colGap * 2) / 2), 110, 138)
       return {
         ...COMPACT_LAYOUT_PRESET,
+        nodeHeight,
         padX,
         colGap,
         leadWidth,
@@ -297,13 +312,14 @@ export function computeAdaptiveCompactOptions(
     const nodeWidth = clamp(Math.floor((available - padX * 2 - leadWidth - colGap * 2) / 2), 138, 168)
     return {
       ...COMPACT_LAYOUT_PRESET,
+      nodeHeight,
       padX,
       colGap,
       leadWidth,
       nodeWidth
     }
   }
-  return { ...COMPACT_LAYOUT_PRESET }
+  return { ...COMPACT_LAYOUT_PRESET, nodeHeight }
 }
 
 interface NormalizedTree {
@@ -449,11 +465,6 @@ export function layoutTeamTree(
     anchorRootTopThreshold
   } = params
 
-  const cfg: Required<TreeLayoutOptions> = {
-    ...COMPACT_LAYOUT_PRESET,
-    ...layoutOverrides
-  }
-
   const tree = normalizeTeamTree(team)
   if (!tree.rootKey) {
     return {
@@ -463,6 +474,7 @@ export function layoutTeamTree(
       height: 0,
       rootKey: null,
       matchedCount: 0,
+      hasAnyRole: false,
       activePathNodeKeys: new Set(),
       activePathEdgeIds: new Set(),
       stats: {
@@ -478,7 +490,23 @@ export function layoutTeamTree(
     }
   }
 
-  // Index latest dispatch per target sessionKey & per-node dispatch activity timestamps (O(D))
+  const roleByKey = new Map<string, string>()
+  let hasAnyRole = false
+  for (const k of tree.dfsOrder) {
+    const r = normalizeNodeRole(tree.byKey.get(k)?.role)
+    roleByKey.set(k, r)
+    if (r) hasAnyRole = true
+  }
+
+  const cfg: Required<TreeLayoutOptions> = {
+    ...COMPACT_LAYOUT_PRESET,
+    nodeHeight: hasAnyRole ? COMPACT_ROLE_NODE_HEIGHT : COMPACT_LAYOUT_PRESET.nodeHeight,
+    ...layoutOverrides
+  }
+
+  // Index latest downward dispatch per target sessionKey & per-node dispatch activity timestamps (O(D))
+  // Upward member reports still update LRU activity for both fromKey and toKey, but never overwrite
+  // a node's "latest received task" card summary (e.g. Lead card).
   const latestDispatchByKey = new Map<string, TeamDispatch>()
   const dispatchActivityByKey = new Map<string, number>()
   for (const d of team.dispatches || []) {
@@ -488,9 +516,11 @@ export function layoutTeamTree(
     const activityMs = Math.max(finishedMs, startedMs)
 
     if (d.toKey) {
-      const prev = latestDispatchByKey.get(d.toKey)
-      if (!prev || startedMs >= normalizeEpochMs(prev.startedAt)) {
-        latestDispatchByKey.set(d.toKey, d)
+      if (d.direction !== 'upward') {
+        const prev = latestDispatchByKey.get(d.toKey)
+        if (!prev || startedMs >= normalizeEpochMs(prev.startedAt)) {
+          latestDispatchByKey.set(d.toKey, d)
+        }
       }
       if (activityMs > (dispatchActivityByKey.get(d.toKey) || 0)) {
         dispatchActivityByKey.set(d.toKey, activityMs)
@@ -611,7 +641,7 @@ export function layoutTeamTree(
     if (filter === 'running' && !runningKeys.has(k)) return false
     if (filter === 'question' && !pendingQuestionKeys.has(k)) return false
     if (q) {
-      const hay = `${n.alias} ${n.agent} ${n.host} ${n.project || ''}`.toLowerCase()
+      const hay = `${n.alias} ${roleByKey.get(k) || ''} ${n.agent} ${n.host} ${n.project || ''}`.toLowerCase()
       if (!hay.includes(q)) return false
     }
     return true
@@ -732,6 +762,7 @@ export function layoutTeamTree(
       isSelected: k === selectedKey,
       onActivePath: activePathNodeKeys.has(k),
       latestDispatch: latestDispatchByKey.get(k) || null,
+      role: roleByKey.get(k) || '',
       lastActiveAt: lastActiveAtByKey.get(k) || 0,
       subtreeTotal: sub.subtreeTotal,
       subtreeRunning: sub.subtreeRunning,
@@ -793,6 +824,7 @@ export function layoutTeamTree(
     height: Math.ceil(maxBottom + cfg.padY),
     rootKey: tree.rootKey,
     matchedCount,
+    hasAnyRole,
     activePathNodeKeys,
     activePathEdgeIds,
     stats: {

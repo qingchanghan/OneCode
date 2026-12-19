@@ -823,5 +823,262 @@ class AntigravityImageSendTest(unittest.TestCase):
         ])
 
 
+class AntigravityEmptySessionModelTest(unittest.TestCase):
+    def _catalog_status(self):
+        return {
+            "userStatus": {
+                "userTier": {"name": "Google AI Ultra"},
+                "cascadeModelConfigData": {
+                    "defaultOverrideModelConfig": {"modelOrAlias": {"model": "MODEL_PLACEHOLDER_M532"}},
+                    "clientModelConfigs": [
+                        {"label": "Gemini Neon (Low)", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M530"}},
+                        {"label": "Gemini Neon (High)", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M532"}},
+                        {"label": "Gemini Neon (XHigh)", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M535"}},
+                        {"label": "Claude Sonnet 4.5 (High)", "modelOrAlias": {"model": "MODEL_CLAUDE_HIGH"}},
+                    ],
+                },
+            }
+        }
+
+    def _recording_client(self, cascade_ids):
+        calls = []
+        ids_iter = iter(cascade_ids)
+        status = self._catalog_status()
+
+        async def rpc(method, body=None, timeout=15):
+            calls.append((method, body))
+            if method == "GetUserStatus":
+                return status
+            if method == "RetrieveUserQuotaSummary":
+                return {"response": {"groups": []}}
+            if method == "StartCascade":
+                return {"cascadeId": next(ids_iter)}
+            if method == "GetCascadeTrajectory":
+                return {"trajectory": {"steps": [], "generatorMetadata": []}}
+            if method == "SendUserCascadeMessage":
+                return {}
+            raise live.NativeError(f"unexpected rpc {method}")
+
+        async def _client(reuse_http=False):
+            return rpc, None, False
+
+        return _client, calls
+
+    def test_empty_create_preserves_initial_model_and_effort_through_info_and_first_send(self):
+        with tempfile.TemporaryDirectory() as td:
+            perm_file = Path(td) / "agy-pending-perms.json"
+            client, calls = self._recording_client(["cid-xhigh"])
+            with (
+                patch.object(live, "_agy_rpc_client", side_effect=client),
+                patch.object(live, "_agy_pending_perm_path", return_value=perm_file),
+            ):
+                created = asyncio.run(live.antigravity({
+                    "op": "create",
+                    "agent": "Antigravity",
+                    "project": td,
+                    "text": "",
+                    "options": {
+                        "model": "gemini-neon",
+                        "effort": "xhigh",
+                        "permission": "danger-full-access",
+                    },
+                }))
+                self.assertEqual(created, {"id": "antigravity:cid-xhigh"})
+                start_calls = [b for m, b in calls if m == "StartCascade"]
+                self.assertEqual(len(start_calls), 1)
+                self.assertEqual(start_calls[0]["requestedModel"], "MODEL_PLACEHOLDER_M535")
+                self.assertEqual([b for m, b in calls if m == "SendUserCascadeMessage"], [])
+
+                # Repeated info calls on empty session must report xhigh (not default high)
+                for _ in range(2):
+                    info = asyncio.run(live.antigravity({
+                        "op": "info",
+                        "agent": "Antigravity",
+                        "id": "antigravity:cid-xhigh",
+                    }))
+                    self.assertEqual(info["model"], "gemini-neon")
+                    self.assertEqual(info["effort"], "xhigh")
+                    self.assertEqual(info["permission"], "danger-full-access")
+
+                # First send without re-passing options must still use MODEL_PLACEHOLDER_M535 (not M532)
+                asyncio.run(live.antigravity({
+                    "op": "send",
+                    "agent": "Antigravity",
+                    "id": "antigravity:cid-xhigh",
+                    "text": "开始第一轮",
+                }))
+                send_calls = [b for m, b in calls if m == "SendUserCascadeMessage"]
+                self.assertEqual(len(send_calls), 1)
+                planner = send_calls[0]["cascadeConfig"]["plannerConfig"]
+                self.assertEqual(planner["planModel"], "MODEL_PLACEHOLDER_M535")
+                self.assertEqual(planner["requestedModel"], {"model": "MODEL_PLACEHOLDER_M535"})
+                self.assertEqual(
+                    planner["toolConfig"]["permissionConfig"]["effectivePermissionPreset"],
+                    "AGENT_PERMISSION_PRESET_TURBO",
+                )
+
+                # Pending state is consumed after first send
+                self.assertEqual(live._agy_pending_model("cid-xhigh"), "")
+                self.assertEqual(live._agy_pending_perm("cid-xhigh"), "")
+
+    def test_empty_create_without_permission_override_and_pruning(self):
+        with tempfile.TemporaryDirectory() as td:
+            perm_file = Path(td) / "agy-pending-perms.json"
+            client, calls = self._recording_client(["cid-noperm", "cid-override", "cid-effort"])
+            with (
+                patch.object(live, "_agy_rpc_client", side_effect=client),
+                patch.object(live, "_agy_pending_perm_path", return_value=perm_file),
+            ):
+                # Case A: empty create without permission still preserves M535 on first send
+                asyncio.run(live.antigravity({
+                    "op": "create",
+                    "agent": "Antigravity",
+                    "project": td,
+                    "text": "",
+                    "options": {"model": "gemini-neon", "effort": "xhigh"},
+                }))
+                asyncio.run(live.antigravity({
+                    "op": "send",
+                    "agent": "Antigravity",
+                    "id": "antigravity:cid-noperm",
+                    "text": "hi",
+                }))
+
+                # Case B: explicit model override on first send takes precedence over pending model
+                asyncio.run(live.antigravity({
+                    "op": "create",
+                    "agent": "Antigravity",
+                    "project": td,
+                    "text": "",
+                    "options": {"model": "gemini-neon", "effort": "xhigh"},
+                }))
+                asyncio.run(live.antigravity({
+                    "op": "send",
+                    "agent": "Antigravity",
+                    "id": "antigravity:cid-override",
+                    "text": "switch model",
+                    "options": {"model": "claude-sonnet-4.5", "effort": "high"},
+                }))
+
+                # Case C: effort-only override on first send derives base model from pending placeholder
+                asyncio.run(live.antigravity({
+                    "op": "create",
+                    "agent": "Antigravity",
+                    "project": td,
+                    "text": "",
+                    "options": {"model": "gemini-neon", "effort": "xhigh"},
+                }))
+                asyncio.run(live.antigravity({
+                    "op": "send",
+                    "agent": "Antigravity",
+                    "id": "antigravity:cid-effort",
+                    "text": "lower effort",
+                    "options": {"effort": "low"},
+                }))
+
+                send_calls = [b for m, b in calls if m == "SendUserCascadeMessage"]
+                self.assertEqual(len(send_calls), 3)
+                self.assertEqual(send_calls[0]["cascadeConfig"]["plannerConfig"]["planModel"], "MODEL_PLACEHOLDER_M535")
+                self.assertEqual(send_calls[1]["cascadeConfig"]["plannerConfig"]["planModel"], "MODEL_CLAUDE_HIGH")
+                self.assertEqual(send_calls[2]["cascadeConfig"]["plannerConfig"]["planModel"], "MODEL_PLACEHOLDER_M530")
+                self.assertEqual(live._agy_pending_model("cid-override"), "")
+                self.assertEqual(live._agy_pending_model("cid-effort"), "")
+
+                # Case D: pending model store prunes oldest entries above 64
+                for idx in range(70):
+                    live._agy_pending_model(f"cid-{idx}", set_val=f"MODEL_{idx}")
+                self.assertEqual(live._agy_pending_model("cid-0"), "")
+                self.assertEqual(live._agy_pending_model("cid-69"), "MODEL_69")
+
+    def test_first_send_rpc_failure_keeps_pending_model_and_perm_until_retry_succeeds(self):
+        with tempfile.TemporaryDirectory() as td:
+            perm_file = Path(td) / "agy-pending-perms.json"
+            status = self._catalog_status()
+            calls = []
+            send_attempts = 0
+
+            async def rpc(method, body=None, timeout=15):
+                nonlocal send_attempts
+                calls.append((method, body))
+                if method == "GetUserStatus":
+                    return status
+                if method == "RetrieveUserQuotaSummary":
+                    return {"response": {"groups": []}}
+                if method == "StartCascade":
+                    return {"cascadeId": "cid-retry"}
+                if method == "GetCascadeTrajectory":
+                    return {"trajectory": {"steps": [], "generatorMetadata": []}}
+                if method == "SendUserCascadeMessage":
+                    send_attempts += 1
+                    if send_attempts == 1:
+                        raise live.NativeError("transient timeout")
+                    return {}
+                raise live.NativeError(f"unexpected rpc {method}")
+
+            async def _client(reuse_http=False):
+                return rpc, None, False
+
+            with (
+                patch.object(live, "_agy_rpc_client", side_effect=_client),
+                patch.object(live, "_agy_pending_perm_path", return_value=perm_file),
+            ):
+                created = asyncio.run(live.antigravity({
+                    "op": "create",
+                    "agent": "Antigravity",
+                    "project": td,
+                    "text": "",
+                    "options": {
+                        "model": "gemini-neon",
+                        "effort": "xhigh",
+                        "permission": "danger-full-access",
+                    },
+                }))
+                self.assertEqual(created, {"id": "antigravity:cid-retry"})
+                if live.fcntl is not None:
+                    self.assertTrue((Path(td) / "agy-pending-models.json.lock").exists())
+                    self.assertTrue((Path(td) / "agy-pending-perms.json.lock").exists())
+
+                # First send fails mid-RPC: pending model & permission must be preserved
+                with self.assertRaises(live.NativeError):
+                    asyncio.run(live.antigravity({
+                        "op": "send",
+                        "agent": "Antigravity",
+                        "id": "antigravity:cid-retry",
+                        "text": "first attempt",
+                    }))
+                self.assertEqual(live._agy_pending_model("cid-retry"), "MODEL_PLACEHOLDER_M535")
+                self.assertEqual(live._agy_pending_perm("cid-retry"), "danger-full-access")
+
+                # Subsequent info still reflects xhigh + danger-full-access
+                info = asyncio.run(live.antigravity({
+                    "op": "info",
+                    "agent": "Antigravity",
+                    "id": "antigravity:cid-retry",
+                }))
+                self.assertEqual(info["model"], "gemini-neon")
+                self.assertEqual(info["effort"], "xhigh")
+                self.assertEqual(info["permission"], "danger-full-access")
+
+                # Retried send succeeds with M535 + TURBO, then clears pending state
+                asyncio.run(live.antigravity({
+                    "op": "send",
+                    "agent": "Antigravity",
+                    "id": "antigravity:cid-retry",
+                    "text": "retry attempt",
+                }))
+                send_calls = [b for m, b in calls if m == "SendUserCascadeMessage"]
+                self.assertEqual(len(send_calls), 2)
+                for body in send_calls:
+                    planner = body["cascadeConfig"]["plannerConfig"]
+                    self.assertEqual(planner["planModel"], "MODEL_PLACEHOLDER_M535")
+                    self.assertEqual(planner["requestedModel"], {"model": "MODEL_PLACEHOLDER_M535"})
+                    self.assertEqual(
+                        planner["toolConfig"]["permissionConfig"]["effectivePermissionPreset"],
+                        "AGENT_PERMISSION_PRESET_TURBO",
+                    )
+                self.assertEqual(live._agy_pending_model("cid-retry"), "")
+                self.assertEqual(live._agy_pending_perm("cid-retry"), "")
+
+
 if __name__ == "__main__":
     unittest.main()

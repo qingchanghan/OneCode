@@ -393,6 +393,7 @@ export interface TeamNode {
   agent: string
   sessionId: string
   alias: string
+  role?: string
   parentKey: string | null
   depth: number
   project?: string
@@ -407,9 +408,19 @@ export interface TeamDispatch {
   toAlias: string
   toKey: string
   turn: number
+  direction?: 'downward' | 'upward'
   isSubagentTurn?: boolean
   text: string
-  status: 'running' | 'completed' | 'question' | 'paused' | 'timeout'
+  status:
+    | 'submitting'
+    | 'running'
+    | 'completed'
+    | 'question'
+    | 'paused'
+    | 'timeout'
+    | 'queued'
+    | 'delivered'
+    | 'failed'
   replySummary?: string
   startedAt: number
   finishedAt?: number
@@ -447,11 +458,13 @@ export interface TeamCreateInput {
   lead: {
     agent: string
     project: string
+    role?: string
     sessionId?: string
     options?: Record<string, string>
   }
   workers?: Array<{
     alias: string
+    role?: string
     host?: string
     agent: string
     project?: string

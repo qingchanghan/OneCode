@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   COMPACT_LAYOUT_PRESET,
+  COMPACT_ROLE_NODE_HEIGHT,
   DEFAULT_TEAM_WORKER_SPLIT_RATIO,
   MIN_INLINE_TOPOLOGY_HEIGHT,
   OVERLAY_LAYOUT_PRESET,
@@ -11,6 +12,7 @@ import {
   getTeamAncestorChain,
   layoutTeamTree,
   normalizeEpochMs,
+  normalizeNodeRole,
   resolveDefaultTopologyExpanded
 } from '../desktop/src/renderer/lib/teamTreeLayout.ts'
 
@@ -616,4 +618,127 @@ test('clampInlineTopologyHeight respects min 96px, 65% cap, and 180px remaining 
   assert.equal(clampInlineTopologyHeight(40, 0, 62), MIN_INLINE_TOPOLOGY_HEIGHT)
   assert.equal(clampInlineTopologyHeight(260, 0, 62), 260)
   assert.equal(clampInlineTopologyHeight(900, 0, 62), 520)
+})
+
+test('upward dispatches boost reporting Worker in LRU order without overwriting Lead or parent latestDispatch', () => {
+  const lead = { ...makeNode('l0', 'Lead', null, 0), addedAt: 1_700_000_000_000 }
+  const wRecentDownward = { ...makeNode('w-down', 'downward-worker', lead.sessionKey, 1), addedAt: 1_700_000_200_000 }
+  const wUpwardReporter = { ...makeNode('w-up', 'upward-reporter', lead.sessionKey, 1), addedAt: 1_700_000_050_000 }
+  const sUpwardChild = { ...makeNode('s-up', 'sub-reporter', wRecentDownward.sessionKey, 2), addedAt: 1_700_000_060_000 }
+
+  const team = {
+    rootKey: lead.sessionKey,
+    nodes: [lead, wRecentDownward, wUpwardReporter, sUpwardChild],
+    dispatches: [
+      {
+        id: 'd-down-1',
+        fromAlias: 'Lead',
+        fromKey: lead.sessionKey,
+        toAlias: wRecentDownward.alias,
+        toKey: wRecentDownward.sessionKey,
+        turn: 1,
+        direction: 'downward',
+        text: 'implement core feature',
+        status: 'completed',
+        replySummary: 'core feature done',
+        startedAt: 1_700_000_250_000,
+        finishedAt: 1_700_000_300_000
+      },
+      {
+        id: 'd-up-sub',
+        fromAlias: sUpwardChild.alias,
+        fromKey: sUpwardChild.sessionKey,
+        toAlias: wRecentDownward.alias,
+        toKey: wRecentDownward.sessionKey,
+        turn: 2,
+        direction: 'upward',
+        text: 'subagent async progress report',
+        status: 'delivered',
+        startedAt: 1_700_000_350_000,
+        finishedAt: 1_700_000_400_000
+      },
+      {
+        id: 'd-up-worker',
+        fromAlias: wUpwardReporter.alias,
+        fromKey: wUpwardReporter.sessionKey,
+        toAlias: 'Lead',
+        toKey: lead.sessionKey,
+        turn: 3,
+        direction: 'upward',
+        text: 'worker async report to lead',
+        status: 'queued',
+        startedAt: 1_700_000_500_000
+      }
+    ]
+  }
+
+  const res = layoutTeamTree(team)
+  const byKey = new Map(res.nodes.map((n) => [n.key, n]))
+
+  // wUpwardReporter (500s) floats above wRecentDownward (400s via child's upward report)
+  const l1Keys = res.nodes.filter((n) => n.depth === 1).map((n) => n.key)
+  assert.deepEqual(l1Keys, [wUpwardReporter.sessionKey, wRecentDownward.sessionKey])
+
+  // Lead's latestDispatch is NOT polluted by wUpwardReporter's upward report
+  assert.equal(byKey.get(lead.sessionKey).latestDispatch, null)
+  assert.equal(byKey.get(lead.sessionKey).lastActiveAt, 1_700_000_500_000)
+
+  // wRecentDownward retains its downward latestDispatch rather than being overwritten by subagent upward report
+  assert.equal(byKey.get(wRecentDownward.sessionKey).latestDispatch?.id, 'd-down-1')
+  assert.equal(byKey.get(wRecentDownward.sessionKey).subtreeLastActiveAt, 1_700_000_400_000)
+  assert.equal(byKey.get(wUpwardReporter.sessionKey).lastActiveAt, 1_700_000_500_000)
+})
+
+test('node role adapts inline card height, trims whitespace, avoids overlap, and supports searchQuery matching', () => {
+  assert.equal(normalizeNodeRole('  树形拓扑图与交互组件  '), '树形拓扑图与交互组件')
+  assert.equal(normalizeNodeRole('   '), '')
+  assert.equal(normalizeNodeRole(undefined), '')
+
+  // Whitespace-only role is treated as unset -> keeps ultra-compact 28px height
+  const leadBlank = { ...makeNode('l0', 'Lead', null, 0), role: '   ' }
+  const wBlank = makeNode('w1', 'worker-1', leadBlank.sessionKey, 1)
+  const noRoleRes = layoutTeamTree({ rootKey: leadBlank.sessionKey, nodes: [leadBlank, wBlank] })
+  assert.equal(noRoleRes.hasAnyRole, false)
+  assert.equal(noRoleRes.nodes[0].height, COMPACT_LAYOUT_PRESET.nodeHeight)
+  assert.equal(noRoleRes.nodes[0].role, '')
+
+  // Mixed team where some nodes carry role -> auto-expands inline card height to COMPACT_ROLE_NODE_HEIGHT (40px)
+  const lead = { ...makeNode('rl0', 'Lead', null, 0), role: '  主控调度与验收  ' }
+  const w1 = { ...makeNode('rw1', 'ui-worker', lead.sessionKey, 1), role: '树形拓扑图与分屏交互' }
+  const s1 = { ...makeNode('rs1', 'svg-sub', w1.sessionKey, 2), role: 'LR 贝塞尔连线算法' }
+  const w2 = makeNode('rw2', 'misc-worker', lead.sessionKey, 1) // no role
+  const team = { rootKey: lead.sessionKey, nodes: [lead, w1, s1, w2] }
+
+  const withRoleRes = layoutTeamTree(team)
+  assert.equal(withRoleRes.hasAnyRole, true)
+  assert.equal(withRoleRes.nodes[0].height, COMPACT_ROLE_NODE_HEIGHT)
+  assertNoNodeOverlap(withRoleRes.nodes)
+
+  const byKey = new Map(withRoleRes.nodes.map((n) => [n.key, n]))
+  assert.equal(byKey.get(lead.sessionKey).role, '主控调度与验收')
+  assert.equal(byKey.get(w1.sessionKey).role, '树形拓扑图与分屏交互')
+  assert.equal(byKey.get(w2.sessionKey).role, '')
+
+  // Adaptive compact helper also propagates hasRoles -> COMPACT_ROLE_NODE_HEIGHT while staying within width
+  const adaptiveRoleOpts = computeAdaptiveCompactOptions(460, 2, true)
+  assert.equal(adaptiveRoleOpts.nodeHeight, COMPACT_ROLE_NODE_HEIGHT)
+  const adaptiveRes = layoutTeamTree(team, { layout: adaptiveRoleOpts })
+  assert.ok(adaptiveRes.width <= 460)
+  assertNoNodeOverlap(adaptiveRes.nodes)
+
+  // searchQuery matches role keywords even inside collapsed branches and keeps ancestor chain connected
+  const roleSearch = layoutTeamTree(team, {
+    collapsedKeys: new Set([w1.sessionKey]),
+    searchQuery: '贝塞尔连线'
+  })
+  assert.equal(roleSearch.matchedCount, 1)
+  assert.deepEqual(
+    roleSearch.nodes.map((n) => n.key),
+    [lead.sessionKey, w1.sessionKey, s1.sessionKey]
+  )
+
+  // Overlay layout accommodates 3-line role cards with zero overlap
+  const overlayRoleRes = layoutTeamTree(team, { layout: OVERLAY_LAYOUT_PRESET })
+  assert.equal(overlayRoleRes.nodes[0].height, OVERLAY_LAYOUT_PRESET.nodeHeight)
+  assertNoNodeOverlap(overlayRoleRes.nodes)
 })

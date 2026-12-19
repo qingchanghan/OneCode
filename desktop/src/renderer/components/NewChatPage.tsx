@@ -279,9 +279,18 @@ export const NewChatPage: React.FC<{ mobile?: boolean }> = ({ mobile = false }) 
     )
   }, [catalog, selectedModel, selectedProvider])
 
-  const effectiveEffort = selectedEffort || catalog?.effort || activeModel?.defaultEffort || ''
+  const effectiveModel = activeModel?.model || selectedModel || catalog?.model || ''
+  const effectiveProvider = activeModel?.provider || selectedProvider || catalog?.provider || ''
+  const rawEffort = selectedEffort || catalog?.effort || activeModel?.defaultEffort || ''
+  const effectiveEffort =
+    activeModel && activeModel.efforts.length > 0
+      ? activeModel.efforts.includes(rawEffort)
+        ? rawEffort
+        : activeModel.defaultEffort || activeModel.efforts[0]
+      : selectedEffort || ''
   const availableTiers = activeModel?.tiers || []
-  const effectiveTier = selectedTier || catalog?.serviceTier || '__standard'
+  const rawTier = selectedTier || catalog?.serviceTier || '__standard'
+  const effectiveTier = rawTier === '__standard' || availableTiers.includes(rawTier) ? rawTier : '__standard'
 
   const tierLabel = (id: string): string => {
     if (id === '__standard' || id === 'default') return '标准（默认）'
@@ -342,27 +351,32 @@ export const NewChatPage: React.FC<{ mobile?: boolean }> = ({ mobile = false }) 
     const opts: Record<string, string> = {
       permission: selectedPermission
     }
-    if (selectedModel) {
-      opts.model = selectedModel
-      if (selectedProvider) opts.provider = selectedProvider
+    if (effectiveModel) {
+      opts.model = effectiveModel
+      if (effectiveProvider) opts.provider = effectiveProvider
     }
-    if (selectedEffort) opts.effort = selectedEffort
-    if (selectedTier) opts.serviceTier = selectedTier
+    if (effectiveEffort) opts.effort = effectiveEffort
+    if (effectiveTier && effectiveTier !== '__standard') {
+      opts.serviceTier = effectiveTier
+    } else if (selectedTier) {
+      opts.serviceTier = selectedTier
+    }
     return opts
   }
 
   const buildTurnOptions = (): Record<string, string> | undefined => {
     if (!supportsModelOptions) return undefined
     const opts: TurnOptions = {}
-    if (selectedModel) {
-      opts.model = selectedModel
-      if (selectedProvider) opts.provider = selectedProvider
-    } else if (selectedEffort && activeModel) {
-      opts.model = activeModel.model
-      if (activeModel.provider) opts.provider = activeModel.provider
+    if (effectiveModel) {
+      opts.model = effectiveModel
+      if (effectiveProvider) opts.provider = effectiveProvider
     }
-    if (selectedEffort) opts.effort = selectedEffort
-    if (selectedTier) opts.serviceTier = selectedTier
+    if (effectiveEffort) opts.effort = effectiveEffort
+    if (effectiveTier && effectiveTier !== '__standard') {
+      opts.serviceTier = effectiveTier
+    } else if (selectedTier) {
+      opts.serviceTier = selectedTier
+    }
     if (draft.agent === 'Antigravity') opts.permission = selectedPermission
     const entries = Object.entries(opts).filter(([, v]) => Boolean(v)) as Array<[string, string]>
     return entries.length ? Object.fromEntries(entries) : undefined
@@ -589,8 +603,18 @@ export const NewChatPage: React.FC<{ mobile?: boolean }> = ({ mobile = false }) 
                           setSelectedProvider(prov)
                           setSelectedModel(mod)
                           const m = catalog.models.find((x) => x.model === mod && (x.provider || '') === prov)
-                          if (m && selectedEffort && !m.efforts.includes(selectedEffort)) setSelectedEffort('')
-                          if (m && selectedTier && selectedTier !== '__standard' && !m.tiers.includes(selectedTier)) setSelectedTier('')
+                          if (m) {
+                            const nextEffort =
+                              m.efforts.length > 0
+                                ? effectiveEffort && m.efforts.includes(effectiveEffort)
+                                  ? effectiveEffort
+                                  : m.defaultEffort || m.efforts[0] || ''
+                                : ''
+                            setSelectedEffort(nextEffort)
+                            if (effectiveTier !== '__standard' && !m.tiers.includes(effectiveTier)) {
+                              setSelectedTier('')
+                            }
+                          }
                         }}
                         className="bg-transparent font-medium outline-none min-w-0 max-w-[180px] sm:max-w-[200px]"
                       >

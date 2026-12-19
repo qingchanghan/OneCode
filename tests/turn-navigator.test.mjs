@@ -39,7 +39,8 @@ const {
   extractUploadedAttachments,
   extractUserTurnPreview,
   findActiveTurnBlockId,
-  getTurnRailDensity
+  getTurnRailDensity,
+  parseTeamMessageSource
 } = await import('../desktop/src/shared/transcript.ts')
 
 function makeUserBlock(overrides = {}) {
@@ -144,6 +145,53 @@ test('extractUserTurnPreview strips OneCode Team wrapper prefixes/footers and ex
   const briefItem = extractUserTurnPreview(leadBrief, 1)
   assert.equal(briefItem.sourceLabel, 'Agent Team · Lead')
   assert.equal(briefItem.preview, '完成侧边栏置顶与归档体验升级')
+})
+
+test('parseTeamMessageSource and extractUserTurnPreview handle single and batched upward member reports cleanly', () => {
+  const singleReportRaw =
+    '[OneCode Team · From「team-ui-worker」· 成员上报]\n已完成前端向上消息类型与解析适配，全部单测通过。'
+  const parsedSingle = parseTeamMessageSource(singleReportRaw)
+  assert.equal(parsedSingle.source?.fromAlias, 'team-ui-worker')
+  assert.equal(parsedSingle.source?.direction, 'upward')
+  assert.equal(parsedSingle.source?.reportSeq, undefined)
+  assert.equal(parsedSingle.body, '已完成前端向上消息类型与解析适配，全部单测通过。')
+
+  const singleItem = extractUserTurnPreview(makeUserBlock({ id: 91, displayText: singleReportRaw }), 5)
+  assert.equal(singleItem.sourceLabel, 'From team-ui-worker · 成员上报')
+  assert.equal(singleItem.preview, '已完成前端向上消息类型与解析适配，全部单测通过。')
+  assert.equal(singleItem.preview.includes('[OneCode Team'), false)
+
+  const numberedReportRaw =
+    '[OneCode Team · From「orch-ab-worker」· 上报 #3]\n发现并发写入边界，已补充锁保护。\n\n[协作提醒: depth=1/2, remainingNodes=4/16]'
+  const parsedNumbered = parseTeamMessageSource(numberedReportRaw)
+  assert.equal(parsedNumbered.source?.fromAlias, 'orch-ab-worker')
+  assert.equal(parsedNumbered.source?.direction, 'upward')
+  assert.equal(parsedNumbered.source?.reportSeq, 3)
+  assert.equal(parsedNumbered.body, '发现并发写入边界，已补充锁保护。')
+
+  const numberedItem = extractUserTurnPreview(makeUserBlock({ id: 92, displayText: numberedReportRaw }), 6)
+  assert.equal(numberedItem.sourceLabel, 'From orch-ab-worker · 上报 #3')
+  assert.equal(numberedItem.preview, '发现并发写入边界，已补充锁保护。')
+
+  const digestRaw =
+    '[OneCode Team · 成员上报汇总（2 条）]\n\n1. From「worker-a」: API 联调完成\n2. From「worker-b」: 回归测试全绿'
+  const parsedDigest = parseTeamMessageSource(digestRaw)
+  assert.equal(parsedDigest.source?.fromAlias, '成员上报汇总（2 条）')
+  assert.equal(parsedDigest.source?.direction, 'upward')
+  assert.equal(parsedDigest.source?.reportCount, 2)
+  assert.equal(parsedDigest.body, '1. From「worker-a」: API 联调完成\n2. From「worker-b」: 回归测试全绿')
+
+  const digestItem = extractUserTurnPreview(makeUserBlock({ id: 93, displayText: digestRaw }), 7)
+  assert.equal(digestItem.sourceLabel, '成员上报汇总（2 条）')
+  assert.equal(digestItem.preview, 'From「worker-a」: API 联调完成 From「worker-b」: 回归测试全绿')
+  assert.equal(digestItem.preview.includes('[OneCode Team'), false)
+
+  // Half-width parentheses variant also parses cleanly
+  const halfWidthDigest = parseTeamMessageSource('[OneCode Team · 成员上报汇总(3条)]\n全部节点已完成自检')
+  assert.equal(halfWidthDigest.source?.fromAlias, '成员上报汇总（3 条）')
+  assert.equal(halfWidthDigest.source?.direction, 'upward')
+  assert.equal(halfWidthDigest.source?.reportCount, 3)
+  assert.equal(halfWidthDigest.body, '全部节点已完成自检')
 })
 
 test('extractUserTurnPreview falls back cleanly for image-only, attachment-only, question-reply, and empty blocks', () => {

@@ -2161,6 +2161,726 @@ class AgentTeamEngineTest(unittest.TestCase):
         with patch.object(ns["os"], "stat", side_effect=fake_stat_other_uid):
             self.assertFalse(ns["_is_trusted_path"](str(fake_orch), my_uid, require_exec=False))
 
+    def test_upward_idle_direct_delivery_and_busy_queue_coalesced_drain(self):
+        """Worker -> Lead: idle wakes immediately; busy queues persistently and coalesces on idle without consuming Lead usedTurns."""
+        async def run():
+            rt = MockRuntime()
+            orig_live_call = rt.live_call
+
+            async def strict_live_call(req):
+                # Simulate Codex / Claude Code rejecting direct `send` while target is running
+                if req.get("op") == "send" and rt.running_map.get(req.get("id")):
+                    raise RuntimeError("当前轮正在运行，无法直接 send")
+                return await orig_live_call(req)
+
+            rt.live_call = strict_live_call
+            eng = self.orch.TeamEngine(rt, "http://127.0.0.1:18477", host_label="test-host", state={"version": 1, "webhooks": [], "teams": {}})
+            eng._upward_poll_interval = 0.05
+            team = await eng.create_team({
+                "title": "Upward Delivery Team",
+                "host": "test-host",
+                "workerMode": "manual",
+                "maxTurns": 20,
+                "lead": {"agent": "Codex", "project": "/tmp/repo"},
+                "workers": [
+                    {"alias": "worker-a", "agent": "Codex", "project": "/tmp/repo"},
+                    {"alias": "worker-b", "agent": "Antigravity", "project": "/tmp/repo"},
+                ],
+            })
+            raw_team = eng.state["teams"][team["id"]]
+            lead_node = raw_team["nodes"][0]
+            wa_node = next(n for n in raw_team["nodes"] if n["alias"] == "worker-a")
+            wb_node = next(n for n in raw_team["nodes"] if n["alias"] == "worker-b")
+            wa_tok, wb_tok = wa_node["token"], wb_node["token"]
+
+            # 1. Lead is IDLE -> immediate direct delivery, usedTurns unchanged
+            rt.running_map[lead_node["sessionId"]] = False
+            turns_before = raw_team["usedTurns"]
+            r1 = await eng.node_send(wa_tok, {"alias": "Lead", "text": "里程碑 1 已完成", "clientRequestId": "up-idem-1"})
+            self.assertTrue(r1["ok"])
+            self.assertEqual(r1["status"], "delivered")
+            self.assertEqual(r1["direction"], "upward")
+            self.assertEqual(raw_team["usedTurns"], turns_before)
+            self.assertEqual(raw_team["upwardMessages"], 1)
+            lead_sends = [c for c in rt.calls if c.get("op") == "send" and c.get("id") == lead_node["sessionId"]]
+            self.assertIn("[OneCode Team · From「worker-a」· 成员上报]", lead_sends[-1]["text"])
+            self.assertIn("里程碑 1 已完成", lead_sends[-1]["text"])
+
+            # Idempotent retry with same clientRequestId returns cached result without resending or double-counting
+            send_count_before = len(lead_sends)
+            r1_dup = await eng.node_send(wa_tok, {"alias": "Lead", "text": "里程碑 1 已完成", "clientRequestId": "up-idem-1"})
+            self.assertEqual(r1_dup["dispatchId"], r1["dispatchId"])
+            self.assertEqual(r1_dup["status"], "delivered")
+            self.assertEqual(raw_team["upwardMessages"], 1)
+            self.assertEqual(len([c for c in rt.calls if c.get("op") == "send" and c.get("id") == lead_node["sessionId"]]), send_count_before)
+
+            # 2. Lead is BUSY -> both workers enqueue into persistent upwardQueue (zero error on Codex/Claude Code!)
+            rt.running_map[lead_node["sessionId"]] = True
+            r2 = await eng.node_send(wa_tok, {"alias": "Lead", "text": "发现接口冲突需协调"})
+            r3 = await eng.node_send(wb_tok, {"alias": "lead", "text": "压测基准已出炉"})
+            self.assertTrue(r2["ok"] and r3["ok"])
+            self.assertEqual(r2["status"], "queued")
+            self.assertEqual(r3["status"], "queued")
+            self.assertEqual(r2["direction"], "upward")
+            self.assertEqual(len(raw_team["upwardQueue"]), 2)
+
+            # _trim_dispatches must NEVER evict 'queued' upward dispatches even with 50 terminal records
+            for i in range(50):
+                raw_team["dispatches"].append({
+                    "id": f"d-old-{i}",
+                    "direction": "downward",
+                    "status": "completed",
+                    "turn": i + 1,
+                    "startedAt": i,
+                })
+            eng._trim_dispatches(raw_team)
+            kept_ids = {d["id"] for d in raw_team["dispatches"]}
+            self.assertIn(r2["dispatchId"], kept_ids)
+            self.assertIn(r3["dispatchId"], kept_ids)
+
+            # 3. Start background drainer: while Lead stays busy, queue stays intact
+            drainer = asyncio.create_task(eng.run_upward_drainer())
+            try:
+                await asyncio.sleep(0.15)
+                self.assertEqual(len(raw_team["upwardQueue"]), 2)
+
+                # Lead becomes IDLE -> drainer coalesces both items into ONE single send!
+                sends_before_drain = len([c for c in rt.calls if c.get("op") == "send" and c.get("id") == lead_node["sessionId"]])
+                rt.running_map[lead_node["sessionId"]] = False
+                for _ in range(40):
+                    if not raw_team["upwardQueue"]:
+                        break
+                    await asyncio.sleep(0.05)
+                self.assertEqual(len(raw_team["upwardQueue"]), 0)
+                lead_sends_after = [c for c in rt.calls if c.get("op") == "send" and c.get("id") == lead_node["sessionId"]]
+                self.assertEqual(len(lead_sends_after), sends_before_drain + 1)
+                digest = lead_sends_after[-1]["text"]
+                self.assertIn("[OneCode Team · 成员上报汇总（2 条）]", digest)
+                self.assertIn("From「worker-a」", digest)
+                self.assertIn("发现接口冲突需协调", digest)
+                self.assertIn("From「worker-b」", digest)
+                self.assertIn("压测基准已出炉", digest)
+
+                # Both dispatches marked delivered with finishedAt
+                by_id = {d["id"]: d for d in raw_team["dispatches"]}
+                self.assertEqual(by_id[r2["dispatchId"]]["status"], "delivered")
+                self.assertEqual(by_id[r3["dispatchId"]]["status"], "delivered")
+                self.assertTrue(by_id[r2["dispatchId"]].get("finishedAt"))
+            finally:
+                eng._drain_event.set()
+                drainer.cancel()
+                try:
+                    await drainer
+                except asyncio.CancelledError:
+                    pass
+
+        asyncio.run(run())
+
+    def test_upward_steer_fallback_urgent_head_restart_persistence_and_retry_failure(self):
+        """--mode steer works on steer-capable busy Lead, falls back to urgent queue head on Claude Code / reverse-wait, survives restart, and caps retries."""
+        async def run():
+            # Case A: Busy Codex Lead supports steer (when no active reverse downward dispatch)
+            rt_codex = MockRuntime()
+            eng_c = self.orch.TeamEngine(rt_codex, "http://127.0.0.1:18477", host_label="test-host", state={"version": 1, "webhooks": [], "teams": {}})
+            t_c = await eng_c.create_team({
+                "title": "Steer Codex Team",
+                "host": "test-host",
+                "workerMode": "manual",
+                "lead": {"agent": "Codex", "project": "/tmp/repo"},
+                "workers": [{"alias": "w1", "agent": "Codex", "project": "/tmp/repo"}],
+            })
+            raw_c = eng_c.state["teams"][t_c["id"]]
+            lead_c = raw_c["nodes"][0]
+            w1_c = raw_c["nodes"][1]
+            rt_codex.running_map[lead_c["sessionId"]] = True
+
+            r_steer = await eng_c.node_send(w1_c["token"], {"alias": "Lead", "text": "紧急发现 P0 漏洞", "mode": "steer"})
+            self.assertTrue(r_steer["ok"])
+            self.assertEqual(r_steer["status"], "delivered")
+            steer_calls = [c for c in rt_codex.calls if c.get("op") == "steer" and c.get("id") == lead_c["sessionId"]]
+            self.assertEqual(len(steer_calls), 1)
+            self.assertIn("紧急成员上报", steer_calls[0]["text"])
+
+            # If Lead has an active downward dispatch targeting w1, --mode steer MUST NOT interrupt/steer; falls back to urgent queue
+            raw_c["dispatches"].append({
+                "id": "d-rev-active",
+                "direction": "downward",
+                "fromKey": lead_c["sessionKey"],
+                "toKey": w1_c["sessionKey"],
+                "status": "running",
+                "turn": 1,
+                "startedAt": self.orch.now_ms(),
+            })
+            r_rev_fb = await eng_c.node_send(w1_c["token"], {"alias": "Lead", "text": "反向活跃期间紧急上报", "mode": "steer"})
+            self.assertTrue(r_rev_fb["ok"])
+            self.assertEqual(r_rev_fb["status"], "queued_fallback")
+            self.assertEqual(len(steer_calls), len([c for c in rt_codex.calls if c.get("op") == "steer" and c.get("id") == lead_c["sessionId"]]))
+
+            # Case B: Busy Claude Code Lead -> --mode steer falls back to urgent head ahead of normal queued item + survives daemon restart!
+            rt_cc = MockRuntime()
+            eng_cc = self.orch.TeamEngine(rt_cc, "http://127.0.0.1:18477", host_label="test-host", state={"version": 1, "webhooks": [], "teams": {}})
+            t_cc = await eng_cc.create_team({
+                "title": "Claude Lead Team",
+                "host": "test-host",
+                "workerMode": "manual",
+                "lead": {"agent": "Claude Code", "project": "/tmp/repo", "sessionId": "cc-lead-1"},
+                "workers": [
+                    {"alias": "w-norm", "agent": "Codex", "project": "/tmp/repo"},
+                    {"alias": "w-urg", "agent": "Codex", "project": "/tmp/repo"},
+                ],
+            })
+            raw_cc = eng_cc.state["teams"][t_cc["id"]]
+            lead_cc = raw_cc["nodes"][0]
+            w_norm = next(n for n in raw_cc["nodes"] if n["alias"] == "w-norm")
+            w_urg = next(n for n in raw_cc["nodes"] if n["alias"] == "w-urg")
+            rt_cc.running_map[lead_cc["sessionId"]] = True
+
+            rn = await eng_cc.node_send(w_norm["token"], {"alias": "Lead", "text": "普通进度更新"})
+            ru = await eng_cc.node_send(w_urg["token"], {"alias": "Lead", "text": "P0 紧急阻断", "mode": "steer"})
+            self.assertEqual(rn["status"], "queued")
+            self.assertEqual(ru["status"], "queued_fallback")
+            # Claude Code never receives steer RPC
+            self.assertEqual([c for c in rt_cc.calls if c.get("op") == "steer"], [])
+            # Urgent item is placed BEFORE normal item in persisted upwardQueue
+            self.assertEqual(raw_cc["upwardQueue"][0]["text"], "P0 紧急阻断")
+            self.assertEqual(raw_cc["upwardQueue"][1]["text"], "普通进度更新")
+
+            # Simulate daemon restart: load state.json into a brand-new TeamEngine instance!
+            reloaded_state = self.orch.load_state()
+            eng_cc2 = self.orch.TeamEngine(rt_cc, "http://127.0.0.1:18477", host_label="test-host", state=reloaded_state)
+            self.assertTrue(eng_cc2._upward_drain_event.is_set())
+            rt_cc.running_map[lead_cc["sessionId"]] = False
+            delivered = await eng_cc2.drain_upward_once()
+            self.assertEqual(delivered, 1)
+            reloaded_team = eng_cc2.state["teams"][t_cc["id"]]
+            self.assertEqual(len(reloaded_team["upwardQueue"]), 0)
+            cc_send = [c for c in rt_cc.calls if c.get("op") == "send" and c.get("id") == lead_cc["sessionId"]][-1]["text"]
+            self.assertLess(cc_send.index("P0 紧急阻断"), cc_send.index("普通进度更新"))
+
+            # Case C: Retry exhaustion after UPWARD_MAX_RETRIES marks dispatch failed and removes from queue
+            rt_fail = MockRuntime()
+            orig_fail_call = rt_fail.live_call
+
+            async def failing_send(req):
+                if req.get("op") == "send" and req.get("id") == "lead-fail-1":
+                    return {"accepted": False}
+                return await orig_fail_call(req)
+
+            rt_fail.live_call = failing_send
+            eng_f = self.orch.TeamEngine(rt_fail, "http://127.0.0.1:18477", host_label="test-host", state={"version": 1, "webhooks": [], "teams": {}})
+            t_f = await eng_f.create_team({
+                "title": "Retry Fail Team",
+                "host": "test-host",
+                "workerMode": "manual",
+                "lead": {"agent": "Codex", "project": "/tmp/repo", "sessionId": "lead-fail-1"},
+                "workers": [{"alias": "wf", "agent": "Codex", "project": "/tmp/repo"}],
+            })
+            raw_f = eng_f.state["teams"][t_f["id"]]
+            wf_tok = raw_f["nodes"][1]["token"]
+            rt_fail.running_map["lead-fail-1"] = True
+            rf = await eng_f.node_send(wf_tok, {"alias": "Lead", "text": "将重试失败的消息"})
+            self.assertEqual(rf["status"], "queued")
+            rt_fail.running_map["lead-fail-1"] = False
+            for _ in range(self.orch.UPWARD_MAX_RETRIES):
+                for q in raw_f["upwardQueue"]:
+                    q["nextRetryAt"] = 0
+                await eng_f.drain_upward_once()
+            self.assertEqual(len(raw_f["upwardQueue"]), 0)
+            failed_d = next(d for d in raw_f["dispatches"] if d["id"] == rf["dispatchId"])
+            self.assertEqual(failed_d["status"], "failed")
+
+        asyncio.run(run())
+
+    def test_upward_l2_addressing_least_privilege_and_anti_deadlock_cli(self):
+        """L2 -> parent / Lead addressing, node_list metadata, strict isolation (no sibling/cross-team/Lead interrupt/read), and upward --wait rejection."""
+        import json as _json
+        import subprocess
+        from aiohttp.test_utils import TestServer
+
+        async def run():
+            rt = MockRuntime()
+            eng = self.orch.TeamEngine(rt, "http://127.0.0.1:18477", host_label="test-host", state={"version": 1, "webhooks": [], "teams": {}})
+            t1 = await eng.create_team({
+                "title": "Team One",
+                "host": "test-host",
+                "workerMode": "manual",
+                "maxDepth": 2,
+                "lead": {"agent": "Antigravity", "project": "/tmp/repo"},
+                "workers": [
+                    {"alias": "domain-w", "agent": "Codex", "project": "/tmp/repo"},
+                    {"alias": "sibling-w", "agent": "Codex", "project": "/tmp/repo"},
+                ],
+            })
+            t2 = await eng.create_team({
+                "title": "Team Two",
+                "host": "test-host",
+                "workerMode": "manual",
+                "lead": {"agent": "Antigravity", "project": "/tmp/repo"},
+                "workers": [{"alias": "other-w", "agent": "Codex", "project": "/tmp/repo"}],
+            })
+            raw1 = eng.state["teams"][t1["id"]]
+            lead1 = raw1["nodes"][0]
+            dw = next(n for n in raw1["nodes"] if n["alias"] == "domain-w")
+            sw = next(n for n in raw1["nodes"] if n["alias"] == "sibling-w")
+
+            # Spawn L2 Sub-agent under domain-w
+            sp = await eng.node_spawn(dw["token"], {"alias": "sub-audit", "agent": "Codex", "brief": "Audit X", "wait": False})
+            self.assertTrue(sp["ok"])
+            sub = next(n for n in raw1["nodes"] if n["alias"] == "sub-audit")
+
+            # 1. node_list exposes parent & lead for depth >= 1 (and NOT for Lead)
+            l0_list = await eng.node_list(lead1["token"])
+            self.assertNotIn("parent", l0_list)
+            self.assertNotIn("lead", l0_list)
+            l1_list = await eng.node_list(dw["token"])
+            self.assertEqual(l1_list["parent"], {"alias": "Lead", "depth": 0})
+            self.assertEqual(l1_list["lead"], {"alias": "Lead"})
+            l2_list = await eng.node_list(sub["token"])
+            self.assertEqual(l2_list["parent"], {"alias": "domain-w", "depth": 1})
+            self.assertEqual(l2_list["lead"], {"alias": "Lead"})
+
+            # 2. L2 can message direct parent (`parent` / `domain-w`) AND escalate directly to `Lead`
+            rt.running_map[dw["sessionId"]] = False
+            rt.running_map[lead1["sessionId"]] = False
+            r_p = await eng.node_send(sub["token"], {"alias": "parent", "text": "L2 向直属父 Worker 汇报"})
+            self.assertTrue(r_p["ok"])
+            self.assertEqual(r_p["status"], "delivered")
+            self.assertEqual(r_p["alias"], "domain-w")
+            r_p_alias = await eng.node_send(sub["token"], {"alias": "domain-w", "text": "按父别名二次汇报"})
+            self.assertTrue(r_p_alias["ok"])
+            self.assertEqual(r_p_alias["alias"], "domain-w")
+            r_l = await eng.node_send(sub["token"], {"alias": "Lead", "text": "L2 紧急直达 Lead"})
+            self.assertTrue(r_l["ok"])
+            self.assertEqual(r_l["alias"], "Lead")
+
+            # 3. Strict least-privilege isolation:
+            # - No sibling messaging
+            r_sib = await eng.node_send(dw["token"], {"alias": "sibling-w", "text": "illegal peer send"})
+            self.assertFalse(r_sib["ok"])
+            self.assertEqual(r_sib["error"], "child_not_found")
+            # - No cross-team messaging
+            r_xteam = await eng.node_send(dw["token"], {"alias": "other-w", "text": "cross team"})
+            self.assertFalse(r_xteam["ok"])
+            self.assertEqual(r_xteam["error"], "child_not_found")
+            # - Lead cannot send directly to L2 grandchild
+            r_grand = await eng.node_send(lead1["token"], {"alias": "sub-audit", "text": "skip layer"})
+            self.assertFalse(r_grand["ok"])
+            self.assertEqual(r_grand["error"], "child_not_found")
+            # - Worker CANNOT interrupt / read / diff / status / answer Lead!
+            for fn in (eng.node_interrupt, eng.node_read, eng.node_diff, eng.node_status, eng.node_answer):
+                bad = await fn(dw["token"], {"alias": "Lead", "callId": "c1", "answer": "no"})
+                self.assertFalse(bad["ok"], msg=f"{fn.__name__} must reject Lead from Worker")
+                self.assertEqual(bad["error"], "child_not_found")
+
+            # 4. Anti-deadlock: upward --wait / wantWait / node_wait all rejected with upward_wait_not_supported
+            up_before = raw1["upwardMessages"]
+            r_wait = await eng.node_send(dw["token"], {"alias": "Lead", "text": "should reject wait", "wait": True})
+            self.assertFalse(r_wait["ok"])
+            self.assertEqual(r_wait["error"], "upward_wait_not_supported")
+            r_want = await eng.node_send(dw["token"], {"alias": "Lead", "text": "should reject wantWait", "wantWait": True})
+            self.assertFalse(r_want["ok"])
+            self.assertEqual(r_want["error"], "upward_wait_not_supported")
+            self.assertEqual(raw1["upwardMessages"], up_before)
+            self.assertEqual(len(raw1["upwardQueue"]), 0)
+
+            r_nw = await eng.node_wait(sub["token"], {"dispatchId": r_l["dispatchId"], "sliceTimeout": 1})
+            self.assertFalse(r_nw["ok"])
+            self.assertEqual(r_nw["error"], "upward_wait_not_supported")
+
+            # 5. CLI E2E: `onecode-orch send Lead --text "..." --wait` rejected cleanly, without --wait succeeds
+            app = self.orch.build_web_app(eng, "adm")
+            async with TestServer(app) as server:
+                base_url = str(server.make_url("")).rstrip("/")
+                tf = Path(self.tmp.name) / "dw-cli.json"
+                tf.write_text(_json.dumps({"url": base_url, "token": dw["token"]}), encoding="utf-8")
+                self.orch.install_cli()
+                loop = asyncio.get_running_loop()
+
+                def run_cli(extra_args):
+                    return subprocess.run(
+                        [sys.executable, str(self.orch.CLI_PATH), "--token-file", str(tf)] + extra_args,
+                        capture_output=True, text=True, timeout=15,
+                    )
+
+                p_bad = await loop.run_in_executor(None, run_cli, ["send", "Lead", "--text", "bad wait", "--wait"])
+                out_bad = _json.loads(p_bad.stdout)
+                self.assertFalse(out_bad["ok"])
+                self.assertEqual(out_bad["error"], "upward_wait_not_supported")
+
+                p_ok = await loop.run_in_executor(None, run_cli, ["send", "Lead", "--text", "CLI 异步上报"])
+                self.assertEqual(p_ok.returncode, 0, p_ok.stdout + p_ok.stderr)
+                out_ok = _json.loads(p_ok.stdout)
+                self.assertTrue(out_ok["ok"])
+                self.assertEqual(out_ok["status"], "delivered")
+                self.assertEqual(out_ok["direction"], "upward")
+
+        asyncio.run(run())
+
+    def test_upward_guardrails_pause_resume_rate_limits_and_can_spawn_false_prompt(self):
+        """Guardrails: paused blocks & resume drains, completed reactivates, 10s dup dedup, 3-msg consecutive cap + reset, team caps, and can_spawn=False prompt."""
+        async def run():
+            rt = MockRuntime()
+            eng = self.orch.TeamEngine(rt, "http://127.0.0.1:18477", host_label="test-host", state={"version": 1, "webhooks": [], "teams": {}})
+            # 1. Team with allowSubspawn=False and finite maxTurns=10 (maxUpward=20)
+            team = await eng.create_team({
+                "title": "Guardrail Team",
+                "host": "test-host",
+                "workerMode": "manual",
+                "allowSubspawn": False,
+                "maxTurns": 10,
+                "lead": {"agent": "Antigravity", "project": "/tmp/repo"},
+                "workers": [{"alias": "leaf-w", "agent": "Codex", "project": "/tmp/repo"}],
+            })
+            raw = eng.state["teams"][team["id"]]
+            lead = raw["nodes"][0]
+            lw = raw["nodes"][1]
+
+            # Turn 1 prompt for can_spawn=False Worker MUST still include token-file + send Lead + anti-duplication contract
+            await eng.node_send(lead["token"], {"alias": "leaf-w", "text": "完成叶子任务", "wait": False})
+            t1_text = [c for c in rt.calls if c.get("op") == "send" and c.get("id") == lw["sessionId"]][-1]["text"]
+            self.assertIn("--token-file", t1_text)
+            self.assertIn("send Lead", t1_text)
+            self.assertIn("严禁重复回报", t1_text)
+            self.assertIn("直接结束本轮回复即可", t1_text)
+            # Turn 2 does NOT repeat contract
+            await eng.node_send(lead["token"], {"alias": "leaf-w", "text": "第二轮指令", "wait": False})
+            t2_text = [c for c in rt.calls if c.get("op") == "send" and c.get("id") == lw["sessionId"]][-1]["text"]
+            self.assertNotIn("[Worker 协作约定]", t2_text)
+
+            # 2. 10s duplicate text suppression + 3 consecutive cap + reset on downward send
+            rt.running_map[lead["sessionId"]] = False
+            m1 = await eng.node_send(lw["token"], {"alias": "Lead", "text": "进度 A"})
+            self.assertTrue(m1["ok"])
+            m1_dup = await eng.node_send(lw["token"], {"alias": "Lead", "text": "进度 A"})
+            self.assertFalse(m1_dup["ok"])
+            self.assertEqual(m1_dup["error"], "upward_duplicate_suppressed")
+
+            m2 = await eng.node_send(lw["token"], {"alias": "Lead", "text": "进度 B"})
+            m3 = await eng.node_send(lw["token"], {"alias": "Lead", "text": "进度 C"})
+            self.assertTrue(m2["ok"] and m3["ok"])
+            m4 = await eng.node_send(lw["token"], {"alias": "Lead", "text": "进度 D"})
+            self.assertFalse(m4["ok"])
+            self.assertEqual(m4["error"], "upward_rate_limited")
+
+            # New downward dispatch from Lead resets consecutive upward counter
+            await eng.node_send(lead["token"], {"alias": "leaf-w", "text": "收到，继续下一步", "wait": False})
+            m4_ok = await eng.node_send(lw["token"], {"alias": "Lead", "text": "进度 D"})
+            self.assertTrue(m4_ok["ok"])
+
+            # 3. Completed team auto-reactivates on upward report
+            await eng.node_done(lead["token"], {"summary": "Phase 1 done"})
+            self.assertEqual(raw["status"], "completed")
+            m5 = await eng.node_send(lw["token"], {"alias": "Lead", "text": "后台压测出新结果"})
+            self.assertTrue(m5["ok"])
+            self.assertEqual(raw["status"], "active")
+
+            # 4. Paused team blocks new upward send AND freezes draining of queued items until resumed
+            rt.running_map[lead["sessionId"]] = True
+            mq = await eng.node_send(lw["token"], {"alias": "Lead", "text": "暂停前已入队的消息"})
+            self.assertEqual(mq["status"], "queued")
+            await eng.pause_team(team["id"])
+            m_paused = await eng.node_send(lw["token"], {"alias": "Lead", "text": "暂停期间禁止发送"})
+            self.assertFalse(m_paused["ok"])
+            self.assertEqual(m_paused["error"], "paused_by_user")
+
+            rt.running_map[lead["sessionId"]] = False
+            self.assertEqual(await eng.drain_upward_once(), 0)
+            self.assertEqual(len(raw["upwardQueue"]), 1)
+
+            # Resume wakes drainer event and delivers cleanly
+            eng._upward_drain_event.clear()
+            await eng.resume_team(team["id"])
+            self.assertTrue(eng._upward_drain_event.is_set())
+            self.assertEqual(await eng.drain_upward_once(), 1)
+            self.assertEqual(len(raw["upwardQueue"]), 0)
+
+            # 5. Team-level finite cap (`max(20, maxTurns * 2)`)
+            raw["upwardMessages"] = 20
+            raw["upwardRate"][lw["sessionKey"]]["consecutive"] = 0
+            m_cap = await eng.node_send(lw["token"], {"alias": "Lead", "text": "超过团队上限"})
+            self.assertFalse(m_cap["ok"])
+            self.assertEqual(m_cap["error"], "upward_budget_exhausted")
+
+            # 6. Unlimited team 5-minute 30-message sliding window cap
+            raw["maxTurns"] = None
+            now_ts = self.orch.now_ms()
+            raw["upwardTimestamps"] = [now_ts - 1000] * self.orch.UPWARD_UNLIMITED_WINDOW_MAX
+            m_win = await eng.node_send(lw["token"], {"alias": "Lead", "text": "超过 5 分钟滑窗"})
+            self.assertFalse(m_win["ok"])
+            self.assertEqual(m_win["error"], "upward_window_rate_limited")
+
+        asyncio.run(run())
+
+    def test_node_role_persistence_inference_update_apis_cli_and_isolation(self):
+        """Worker/Lead role: _clean_role, _infer_role_from_brief, spawn --role, /admin/updateMember, /node/role, CLI role, node_list, prompts, and isolation."""
+        import json as _json
+        import subprocess
+        from unittest.mock import patch
+        from aiohttp.test_utils import TestClient, TestServer
+
+        # 1. Pure helper checks
+        self.assertEqual(self.orch._clean_role("  后端编排\n  与单测  "), "后端编排 与单测")
+        self.assertEqual(self.orch._clean_role("   \n\t "), "")
+        self.assertEqual(len(self.orch._clean_role("A" * 200)), 120)
+        self.assertEqual(
+            self.orch._infer_role_from_brief("### **负责 orch.py 向上消息与单测**。\n更多细节如下..."),
+            "负责 orch.py 向上消息与单测",
+        )
+        long_brief = "- 负责非常长的一段模块职责描述，需要自动截断到四十个字符以内以免撑爆拓扑图卡片显示区域"
+        inferred_long = self.orch._infer_role_from_brief(long_brief)
+        self.assertLessEqual(len(inferred_long), 40)
+        self.assertTrue(inferred_long.endswith("…"))
+
+        async def run():
+            rt = MockRuntime()
+            eng = self.orch.TeamEngine(rt, "http://127.0.0.1:18477", host_label="test-host", state={"version": 1, "webhooks": [], "teams": {}})
+            # 2. create_team & add_member passthrough role (Lead + Workers)
+            team = await eng.create_team({
+                "title": "Role Team",
+                "host": "test-host",
+                "workerMode": "manual",
+                "maxDepth": 2,
+                "lead": {"agent": "Antigravity", "project": "/tmp/repo", "role": "统筹全局拆解与验收"},
+                "workers": [
+                    {"alias": "init-w", "agent": "Codex", "project": "/tmp/repo", "role": "负责前端拓扑图与状态筛选"},
+                ],
+                "task": "实现职责持久化",
+            })
+            raw = eng.state["teams"][team["id"]]
+            lead = raw["nodes"][0]
+            init_w = raw["nodes"][1]
+            self.assertEqual(lead.get("role"), "统筹全局拆解与验收")
+            self.assertEqual(init_w.get("role"), "负责前端拓扑图与状态筛选")
+
+            lead_brief_txt = [c for c in rt.calls if c.get("op") == "send" and c.get("id") == lead["sessionId"]][0]["text"]
+            self.assertIn("你的职责: 统筹全局拆解与验收", lead_brief_txt)
+            self.assertIn("职责: 负责前端拓扑图与状态筛选", lead_brief_txt)
+            self.assertIn("--role \"负责模块/职责\"", lead_brief_txt)
+
+            # add_member with role
+            await eng.add_member(team["id"], lead["sessionKey"], {
+                "alias": "added-w",
+                "agent": "Codex",
+                "project": "/tmp/repo",
+                "role": "负责持久化与单测",
+            })
+            added_w = next(n for n in raw["nodes"] if n["alias"] == "added-w")
+            self.assertEqual(added_w.get("role"), "负责持久化与单测")
+
+            # 3. node_spawn explicit role (takes precedence over brief) vs auto-inferred role from brief
+            sp_explicit = await eng.node_spawn(lead["token"], {
+                "alias": "explicit-w",
+                "agent": "Codex",
+                "role": "后端编排开发\n与回归单测",
+                "brief": "## 这是很长的一段任务背景\n请修改 orch.py",
+                "wait": False,
+            })
+            self.assertTrue(sp_explicit["ok"])
+            self.assertEqual(sp_explicit["role"], "后端编排开发 与回归单测")
+            explicit_w = next(n for n in raw["nodes"] if n["alias"] == "explicit-w")
+            self.assertEqual(explicit_w.get("role"), "后端编排开发 与回归单测")
+            exp_send_txt = [c for c in rt.calls if c.get("op") == "send" and c.get("id") == explicit_w["sessionId"]][-1]["text"]
+            self.assertIn("你的职责: 后端编排开发 与回归单测", exp_send_txt)
+
+            sp_inferred = await eng.node_spawn(lead["token"], {
+                "alias": "inferred-w",
+                "agent": "Codex",
+                "brief": "```md\n```\n## **独立只读代码 Review**。\n重点核查边界条件与并发锁。",
+                "wait": False,
+            })
+            self.assertTrue(sp_inferred["ok"])
+            self.assertEqual(sp_inferred["role"], "独立只读代码 Review")
+
+            # Spawn L2 Sub-agent (can_spawn=False at depth==maxDepth) -> Turn-1 contract also displays `你的职责`
+            sp_sub = await eng.node_spawn(explicit_w["token"], {
+                "alias": "sub-leaf",
+                "agent": "Codex",
+                "role": "日志审计子代理",
+                "brief": "核查历史日志",
+                "wait": False,
+            })
+            self.assertTrue(sp_sub["ok"])
+            self.assertEqual(sp_sub["role"], "日志审计子代理")
+            sub_node = next(n for n in raw["nodes"] if n["alias"] == "sub-leaf")
+            sub_send_txt = [c for c in rt.calls if c.get("op") == "send" and c.get("id") == sub_node["sessionId"]][-1]["text"]
+            self.assertIn("你的职责: 日志审计子代理", sub_send_txt)
+
+            # node_list returns role for every direct child + yourRole
+            lst = await eng.node_list(lead["token"])
+            self.assertEqual(lst["yourRole"], "统筹全局拆解与验收")
+            roles_by_alias = {c["alias"]: c["role"] for c in lst["children"]}
+            self.assertEqual(roles_by_alias["init-w"], "负责前端拓扑图与状态筛选")
+            self.assertEqual(roles_by_alias["explicit-w"], "后端编排开发 与回归单测")
+            self.assertEqual(roles_by_alias["inferred-w"], "独立只读代码 Review")
+
+            # 4. POST /admin/updateMember (by sessionKey & by alias, update & clear) + POST /node/role + isolation + CLI E2E
+            app = self.orch.build_web_app(eng, "adm")
+            async with TestClient(TestServer(app)) as client:
+                # Admin update by sessionKey
+                r_adm1 = await client.post(
+                    "/admin/updateMember",
+                    headers={"Authorization": "Bearer adm"},
+                    json={"teamId": team["id"], "sessionKey": init_w["sessionKey"], "role": "前端 UI 与职责编辑"},
+                )
+                self.assertEqual(r_adm1.status, 200)
+                j_adm1 = await r_adm1.json()
+                self.assertTrue(j_adm1["ok"])
+                self.assertEqual(j_adm1["node"]["role"], "前端 UI 与职责编辑")
+                self.assertNotIn("token", j_adm1["node"])
+
+                # Admin clear role by alias
+                r_adm2 = await client.post(
+                    "/admin/updateMember",
+                    headers={"Authorization": "Bearer adm"},
+                    json={"teamId": team["id"], "alias": "init-w", "role": "   "},
+                )
+                self.assertEqual(r_adm2.status, 200)
+                j_adm2 = await r_adm2.json()
+                self.assertTrue(j_adm2["ok"])
+                self.assertNotIn("role", j_adm2["node"])
+                self.assertNotIn("role", init_w)
+
+                # Verify persisted to state.json on disk
+                reloaded = self.orch.load_state()["teams"][team["id"]]
+                reloaded_explicit = next(n for n in reloaded["nodes"] if n["alias"] == "explicit-w")
+                self.assertEqual(reloaded_explicit["role"], "后端编排开发 与回归单测")
+
+                # /node/role authorization isolation:
+                # - Worker cannot update Lead's role
+                r_bad1 = await client.post(
+                    "/node/role",
+                    headers={"Authorization": f"Bearer {explicit_w['token']}"},
+                    json={"alias": "Lead", "role": "hijack"},
+                )
+                self.assertEqual((await r_bad1.json())["error"], "child_not_found")
+                # - Worker cannot update sibling's role
+                r_bad2 = await client.post(
+                    "/node/role",
+                    headers={"Authorization": f"Bearer {explicit_w['token']}"},
+                    json={"alias": "inferred-w", "role": "hijack"},
+                )
+                self.assertEqual((await r_bad2.json())["error"], "child_not_found")
+                # - Lead cannot update L2 grandchild directly
+                r_bad3 = await client.post(
+                    "/node/role",
+                    headers={"Authorization": f"Bearer {lead['token']}"},
+                    json={"alias": "sub-leaf", "role": "skip-layer"},
+                )
+                self.assertEqual((await r_bad3.json())["error"], "child_not_found")
+
+                # CLI E2E: `onecode-orch spawn --role` and `onecode-orch role <alias> --text`
+                base_url = str(client.make_url("")).rstrip("/")
+                tf = Path(self.tmp.name) / "lead-role-cli.json"
+                tf.write_text(_json.dumps({"url": base_url, "token": lead["token"]}), encoding="utf-8")
+                self.orch.install_cli()
+                loop = asyncio.get_running_loop()
+
+                def run_cli(extra_args):
+                    return subprocess.run(
+                        [sys.executable, str(self.orch.CLI_PATH), "--token-file", str(tf)] + extra_args,
+                        capture_output=True, text=True, timeout=15,
+                    )
+
+                p_sp = await loop.run_in_executor(
+                    None, run_cli, ["spawn", "--alias", "cli-role-w", "--agent", "Codex", "--role", "CLI 派生职责"]
+                )
+                self.assertEqual(p_sp.returncode, 0, p_sp.stdout + p_sp.stderr)
+                out_sp = _json.loads(p_sp.stdout)
+                self.assertEqual(out_sp["role"], "CLI 派生职责")
+
+                p_rl = await loop.run_in_executor(
+                    None, run_cli, ["role", "cli-role-w", "--text", "CLI 更新后的新职责"]
+                )
+                self.assertEqual(p_rl.returncode, 0, p_rl.stdout + p_rl.stderr)
+                out_rl = _json.loads(p_rl.stdout)
+                self.assertTrue(out_rl["ok"])
+                self.assertEqual(out_rl["role"], "CLI 更新后的新职责")
+
+                # Clear via CLI `role --text ""`
+                p_clr = await loop.run_in_executor(
+                    None, run_cli, ["role", "cli-role-w", "--text", ""]
+                )
+                self.assertEqual(p_clr.returncode, 0, p_clr.stdout + p_clr.stderr)
+                self.assertEqual(_json.loads(p_clr.stdout)["role"], "")
+
+                # Verify admin_cli_call("updateMember", ...) works and is in IDEMPOTENT_ADMIN_OPS
+                self.assertIn("updateMember", self.orch.IDEMPOTENT_ADMIN_OPS)
+                fake_info = {"pid": os.getpid(), "port": 1, "url": base_url, "adminToken": "adm", "host": "test-host"}
+                with patch.object(self.orch, "ensure_daemon_running", return_value=fake_info):
+                    adm_res = await loop.run_in_executor(
+                        None,
+                        self.orch.admin_cli_call,
+                        "updateMember",
+                        {"teamId": team["id"], "alias": "cli-role-w", "role": "通过 admin CLI 更新"},
+                        "test-host",
+                        0,
+                    )
+                self.assertTrue(adm_res["ok"])
+                self.assertEqual(adm_res["node"]["role"], "通过 admin CLI 更新")
+
+        asyncio.run(run())
+
+    def test_upward_cancelled_mid_live_call_does_not_poison_dedup_or_counters(self):
+        """P1-2: CancelledError/crash during lock-free live_call window must NOT persist sender_rate/upwardMessages/submitting dispatch, so immediate retry succeeds."""
+        async def run():
+            rt = MockRuntime()
+            orig_live_call = rt.live_call
+            cancel_once = {"armed": True}
+            in_status = asyncio.Event()
+
+            async def cancelling_live_call(req):
+                if cancel_once["armed"] and req.get("op") == "status":
+                    cancel_once["armed"] = False
+                    in_status.set()
+                    await asyncio.sleep(5)
+                return await orig_live_call(req)
+
+            rt.live_call = cancelling_live_call
+            eng = self.orch.TeamEngine(rt, "http://127.0.0.1:18477", host_label="test-host", state={"version": 1, "webhooks": [], "teams": {}})
+            team = await eng.create_team({
+                "title": "Cancel Safety Team",
+                "host": "test-host",
+                "workerMode": "manual",
+                "lead": {"agent": "Codex", "project": "/tmp/repo"},
+                "workers": [{"alias": "w-cancel", "agent": "Codex", "project": "/tmp/repo"}],
+            })
+            raw = eng.state["teams"][team["id"]]
+            lead = raw["nodes"][0]
+            wc = raw["nodes"][1]
+            rt.running_map[lead["sessionId"]] = False
+
+            # Trigger upward send and cancel it right inside the lock-free live_call("status") window!
+            task = asyncio.create_task(eng.node_send(wc["token"], {
+                "alias": "Lead",
+                "text": "重要汇报不能因取消误去重丢失",
+                "clientRequestId": "req-up-cancel-1",
+            }))
+            await asyncio.wait_for(in_status.wait(), timeout=2.0)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+            # Verify zero poisoned rate state, zero upwardMessages increment, zero leaked submitting dispatch, zero stuck in_flight
+            self.assertEqual(raw["upwardMessages"], 0)
+            self.assertEqual(len(raw["upwardQueue"]), 0)
+            self.assertEqual([d for d in raw["dispatches"] if d.get("direction") == "upward"], [])
+            self.assertNotIn("req-up-cancel-1", raw.get("requestDedup") or {})
+            s_rate = (raw.get("upwardRate") or {}).get(wc["sessionKey"]) or {}
+            self.assertEqual(int(s_rate.get("consecutive") or 0), 0)
+            self.assertEqual(s_rate.get("lastTextHash") or "", "")
+
+            # Immediate retry (<10s) with the EXACT same text & clientRequestId MUST succeed cleanly!
+            retry_res = await eng.node_send(wc["token"], {
+                "alias": "Lead",
+                "text": "重要汇报不能因取消误去重丢失",
+                "clientRequestId": "req-up-cancel-1",
+            })
+            self.assertTrue(retry_res["ok"], retry_res)
+            self.assertEqual(retry_res["status"], "delivered")
+            self.assertEqual(raw["upwardMessages"], 1)
+
+        asyncio.run(run())
+
 
 if __name__ == "__main__":
     unittest.main()

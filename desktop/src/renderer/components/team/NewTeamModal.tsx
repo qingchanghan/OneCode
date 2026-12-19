@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react'
 import { Bot, Folder, Gauge, Plus, Sparkles, Trash2, Users, X, Zap } from 'lucide-react'
-import { SUPPORTED_AGENTS, machineLabel, sessionKey, type NativeInfo, type Session, type TeamCreateInput } from '@shared/types'
+import { SUPPORTED_AGENTS, machineLabel, sessionKey, type ModelChoice, type NativeInfo, type Session, type TeamCreateInput } from '@shared/types'
 import { effortLabel, shortTitle } from '@shared/format'
 import { useWorkspaceStore } from '../../stores/workspace'
 import { AccentSpinner, AgentMark } from '../AgentMark'
@@ -17,6 +17,7 @@ interface WorkerDraft {
   id: string
   kind: 'bind' | 'new'
   alias: string
+  role: string
   host: string
   agent: string
   project: string
@@ -34,14 +35,91 @@ const TURN_PRESETS: Array<{ label: string; value: number | null }> = [
   { label: '无上限', value: null }
 ]
 
-function selectionToOptions(sel: ModelSelection): Record<string, string> | undefined {
-  const out: Record<string, string> = {}
-  if (sel.model) {
-    out.model = sel.model
-    if (sel.provider) out.provider = sel.provider
+interface ResolvedModelDisplay {
+  active: ModelChoice | null
+  provider: string
+  model: string
+  effort: string
+  tiers: string[]
+  tier: string
+}
+
+function resolveDisplayedSelection(
+  sel: ModelSelection,
+  catalog: NativeInfo | null | undefined
+): ResolvedModelDisplay {
+  if (!catalog || catalog.models.length === 0) {
+    return {
+      active: null,
+      provider: sel.provider,
+      model: sel.model,
+      effort: sel.effort,
+      tiers: [],
+      tier: sel.serviceTier || '__standard'
+    }
   }
-  if (sel.effort) out.effort = sel.effort
-  if (sel.serviceTier) out.serviceTier = sel.serviceTier
+  const active =
+    (sel.model
+      ? catalog.models.find((m) => m.model === sel.model && (!sel.provider || m.provider === sel.provider))
+      : null) ||
+    catalog.models.find((m) => m.model === catalog.model && (!catalog.provider || m.provider === catalog.provider)) ||
+    catalog.models.find((m) => m.isDefault) ||
+    catalog.models[0] ||
+    null
+
+  const provider = active?.provider || sel.provider || catalog.provider || ''
+  const model = active?.model || sel.model || ''
+
+  const rawEffort = sel.effort || catalog.effort || active?.defaultEffort || ''
+  let effort = ''
+  if (active && active.efforts.length > 0) {
+    if (rawEffort && active.efforts.includes(rawEffort)) {
+      effort = rawEffort
+    } else if (active.defaultEffort && active.efforts.includes(active.defaultEffort)) {
+      effort = active.defaultEffort
+    } else {
+      effort = active.efforts[0]
+    }
+  } else if (!active && rawEffort) {
+    effort = rawEffort
+  }
+
+  const tiers = active?.tiers || []
+  const rawTier = sel.serviceTier || catalog.serviceTier || '__standard'
+  const tier =
+    tiers.length > 0
+      ? rawTier === '__standard' || tiers.includes(rawTier)
+        ? rawTier
+        : '__standard'
+      : '__standard'
+
+  return { active, provider, model, effort, tiers, tier }
+}
+
+/**
+ * Resolves the exact model options displayed in InlineModelPickers so submitting without
+ * manually re-selecting dropdown values still sends explicit { model, provider?, effort?, serviceTier? }.
+ */
+export function resolveEffectiveOptions(
+  sel: ModelSelection,
+  catalog: NativeInfo | null | undefined
+): Record<string, string> | undefined {
+  const resolved = resolveDisplayedSelection(sel, catalog)
+  const out: Record<string, string> = {}
+  if (resolved.model) {
+    out.model = resolved.model
+    if (resolved.provider) out.provider = resolved.provider
+  }
+  if (resolved.effort) out.effort = resolved.effort
+  if (resolved.tiers.length > 0) {
+    if (resolved.tier && resolved.tier !== '__standard') {
+      out.serviceTier = resolved.tier
+    } else if (sel.serviceTier === '__standard' && catalog?.serviceTier && catalog.serviceTier !== '__standard') {
+      out.serviceTier = '__standard'
+    }
+  } else if (sel.serviceTier && sel.serviceTier !== '__standard') {
+    out.serviceTier = sel.serviceTier
+  }
   return Object.keys(out).length ? out : undefined
 }
 
@@ -59,17 +137,7 @@ const InlineModelPickers: React.FC<{
   compact?: boolean
 }> = ({ catalog, sel, onChange, compact = false }) => {
   if (!catalog || catalog.models.length === 0) return null
-  const active =
-    (sel.model
-      ? catalog.models.find((m) => m.model === sel.model && (!sel.provider || m.provider === sel.provider))
-      : null) ||
-    catalog.models.find((m) => m.model === catalog.model && (!catalog.provider || m.provider === catalog.provider)) ||
-    catalog.models.find((m) => m.isDefault) ||
-    catalog.models[0]
-
-  const effort = sel.effort || catalog.effort || active?.defaultEffort || ''
-  const tiers = active?.tiers || []
-  const tier = sel.serviceTier || catalog.serviceTier || '__standard'
+  const { active, effort, tiers, tier } = resolveDisplayedSelection(sel, catalog)
   const hCls = compact ? 'h-6 text-[11px] px-1.5' : 'h-7 text-[12px] px-2'
 
   return (
@@ -79,11 +147,21 @@ const InlineModelPickers: React.FC<{
         onChange={(e) => {
           const [prov, mod] = e.target.value.split('\u001f')
           const m = catalog.models.find((x) => x.model === mod && (x.provider || '') === prov)
+          const nextEffort =
+            m && m.efforts.length > 0
+              ? effort && m.efforts.includes(effort)
+                ? effort
+                : m.defaultEffort || ''
+              : ''
+          const nextTier =
+            m && tier && tier !== '__standard' && m.tiers.includes(tier)
+              ? tier
+              : ''
           onChange({
             provider: prov,
             model: mod,
-            effort: m && sel.effort && !m.efforts.includes(sel.effort) ? '' : sel.effort,
-            serviceTier: m && sel.serviceTier && sel.serviceTier !== '__standard' && !m.tiers.includes(sel.serviceTier) ? '' : sel.serviceTier
+            effort: nextEffort,
+            serviceTier: nextTier
           })
         }}
         className={`${hCls} rounded-[6px] border bg-transparent font-medium outline-none max-w-[160px]`}
@@ -248,6 +326,7 @@ export const NewTeamModal: React.FC<{ onSwitchSingle?: () => void }> = ({ onSwit
             id: `bind-${Date.now()}`,
             kind: 'bind',
             alias: shortTitle(hit).slice(0, 14) || hit.agent,
+            role: '',
             host: hit.host,
             agent: hit.agent,
             project: hit.project,
@@ -298,6 +377,7 @@ export const NewTeamModal: React.FC<{ onSwitchSingle?: () => void }> = ({ onSwit
         id: `bind-${s.id}`,
         kind: 'bind',
         alias: shortTitle(s).slice(0, 14) || s.agent,
+        role: '',
         host: s.host,
         agent: s.agent,
         project: s.project,
@@ -317,6 +397,7 @@ export const NewTeamModal: React.FC<{ onSwitchSingle?: () => void }> = ({ onSwit
         id: `new-${Date.now()}-${idx}`,
         kind: 'new',
         alias: idx === 1 ? 'code-impl' : idx === 2 ? 'bench' : `worker-${idx}`,
+        role: '',
         host,
         agent: 'Codex',
         project: leadProject,
@@ -349,7 +430,7 @@ export const NewTeamModal: React.FC<{ onSwitchSingle?: () => void }> = ({ onSwit
     try {
       const defaultsMap: Record<string, Record<string, string>> = {}
       for (const ag of allowedAgents) {
-        const opts = selectionToOptions(workerDefaults[ag] || EMPTY_SEL)
+        const opts = resolveEffectiveOptions(workerDefaults[ag] || EMPTY_SEL, catalogs[ag])
         if (opts) defaultsMap[ag] = opts
       }
       const input: TeamCreateInput = {
@@ -361,15 +442,16 @@ export const NewTeamModal: React.FC<{ onSwitchSingle?: () => void }> = ({ onSwit
         lead: {
           agent: leadAgent,
           project: leadProject.trim(),
-          options: selectionToOptions(leadSel)
+          options: resolveEffectiveOptions(leadSel, catalogs[leadAgent])
         },
         workers: workers.map((w) => ({
           alias: w.alias.trim() || w.agent,
+          role: w.role.trim() || undefined,
           host: w.host,
           agent: w.agent,
           project: w.project || leadProject.trim(),
           sessionId: w.sessionId,
-          options: w.kind === 'new' ? selectionToOptions(w.sel) : undefined
+          options: w.kind === 'new' ? resolveEffectiveOptions(w.sel, catalogs[w.agent]) : undefined
         })),
         task: task.trim(),
         maxTurns,
@@ -658,6 +740,18 @@ export const NewTeamModal: React.FC<{ onSwitchSingle?: () => void }> = ({ onSwit
                       >
                         <Trash2 size={12} />
                       </button>
+                    </div>
+                    <div className="pl-1 flex items-center gap-2">
+                      <span className="text-[10.5px] shrink-0" style={{ color: 'var(--text-3)' }}>职责：</span>
+                      <input
+                        value={w.role}
+                        onChange={(e) =>
+                          setWorkers((prev) => prev.map((x) => (x.id === w.id ? { ...x, role: e.target.value } : x)))
+                        }
+                        placeholder="职责（可选，如 树形拓扑图与交互组件）"
+                        className="flex-1 min-w-0 h-6 px-2 rounded-[5px] border bg-transparent text-[11px] outline-none"
+                        style={{ background: 'var(--raised)', borderColor: 'var(--border)' }}
+                      />
                     </div>
                     {w.kind === 'new' && catalogs[w.agent] && (
                       <div className="pl-1 flex items-center gap-2">

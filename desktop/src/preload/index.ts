@@ -110,7 +110,13 @@ export interface OneCodeAPI {
     host: string
     teamId: string
     parentKey: string | null
-    member: { alias: string; agent: string; project?: string; sessionId?: string; options?: Record<string, string> }
+    member: { alias: string; role?: string; agent: string; project?: string; sessionId?: string; options?: Record<string, string> }
+  }) => Promise<AgentTeam>
+  updateTeamMemberRole?: (params: {
+    host: string
+    teamId: string
+    sessionKey: string
+    role: string
   }) => Promise<AgentTeam>
   removeTeamMember: (params: { host: string; teamId: string; sessionKey: string }) => Promise<AgentTeam>
   pauseTeam: (params: { host: string; teamId: string }) => Promise<{ team: AgentTeam; interrupted: string[] }>
@@ -188,6 +194,7 @@ const api: OneCodeAPI = {
   listTeams: (hosts) => ipcRenderer.invoke('team:list', hosts),
   createTeam: (input) => ipcRenderer.invoke('team:create', input),
   addTeamMember: (p) => ipcRenderer.invoke('team:addMember', p),
+  updateTeamMemberRole: (p) => ipcRenderer.invoke('team:updateMember', p),
   removeTeamMember: (p) => ipcRenderer.invoke('team:removeMember', p),
   pauseTeam: (p) => ipcRenderer.invoke('team:pause', p),
   resumeTeam: (p) => ipcRenderer.invoke('team:resume', p),

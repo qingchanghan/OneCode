@@ -117,6 +117,37 @@ class RequestValidationTest(unittest.TestCase):
             self.assertEqual(len(captured), 1)
             self.assertEqual(captured[0]["images"], imgs)
 
+    def test_team_update_member_action_allowed_and_unknown_rejected(self):
+        from unittest.mock import patch
+        import orch as orch_mod
+
+        with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+            host, _key = make_host(directory)
+            calls = []
+
+            def fake_admin(action, payload, host_name, port):
+                calls.append((action, payload, host_name, port))
+                return {"ok": True, "node": {"alias": "w1", "role": payload.get("role", "")}}
+
+            with patch.object(orch_mod, "admin_cli_call", side_effect=fake_admin):
+                res = asyncio.run(host.run("d" * 32, {
+                    "op": "team",
+                    "ts": int(time.time()),
+                    "action": "updateMember",
+                    "payload": {"teamId": "team-1", "alias": "w1", "role": "负责移动端测试"},
+                }))
+                self.assertTrue(res["ok"])
+                self.assertEqual(calls[0][0], "updateMember")
+                self.assertEqual(calls[0][1]["role"], "负责移动端测试")
+
+                with self.assertRaises(ValueError):
+                    asyncio.run(host.run("e" * 32, {
+                        "op": "team",
+                        "ts": int(time.time()),
+                        "action": "nonexistentAction",
+                        "payload": {},
+                    }))
+
 
 if __name__ == "__main__":
     unittest.main()

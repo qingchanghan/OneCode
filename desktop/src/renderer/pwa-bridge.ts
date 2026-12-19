@@ -857,6 +857,15 @@ export function installPwaBridge(): void {
       return (res.team || res) as never
     },
 
+    updateTeamMemberRole: async (p) => {
+      const res = await callRelay<{ team?: unknown }>(p.host, {
+        op: 'team',
+        action: 'updateMember',
+        payload: { teamId: p.teamId, sessionKey: p.sessionKey, role: p.role }
+      })
+      return (res.team || res) as never
+    },
+
     removeTeamMember: async (p) => {
       const res = await callRelay<{ team?: unknown }>(p.host, {
         op: 'team',

@@ -1201,6 +1201,7 @@ export const App: React.FC = () => {
               agent: string,
               parentKey: string | null,
               depth: number,
+              role?: string,
               useSession?: Session
             ) => ({
               sessionKey: useSession ? sessionKey(useSession) : mkKey(agent, sid),
@@ -1208,6 +1209,7 @@ export const App: React.FC = () => {
               agent: useSession ? useSession.agent : agent,
               sessionId: useSession ? useSession.id : sid,
               alias,
+              role,
               parentKey,
               depth,
               project: useSession?.project || proj,
@@ -1220,32 +1222,33 @@ export const App: React.FC = () => {
             st.removeTeamLocal('tour-demo-team-large')
 
             if (mode === 'large') {
-              const leadNode = mkNode(leadS.id, 'Lead', leadS.agent, null, 0, leadS)
+              const leadNode = mkNode(leadS.id, 'Lead', leadS.agent, null, 0, '架构规划与协同调度', leadS)
               const wCore = mkNode(
                 w1.id !== leadS.id ? w1.id : 'tour-lg-w1',
                 'core-runtime',
                 w1.id !== leadS.id ? w1.agent : 'Codex',
                 lk,
                 1,
+                '并发调度与核心运行时',
                 w1.id !== leadS.id ? w1 : undefined
               )
-              const wUi = mkNode('tour-lg-w2', 'ui-topology', 'Antigravity', lk, 1)
-              const wApi = mkNode('tour-lg-w3', 'api-bridge', 'DeepSeek Harness', lk, 1)
-              const wBench = mkNode('tour-lg-w4', 'bench-suite', 'Codex', lk, 1)
-              const wQa = mkNode('tour-lg-w5', 'qa-review', 'Claude Code', lk, 1)
-              const wDocs = mkNode('tour-lg-w6', 'docs-release', 'Antigravity', lk, 1)
+              const wUi = mkNode('tour-lg-w2', 'ui-topology', 'Antigravity', lk, 1, '树形拓扑图与分屏交互')
+              const wApi = mkNode('tour-lg-w3', 'api-bridge', 'DeepSeek Harness', lk, 1, 'IPC / Relay 协议桥接')
+              const wBench = mkNode('tour-lg-w4', 'bench-suite', 'Codex', lk, 1, '性能基准与内存剖析')
+              const wQa = mkNode('tour-lg-w5', 'qa-review', 'Claude Code', lk, 1, '独立审查与回归验收')
+              const wDocs = mkNode('tour-lg-w6', 'docs-release', 'Antigravity', lk, 1, '发布说明与文档同步')
 
-              const sSched = mkNode('tour-lg-s1', 'scheduler-fix', 'Codex', wCore.sessionKey, 2)
-              const sLock = mkNode('tour-lg-s2', 'lock-audit', 'DeepSeek Harness', wCore.sessionKey, 2)
-              const sOom = mkNode('tour-lg-s3', 'oom-guard', 'Codex', wCore.sessionKey, 2)
-              const sSvg = mkNode('tour-lg-s4', 'svg-layout', 'Antigravity', wUi.sessionKey, 2)
-              const sMob = mkNode('tour-lg-s5', 'mobile-sheet', 'Antigravity', wUi.sessionKey, 2)
-              const sWs = mkNode('tour-lg-s6', 'ws-reconnect', 'DeepSeek Harness', wApi.sessionKey, 2)
-              const sSchema = mkNode('tour-lg-s7', 'payload-schema', 'Codex', wApi.sessionKey, 2)
-              const sP99 = mkNode('tour-lg-s8', 'latency-p99', 'Codex', wBench.sessionKey, 2)
-              const sMem = mkNode('tour-lg-s9', 'mem-profile', 'DeepSeek Harness', wBench.sessionKey, 2)
-              const sReg = mkNode('tour-lg-s10', 'regression-check', 'Claude Code', wQa.sessionKey, 2)
-              const sA11y = mkNode('tour-lg-s11', 'a11y-audit', 'Antigravity', wQa.sessionKey, 2)
+              const sSched = mkNode('tour-lg-s1', 'scheduler-fix', 'Codex', wCore.sessionKey, 2, '修复队列饥饿竞态')
+              const sLock = mkNode('tour-lg-s2', 'lock-audit', 'DeepSeek Harness', wCore.sessionKey, 2, '读写锁死锁排查')
+              const sOom = mkNode('tour-lg-s3', 'oom-guard', 'Codex', wCore.sessionKey, 2, '长任务内存上限保护')
+              const sSvg = mkNode('tour-lg-s4', 'svg-layout', 'Antigravity', wUi.sessionKey, 2, 'LR 贝塞尔连线布局')
+              const sMob = mkNode('tour-lg-s5', 'mobile-sheet', 'Antigravity', wUi.sessionKey, 2, '移动端 Bottom Sheet')
+              const sWs = mkNode('tour-lg-s6', 'ws-reconnect', 'DeepSeek Harness', wApi.sessionKey, 2, '断线重连退避策略')
+              const sSchema = mkNode('tour-lg-s7', 'payload-schema', 'Codex', wApi.sessionKey, 2, '事件载荷类型校验')
+              const sP99 = mkNode('tour-lg-s8', 'latency-p99', 'Codex', wBench.sessionKey, 2, 'P99 渲染延迟压测')
+              const sMem = mkNode('tour-lg-s9', 'mem-profile', 'DeepSeek Harness', wBench.sessionKey, 2, '堆快照泄漏检测')
+              const sReg = mkNode('tour-lg-s10', 'regression-check', 'Claude Code', wQa.sessionKey, 2, '全量单元测试回归')
+              const sA11y = mkNode('tour-lg-s11', 'a11y-audit', 'Antigravity', wQa.sessionKey, 2, '亮暗主题对比度核查')
 
               const nodes = [
                 leadNode,
@@ -1301,18 +1304,19 @@ export const App: React.FC = () => {
               setActiveWorkerKey(wCore.sessionKey)
               setMobileScreen('chat')
             } else {
-              const leadNode = mkNode(leadS.id, 'Lead', leadS.agent, null, 0, leadS)
+              const leadNode = mkNode(leadS.id, 'Lead', leadS.agent, null, 0, '任务拆解与协同验收', leadS)
               const wImpl = mkNode(
                 w1.id !== leadS.id ? w1.id : 'tour-sm-w1',
                 'code-impl',
                 w1.id !== leadS.id ? w1.agent : 'Codex',
                 lk,
                 1,
+                '树形拓扑图与交互组件',
                 w1.id !== leadS.id ? w1 : undefined
               )
-              const sBench = mkNode('tour-sm-s1', 'bench-verify', 'DeepSeek Harness', wImpl.sessionKey, 2)
-              const sTests = mkNode('tour-sm-s2', 'edge-tests', 'Antigravity', wImpl.sessionKey, 2)
-              const wReview = mkNode('tour-sm-w2', 'ui-review', 'Claude Code', lk, 1)
+              const sBench = mkNode('tour-sm-s1', 'bench-verify', 'DeepSeek Harness', wImpl.sessionKey, 2, '25 节点布局性能验证')
+              const sTests = mkNode('tour-sm-s2', 'edge-tests', 'Antigravity', wImpl.sessionKey, 2, '边界单测与状态冒泡')
+              const wReview = mkNode('tour-sm-w2', 'ui-review', 'Claude Code', lk, 1, '视觉走查与亮暗适配')
 
               upsertTeam({
                 id: 'tour-demo-team-small',

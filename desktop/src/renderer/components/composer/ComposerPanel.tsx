@@ -480,7 +480,13 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
     info?.models.find((m) => m.model === (options.model || info.model) && (!options.provider || m.provider === options.provider)) ||
     info?.models.find((m) => m.isDefault) ||
     info?.models[0]
-  const currentEffort = options.effort || info?.effort || activeModel?.defaultEffort || ''
+  const rawEffort = options.effort || info?.effort || activeModel?.defaultEffort || ''
+  const currentEffort =
+    activeModel && activeModel.efforts.length > 0
+      ? activeModel.efforts.includes(rawEffort)
+        ? rawEffort
+        : activeModel.defaultEffort || activeModel.efforts[0]
+      : options.effort || info?.effort || ''
   const availableTiers = activeModel?.tiers || []
   const currentTier = options.serviceTier || info?.serviceTier || '__standard'
   const isFastTier = currentTier !== '__standard' && currentTier !== 'default' && availableTiers.includes(currentTier)
@@ -828,7 +834,19 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
                                     !m.tiers.includes(options.serviceTier)
                                       ? undefined
                                       : options.serviceTier
-                                  setOptions({ ...options, provider: m.provider || undefined, model: m.model, serviceTier: nextTier })
+                                  const nextEffort =
+                                    m.efforts.length > 0
+                                      ? currentEffort && m.efforts.includes(currentEffort)
+                                        ? currentEffort
+                                        : m.defaultEffort || undefined
+                                      : undefined
+                                  setOptions({
+                                    ...options,
+                                    provider: m.provider || undefined,
+                                    model: m.model,
+                                    effort: nextEffort,
+                                    serviceTier: nextTier
+                                  })
                                   setModelOpen(false)
                                 }}
                                 className="w-full px-2.5 py-1.5 rounded-[7px] flex items-center justify-between text-left hover:bg-[var(--hover)]"
@@ -883,7 +901,13 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
                             <button
                               key={eff}
                               onClick={() => {
-                                setOptions({ ...options, effort: eff })
+                                setOptions({
+                                  ...options,
+                                  ...(activeModel && !options.model
+                                    ? { model: activeModel.model, provider: activeModel.provider || undefined }
+                                    : {}),
+                                  effort: eff
+                                })
                                 setEffortOpen(false)
                               }}
                               className="w-full px-2.5 py-1.5 rounded-[6px] flex items-center justify-between whitespace-nowrap hover:bg-[var(--hover)]"

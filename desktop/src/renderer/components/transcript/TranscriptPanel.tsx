@@ -171,9 +171,17 @@ const UserBubble: React.FC<{
                 }}
               >
                 <span>
-                  {parsedTeam.source.isLeadBrief ? parsedTeam.source.fromAlias : `From ${parsedTeam.source.fromAlias}`}
+                  {parsedTeam.source.isLeadBrief || parsedTeam.source.reportCount != null
+                    ? parsedTeam.source.fromAlias
+                    : `From ${parsedTeam.source.fromAlias}`}
                 </span>
-                {parsedTeam.source.turn != null && <span className="tabular-nums opacity-80">第 {parsedTeam.source.turn} 轮</span>}
+                {parsedTeam.source.turn != null ? (
+                  <span className="tabular-nums opacity-80">第 {parsedTeam.source.turn} 轮</span>
+                ) : parsedTeam.source.direction === 'upward' && parsedTeam.source.reportCount == null ? (
+                  <span className="tabular-nums opacity-80">
+                    {parsedTeam.source.reportSeq != null ? `上报 #${parsedTeam.source.reportSeq}` : '成员上报'}
+                  </span>
+                ) : null}
               </div>
             )}
             <div className="px-4 py-2.5">

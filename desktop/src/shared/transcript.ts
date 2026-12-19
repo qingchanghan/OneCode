@@ -96,26 +96,70 @@ export interface TeamSourceTag {
   fromAlias: string
   turn?: number
   isLeadBrief?: boolean
+  direction?: 'downward' | 'upward'
+  reportSeq?: number
+  reportCount?: number
+}
+
+function stripTeamFooters(raw: string): string {
+  return raw
+    .replace(/\n{1,2}\[OneCode Agent Team · 角色:[\s\S]*$/, '')
+    .replace(/\n{1,2}\[协作提醒:[\s\S]*$/, '')
+    .trim()
 }
 
 export function parseTeamMessageSource(text: string): { source: TeamSourceTag | null; body: string } {
-  const m = text.match(
+  const trimmed = text.trimStart()
+
+  // Single upward member report: [OneCode Team · From「<alias>」· 成员上报] or [OneCode Team · From「<alias>」· 上报 #<N>]
+  const upwardSingle = trimmed.match(
+    /^\[OneCode Team\s*·\s*From「([^」]+)」\s*·\s*(?:成员上报|上报\s*#\s*(\d+))\]\s*\n?([\s\S]*)$/
+  )
+  if (upwardSingle) {
+    const cleanBody = stripTeamFooters(upwardSingle[3])
+    return {
+      source: {
+        fromAlias: upwardSingle[1],
+        direction: 'upward',
+        reportSeq: upwardSingle[2] ? Number(upwardSingle[2]) : undefined
+      },
+      body: cleanBody || upwardSingle[3].trim()
+    }
+  }
+
+  // Batched upward member report digest: [OneCode Team · 成员上报汇总（N 条）]
+  const upwardDigest = trimmed.match(
+    /^\[OneCode Team\s*·\s*成员上报汇总\s*[（(]\s*(\d+)\s*条\s*[）)]\]\s*\n?([\s\S]*)$/
+  )
+  if (upwardDigest) {
+    const count = Number(upwardDigest[1])
+    const cleanBody = stripTeamFooters(upwardDigest[2])
+    return {
+      source: {
+        fromAlias: `成员上报汇总（${count} 条）`,
+        direction: 'upward',
+        reportCount: count
+      },
+      body: cleanBody || upwardDigest[2].trim()
+    }
+  }
+
+  // Downward dispatch: [OneCode Team · From「<alias>」(?: · (?:Sub-agent )?第 N 轮)?]
+  const m = trimmed.match(
     /^\[OneCode Team\s*·\s*From「([^」]+)」(?:\s*·\s*(?:Sub-agent\s*)?第\s*(\d+)\s*轮)?\]\s*\n?([\s\S]*)$/
   )
   if (m) {
-    const cleanBody = m[3]
-      .replace(/\n{1,2}\[OneCode Agent Team · 角色:[\s\S]*$/, '')
-      .replace(/\n{1,2}\[协作提醒:[\s\S]*$/, '')
-      .trim()
+    const cleanBody = stripTeamFooters(m[3])
     return {
-      source: { fromAlias: m[1], turn: m[2] ? Number(m[2]) : undefined },
+      source: { fromAlias: m[1], turn: m[2] ? Number(m[2]) : undefined, direction: 'downward' },
       body: cleanBody || m[3].trim()
     }
   }
-  const leadBrief = text.match(/^\[OneCode Agent Team · 角色: ([^\]]+)\][\s\S]*?## 任务目标\s*\n([\s\S]+)$/)
+
+  const leadBrief = trimmed.match(/^\[OneCode Agent Team · 角色: ([^\]]+)\][\s\S]*?## 任务目标\s*\n([\s\S]+)$/)
   if (leadBrief) {
     return {
-      source: { fromAlias: `Agent Team · ${leadBrief[1]}`, isLeadBrief: true },
+      source: { fromAlias: `Agent Team · ${leadBrief[1]}`, isLeadBrief: true, direction: 'downward' },
       body: leadBrief[2].trim()
     }
   }
@@ -918,11 +962,18 @@ export function extractUserTurnPreview(
   const { cleanText, files } = extractUploadedAttachments(parsedTeam.body)
   let sourceLabel: string | undefined
   if (parsedTeam.source) {
-    sourceLabel = parsedTeam.source.isLeadBrief
-      ? parsedTeam.source.fromAlias
-      : parsedTeam.source.turn != null
-        ? `From ${parsedTeam.source.fromAlias} · 第 ${parsedTeam.source.turn} 轮`
-        : `From ${parsedTeam.source.fromAlias}`
+    if (parsedTeam.source.isLeadBrief || parsedTeam.source.reportCount != null) {
+      sourceLabel = parsedTeam.source.fromAlias
+    } else if (parsedTeam.source.direction === 'upward') {
+      sourceLabel =
+        parsedTeam.source.reportSeq != null
+          ? `From ${parsedTeam.source.fromAlias} · 上报 #${parsedTeam.source.reportSeq}`
+          : `From ${parsedTeam.source.fromAlias} · 成员上报`
+    } else if (parsedTeam.source.turn != null) {
+      sourceLabel = `From ${parsedTeam.source.fromAlias} · 第 ${parsedTeam.source.turn} 轮`
+    } else {
+      sourceLabel = `From ${parsedTeam.source.fromAlias}`
+    }
   }
 
   let preview = stripMarkdownForPreview(cleanText)

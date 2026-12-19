@@ -6,6 +6,7 @@ import {
   ChevronUp,
   GitFork,
   Maximize2,
+  Pencil,
   RotateCcw,
   Search,
   Users,
@@ -13,12 +14,13 @@ import {
   ZoomIn,
   ZoomOut
 } from 'lucide-react'
-import { folderName, machineLabel, sessionKey, type AgentTeam, type Session, type TeamDispatch } from '@shared/types'
+import { folderName, machineLabel, sessionKey, type AgentTeam, type Session, type TeamDispatch, type TeamNode } from '@shared/types'
 import { relativeStamp } from '@shared/format'
 import { triggerHaptic } from '../../mobile-bridge'
 import { useWorkspaceStore } from '../../stores/workspace'
 import {
   COMPACT_LAYOUT_PRESET,
+  COMPACT_ROLE_NODE_HEIGHT,
   DEFAULT_INLINE_TOPOLOGY_MAX_HEIGHT,
   OVERLAY_LAYOUT_PRESET,
   SMALL_TEAM_AUTO_EXPAND_LIMIT,
@@ -29,6 +31,7 @@ import {
   getTeamAncestorChain,
   layoutTeamTree,
   normalizeEpochMs,
+  normalizeNodeRole,
   resolveDefaultTopologyExpanded,
   type PositionedTreeNode,
   type TeamTreeLayoutResult,
@@ -86,6 +89,8 @@ function writeSavedTopologyHeight(height: number | null): void {
 
 function dispatchStatusText(status: TeamDispatch['status']): string {
   switch (status) {
+    case 'submitting':
+      return '派发中'
     case 'running':
       return '执行中'
     case 'completed':
@@ -96,6 +101,12 @@ function dispatchStatusText(status: TeamDispatch['status']): string {
       return '已暂停'
     case 'timeout':
       return '超时'
+    case 'queued':
+      return '排队中'
+    case 'delivered':
+      return '已送达'
+    case 'failed':
+      return '投递失败'
     default:
       return status
   }
@@ -110,10 +121,11 @@ function dispatchExcerpt(d: TeamDispatch | null): string {
 }
 
 function buildNodeTooltip(item: PositionedTreeNode): string {
-  const { node, depth, latestDispatch } = item
+  const { node, depth, latestDispatch, role } = item
   const roleLabel = depth === 0 ? 'Lead (L0)' : depth === 1 ? 'Worker (L1)' : `Sub-agent (L${depth})`
   const lines = [
     `${roleLabel} · ${depth === 0 ? 'Lead' : node.alias}`,
+    ...(role ? [`职责: ${role}`] : []),
     `Agent: ${node.agent} · ${machineLabel(node.host)}`
   ]
   if (node.project) lines.push(`项目: ${node.project}`)
@@ -133,6 +145,107 @@ function buildNodeTooltip(item: PositionedTreeNode): string {
     lines.push(`最近派发 (#${latestDispatch.turn} ${dispatchStatusText(latestDispatch.status)}): ${clipped || '—'}`)
   }
   return lines.join('\n')
+}
+
+async function persistMemberRole(
+  team: AgentTeam,
+  sessionKeyTarget: string,
+  rawRole: string,
+  upsertTeam: (t: AgentTeam) => void
+): Promise<void> {
+  const updater = window.onecode.updateTeamMemberRole
+  if (!updater) {
+    throw new Error('当前版本后端暂不支持在线编辑职责')
+  }
+  const cleaned = rawRole.trim()
+  const res = await updater({
+    host: team.host,
+    teamId: team.id,
+    sessionKey: sessionKeyTarget,
+    role: cleaned
+  })
+  const nextTeam = ((res as unknown as { team?: AgentTeam })?.team || res) as AgentTeam
+  if (nextTeam && nextTeam.id && Array.isArray(nextTeam.nodes)) {
+    upsertTeam({ ...nextTeam, host: nextTeam.host || team.host })
+  } else {
+    upsertTeam({
+      ...team,
+      nodes: team.nodes.map((n) =>
+        n.sessionKey === sessionKeyTarget ? { ...n, role: cleaned || undefined } : n
+      )
+    })
+  }
+}
+
+const InlineRoleEditorBar: React.FC<{
+  node: TeamNode
+  saving: boolean
+  error: string
+  onSave: (role: string) => void
+  onCancel: () => void
+}> = ({ node, saving, error, onSave, onCancel }) => {
+  const [draft, setDraft] = useState(() => normalizeNodeRole(node.role))
+
+  useEffect(() => {
+    setDraft(normalizeNodeRole(node.role))
+  }, [node.sessionKey, node.role])
+
+  const label = node.depth === 0 ? 'Lead' : node.alias
+
+  return (
+    <div
+      className="px-3 py-1.5 border-b flex flex-col gap-1 text-[11.5px] shrink-0"
+      style={{ borderColor: 'var(--border)', background: 'var(--raised)' }}
+    >
+      <div className="flex items-center gap-1.5">
+        <Pencil size={11} className="shrink-0" style={{ color: 'var(--accent)' }} />
+        <span className="text-[11px] font-medium shrink-0 truncate max-w-[130px]" style={{ color: 'var(--text-2)' }}>
+          {label} 职责
+        </span>
+        <input
+          autoFocus
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault()
+              if (!saving) onSave(draft)
+            } else if (e.key === 'Escape') {
+              e.preventDefault()
+              e.stopPropagation()
+              onCancel()
+            }
+          }}
+          placeholder="简明职责（留空清除，如 树形拓扑图与交互组件）"
+          className="flex-1 min-w-0 h-6 px-2 rounded-[5px] border bg-transparent text-[11.5px] outline-none"
+          style={{ borderColor: 'var(--border-strong)', background: 'var(--subtle)', color: 'var(--text-1)' }}
+        />
+        <button
+          type="button"
+          disabled={saving}
+          onClick={() => onSave(draft)}
+          className="h-6 px-2.5 rounded-[5px] text-[11px] font-semibold shrink-0 disabled:opacity-50 cursor-pointer"
+          style={{ background: 'var(--accent)', color: 'var(--accent-fg)' }}
+        >
+          {saving ? '保存中…' : '保存'}
+        </button>
+        <button
+          type="button"
+          disabled={saving}
+          onClick={onCancel}
+          className="h-6 px-2 rounded-[5px] text-[11px] shrink-0 hover:bg-[var(--hover)] cursor-pointer"
+          style={{ color: 'var(--text-3)' }}
+        >
+          取消
+        </button>
+      </div>
+      {error && (
+        <div className="text-[10.5px] truncate" style={{ color: 'var(--error)' }}>
+          {error}
+        </div>
+      )}
+    </div>
+  )
 }
 
 /**
@@ -230,7 +343,8 @@ const TopologyCanvas: React.FC<{
   variant: 'inline' | 'overlay'
   onSelectNode: (item: PositionedTreeNode) => void
   onToggleBranch: (key: string) => void
-}> = ({ layout, variant, onSelectNode, onToggleBranch }) => {
+  onEditRole?: (item: PositionedTreeNode) => void
+}> = ({ layout, variant, onSelectNode, onToggleBranch, onEditRole }) => {
   const orderedEdges = useMemo(() => {
     const score = (e: TeamTreeLayoutResult['edges'][number]): number =>
       (e.onActivePath ? 4 : 0) + (e.hasQuestion ? 2 : 0) + (e.isRunning ? 1 : 0)
@@ -326,6 +440,7 @@ const TopologyCanvas: React.FC<{
               : 'var(--text-2)'
 
         if (variant === 'inline') {
+          const hasRoleRow = Boolean(item.role)
           return (
             <div
               key={item.key}
@@ -345,31 +460,43 @@ const TopologyCanvas: React.FC<{
                 type="button"
                 onClick={() => onSelectNode(item)}
                 title={buildNodeTooltip(item)}
-                className="flex-1 min-w-0 px-1.5 flex items-center gap-1 text-left hover:bg-[var(--hover)] transition-colors cursor-pointer"
+                className={`flex-1 min-w-0 px-1.5 flex text-left hover:bg-[var(--hover)] transition-colors cursor-pointer ${
+                  hasRoleRow ? 'flex-col justify-center gap-0.5 py-0.5' : 'items-center gap-1'
+                }`}
                 style={{ color: titleColor }}
               >
-                <AgentMark agent={item.node.agent} size={11.5} />
-                <span
-                  className="flex-1 min-w-0 truncate text-[11px] leading-none"
-                  style={{ fontWeight: item.isSelected || isLead ? 600 : 500 }}
-                >
-                  {isLead ? 'Lead' : item.node.alias}
-                </span>
-                {item.depth >= 2 && !item.isRunning && !item.hasQuestion && !canCollapse && (
+                <div className="flex items-center gap-1 min-w-0 w-full">
+                  <AgentMark agent={item.node.agent} size={11.5} />
                   <span
-                    className="px-1 py-[1px] rounded-[3px] text-[9px] font-medium shrink-0"
-                    style={{ background: 'var(--subtle)', color: 'var(--text-3)' }}
+                    className="flex-1 min-w-0 truncate text-[11px] leading-none"
+                    style={{ fontWeight: item.isSelected || isLead ? 600 : 500 }}
                   >
-                    L{item.depth}
+                    {isLead ? 'Lead' : item.node.alias}
                   </span>
-                )}
-                {item.isRunning && <AccentSpinner size={9} stroke={1.6} />}
-                {item.hasQuestion && (
+                  {item.depth >= 2 && !item.isRunning && !item.hasQuestion && !canCollapse && (
+                    <span
+                      className="px-1 py-[1px] rounded-[3px] text-[9px] font-medium shrink-0"
+                      style={{ background: 'var(--subtle)', color: 'var(--text-3)' }}
+                    >
+                      L{item.depth}
+                    </span>
+                  )}
+                  {item.isRunning && <AccentSpinner size={9} stroke={1.6} />}
+                  {item.hasQuestion && (
+                    <span
+                      className="w-3.5 h-3.5 rounded-full text-[9.5px] font-bold inline-flex items-center justify-center shrink-0"
+                      style={{ background: 'rgba(233,163,76,0.22)', color: 'var(--warn)' }}
+                    >
+                      ?
+                    </span>
+                  )}
+                </div>
+                {hasRoleRow && (
                   <span
-                    className="w-3.5 h-3.5 rounded-full text-[9.5px] font-bold inline-flex items-center justify-center shrink-0"
-                    style={{ background: 'rgba(233,163,76,0.22)', color: 'var(--warn)' }}
+                    className="w-full truncate text-[10px] leading-tight"
+                    style={{ color: 'var(--text-3)' }}
                   >
-                    ?
+                    {item.role}
                   </span>
                 )}
               </button>
@@ -406,7 +533,7 @@ const TopologyCanvas: React.FC<{
           )
         }
 
-        // Overlay upgraded card (h=54px) with project folder & latest dispatch summary
+        // Overlay upgraded card (h=66px) with role + project folder / latest dispatch summary
         const subline = item.latestDispatch
           ? dispatchExcerpt(item.latestDispatch)
           : `${item.node.agent}${item.node.project ? ` · ${folderName(item.node.project)}` : ''}`
@@ -415,7 +542,7 @@ const TopologyCanvas: React.FC<{
           <div
             key={item.key}
             data-topology-node={item.key}
-            className="absolute rounded-[9px] border flex items-stretch overflow-hidden transition-colors"
+            className="group/card absolute rounded-[9px] border flex items-stretch overflow-hidden transition-colors"
             style={{
               left: item.x,
               top: item.y,
@@ -432,7 +559,7 @@ const TopologyCanvas: React.FC<{
               type="button"
               onClick={() => onSelectNode(item)}
               title={buildNodeTooltip(item)}
-              className="flex-1 min-w-0 px-2.5 py-1.5 flex flex-col justify-center gap-1 text-left hover:bg-[var(--hover)] transition-colors cursor-pointer"
+              className="flex-1 min-w-0 px-2.5 py-1.5 flex flex-col justify-center gap-0.5 text-left hover:bg-[var(--hover)] transition-colors cursor-pointer"
             >
               <div className="flex items-center gap-1.5 min-w-0">
                 <AgentMark agent={item.node.agent} size={13} />
@@ -458,13 +585,34 @@ const TopologyCanvas: React.FC<{
                   </span>
                 )}
               </div>
+              {item.role && (
+                <div
+                  className="text-[11px] truncate leading-tight font-medium"
+                  style={{ color: 'var(--text-2)' }}
+                >
+                  {item.role}
+                </div>
+              )}
               <div
-                className="text-[10.5px] truncate leading-tight"
+                className="text-[10px] truncate leading-tight"
                 style={{ color: 'var(--text-3)' }}
               >
                 {subline}
               </div>
             </button>
+
+            {onEditRole && (
+              <button
+                type="button"
+                onClick={() => onEditRole(item)}
+                title={item.role ? `编辑职责：${item.role}` : '设置此节点职责'}
+                aria-label={`编辑 ${isLead ? 'Lead' : item.node.alias} 职责`}
+                className="w-6 border-l flex items-center justify-center shrink-0 opacity-45 group-hover/card:opacity-100 hover:bg-[var(--hover)] transition-opacity cursor-pointer"
+                style={{ borderColor: 'var(--border)', color: 'var(--text-3)' }}
+              >
+                <Pencil size={10.5} />
+              </button>
+            )}
 
             {canCollapse && (
               <button
@@ -523,13 +671,35 @@ const TeamTopologyOverlay: React.FC<{
   onSelectNode,
   onClose
 }) => {
+  const upsertTeam = useWorkspaceStore((s) => s.upsertTeam)
   const [filter, setFilter] = useState<TopologyFilter>('all')
   const [searchQuery, setSearchQuery] = useState('')
+  const [editingRoleKey, setEditingRoleKey] = useState<string | null>(null)
+  const [roleSaving, setRoleSaving] = useState(false)
+  const [roleError, setRoleError] = useState('')
   const [viewport, setViewport] = useState({ zoom: 1, x: 24, y: 24 })
   const [dragging, setDragging] = useState(false)
   const viewportRef = useRef<HTMLDivElement>(null)
   const dragOriginRef = useRef<{ px: number; py: number; panX: number; panY: number } | null>(null)
   const didAutoFitRef = useRef(false)
+  const editingNode = useMemo(
+    () => (editingRoleKey ? team.nodes.find((n) => n.sessionKey === editingRoleKey) || null : null),
+    [team.nodes, editingRoleKey]
+  )
+
+  const handleSaveOverlayRole = async (nextRole: string): Promise<void> => {
+    if (!editingNode) return
+    setRoleSaving(true)
+    setRoleError('')
+    try {
+      await persistMemberRole(team, editingNode.sessionKey, nextRole, upsertTeam)
+      setEditingRoleKey(null)
+    } catch (err) {
+      setRoleError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setRoleSaving(false)
+    }
+  }
 
   const layout = useMemo(
     () =>
@@ -570,12 +740,17 @@ const TeamTopologyOverlay: React.FC<{
     const onKeyDown = (e: KeyboardEvent): void => {
       if (e.key === 'Escape') {
         e.preventDefault()
-        onClose()
+        if (editingRoleKey) {
+          setEditingRoleKey(null)
+          setRoleError('')
+        } else {
+          onClose()
+        }
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [onClose])
+  }, [onClose, editingRoleKey])
 
   useEffect(() => {
     const dismiss = (): boolean => {
@@ -715,7 +890,7 @@ const TeamTopologyOverlay: React.FC<{
             <input
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="搜索别名 / Agent…"
+              placeholder="搜索别名 / 职责 / Agent…"
               className="flex-1 min-w-0 bg-transparent text-[11px] outline-none"
               style={{ color: 'var(--text-1)' }}
             />
@@ -809,6 +984,19 @@ const TeamTopologyOverlay: React.FC<{
           </button>
         </div>
 
+        {editingNode && (
+          <InlineRoleEditorBar
+            node={editingNode}
+            saving={roleSaving}
+            error={roleError}
+            onSave={(role) => void handleSaveOverlayRole(role)}
+            onCancel={() => {
+              setEditingRoleKey(null)
+              setRoleError('')
+            }}
+          />
+        )}
+
         {/* Pan & Zoom viewport */}
         <div
           ref={viewportRef}
@@ -853,6 +1041,10 @@ const TeamTopologyOverlay: React.FC<{
                   onClose()
                 }}
                 onToggleBranch={onToggleBranch}
+                onEditRole={(item) => {
+                  setEditingRoleKey(item.key)
+                  setRoleError('')
+                }}
               />
             </div>
           )}
@@ -893,7 +1085,7 @@ export const TeamTopologyHeader: React.FC<TeamTopologyHeaderProps> = ({
   containerHeight = 0,
   mobile = false
 }) => {
-  const { runningKeys, pendingQuestionKeys, sessions } = useWorkspaceStore()
+  const { runningKeys, pendingQuestionKeys, sessions, upsertTeam } = useWorkspaceStore()
   const sessionUpdatedAtByKey = useTeamActivityTimestamps(team, sessions, runningKeys, pendingQuestionKeys)
 
   const [savedPref, setSavedPref] = useState<SavedPref>(() => readSavedPref())
@@ -901,6 +1093,9 @@ export const TeamTopologyHeader: React.FC<TeamTopologyHeaderProps> = ({
   const [resizingHeight, setResizingHeight] = useState(false)
   const [tourExpandedOverride, setTourExpandedOverride] = useState<boolean | null>(null)
   const [overlayOpen, setOverlayOpen] = useState(false)
+  const [roleEditorOpen, setRoleEditorOpen] = useState(false)
+  const [roleSaving, setRoleSaving] = useState(false)
+  const [roleError, setRoleError] = useState('')
   const [inlineFilter, setInlineFilter] = useState<TopologyFilter>('all')
   const [collapsedKeys, setCollapsedKeys] = useState<Set<string>>(() => new Set())
   const [containerWidth, setContainerWidth] = useState<number>(460)
@@ -921,6 +1116,8 @@ export const TeamTopologyHeader: React.FC<TeamTopologyHeaderProps> = ({
     setCollapsedKeys(new Set())
     setOverlayOpen(false)
     setTourExpandedOverride(null)
+    setRoleEditorOpen(false)
+    setRoleError('')
   }, [team.id])
 
   const expanded =
@@ -983,13 +1180,37 @@ export const TeamTopologyHeader: React.FC<TeamTopologyHeaderProps> = ({
     [team.nodes]
   )
 
+  const hasAnyRole = useMemo(
+    () => team.nodes.some((n) => normalizeNodeRole(n.role).length > 0),
+    [team.nodes]
+  )
+
   const inlineLayoutOptions = useMemo(
     () =>
       containerWidth > 0
-        ? computeAdaptiveCompactOptions(containerWidth, maxDepthFull)
-        : COMPACT_LAYOUT_PRESET,
-    [containerWidth, maxDepthFull]
+        ? computeAdaptiveCompactOptions(containerWidth, maxDepthFull, hasAnyRole)
+        : {
+            ...COMPACT_LAYOUT_PRESET,
+            nodeHeight: hasAnyRole ? COMPACT_ROLE_NODE_HEIGHT : COMPACT_LAYOUT_PRESET.nodeHeight
+          },
+    [containerWidth, maxDepthFull, hasAnyRole]
   )
+
+  const activeNodeRole = normalizeNodeRole(activeNode?.role)
+
+  const handleSaveActiveRole = async (nextRole: string): Promise<void> => {
+    if (!activeNode) return
+    setRoleSaving(true)
+    setRoleError('')
+    try {
+      await persistMemberRole(team, activeNode.sessionKey, nextRole, upsertTeam)
+      setRoleEditorOpen(false)
+    } catch (err) {
+      setRoleError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setRoleSaving(false)
+    }
+  }
 
   const showInlineToolbar =
     expanded && (team.nodes.length > SMALL_TEAM_AUTO_EXPAND_LIMIT || inlineFilter !== 'all')
@@ -1208,6 +1429,24 @@ export const TeamTopologyHeader: React.FC<TeamTopologyHeaderProps> = ({
               )
             })
           )}
+          {activeNode && !mobile && (
+            <button
+              type="button"
+              onClick={() => {
+                setRoleEditorOpen((v) => !v)
+                setRoleError('')
+              }}
+              title={activeNodeRole ? `职责：${activeNodeRole}（点击编辑）` : `设置「${activeNode.depth === 0 ? 'Lead' : activeNode.alias}」职责`}
+              className="ml-0.5 px-1.5 h-[20px] rounded-[4px] inline-flex items-center gap-1 min-w-0 max-w-[150px] hover:bg-[var(--hover)] transition-colors cursor-pointer"
+              style={{
+                background: roleEditorOpen ? 'var(--accent-soft)' : activeNodeRole ? 'var(--subtle)' : 'transparent',
+                color: roleEditorOpen ? 'var(--accent)' : 'var(--text-3)'
+              }}
+            >
+              {activeNodeRole && <span className="truncate text-[10px]">{activeNodeRole}</span>}
+              <Pencil size={10} className="shrink-0" />
+            </button>
+          )}
         </div>
 
         {/* Global live status cycle badges */}
@@ -1281,6 +1520,19 @@ export const TeamTopologyHeader: React.FC<TeamTopologyHeaderProps> = ({
           </button>
         </div>
       </div>
+
+      {roleEditorOpen && activeNode && !mobile && (
+        <InlineRoleEditorBar
+          node={activeNode}
+          saving={roleSaving}
+          error={roleError}
+          onSave={(role) => void handleSaveActiveRole(role)}
+          onCancel={() => {
+            setRoleEditorOpen(false)
+            setRoleError('')
+          }}
+        />
+      )}
 
       {/* State 2: Inline LR SVG Tree Graph */}
       {expanded && (
@@ -1732,7 +1984,12 @@ export const MobileTeamTopologyBar: React.FC<MobileTeamTopologyBarProps> = ({
                               {isLead ? 'Lead' : `L${row.depth}`}
                             </span>
                           </div>
-                          <div className="text-[11px] truncate" style={{ color: 'var(--text-3)' }}>
+                          {row.role && (
+                            <div className="text-[11px] truncate" style={{ color: 'var(--text-2)' }}>
+                              {row.role}
+                            </div>
+                          )}
+                          <div className="text-[10.5px] truncate" style={{ color: 'var(--text-3)' }}>
                             {row.latestDispatch
                               ? dispatchExcerpt(row.latestDispatch)
                               : `${row.node.agent}${row.node.project ? ` · ${folderName(row.node.project)}` : ''}`}

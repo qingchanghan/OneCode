@@ -4,6 +4,10 @@ import base64
 import binascii
 from decimal import Decimal, ROUND_HALF_UP
 import errno
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 import json
 import math
 import re
@@ -1198,45 +1202,85 @@ def _agy_pending_perm_path():
     return Path(f"/tmp/onecode-{os.getuid()}-agy-pending-perms.json")
 
 
-def _agy_pending_perm(cid, *, set_val=None, pop=False):
-    """Remember deferred first-turn permission for empty Antigravity cascades created via StartCascade."""
+def _agy_pending_kv(p, cid, *, set_val=None, pop=False):
     if not cid:
         return ""
-    p = _agy_pending_perm_path()
-    data = {}
+    lock_fd = None
+    needs_write = set_val is not None or pop
     try:
-        if p.is_file():
-            raw = json.loads(p.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                data = raw
-    except Exception:
+        if needs_write and fcntl is not None:
+            try:
+                p.parent.mkdir(parents=True, exist_ok=True)
+                lock_path = p.with_name(p.name + ".lock")
+                lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            except OSError:
+                if lock_fd is not None:
+                    try:
+                        os.close(lock_fd)
+                    except OSError:
+                        pass
+                    lock_fd = None
         data = {}
-    if set_val is not None:
-        if set_val:
-            data[cid] = str(set_val)
-            # Prune oldest entries to keep file tiny
-            if len(data) > 64:
-                for k in list(data.keys())[:-64]:
-                    data.pop(k, None)
-        else:
+        try:
+            if p.is_file():
+                raw = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    data = raw
+        except Exception:
+            data = {}
+        if set_val is not None:
+            if set_val:
+                data[cid] = str(set_val)
+                # Prune oldest entries to keep file tiny
+                if len(data) > 64:
+                    for k in list(data.keys())[:-64]:
+                        data.pop(k, None)
+            else:
+                data.pop(cid, None)
+            try:
+                p.parent.mkdir(parents=True, exist_ok=True)
+                tmp = p.with_name(f"{p.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+                tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+                os.replace(tmp, p)
+            except OSError:
+                pass
+            return str(set_val or "")
+        val = str(data.get(cid) or "")
+        if pop and cid in data:
             data.pop(cid, None)
-        try:
-            tmp = p.with_suffix(".tmp")
-            tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-            os.replace(tmp, p)
-        except OSError:
-            pass
-        return str(set_val or "")
-    val = str(data.get(cid) or "")
-    if pop and cid in data:
-        data.pop(cid, None)
-        try:
-            tmp = p.with_suffix(".tmp")
-            tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-            os.replace(tmp, p)
-        except OSError:
-            pass
-    return val
+            try:
+                p.parent.mkdir(parents=True, exist_ok=True)
+                tmp = p.with_name(f"{p.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+                tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+                os.replace(tmp, p)
+            except OSError:
+                pass
+        return val
+    finally:
+        if lock_fd is not None:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
+
+
+def _agy_pending_perm(cid, *, set_val=None, pop=False):
+    """Remember deferred first-turn permission for empty Antigravity cascades created via StartCascade."""
+    return _agy_pending_kv(_agy_pending_perm_path(), cid, set_val=set_val, pop=pop)
+
+
+def _agy_pending_model_path():
+    return _agy_pending_perm_path().with_name("agy-pending-models.json")
+
+
+def _agy_pending_model(cid, *, set_val=None, pop=False):
+    """Remember deferred first-turn model placeholder for empty Antigravity cascades created via StartCascade."""
+    return _agy_pending_kv(_agy_pending_model_path(), cid, set_val=set_val, pop=pop)
 
 
 def _agy_cascade_config(placeholder_id="", permission=""):
@@ -1588,8 +1632,11 @@ async def antigravity(req, reuse_http=False):
                 if cc:
                     send_body["cascadeConfig"] = cc
                 await rpc("SendUserCascadeMessage", send_body, timeout=30 if media_payload else 20)
-            elif opts.get("permission"):
-                _agy_pending_perm(cid, set_val=opts["permission"])
+            else:
+                if opts.get("permission"):
+                    _agy_pending_perm(cid, set_val=opts["permission"])
+                if placeholder and (opts.get("model") or opts.get("effort")):
+                    _agy_pending_model(cid, set_val=placeholder)
             return {"id": "antigravity:" + cid}
 
         sid = _agy_raw_id(req.get("id") or "")
@@ -1674,6 +1721,10 @@ async def antigravity(req, reuse_http=False):
                             break
                 except NativeError:
                     pass
+            if not cur_model and sid:
+                pending_m = _agy_pending_model(sid)
+                if pending_m and pending_m in id_to_pair:
+                    cur_model, cur_effort = id_to_pair[pending_m]
             if not cur_model:
                 d_mod = next((m for m in models if m.get("isDefault")), models[0] if models else None)
                 if d_mod:
@@ -1851,21 +1902,22 @@ async def antigravity(req, reuse_http=False):
                 pass
             if not perm and inherited_perm:
                 perm = inherited_perm
-            if not perm:
-                pending_p = _agy_pending_perm(sid, pop=True)
-                if pending_p:
-                    perm = pending_p
-            else:
-                _agy_pending_perm(sid, pop=True)
-            if opts.get("model") or opts.get("effort") or perm:
-                try:
-                    us = await rpc("GetUserStatus", {})
-                    _, pair_to_id, id_to_pair, _, _ = _agy_parse_models(us.get("userStatus"))
-                    default_id = (((us.get("userStatus") or {}).get("cascadeModelConfigData") or {}).get("defaultOverrideModelConfig") or {}).get("modelOrAlias", {}).get("model", "")
-                    fallback_id = inherited_model or default_id
-                    placeholder = _agy_resolve_placeholder(opts, pair_to_id, fallback_id, id_to_pair)
-                except NativeError:
-                    placeholder = inherited_model
+            pending_p = _agy_pending_perm(sid)
+            if not perm and pending_p:
+                perm = pending_p
+            pending_m = _agy_pending_model(sid)
+            fallback_id = inherited_model or pending_m
+            if opts.get("model") or opts.get("effort") or perm or pending_m:
+                if opts.get("model") or opts.get("effort") or not fallback_id:
+                    try:
+                        us = await rpc("GetUserStatus", {})
+                        _, pair_to_id, id_to_pair, _, _ = _agy_parse_models(us.get("userStatus"))
+                        default_id = (((us.get("userStatus") or {}).get("cascadeModelConfigData") or {}).get("defaultOverrideModelConfig") or {}).get("modelOrAlias", {}).get("model", "")
+                        placeholder = _agy_resolve_placeholder(opts, pair_to_id, fallback_id or default_id, id_to_pair)
+                    except NativeError:
+                        placeholder = fallback_id
+                else:
+                    placeholder = fallback_id
             send_body = {"cascadeId": sid, "items": items}
             if media_payload:
                 send_body["media"] = media_payload
@@ -1874,6 +1926,10 @@ async def antigravity(req, reuse_http=False):
             if cc:
                 send_body["cascadeConfig"] = cc
             await rpc("SendUserCascadeMessage", send_body, timeout=30 if media_payload else 20)
+            if pending_p:
+                _agy_pending_perm(sid, pop=True)
+            if pending_m:
+                _agy_pending_model(sid, pop=True)
             return {"accepted": True}
 
         raise NativeError("Antigravity 暂不支持该操作：" + op)

@@ -33,6 +33,7 @@ export const TeamControlBar: React.FC<{
   const [busy, setBusy] = useState(false)
   const [addOpen, setAddOpen] = useState(false)
   const [newAlias, setNewAlias] = useState('worker')
+  const [newRole, setNewRole] = useState('')
   const [newAgent, setNewAgent] = useState('Codex')
   const [bindSid, setBindSid] = useState('')
   const [msg, setMsg] = useState('')
@@ -102,13 +103,25 @@ export const TeamControlBar: React.FC<{
   const handleAddWorker = async (): Promise<void> => {
     setBusy(true)
     try {
-      let member: { alias: string; agent: string; project?: string; sessionId?: string }
+      const trimmedRole = newRole.trim() || undefined
+      let member: { alias: string; role?: string; agent: string; project?: string; sessionId?: string }
       if (bindSid) {
         const hit = candidateSessions.find((s) => s.id === bindSid)
         if (!hit) return
-        member = { alias: newAlias.trim() || shortTitle(hit).slice(0, 14), agent: hit.agent, project: hit.project, sessionId: hit.id }
+        member = {
+          alias: newAlias.trim() || shortTitle(hit).slice(0, 14),
+          role: trimmedRole,
+          agent: hit.agent,
+          project: hit.project,
+          sessionId: hit.id
+        }
       } else {
-        member = { alias: newAlias.trim() || selectedAgent, agent: selectedAgent, project: team.defaultProject }
+        member = {
+          alias: newAlias.trim() || selectedAgent,
+          role: trimmedRole,
+          agent: selectedAgent,
+          project: team.defaultProject
+        }
       }
       const next = await window.onecode.addTeamMember({
         host: team.host,
@@ -121,6 +134,7 @@ export const TeamControlBar: React.FC<{
       if (added) setActiveWorkerKey(added.sessionKey)
       setAddOpen(false)
       setBindSid('')
+      setNewRole('')
       await onRefresh()
     } finally {
       setBusy(false)
@@ -286,6 +300,13 @@ export const TeamControlBar: React.FC<{
               value={newAlias}
               onChange={(e) => setNewAlias(e.target.value)}
               placeholder="角色名（如 code-impl / bench / review）"
+              className="w-full h-7 px-2 rounded-[6px] border bg-transparent outline-none"
+              style={{ borderColor: 'var(--border-strong)', background: 'var(--subtle)' }}
+            />
+            <input
+              value={newRole}
+              onChange={(e) => setNewRole(e.target.value)}
+              placeholder="职责（可选，如 树形拓扑图与交互组件）"
               className="w-full h-7 px-2 rounded-[6px] border bg-transparent outline-none"
               style={{ borderColor: 'var(--border-strong)', background: 'var(--subtle)' }}
             />

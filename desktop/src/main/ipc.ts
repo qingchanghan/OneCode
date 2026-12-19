@@ -124,10 +124,18 @@ export function registerIpcHandlers(
         host: string
         teamId: string
         parentKey: string | null
-        member: { alias: string; agent: string; project?: string; sessionId?: string; options?: Record<string, string> }
+        member: { alias: string; role?: string; agent: string; project?: string; sessionId?: string; options?: Record<string, string> }
       }
     ) => {
       const updated = await teams.addMember(p.host, p.teamId, p.parentKey, p.member)
+      void syncTeamsToWatcher().catch(() => {})
+      return updated
+    }
+  )
+  ipcMain.handle(
+    'team:updateMember',
+    async (_e, p: { host: string; teamId: string; sessionKey: string; role: string }) => {
+      const updated = await teams.updateMember(p.host, p.teamId, p.sessionKey, p.role)
       void syncTeamsToWatcher().catch(() => {})
       return updated
     }
