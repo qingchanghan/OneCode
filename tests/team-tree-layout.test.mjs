@@ -10,6 +10,7 @@ import {
   clampTeamWorkerSplitRatio,
   computeAdaptiveCompactOptions,
   getTeamAncestorChain,
+  inferLegacyNodeRole,
   layoutTeamTree,
   normalizeEpochMs,
   normalizeNodeRole,
@@ -741,4 +742,159 @@ test('node role adapts inline card height, trims whitespace, avoids overlap, and
   const overlayRoleRes = layoutTeamTree(team, { layout: OVERLAY_LAYOUT_PRESET })
   assert.equal(overlayRoleRes.nodes[0].height, OVERLAY_LAYOUT_PRESET.nodeHeight)
   assertNoNodeOverlap(overlayRoleRes.nodes)
+})
+
+test('inferLegacyNodeRole and layoutTeamTree infer concise roles from earliest downward dispatch or session title without overriding explicit empty role', () => {
+  // 1) Explicit string roles (including "" cleared by user) are NEVER overridden by fallback inference
+  assert.equal(
+    inferLegacyNodeRole({ alias: 'ui-worker', depth: 1, role: '显式前端职责' }, '请负责重构后端', '旧会话标题', 'OneCode Team'),
+    '显式前端职责'
+  )
+  assert.equal(
+    inferLegacyNodeRole({ alias: 'ui-worker', depth: 1, role: '' }, '请负责重构后端', '修复并发锁 · OneCode Team', 'OneCode Team'),
+    ''
+  )
+  assert.equal(
+    inferLegacyNodeRole({ alias: 'Lead', depth: 0, role: undefined }, '请负责统筹', '主会话标题', 'OneCode Team'),
+    ''
+  )
+
+  // 2) Dispatch text cleaning: strips [OneCode Team] wrapper, boilerplate openers, Markdown, and truncates to <=36 chars
+  assert.equal(
+    inferLegacyNodeRole(
+      { alias: 'team-ui-worker', depth: 1 },
+      '[OneCode Team · From「Lead」· 第 1 轮]\n你是 OneCode 开发团队的前端协作栏 Worker（team-ui-worker），负责实现 **树形节点图** 与 `SVG` 布局。\n\n[协作提醒: depth=1/2]',
+      'team-ui-worker · OneCode Agent Team',
+      'OneCode Agent Team'
+    ),
+    '实现 树形节点图 与 SVG 布局'
+  )
+  const longInferred = inferLegacyNodeRole(
+    { alias: 'w', depth: 1 },
+    '请负责重构全量并发调度队列死锁检测超时退避策略以及端到端压测回归验证与文档归档任务',
+    null,
+    'Team'
+  )
+  assert.ok(longInferred.length <= 36)
+  assert.ok(longInferred.endsWith('…'))
+
+  // 3) Session title fallback: filters placeholder / alias-only / teamTitle-only, strips "· <teamTitle>"
+  assert.equal(
+    inferLegacyNodeRole({ alias: 'mem-worker', depth: 1 }, null, '修复 GPU 显存泄漏 · dspark refine team', 'dspark refine team'),
+    '修复 GPU 显存泄漏'
+  )
+  assert.equal(
+    inferLegacyNodeRole({ alias: 'empty-worker', depth: 1 }, null, '新会话（尚无消息）', 'dspark refine team'),
+    ''
+  )
+  assert.equal(
+    inferLegacyNodeRole({ alias: 'team-ui-worker', depth: 1 }, null, 'team-ui-worker · OneCode Agent Team', 'OneCode Agent Team'),
+    ''
+  )
+  assert.equal(
+    inferLegacyNodeRole({ alias: 'dspark-worker', depth: 1 }, null, 'dspark refine team', 'dspark refine team'),
+    ''
+  )
+
+  // 4) Full layoutTeamTree integration on a legacy team (no saved roles except one explicitly cleared "")
+  const lead = makeNode('lg-l0', 'Lead', null, 0, 'Antigravity')
+  const wFromDispatch = makeNode('lg-w1', 'sched-worker', lead.sessionKey, 1, 'Codex')
+  const sFromTitle = makeNode('lg-s1', 'mem-sub', wFromDispatch.sessionKey, 2, 'DeepSeek Harness')
+  const wCleared = { ...makeNode('lg-w2', 'cleared-worker', lead.sessionKey, 1, 'Claude Code'), role: '' }
+  const wEmptyTitle = makeNode('lg-w3', 'fresh-worker', lead.sessionKey, 1, 'Codex')
+
+  const legacyTeam = {
+    rootKey: lead.sessionKey,
+    title: 'dspark refine team',
+    nodes: [lead, wFromDispatch, sFromTitle, wCleared, wEmptyTitle],
+    dispatches: [
+      {
+        id: 'd-later',
+        fromAlias: 'Lead',
+        fromKey: lead.sessionKey,
+        toAlias: wFromDispatch.alias,
+        toKey: wFromDispatch.sessionKey,
+        turn: 12,
+        direction: 'downward',
+        text: '顺手修一下拼写错误',
+        status: 'completed',
+        startedAt: 1_700_000_500_000
+      },
+      {
+        id: 'd-earliest',
+        fromAlias: 'Lead',
+        fromKey: lead.sessionKey,
+        toAlias: wFromDispatch.alias,
+        toKey: wFromDispatch.sessionKey,
+        turn: 1,
+        direction: 'downward',
+        text: '[OneCode Team · From「Lead」· 第 1 轮]\n请负责重构并发调度器与死锁排查。',
+        status: 'completed',
+        startedAt: 1_700_000_100_000
+      },
+      {
+        id: 'd-upward-earlier',
+        fromAlias: wFromDispatch.alias,
+        fromKey: wFromDispatch.sessionKey,
+        toAlias: 'Lead',
+        toKey: lead.sessionKey,
+        turn: 0,
+        direction: 'upward',
+        text: '不应被当作 Lead 下行派发',
+        status: 'delivered',
+        startedAt: 1_700_000_050_000
+      },
+      {
+        id: 'd-cleared',
+        fromAlias: 'Lead',
+        fromKey: lead.sessionKey,
+        toAlias: wCleared.alias,
+        toKey: wCleared.sessionKey,
+        turn: 2,
+        direction: 'downward',
+        text: '请负责历史清理任务',
+        status: 'completed',
+        startedAt: 1_700_000_200_000
+      }
+    ]
+  }
+
+  const sessionTitleByKey = new Map([
+    [sFromTitle.sessionKey, '排查长任务 OOM 显存泄漏 · dspark refine team'],
+    [wEmptyTitle.sessionKey, '新会话（尚无消息）']
+  ])
+
+  const res = layoutTeamTree(legacyTeam, { sessionTitleByKey })
+  assert.equal(res.hasAnyRole, true)
+  assert.equal(res.nodes[0].height, COMPACT_ROLE_NODE_HEIGHT)
+  assertNoNodeOverlap(res.nodes)
+
+  const byKey = new Map(res.nodes.map((n) => [n.key, n]))
+  // Earliest downward dispatch wins over later follow-up dispatch
+  assert.equal(byKey.get(wFromDispatch.sessionKey).role, '重构并发调度器与死锁排查')
+  assert.equal(byKey.get(wFromDispatch.sessionKey).roleInferred, true)
+
+  // Truncated-dispatch L2 node falls back cleanly to session title with "· teamTitle" stripped
+  assert.equal(byKey.get(sFromTitle.sessionKey).role, '排查长任务 OOM 显存泄漏')
+  assert.equal(byKey.get(sFromTitle.sessionKey).roleInferred, true)
+
+  // Explicitly cleared role: "" stays empty and is NOT overridden
+  assert.equal(byKey.get(wCleared.sessionKey).role, '')
+  assert.equal(byKey.get(wCleared.sessionKey).roleInferred, false)
+
+  // Placeholder title "新会话（尚无消息）" is filtered out
+  assert.equal(byKey.get(wEmptyTitle.sessionKey).role, '')
+  assert.equal(byKey.get(wEmptyTitle.sessionKey).roleInferred, false)
+
+  // searchQuery matches inferred roles (including from sessionTitleByKey inside collapsed branch)
+  const searchRes = layoutTeamTree(legacyTeam, {
+    sessionTitleByKey,
+    collapsedKeys: new Set([wFromDispatch.sessionKey]),
+    searchQuery: '显存泄漏'
+  })
+  assert.equal(searchRes.matchedCount, 1)
+  assert.deepEqual(
+    searchRes.nodes.map((n) => n.key),
+    [lead.sessionKey, wFromDispatch.sessionKey, sFromTitle.sessionKey]
+  )
 })

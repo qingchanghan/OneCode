@@ -70,7 +70,7 @@ DEDUP_TTL_MS = 24 * 3600 * 1000
 DEDUP_MAX_ENTRIES = 200
 IDEMPOTENT_ADMIN_OPS = frozenset(("list", "pause", "resume", "rename", "delete", "webhooks", "reload", "ensure", "updateMember"))
 ROLE_MAX_CHARS = 120
-INFERRED_ROLE_MAX_CHARS = 40
+INFERRED_ROLE_MAX_CHARS = 36
 UPWARD_MAX_CONSECUTIVE_PER_NODE = 3
 UPWARD_DUPLICATE_WINDOW_MS = 10 * 1000
 UPWARD_UNLIMITED_WINDOW_MS = 5 * 60 * 1000
@@ -867,20 +867,114 @@ def _clean_role(raw):
 def _infer_role_from_brief(brief):
     if not isinstance(brief, str) or not brief.strip():
         return ""
-    for line in brief.splitlines():
+    text = brief.strip()
+    # If an agent briefing block was accidentally included, jump to "## 本轮任务" or strip footer blocks
+    if re.search(r"(?:^|\n)\[OneCode Agent Team\s*·\s*角色:", text):
+        m_turn = re.search(r"(?:^|\n)##\s*本轮任务\s*\n+", text)
+        if m_turn:
+            text = text[m_turn.end():]
+        else:
+            text = re.split(r"\n{1,2}\[OneCode Agent Team\s*·\s*角色:", text, maxsplit=1)[0]
+    text = re.split(r"\n{1,2}\[协作提醒\s*[:：]", text, maxsplit=1)[0]
+
+    in_fence = False
+    for line in text.splitlines():
         s = line.strip()
-        if not s or s.startswith("```") or s.startswith("~~~"):
+        if not s:
             continue
+        if s.startswith("```") or s.startswith("~~~"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        # Strip leading markdown heading / list / quote markers and inline markdown
         s = re.sub(r"^(?:[#>*+\-•·]+|\d+[.)、])\s*", "", s).strip()
+        s = re.sub(r"!\[([^\]]*)\]\([^)]+\)", r"\1", s)
+        s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
         s = re.sub(r"[`*_~]+", "", s).strip()
+        # Iteratively peel wrapper headers, label prefixes, and polite boilerplate
+        for _ in range(4):
+            prev = s
+            s = re.sub(
+                r"^(?:\[(?:OneCode(?:\s+Agent)?\s+Team|协作提醒|Worker\s*协作约定)[^\]]*\]\s*)+",
+                "",
+                s,
+                flags=re.IGNORECASE,
+            ).strip()
+            s = re.sub(
+                r"^【\s*(?:你的职责|当前职责|节点职责|核心职责|职责说明|职责|任务目标|本轮任务|当前任务|核心任务|任务说明|目标|任务)\s*】\s*[:：]?\s*",
+                "",
+                s,
+            ).strip()
+            if re.fullmatch(
+                r"(?:你的职责|当前职责|节点职责|核心职责|职责说明|职责|任务目标|本轮任务|当前任务|核心任务|任务说明|目标|任务|Role|Task)\s*[:：]?",
+                s,
+                flags=re.IGNORECASE,
+            ):
+                s = ""
+                break
+            s = re.sub(
+                r"^(?:你的职责|当前职责|节点职责|核心职责|职责说明|职责|任务目标|本轮任务|当前任务|核心任务|任务说明|目标|任务|Role|Task)\s*[:：]\s*",
+                "",
+                s,
+                flags=re.IGNORECASE,
+            ).strip()
+            s = re.sub(
+                r"^(?:你现在是|你是|请你作为|请你担任)[^，,。.\n]{0,48}[，,]\s*(?:主要负责|专门负责|请负责|负责)?\s*",
+                "",
+                s,
+            ).strip()
+            s = re.sub(
+                r"^(?:请你现在直接|请你现在|请你负责|请负责|请你帮忙|请你先|请你直接|请你|请帮我|请协助|请直接|请先|麻烦你|帮我)\s*[:：，,]?\s*",
+                "",
+                s,
+            ).strip()
+            s = re.sub(r"^[:：\-—–·•、，,\s]+", "", s).strip()
+            if s == prev:
+                break
         s = re.sub(r"\s+", " ", s).strip()
-        if not s or re.fullmatch(r"[-=_*#`\[\]()（）【】]+", s):
+        if not s or re.fullmatch(r"[-=_*#`\[\]()（）【】·•.,，。:：;；!?！？]+", s):
+            continue
+        if re.match(r"^新会话\s*[（(]尚无消息[）)]", s):
             continue
         first = re.split(r"[。！？；;\n]", s, maxsplit=1)[0].strip() or s
+        first = re.sub(r"[,，:：、\s]+$", "", first).strip() or first
         if len(first) > INFERRED_ROLE_MAX_CHARS:
             return first[: INFERRED_ROLE_MAX_CHARS - 1].rstrip() + "…"
         return first
     return ""
+
+
+def _resolve_node_role(team, node):
+    """Resolve effective role for a node without mutating raw state.json.
+    - Explicit string (including '' cleared by user/Lead): return cleaned string as-is.
+    - Missing 'role' key or None on depth >= 1 legacy node: infer from earliest usable downward dispatch.
+    - Returns None when unset and no downward dispatch yields a role (allowing UI session-title fallback).
+    """
+    if not isinstance(node, dict):
+        return None
+    if "role" in node and node["role"] is not None:
+        return _clean_role(node["role"])
+    if int(node.get("depth") or 0) < 1:
+        return None
+    sk = node.get("sessionKey")
+    if not sk:
+        return None
+    dispatches = team.get("dispatches") or [] if isinstance(team, dict) else []
+    candidates = [
+        d for d in dispatches
+        if isinstance(d, dict)
+        and d.get("toKey") == sk
+        and d.get("direction") != "upward"
+        and isinstance(d.get("text"), str)
+        and d["text"].strip()
+    ]
+    candidates.sort(key=lambda d: (int(d.get("startedAt") or 0), int(d.get("turn") or 0)))
+    for d in candidates:
+        inferred = _infer_role_from_brief(d["text"])
+        if inferred:
+            return inferred
+    return None
 
 
 def build_worker_contract(can_spawn=False, upward_cmd="", depth=1, parent_alias="Lead", node_role=""):
@@ -962,7 +1056,7 @@ def build_agent_briefing(team, node, cli_path, token_file, user_task=""):
         f"[OneCode Agent Team · 角色: {role_title} ({node['alias']})]",
         f"团队名称: {team['title']}",
     ]
-    node_role = _clean_role(node.get("role") or "")
+    node_role = _resolve_node_role(team, node) or ""
     if node_role:
         lines.append(f"你的职责: {node_role}")
     lines.extend([
@@ -1027,7 +1121,8 @@ def build_agent_briefing(team, node, cli_path, token_file, user_task=""):
         lines.append("")
         lines.append("当前已挂载在你名下的初始节点：")
         for c in direct_children:
-            role_part = f" · 职责: {c['role']}" if c.get("role") else ""
+            c_role = _resolve_node_role(team, c) or ""
+            role_part = f" · 职责: {c_role}" if c_role else ""
             lines.append(f"- 别名 `{c['alias']}` · {c['agent']} · 主机 {c['host']} · 目录 {c.get('project') or '默认'}{role_part}")
     elif depth == 0 and team.get("workerMode") == "auto":
         lines.append("")
@@ -1226,9 +1321,18 @@ class TeamEngine:
     def _persist(self):
         save_state(self.state)
 
+    def _public_node(self, team, node):
+        pub = {k: v for k, v in node.items() if k != "token"}
+        resolved_role = _resolve_node_role(team, node)
+        if resolved_role is None:
+            pub.pop("role", None)
+        else:
+            pub["role"] = resolved_role
+        return pub
+
     def _public_team(self, team):
         # Strip secret node tokens and internal tables before returning team metadata to UI/admin callers
-        nodes = [{k: v for k, v in n.items() if k != "token"} for n in team.get("nodes", [])]
+        nodes = [self._public_node(team, n) for n in team.get("nodes", [])]
         hidden = ("requestDedup", "upwardRate", "upwardTimestamps")
         base = {k: v for k, v in team.items() if k not in hidden}
         return {
@@ -1677,14 +1781,10 @@ class TeamEngine:
                 if not target:
                     raise ValueError("找不到目标节点")
                 cleaned = _clean_role(role)
-                if cleaned:
-                    target["role"] = cleaned
-                else:
-                    target.pop("role", None)
+                target["role"] = cleaned
                 team["updatedAt"] = now_ms()
                 self._persist()
-                pub_node = {k: v for k, v in target.items() if k != "token"}
-                return {"ok": True, "team": self._public_team(team), "node": pub_node}
+                return {"ok": True, "team": self._public_team(team), "node": self._public_node(team, target)}
 
     async def remove_member(self, team_id, member_key):
         async with self._write_guard():
@@ -1961,7 +2061,7 @@ class TeamEngine:
                     upward_cmd=upward_cmd,
                     depth=child.get("depth", 1),
                     parent_alias=parent_node.get("alias") or "Lead",
-                    node_role=child.get("role") or "",
+                    node_role=_resolve_node_role(team, child) or "",
                 )
             if mark_briefed:
                 child["briefed"] = True
@@ -1989,7 +2089,7 @@ class TeamEngine:
             pqs = st.get("pendingQuestions") or []
             out.append({
                 "alias": c["alias"],
-                "role": c.get("role") or "",
+                "role": _resolve_node_role(team, c) or "",
                 "host": c["host"],
                 "agent": c["agent"],
                 "sessionId": c["sessionId"],
@@ -2009,7 +2109,7 @@ class TeamEngine:
             "teamTitle": team["title"],
             "teamStatus": team["status"],
             "yourAlias": node["alias"],
-            "yourRole": node.get("role") or "",
+            "yourRole": _resolve_node_role(team, node) or "",
             "yourDepth": node["depth"],
             "maxDepth": team["maxDepth"],
             "canSpawn": bool(node.get("allowSubspawn")) and node["depth"] < team["maxDepth"] and node_count < max_nodes,
@@ -3581,10 +3681,7 @@ class TeamEngine:
             raw_role = body["role"] if "role" in body else body.get("text", "")
             cleaned = _clean_role(raw_role)
             async with self._lock:
-                if cleaned:
-                    child["role"] = cleaned
-                else:
-                    child.pop("role", None)
+                child["role"] = cleaned
                 team["updatedAt"] = now_ms()
                 self._persist()
             return {"ok": True, "alias": child["alias"], "role": child.get("role") or ""}

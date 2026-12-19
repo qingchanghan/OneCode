@@ -89,8 +89,10 @@ export interface PositionedTreeNode extends SubtreeSummary {
   onActivePath: boolean
   /** Latest recorded dispatch targeting this node */
   latestDispatch: TeamDispatch | null
-  /** Trimmed single-line responsibility description for this node (empty string if unset) */
+  /** Trimmed single-line responsibility description for this node (explicit or inferred; empty if none) */
   role: string
+  /** True when `role` was automatically inferred for a legacy node without an explicit saved role */
+  roleInferred: boolean
   /** Normalized epoch ms of this node's own most recent activity */
   lastActiveAt: number
   x: number
@@ -141,6 +143,11 @@ export interface TeamTreeLayoutParams {
    */
   sessionUpdatedAtByKey?: ReadonlyMap<string, number> | Readonly<Record<string, number>>
   /**
+   * Optional per-node workspace session titles used as a secondary fallback to infer a concise
+   * responsibility for legacy nodes without a saved `role` and whose dispatch history was truncated.
+   */
+  sessionTitleByKey?: ReadonlyMap<string, string> | Readonly<Record<string, string>>
+  /**
    * When set and computed tree height exceeds this threshold (e.g. inline max-h-[220px]),
    * anchor L0 Lead near the top (aligned with the first visible L1 branch, clamped into the upper viewport)
    * instead of vertically centered mid-tree.
@@ -181,6 +188,132 @@ export function normalizeEpochMs(ts: number | null | undefined): number {
 /** Trims a node role string; empty or non-string values normalize to empty string. */
 export function normalizeNodeRole(role: string | null | undefined): string {
   return typeof role === 'string' ? role.trim() : ''
+}
+
+const MAX_INFERRED_ROLE_LEN = 36
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function stripMarkdownInline(raw: string): string {
+  return raw
+    .replace(/!\[([^\]]*)\]\([^)]+\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/__([^_]+)__/g, '$1')
+    .replace(/~~([^~]+)~~/g, '$1')
+    .replace(/(^|\s)\*([^*\n]+)\*(?=\s|$)/g, '$1$2')
+}
+
+function cleanInferredRoleCandidate(
+  raw: string | null | undefined,
+  alias: string,
+  teamTitle: string,
+  fromSessionTitle: boolean
+): string {
+  if (typeof raw !== 'string') return ''
+  let text = raw.trim()
+  if (!text) return ''
+
+  // Strip OneCode system wrappers / footers
+  text = text
+    .replace(/^\[OneCode Team[^\]]*\]\s*\n?/i, '')
+    .replace(/\n{1,2}\[OneCode Agent Team\s*·\s*角色:[\s\S]*$/, '')
+    .replace(/\n{1,2}\[协作提醒:[\s\S]*$/, '')
+    .trim()
+
+  if (!text) return ''
+  if (/^新会话\s*[（(]尚无消息[）)]/.test(text)) return ''
+  if (/^\[OneCode Team\b/i.test(text)) return ''
+
+  // Prefer the section immediately after "## 任务目标" if present in a multi-line brief
+  const goalMatch = text.match(/##\s*任务目标\s*\n+([^\n]+)/)
+  if (goalMatch && goalMatch[1].trim()) {
+    text = goalMatch[1].trim()
+  } else {
+    // Pick the first substantive non-decoration line
+    const firstLine =
+      text
+        .split('\n')
+        .map((l) => l.trim())
+        .find((l) => l.length > 0 && !/^[-=_*`]{3,}$/.test(l) && !/^\[OneCode\b/i.test(l)) || ''
+    text = firstLine
+  }
+
+  if (!text) return ''
+
+  // For session titles, strip trailing "· <teamTitle>" and redundant leading "<alias> ·"
+  if (fromSessionTitle) {
+    const cleanTeamTitle = teamTitle.trim()
+    if (cleanTeamTitle) {
+      const suffixRe = new RegExp(`\\s*[·•\\-|–—]\\s*${escapeRegExp(cleanTeamTitle)}\\s*$`, 'i')
+      text = text.replace(suffixRe, '').trim()
+    }
+    const cleanAlias = alias.trim()
+    if (cleanAlias) {
+      const prefixRe = new RegExp(`^${escapeRegExp(cleanAlias)}\\s*[·•:\\-：]\\s*`, 'i')
+      text = text.replace(prefixRe, '').trim()
+    }
+  }
+
+  // Strip Markdown headings/bullets/quotes and inline syntax
+  text = text
+    .replace(/^#{1,6}\s+/, '')
+    .replace(/^(?:[-*•>]\s+|\d+[.)、]\s+)/, '')
+    .trim()
+  text = stripMarkdownInline(text)
+
+  // Strip common prompt lead-in boilerplate (e.g. "你是...Worker，负责...", "请负责", "任务目标：")
+  text = text
+    .replace(/^你是[^，,。.\n]{0,48}[，,]\s*(?:主要负责|专门负责|负责)?\s*/, '')
+    .replace(/^(?:请你负责|请负责|请你先|请你|请帮我|帮我|请先|请|主要负责|专门负责|负责)\s*[:：，,]?\s*/, '')
+    .replace(/^(?:任务目标|本轮任务|当前任务|核心职责|职责|目标)\s*[:：]\s*/, '')
+    .replace(/\s+/g, ' ')
+    .replace(/[。；;，,：:]+$/, '')
+    .trim()
+
+  if (!text) return ''
+  if (/^新会话\s*[（(]尚无消息[）)]/.test(text)) return ''
+  if (/^\[OneCode Team\b/i.test(text)) return ''
+
+  const lower = text.toLowerCase()
+  if (lower === 'lead') return ''
+  if (alias.trim() && lower === alias.trim().toLowerCase()) return ''
+  if (teamTitle.trim() && lower === teamTitle.trim().toLowerCase()) return ''
+
+  if (text.length > MAX_INFERRED_ROLE_LEN) {
+    text = text.slice(0, MAX_INFERRED_ROLE_LEN - 1).trimEnd() + '…'
+  }
+  return text
+}
+
+/**
+ * Resolves a node's display role with graceful legacy fallback:
+ * - If `node.role` is an explicit string (including `""` cleared by the user), always respect it as-is.
+ * - Only when `node.role == null` (legacy persisted node) and `depth >= 1`, infer a concise <=36 char
+ *   summary from the earliest downward dispatch text first, falling back to the session title.
+ */
+export function inferLegacyNodeRole(
+  node: Pick<TeamNode, 'alias' | 'depth' | 'role'>,
+  earliestDownwardText?: string | null,
+  sessionTitle?: string | null,
+  teamTitle?: string | null
+): string {
+  if (typeof node.role === 'string') {
+    return normalizeNodeRole(node.role)
+  }
+  if ((node.depth ?? 0) < 1) {
+    return ''
+  }
+  const alias = node.alias || ''
+  const tTitle = teamTitle || ''
+  const fromDispatch = cleanInferredRoleCandidate(earliestDownwardText, alias, tTitle, false)
+  if (fromDispatch) return fromDispatch
+  const fromTitle = cleanInferredRoleCandidate(sessionTitle, alias, tTitle, true)
+  if (fromTitle) return fromTitle
+  return ''
 }
 
 /**
@@ -450,7 +583,7 @@ export function getTeamAncestorChain(
  * - Guaranteed non-overlapping tidy vertical placement + smooth SVG cubic Bezier paths
  */
 export function layoutTeamTree(
-  team: Pick<AgentTeam, 'rootKey' | 'nodes' | 'dispatches'>,
+  team: Pick<AgentTeam, 'rootKey' | 'nodes' | 'dispatches'> & { title?: string },
   params: TeamTreeLayoutParams = {}
 ): TeamTreeLayoutResult {
   const {
@@ -462,6 +595,7 @@ export function layoutTeamTree(
     searchQuery = '',
     layout: layoutOverrides,
     sessionUpdatedAtByKey,
+    sessionTitleByKey,
     anchorRootTopThreshold
   } = params
 
@@ -490,24 +624,11 @@ export function layoutTeamTree(
     }
   }
 
-  const roleByKey = new Map<string, string>()
-  let hasAnyRole = false
-  for (const k of tree.dfsOrder) {
-    const r = normalizeNodeRole(tree.byKey.get(k)?.role)
-    roleByKey.set(k, r)
-    if (r) hasAnyRole = true
-  }
-
-  const cfg: Required<TreeLayoutOptions> = {
-    ...COMPACT_LAYOUT_PRESET,
-    nodeHeight: hasAnyRole ? COMPACT_ROLE_NODE_HEIGHT : COMPACT_LAYOUT_PRESET.nodeHeight,
-    ...layoutOverrides
-  }
-
-  // Index latest downward dispatch per target sessionKey & per-node dispatch activity timestamps (O(D))
+  // Index latest & earliest downward dispatches per target sessionKey & per-node activity timestamps (O(D))
   // Upward member reports still update LRU activity for both fromKey and toKey, but never overwrite
   // a node's "latest received task" card summary (e.g. Lead card).
   const latestDispatchByKey = new Map<string, TeamDispatch>()
+  const earliestDownwardDispatchByKey = new Map<string, TeamDispatch>()
   const dispatchActivityByKey = new Map<string, number>()
   for (const d of team.dispatches || []) {
     if (!d) continue
@@ -517,9 +638,18 @@ export function layoutTeamTree(
 
     if (d.toKey) {
       if (d.direction !== 'upward') {
-        const prev = latestDispatchByKey.get(d.toKey)
-        if (!prev || startedMs >= normalizeEpochMs(prev.startedAt)) {
+        const prevLatest = latestDispatchByKey.get(d.toKey)
+        if (!prevLatest || startedMs >= normalizeEpochMs(prevLatest.startedAt)) {
           latestDispatchByKey.set(d.toKey, d)
+        }
+        const prevEarliest = earliestDownwardDispatchByKey.get(d.toKey)
+        if (
+          !prevEarliest ||
+          (startedMs > 0 &&
+            (normalizeEpochMs(prevEarliest.startedAt) === 0 ||
+              startedMs < normalizeEpochMs(prevEarliest.startedAt)))
+        ) {
+          earliestDownwardDispatchByKey.set(d.toKey, d)
         }
       }
       if (activityMs > (dispatchActivityByKey.get(d.toKey) || 0)) {
@@ -529,6 +659,41 @@ export function layoutTeamTree(
     if (d.fromKey && activityMs > (dispatchActivityByKey.get(d.fromKey) || 0)) {
       dispatchActivityByKey.set(d.fromKey, activityMs)
     }
+  }
+
+  const readSessionTitle = (k: string): string => {
+    if (!sessionTitleByKey) return ''
+    if (sessionTitleByKey instanceof Map) return sessionTitleByKey.get(k) || ''
+    return (sessionTitleByKey as Readonly<Record<string, string>>)[k] || ''
+  }
+
+  const roleByKey = new Map<string, string>()
+  const roleInferredByKey = new Map<string, boolean>()
+  let hasAnyRole = false
+  for (const k of tree.dfsOrder) {
+    const rawNode = tree.byKey.get(k)!
+    const effectiveDepth = tree.depthByKey.get(k) ?? rawNode.depth ?? 0
+    const hasExplicitRole = typeof rawNode.role === 'string'
+    const resolvedRole = inferLegacyNodeRole(
+      { alias: rawNode.alias, depth: effectiveDepth, role: rawNode.role },
+      earliestDownwardDispatchByKey.get(k)?.text,
+      readSessionTitle(k),
+      team.title
+    )
+    roleByKey.set(k, resolvedRole)
+    roleInferredByKey.set(k, !hasExplicitRole && resolvedRole.length > 0)
+    if (resolvedRole) hasAnyRole = true
+  }
+
+  const cfg: Required<TreeLayoutOptions> = {
+    ...COMPACT_LAYOUT_PRESET,
+    ...layoutOverrides,
+    nodeHeight:
+      layoutOverrides?.nodeHeight !== undefined
+        ? layoutOverrides.nodeHeight
+        : hasAnyRole
+          ? COMPACT_ROLE_NODE_HEIGHT
+          : COMPACT_LAYOUT_PRESET.nodeHeight
   }
 
   const readSessionUpdatedAt = (k: string): number => {
@@ -763,6 +928,7 @@ export function layoutTeamTree(
       onActivePath: activePathNodeKeys.has(k),
       latestDispatch: latestDispatchByKey.get(k) || null,
       role: roleByKey.get(k) || '',
+      roleInferred: roleInferredByKey.get(k) || false,
       lastActiveAt: lastActiveAtByKey.get(k) || 0,
       subtreeTotal: sub.subtreeTotal,
       subtreeRunning: sub.subtreeRunning,

@@ -2728,7 +2728,7 @@ class AgentTeamEngineTest(unittest.TestCase):
                 self.assertEqual(j_adm1["node"]["role"], "前端 UI 与职责编辑")
                 self.assertNotIn("token", j_adm1["node"])
 
-                # Admin clear role by alias
+                # Admin clear role by alias (explicit "" preserved to distinguish from legacy unset)
                 r_adm2 = await client.post(
                     "/admin/updateMember",
                     headers={"Authorization": "Bearer adm"},
@@ -2737,8 +2737,9 @@ class AgentTeamEngineTest(unittest.TestCase):
                 self.assertEqual(r_adm2.status, 200)
                 j_adm2 = await r_adm2.json()
                 self.assertTrue(j_adm2["ok"])
-                self.assertNotIn("role", j_adm2["node"])
-                self.assertNotIn("role", init_w)
+                self.assertEqual(j_adm2["node"].get("role"), "")
+                self.assertIn("role", init_w)
+                self.assertEqual(init_w["role"], "")
 
                 # Verify persisted to state.json on disk
                 reloaded = self.orch.load_state()["teams"][team["id"]]
@@ -2878,6 +2879,267 @@ class AgentTeamEngineTest(unittest.TestCase):
             self.assertTrue(retry_res["ok"], retry_res)
             self.assertEqual(retry_res["status"], "delivered")
             self.assertEqual(raw["upwardMessages"], 1)
+
+        asyncio.run(run())
+
+    def test_legacy_team_role_auto_inference_and_explicit_clear_preservation(self):
+        """Legacy nodes without 'role' infer role from earliest usable downward dispatch in admin/list & node_list; explicit '' clear prevents re-inference."""
+        from aiohttp.test_utils import TestClient, TestServer
+
+        # 1. Enhanced _infer_role_from_brief prefix/wrapper/fence stripping checks
+        self.assertEqual(
+            self.orch._infer_role_from_brief("[OneCode Team · From「Lead」· 第 1 轮]\n你的职责: 请负责排查音频断连根因。\n详情见日志"),
+            "排查音频断连根因",
+        )
+        self.assertEqual(
+            self.orch._infer_role_from_brief("## 任务目标\n请你编写核心单测；覆盖并发边界。"),
+            "编写核心单测",
+        )
+        self.assertEqual(
+            self.orch._infer_role_from_brief("```python\nignored_code = 1\n```\n任务目标：重构调度重连逻辑。"),
+            "重构调度重连逻辑",
+        )
+        self.assertEqual(
+            self.orch._infer_role_from_brief("你是后端编排 Worker，负责优化队列吞吐。"),
+            "优化队列吞吐",
+        )
+        self.assertEqual(
+            self.orch._infer_role_from_brief("请求超时重试优化。"),
+            "请求超时重试优化",
+        )
+        self.assertEqual(
+            self.orch._infer_role_from_brief(
+                "[OneCode Agent Team · 角色: Worker (w1)]\n团队名称: Demo\n\n## 本轮任务\n请直接验证远端接口兼容性。"
+            ),
+            "验证远端接口兼容性",
+        )
+
+        async def run():
+            rt = MockRuntime()
+            lead_sk = self.orch.session_key("test-host", "Antigravity", "legacy-lead")
+            w1_sk = self.orch.session_key("test-host", "Codex", "legacy-w1")
+            w2_sk = self.orch.session_key("test-host", "Codex", "legacy-w2")
+            w3_sk = self.orch.session_key("test-host", "Codex", "legacy-w3")
+            l2_sk = self.orch.session_key("test-host", "Codex", "legacy-l2")
+
+            legacy_state = {
+                "version": 1,
+                "webhooks": [],
+                "teams": {
+                    "team-legacy": {
+                        "id": "team-legacy",
+                        "title": "Legacy Team",
+                        "host": "test-host",
+                        "status": "active",
+                        "workerMode": "auto",
+                        "rootKey": lead_sk,
+                        "maxDepth": 2,
+                        "maxNodes": 16,
+                        "maxTurns": 20,
+                        "usedTurns": 3,
+                        "createdAt": 1000,
+                        "updatedAt": 2000,
+                        "nodes": [
+                            {
+                                "sessionKey": lead_sk,
+                                "host": "test-host",
+                                "agent": "Antigravity",
+                                "sessionId": "legacy-lead",
+                                "alias": "Lead",
+                                "parentKey": None,
+                                "depth": 0,
+                                "project": "/tmp/repo",
+                                "allowSubspawn": True,
+                                "token": "tok-legacy-lead",
+                                "addedAt": 1000,
+                            },
+                            {
+                                # Missing "role" key entirely (typical legacy state.json)
+                                "sessionKey": w1_sk,
+                                "host": "test-host",
+                                "agent": "Codex",
+                                "sessionId": "legacy-w1",
+                                "alias": "legacy-w1",
+                                "parentKey": lead_sk,
+                                "depth": 1,
+                                "project": "/tmp/repo",
+                                "allowSubspawn": True,
+                                "token": "tok-legacy-w1",
+                                "addedAt": 1001,
+                            },
+                            {
+                                # Explicit role: None (also treated as unset legacy)
+                                "sessionKey": w2_sk,
+                                "host": "test-host",
+                                "agent": "Codex",
+                                "sessionId": "legacy-w2",
+                                "alias": "legacy-w2",
+                                "role": None,
+                                "parentKey": lead_sk,
+                                "depth": 1,
+                                "project": "/tmp/repo",
+                                "allowSubspawn": False,
+                                "token": "tok-legacy-w2",
+                                "addedAt": 1002,
+                            },
+                            {
+                                # No downward dispatches left (trimmed) -> should remain None/omitted for UI title fallback
+                                "sessionKey": w3_sk,
+                                "host": "test-host",
+                                "agent": "Codex",
+                                "sessionId": "legacy-w3",
+                                "alias": "legacy-w3",
+                                "parentKey": lead_sk,
+                                "depth": 1,
+                                "project": "/tmp/repo",
+                                "allowSubspawn": False,
+                                "token": "tok-legacy-w3",
+                                "addedAt": 1003,
+                            },
+                        ],
+                        "dispatches": [
+                            # Upward dispatch targeting w1 from an L2 sub-agent MUST be ignored
+                            {
+                                "id": "d-up",
+                                "direction": "upward",
+                                "fromAlias": "sub",
+                                "fromKey": l2_sk,
+                                "toAlias": "legacy-w1",
+                                "toKey": w1_sk,
+                                "turn": 1,
+                                "text": "子代理上报进度，不应覆盖上级职责",
+                                "status": "delivered",
+                                "startedAt": 1050,
+                            },
+                            # Later downward dispatch for w1 (inserted first to verify chronological sort!)
+                            {
+                                "id": "d-w1-late",
+                                "direction": "downward",
+                                "fromAlias": "Lead",
+                                "fromKey": lead_sk,
+                                "toAlias": "legacy-w1",
+                                "toKey": w1_sk,
+                                "turn": 2,
+                                "text": "请顺手更新变更日志",
+                                "status": "completed",
+                                "startedAt": 2000,
+                            },
+                            # Earlier downward dispatch for w1 -> MUST win!
+                            {
+                                "id": "d-w1-early",
+                                "fromAlias": "Lead",
+                                "fromKey": lead_sk,
+                                "toAlias": "legacy-w1",
+                                "toKey": w1_sk,
+                                "turn": 1,
+                                "text": "[OneCode Team · From「Lead」· 第 1 轮]\n你的职责: 请负责排查音频断连根因。\n补充上下文",
+                                "status": "completed",
+                                "startedAt": 1100,
+                            },
+                            # Unusable first dispatch for w2 (only code fence), followed by usable dispatch
+                            {
+                                "id": "d-w2-empty",
+                                "fromAlias": "Lead",
+                                "fromKey": lead_sk,
+                                "toAlias": "legacy-w2",
+                                "toKey": w2_sk,
+                                "turn": 1,
+                                "text": "```\njust code\n```",
+                                "status": "completed",
+                                "startedAt": 1200,
+                            },
+                            {
+                                "id": "d-w2-usable",
+                                "fromAlias": "Lead",
+                                "fromKey": lead_sk,
+                                "toAlias": "legacy-w2",
+                                "toKey": w2_sk,
+                                "turn": 2,
+                                "text": "## 任务目标\n请你编写核心单测；覆盖并发边界。",
+                                "status": "completed",
+                                "startedAt": 1300,
+                            },
+                        ],
+                    }
+                },
+            }
+
+            eng = self.orch.TeamEngine(rt, "http://127.0.0.1:18477", host_label="test-host", state=legacy_state)
+            raw_team = eng.state["teams"]["team-legacy"]
+            raw_w1 = next(n for n in raw_team["nodes"] if n["alias"] == "legacy-w1")
+            raw_w2 = next(n for n in raw_team["nodes"] if n["alias"] == "legacy-w2")
+
+            app = self.orch.build_web_app(eng, "adm")
+            async with TestClient(TestServer(app)) as client:
+                # 2. POST /admin/list returns inferred roles without mutating raw state.json nodes
+                r_list = await client.post("/admin/list", headers={"Authorization": "Bearer adm"}, json={})
+                self.assertEqual(r_list.status, 200)
+                teams_pub = (await r_list.json())["teams"]
+                pub_nodes = {n["alias"]: n for n in teams_pub[0]["nodes"]}
+                self.assertNotIn("role", pub_nodes["Lead"])
+                self.assertEqual(pub_nodes["legacy-w1"]["role"], "排查音频断连根因")
+                self.assertEqual(pub_nodes["legacy-w2"]["role"], "编写核心单测")
+                self.assertNotIn("role", pub_nodes["legacy-w3"])
+                self.assertIsNone(pub_nodes["legacy-w3"].get("role"))
+                # Raw state was not mutated by read-only sanitization
+                self.assertNotIn("role", raw_w1)
+                self.assertIsNone(raw_w2.get("role"))
+
+                # 3. node_list (Lead & Worker) returns inferred roles
+                lead_nl = await eng.node_list("tok-legacy-lead")
+                nl_roles = {c["alias"]: c["role"] for c in lead_nl["children"]}
+                self.assertEqual(nl_roles["legacy-w1"], "排查音频断连根因")
+                self.assertEqual(nl_roles["legacy-w2"], "编写核心单测")
+                self.assertEqual(nl_roles["legacy-w3"], "")
+                w1_nl = await eng.node_list("tok-legacy-w1")
+                self.assertEqual(w1_nl["yourRole"], "排查音频断连根因")
+
+                # 4. Explicit clear via /admin/updateMember sets role="" and prevents re-inference
+                r_clr1 = await client.post(
+                    "/admin/updateMember",
+                    headers={"Authorization": "Bearer adm"},
+                    json={"teamId": "team-legacy", "sessionKey": w1_sk, "role": ""},
+                )
+                self.assertEqual(r_clr1.status, 200)
+                j_clr1 = await r_clr1.json()
+                self.assertTrue(j_clr1["ok"])
+                self.assertEqual(j_clr1["node"]["role"], "")
+                self.assertEqual(raw_w1["role"], "")
+
+                # 5. Explicit clear via /node/role sets role="" and prevents re-inference
+                r_clr2 = await client.post(
+                    "/node/role",
+                    headers={"Authorization": "Bearer tok-legacy-lead"},
+                    json={"alias": "legacy-w2", "role": "   "},
+                )
+                self.assertEqual(r_clr2.status, 200)
+                j_clr2 = await r_clr2.json()
+                self.assertTrue(j_clr2["ok"])
+                self.assertEqual(j_clr2["role"], "")
+                self.assertEqual(raw_w2["role"], "")
+
+                # Verify subsequent /admin/list and node_list respect explicit "" and do NOT re-infer
+                r_list2 = await client.post("/admin/list", headers={"Authorization": "Bearer adm"}, json={})
+                pub_nodes2 = {n["alias"]: n for n in (await r_list2.json())["teams"][0]["nodes"]}
+                self.assertIn("role", pub_nodes2["legacy-w1"])
+                self.assertEqual(pub_nodes2["legacy-w1"]["role"], "")
+                self.assertIn("role", pub_nodes2["legacy-w2"])
+                self.assertEqual(pub_nodes2["legacy-w2"]["role"], "")
+                self.assertNotIn("role", pub_nodes2["legacy-w3"])
+
+                lead_nl2 = await eng.node_list("tok-legacy-lead")
+                nl_roles2 = {c["alias"]: c["role"] for c in lead_nl2["children"]}
+                self.assertEqual(nl_roles2["legacy-w1"], "")
+                self.assertEqual(nl_roles2["legacy-w2"], "")
+
+                # Verify persisted to disk and survives engine reload
+                reloaded_eng = self.orch.TeamEngine(
+                    rt, "http://127.0.0.1:18477", host_label="test-host", state=self.orch.load_state()
+                )
+                reloaded_nodes = {n["alias"]: n for n in reloaded_eng.list_teams()[0]["nodes"]}
+                self.assertEqual(reloaded_nodes["legacy-w1"]["role"], "")
+                self.assertEqual(reloaded_nodes["legacy-w2"]["role"], "")
+                self.assertNotIn("role", reloaded_nodes["legacy-w3"])
 
         asyncio.run(run())
 

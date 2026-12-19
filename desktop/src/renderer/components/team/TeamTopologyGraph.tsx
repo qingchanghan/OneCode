@@ -20,7 +20,6 @@ import { triggerHaptic } from '../../mobile-bridge'
 import { useWorkspaceStore } from '../../stores/workspace'
 import {
   COMPACT_LAYOUT_PRESET,
-  COMPACT_ROLE_NODE_HEIGHT,
   DEFAULT_INLINE_TOPOLOGY_MAX_HEIGHT,
   OVERLAY_LAYOUT_PRESET,
   SMALL_TEAM_AUTO_EXPAND_LIMIT,
@@ -35,7 +34,8 @@ import {
   resolveDefaultTopologyExpanded,
   type PositionedTreeNode,
   type TeamTreeLayoutResult,
-  type TopologyFilter
+  type TopologyFilter,
+  type TreeLayoutOptions
 } from '../../lib/teamTreeLayout'
 import { AccentSpinner, AgentMark } from '../AgentMark'
 
@@ -121,11 +121,11 @@ function dispatchExcerpt(d: TeamDispatch | null): string {
 }
 
 function buildNodeTooltip(item: PositionedTreeNode): string {
-  const { node, depth, latestDispatch, role } = item
+  const { node, depth, latestDispatch, role, roleInferred } = item
   const roleLabel = depth === 0 ? 'Lead (L0)' : depth === 1 ? 'Worker (L1)' : `Sub-agent (L${depth})`
   const lines = [
     `${roleLabel} · ${depth === 0 ? 'Lead' : node.alias}`,
-    ...(role ? [`职责: ${role}`] : []),
+    ...(role ? [`${roleInferred ? '职责(自动推断)' : '职责'}: ${role}`] : []),
     `Agent: ${node.agent} · ${machineLabel(node.host)}`
   ]
   if (node.project) lines.push(`项目: ${node.project}`)
@@ -171,7 +171,7 @@ async function persistMemberRole(
     upsertTeam({
       ...team,
       nodes: team.nodes.map((n) =>
-        n.sessionKey === sessionKeyTarget ? { ...n, role: cleaned || undefined } : n
+        n.sessionKey === sessionKeyTarget ? { ...n, role: cleaned } : n
       )
     })
   }
@@ -179,16 +179,19 @@ async function persistMemberRole(
 
 const InlineRoleEditorBar: React.FC<{
   node: TeamNode
+  initialRole?: string
+  isInferred?: boolean
   saving: boolean
   error: string
   onSave: (role: string) => void
   onCancel: () => void
-}> = ({ node, saving, error, onSave, onCancel }) => {
-  const [draft, setDraft] = useState(() => normalizeNodeRole(node.role))
+}> = ({ node, initialRole, isInferred = false, saving, error, onSave, onCancel }) => {
+  const resolvedInit = initialRole !== undefined ? initialRole : normalizeNodeRole(node.role)
+  const [draft, setDraft] = useState(() => resolvedInit)
 
   useEffect(() => {
-    setDraft(normalizeNodeRole(node.role))
-  }, [node.sessionKey, node.role])
+    setDraft(resolvedInit)
+  }, [node.sessionKey, resolvedInit])
 
   const label = node.depth === 0 ? 'Lead' : node.alias
 
@@ -202,6 +205,15 @@ const InlineRoleEditorBar: React.FC<{
         <span className="text-[11px] font-medium shrink-0 truncate max-w-[130px]" style={{ color: 'var(--text-2)' }}>
           {label} 职责
         </span>
+        {isInferred && (
+          <span
+            className="px-1 py-[1px] rounded-[4px] text-[9.5px] shrink-0"
+            style={{ background: 'var(--subtle)', color: 'var(--text-3)' }}
+            title="当前由历史派发或会话标题自动推断，保存后将固化为节点职责"
+          >
+            推断
+          </span>
+        )}
         <input
           autoFocus
           value={draft}
@@ -336,6 +348,52 @@ function useTeamActivityTimestamps(
     prevMapRef.current = nextMap
     return nextMap
   }, [team.host, team.nodes, sessions, transitionVersion])
+}
+
+/**
+ * Extracts workspace session titles matching this team's nodes with shallow Map reference reuse
+ * so unrelated session list updates never trigger redundant layoutTeamTree recomputations.
+ */
+function useTeamSessionTitles(team: AgentTeam, sessions: Session[]): ReadonlyMap<string, string> {
+  const prevMapRef = useRef<Map<string, string>>(new Map())
+
+  return useMemo(() => {
+    const titleByExact = new Map<string, string>()
+    const titleByPair = new Map<string, string>()
+    for (const s of sessions) {
+      const title = typeof s.title === 'string' ? s.title.trim() : ''
+      if (!title) continue
+      const k = sessionKey(s)
+      if (!titleByExact.has(k)) titleByExact.set(k, title)
+      const pair = `${s.agent}\u001f${s.id}`
+      if (!titleByPair.has(pair)) titleByPair.set(pair, title)
+    }
+
+    const nextMap = new Map<string, string>()
+    for (const n of team.nodes) {
+      const k = n.sessionKey
+      const hit =
+        titleByExact.get(k) ||
+        titleByExact.get(`${team.host}\u001f${n.agent}\u001f${n.sessionId}`) ||
+        titleByPair.get(`${n.agent}\u001f${n.sessionId}`) ||
+        ''
+      if (hit) nextMap.set(k, hit)
+    }
+
+    const prev = prevMapRef.current
+    if (prev.size === nextMap.size) {
+      let same = true
+      for (const [k, v] of nextMap) {
+        if (prev.get(k) !== v) {
+          same = false
+          break
+        }
+      }
+      if (same) return prev
+    }
+    prevMapRef.current = nextMap
+    return nextMap
+  }, [team.host, team.nodes, sessions])
 }
 
 const TopologyCanvas: React.FC<{
@@ -653,6 +711,7 @@ const TeamTopologyOverlay: React.FC<{
   pendingQuestionKeys: ReadonlySet<string>
   collapsedKeys: ReadonlySet<string>
   sessionUpdatedAtByKey: ReadonlyMap<string, number>
+  sessionTitleByKey: ReadonlyMap<string, string>
   onToggleBranch: (key: string) => void
   onExpandAll: () => void
   onCollapseL2: () => void
@@ -665,6 +724,7 @@ const TeamTopologyOverlay: React.FC<{
   pendingQuestionKeys,
   collapsedKeys,
   sessionUpdatedAtByKey,
+  sessionTitleByKey,
   onToggleBranch,
   onExpandAll,
   onCollapseL2,
@@ -711,9 +771,25 @@ const TeamTopologyOverlay: React.FC<{
         filter,
         searchQuery,
         sessionUpdatedAtByKey,
+        sessionTitleByKey,
         layout: OVERLAY_LAYOUT_PRESET
       }),
-    [team, selectedKey, runningKeys, pendingQuestionKeys, collapsedKeys, filter, searchQuery, sessionUpdatedAtByKey]
+    [
+      team,
+      selectedKey,
+      runningKeys,
+      pendingQuestionKeys,
+      collapsedKeys,
+      filter,
+      searchQuery,
+      sessionUpdatedAtByKey,
+      sessionTitleByKey
+    ]
+  )
+
+  const editingPositionedNode = useMemo(
+    () => (editingRoleKey ? layout.nodes.find((n) => n.key === editingRoleKey) || null : null),
+    [layout.nodes, editingRoleKey]
   )
 
   const fitToViewport = useCallback(() => {
@@ -987,6 +1063,8 @@ const TeamTopologyOverlay: React.FC<{
         {editingNode && (
           <InlineRoleEditorBar
             node={editingNode}
+            initialRole={editingPositionedNode?.role ?? normalizeNodeRole(editingNode.role)}
+            isInferred={Boolean(editingPositionedNode?.roleInferred)}
             saving={roleSaving}
             error={roleError}
             onSave={(role) => void handleSaveOverlayRole(role)}
@@ -1087,6 +1165,7 @@ export const TeamTopologyHeader: React.FC<TeamTopologyHeaderProps> = ({
 }) => {
   const { runningKeys, pendingQuestionKeys, sessions, upsertTeam } = useWorkspaceStore()
   const sessionUpdatedAtByKey = useTeamActivityTimestamps(team, sessions, runningKeys, pendingQuestionKeys)
+  const sessionTitleByKey = useTeamSessionTitles(team, sessions)
 
   const [savedPref, setSavedPref] = useState<SavedPref>(() => readSavedPref())
   const [customHeight, setCustomHeight] = useState<number | null>(() => readSavedTopologyHeight())
@@ -1180,23 +1259,16 @@ export const TeamTopologyHeader: React.FC<TeamTopologyHeaderProps> = ({
     [team.nodes]
   )
 
-  const hasAnyRole = useMemo(
-    () => team.nodes.some((n) => normalizeNodeRole(n.role).length > 0),
-    [team.nodes]
-  )
-
-  const inlineLayoutOptions = useMemo(
-    () =>
+  // Omit nodeHeight so layoutTeamTree automatically selects 40px when any explicit or inferred role exists,
+  // and keeps 28px compact height when no node has a role.
+  const inlineLayoutOptions = useMemo<TreeLayoutOptions>(() => {
+    const base =
       containerWidth > 0
-        ? computeAdaptiveCompactOptions(containerWidth, maxDepthFull, hasAnyRole)
-        : {
-            ...COMPACT_LAYOUT_PRESET,
-            nodeHeight: hasAnyRole ? COMPACT_ROLE_NODE_HEIGHT : COMPACT_LAYOUT_PRESET.nodeHeight
-          },
-    [containerWidth, maxDepthFull, hasAnyRole]
-  )
-
-  const activeNodeRole = normalizeNodeRole(activeNode?.role)
+        ? computeAdaptiveCompactOptions(containerWidth, maxDepthFull)
+        : COMPACT_LAYOUT_PRESET
+    const { nodeHeight: _autoNodeHeight, ...columnOpts } = base
+    return columnOpts
+  }, [containerWidth, maxDepthFull])
 
   const handleSaveActiveRole = async (nextRole: string): Promise<void> => {
     if (!activeNode) return
@@ -1239,6 +1311,7 @@ export const TeamTopologyHeader: React.FC<TeamTopologyHeaderProps> = ({
         collapsedKeys,
         filter: inlineFilter,
         sessionUpdatedAtByKey,
+        sessionTitleByKey,
         layout: inlineLayoutOptions,
         anchorRootTopThreshold: effectiveTopologyHeightLimit
       }),
@@ -1250,10 +1323,18 @@ export const TeamTopologyHeader: React.FC<TeamTopologyHeaderProps> = ({
       collapsedKeys,
       inlineFilter,
       sessionUpdatedAtByKey,
+      sessionTitleByKey,
       inlineLayoutOptions,
       effectiveTopologyHeightLimit
     ]
   )
+
+  const activePositionedNode = useMemo(
+    () => (activeNode ? layout.nodes.find((n) => n.key === activeNode.sessionKey) || null : null),
+    [layout.nodes, activeNode]
+  )
+  const activeNodeRole = activePositionedNode?.role ?? normalizeNodeRole(activeNode?.role)
+  const activeNodeRoleInferred = Boolean(activePositionedNode?.roleInferred)
 
   const startHeightResize = (e: React.MouseEvent): void => {
     e.preventDefault()
@@ -1524,6 +1605,8 @@ export const TeamTopologyHeader: React.FC<TeamTopologyHeaderProps> = ({
       {roleEditorOpen && activeNode && !mobile && (
         <InlineRoleEditorBar
           node={activeNode}
+          initialRole={activeNodeRole}
+          isInferred={activeNodeRoleInferred}
           saving={roleSaving}
           error={roleError}
           onSave={(role) => void handleSaveActiveRole(role)}
@@ -1668,6 +1751,7 @@ export const TeamTopologyHeader: React.FC<TeamTopologyHeaderProps> = ({
           pendingQuestionKeys={pendingQuestionKeys}
           collapsedKeys={collapsedKeys}
           sessionUpdatedAtByKey={sessionUpdatedAtByKey}
+          sessionTitleByKey={sessionTitleByKey}
           onToggleBranch={toggleBranch}
           onExpandAll={expandAllBranches}
           onCollapseL2={collapseL2Branches}
@@ -1692,6 +1776,7 @@ export const MobileTeamTopologyBar: React.FC<MobileTeamTopologyBarProps> = ({
 }) => {
   const { runningKeys, pendingQuestionKeys, sessions } = useWorkspaceStore()
   const sessionUpdatedAtByKey = useTeamActivityTimestamps(team, sessions, runningKeys, pendingQuestionKeys)
+  const sessionTitleByKey = useTeamSessionTitles(team, sessions)
   const [sheetOpen, setSheetOpen] = useState(false)
   const [filter, setFilter] = useState<TopologyFilter>('all')
   const [collapsedKeys, setCollapsedKeys] = useState<Set<string>>(() => new Set())
@@ -1733,9 +1818,10 @@ export const MobileTeamTopologyBar: React.FC<MobileTeamTopologyBarProps> = ({
         pendingQuestionKeys,
         collapsedKeys,
         filter,
-        sessionUpdatedAtByKey
+        sessionUpdatedAtByKey,
+        sessionTitleByKey
       }),
-    [team, currentKey, runningKeys, pendingQuestionKeys, collapsedKeys, filter, sessionUpdatedAtByKey]
+    [team, currentKey, runningKeys, pendingQuestionKeys, collapsedKeys, filter, sessionUpdatedAtByKey, sessionTitleByKey]
   )
 
   const chain = useMemo(() => getTeamAncestorChain(team, currentKey), [team, currentKey])
