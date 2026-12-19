@@ -353,11 +353,15 @@ export const WorkerDeckHeader: React.FC<{
   selectedWorkerKey: string | null
   onSelectWorker: (key: string) => void
   onSelectLead?: () => void
-}> = ({ team, selectedWorkerKey, onSelectWorker, onSelectLead }) => (
+  containerHeight?: number
+  mobile?: boolean
+}> = ({ team, selectedWorkerKey, onSelectWorker, onSelectLead, containerHeight, mobile }) => (
   <TeamTopologyHeader
     team={team}
     selectedWorkerKey={selectedWorkerKey}
     onSelectWorker={onSelectWorker}
     onSelectLead={onSelectLead}
+    containerHeight={containerHeight}
+    mobile={mobile}
   />
 )

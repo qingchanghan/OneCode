@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react'
+import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { Bot } from 'lucide-react'
 import { canControlSession, sessionKey, type AgentTeam, type Session } from '@shared/types'
 import { userDisplayText } from '@shared/transcript'
@@ -49,6 +49,21 @@ export const WorkerSessionPane: React.FC<{
   const [loading, setLoading] = useState(false)
   const [ownerError, setOwnerError] = useState('')
   const [pendingMsgs, setPendingMsgs] = useState<string[]>([])
+  const paneRef = useRef<HTMLDivElement>(null)
+  const [paneHeight, setPaneHeight] = useState(0)
+
+  useEffect(() => {
+    const el = paneRef.current
+    if (!el || typeof ResizeObserver === 'undefined') return
+    const update = (): void => {
+      const h = el.clientHeight
+      if (h > 0) setPaneHeight(h)
+    }
+    update()
+    const obs = new ResizeObserver(update)
+    obs.observe(el)
+    return () => obs.disconnect()
+  }, [])
 
   useEffect(() => {
     setPendingMsgs([])
@@ -144,12 +159,13 @@ export const WorkerSessionPane: React.FC<{
   }, [key, owner?.running])
 
   return (
-    <div className="h-full flex flex-col min-w-0" style={{ background: 'var(--canvas)' }}>
+    <div ref={paneRef} className="h-full flex flex-col min-w-0" style={{ background: 'var(--canvas)' }}>
       <WorkerDeckHeader
         team={team}
         selectedWorkerKey={activeNode?.sessionKey || null}
         onSelectWorker={onSelectWorker}
         onSelectLead={onSelectLead}
+        containerHeight={paneHeight}
       />
 
       {!workerSession ? (

@@ -19,9 +19,12 @@ import { triggerHaptic } from '../../mobile-bridge'
 import { useWorkspaceStore } from '../../stores/workspace'
 import {
   COMPACT_LAYOUT_PRESET,
+  DEFAULT_INLINE_TOPOLOGY_MAX_HEIGHT,
   OVERLAY_LAYOUT_PRESET,
   SMALL_TEAM_AUTO_EXPAND_LIMIT,
+  TEAM_TOPOLOGY_HEIGHT_STORAGE_KEY,
   TOPOLOGY_STORAGE_KEY,
+  clampInlineTopologyHeight,
   computeAdaptiveCompactOptions,
   getTeamAncestorChain,
   layoutTeamTree,
@@ -60,6 +63,24 @@ function readSavedPref(): SavedPref {
 function writeSavedPref(pref: 'expanded' | 'collapsed'): void {
   try {
     window.localStorage.setItem(TOPOLOGY_STORAGE_KEY, pref)
+  } catch {}
+}
+
+function readSavedTopologyHeight(): number | null {
+  try {
+    const raw = window.localStorage.getItem(TEAM_TOPOLOGY_HEIGHT_STORAGE_KEY)
+    if (raw !== null) {
+      const parsed = Number(raw)
+      if (Number.isFinite(parsed) && parsed > 0) return Math.round(parsed)
+    }
+  } catch {}
+  return null
+}
+
+function writeSavedTopologyHeight(height: number | null): void {
+  try {
+    if (height === null) window.localStorage.removeItem(TEAM_TOPOLOGY_HEIGHT_STORAGE_KEY)
+    else window.localStorage.setItem(TEAM_TOPOLOGY_HEIGHT_STORAGE_KEY, String(Math.round(height)))
   } catch {}
 }
 
@@ -859,26 +880,40 @@ export interface TeamTopologyHeaderProps {
   selectedWorkerKey: string | null
   onSelectWorker: (key: string) => void
   onSelectLead?: () => void
+  /** Enclosing WorkerSessionPane height (px) for safe horizontal drag clamping */
+  containerHeight?: number
+  mobile?: boolean
 }
 
 export const TeamTopologyHeader: React.FC<TeamTopologyHeaderProps> = ({
   team,
   selectedWorkerKey,
   onSelectWorker,
-  onSelectLead
+  onSelectLead,
+  containerHeight = 0,
+  mobile = false
 }) => {
   const { runningKeys, pendingQuestionKeys, sessions } = useWorkspaceStore()
   const sessionUpdatedAtByKey = useTeamActivityTimestamps(team, sessions, runningKeys, pendingQuestionKeys)
 
   const [savedPref, setSavedPref] = useState<SavedPref>(() => readSavedPref())
+  const [customHeight, setCustomHeight] = useState<number | null>(() => readSavedTopologyHeight())
+  const [resizingHeight, setResizingHeight] = useState(false)
   const [tourExpandedOverride, setTourExpandedOverride] = useState<boolean | null>(null)
   const [overlayOpen, setOverlayOpen] = useState(false)
   const [inlineFilter, setInlineFilter] = useState<TopologyFilter>('all')
   const [collapsedKeys, setCollapsedKeys] = useState<Set<string>>(() => new Set())
   const [containerWidth, setContainerWidth] = useState<number>(460)
   const inlineScrollRef = useRef<HTMLDivElement>(null)
+  const heightDragCleanupRef = useRef<(() => void) | null>(null)
   const runCycleRef = useRef(0)
   const questionCycleRef = useRef(0)
+
+  useEffect(() => {
+    return () => {
+      heightDragCleanupRef.current?.()
+    }
+  }, [])
 
   // Reset per-team filter & collapsed branches when switching teams
   useEffect(() => {
@@ -892,6 +927,10 @@ export const TeamTopologyHeader: React.FC<TeamTopologyHeaderProps> = ({
     tourExpandedOverride !== null
       ? tourExpandedOverride
       : resolveDefaultTopologyExpanded(team.nodes.length, savedPref)
+
+  useEffect(() => {
+    if (!expanded) heightDragCleanupRef.current?.()
+  }, [expanded])
 
   // Subscribe to --tour topology commands without mutating real user preferences
   useEffect(() => {
@@ -952,6 +991,24 @@ export const TeamTopologyHeader: React.FC<TeamTopologyHeaderProps> = ({
     [containerWidth, maxDepthFull]
   )
 
+  const showInlineToolbar =
+    expanded && (team.nodes.length > SMALL_TEAM_AUTO_EXPAND_LIMIT || inlineFilter !== 'all')
+  const headerChromeHeight = showInlineToolbar ? 62 : 36
+
+  const effectiveTopologyHeightLimit = useMemo(() => {
+    const paneH = containerHeight > 0 ? containerHeight : 0
+    if (customHeight !== null) {
+      return clampInlineTopologyHeight(customHeight, paneH, headerChromeHeight)
+    }
+    if (paneH > 0) {
+      return Math.min(
+        DEFAULT_INLINE_TOPOLOGY_MAX_HEIGHT,
+        clampInlineTopologyHeight(DEFAULT_INLINE_TOPOLOGY_MAX_HEIGHT, paneH, headerChromeHeight)
+      )
+    }
+    return DEFAULT_INLINE_TOPOLOGY_MAX_HEIGHT
+  }, [customHeight, containerHeight, headerChromeHeight])
+
   const layout = useMemo(
     () =>
       layoutTeamTree(team, {
@@ -962,7 +1019,7 @@ export const TeamTopologyHeader: React.FC<TeamTopologyHeaderProps> = ({
         filter: inlineFilter,
         sessionUpdatedAtByKey,
         layout: inlineLayoutOptions,
-        anchorRootTopThreshold: 220
+        anchorRootTopThreshold: effectiveTopologyHeightLimit
       }),
     [
       team,
@@ -972,9 +1029,49 @@ export const TeamTopologyHeader: React.FC<TeamTopologyHeaderProps> = ({
       collapsedKeys,
       inlineFilter,
       sessionUpdatedAtByKey,
-      inlineLayoutOptions
+      inlineLayoutOptions,
+      effectiveTopologyHeightLimit
     ]
   )
+
+  const startHeightResize = (e: React.MouseEvent): void => {
+    e.preventDefault()
+    heightDragCleanupRef.current?.()
+    const startY = e.clientY
+    const startH =
+      inlineScrollRef.current?.getBoundingClientRect().height || effectiveTopologyHeightLimit
+    const paneH = containerHeight > 0 ? containerHeight : 0
+    setResizingHeight(true)
+    const prevCursor = document.body.style.cursor
+    const prevSelect = document.body.style.userSelect
+    document.body.style.cursor = 'row-resize'
+    document.body.style.userSelect = 'none'
+    let latestH = clampInlineTopologyHeight(startH, paneH, headerChromeHeight)
+
+    const onMove = (ev: MouseEvent): void => {
+      const nextH = clampInlineTopologyHeight(startH + (ev.clientY - startY), paneH, headerChromeHeight)
+      latestH = nextH
+      setCustomHeight(nextH)
+    }
+
+    const cleanup = (): void => {
+      setResizingHeight(false)
+      document.body.style.cursor = prevCursor
+      document.body.style.userSelect = prevSelect
+      window.removeEventListener('mousemove', onMove)
+      window.removeEventListener('mouseup', onUp)
+      if (heightDragCleanupRef.current === cleanup) heightDragCleanupRef.current = null
+    }
+
+    const onUp = (): void => {
+      cleanup()
+      writeSavedTopologyHeight(latestH)
+    }
+
+    heightDragCleanupRef.current = cleanup
+    window.addEventListener('mousemove', onMove)
+    window.addEventListener('mouseup', onUp)
+  }
 
   // Gently keep active node visible inside the inline vertical scroll area
   useEffect(() => {
@@ -1060,8 +1157,6 @@ export const TeamTopologyHeader: React.FC<TeamTopologyHeaderProps> = ({
   }
 
   const workersCount = team.nodes.filter((n) => n.depth >= 1).length
-  const showInlineToolbar =
-    expanded && (layout.stats.totalNodes > SMALL_TEAM_AUTO_EXPAND_LIMIT || inlineFilter !== 'all')
   const hasCollapsedAny = collapsedKeys.size > 0
 
   return (
@@ -1190,7 +1285,7 @@ export const TeamTopologyHeader: React.FC<TeamTopologyHeaderProps> = ({
       {/* State 2: Inline LR SVG Tree Graph */}
       {expanded && (
         <div
-          className="border-b flex flex-col"
+          className="relative border-b flex flex-col"
           style={{ borderColor: 'var(--border)', background: 'var(--canvas)' }}
         >
           {showInlineToolbar && (
@@ -1259,7 +1354,12 @@ export const TeamTopologyHeader: React.FC<TeamTopologyHeaderProps> = ({
 
           <div
             ref={inlineScrollRef}
-            className="max-h-[220px] overflow-y-auto overflow-x-auto"
+            className="overflow-y-auto overflow-x-auto"
+            style={
+              customHeight !== null
+                ? { height: effectiveTopologyHeightLimit }
+                : { maxHeight: effectiveTopologyHeightLimit }
+            }
           >
             {inlineFilter !== 'all' && layout.matchedCount === 0 ? (
               <div
@@ -1285,6 +1385,25 @@ export const TeamTopologyHeader: React.FC<TeamTopologyHeaderProps> = ({
               />
             )}
           </div>
+
+          {!mobile && (
+            <div
+              onMouseDown={startHeightResize}
+              onDoubleClick={() => {
+                setCustomHeight(null)
+                writeSavedTopologyHeight(null)
+              }}
+              title="拖动调整高度，双击重置"
+              className="absolute left-0 right-0 bottom-0 h-[6px] -mb-[3px] z-20 cursor-row-resize group flex items-center select-none"
+            >
+              <div
+                className="h-[2px] w-full transition-colors group-hover:bg-[var(--accent)]/50"
+                style={{
+                  background: resizingHeight ? 'var(--accent)' : undefined
+                }}
+              />
+            </div>
+          )}
         </div>
       )}
 

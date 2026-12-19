@@ -2,7 +2,11 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   COMPACT_LAYOUT_PRESET,
+  DEFAULT_TEAM_WORKER_SPLIT_RATIO,
+  MIN_INLINE_TOPOLOGY_HEIGHT,
   OVERLAY_LAYOUT_PRESET,
+  clampInlineTopologyHeight,
+  clampTeamWorkerSplitRatio,
   computeAdaptiveCompactOptions,
   getTeamAncestorChain,
   layoutTeamTree,
@@ -572,4 +576,44 @@ test('changing selectedKey never reorders nodes and equal timestamps preserve or
     selA.nodes.map((n) => n.y),
     selC.nodes.map((n) => n.y)
   )
+})
+
+test('clampTeamWorkerSplitRatio enforces >=300px guardrails on both sides and handles narrow/invalid inputs', () => {
+  // Standard 1000px split container: minWorker=300 (0.3), minLead=300 (maxWorker=700 -> 0.7)
+  assert.equal(clampTeamWorkerSplitRatio(0.46, 1000), 0.46)
+  assert.equal(clampTeamWorkerSplitRatio(0.1, 1000), 0.3)
+  assert.equal(clampTeamWorkerSplitRatio(0.95, 1000), 0.7)
+
+  // Very wide 2000px container respects [0.2, 0.8] ratio ceiling
+  assert.equal(clampTeamWorkerSplitRatio(0.05, 2000), 0.2)
+  assert.equal(clampTeamWorkerSplitRatio(0.95, 2000), 0.8)
+
+  // Narrow container (<= 600px) falls back gracefully to [0.35, 0.65] so neither pane disappears
+  assert.equal(clampTeamWorkerSplitRatio(0.05, 520), 0.35)
+  assert.equal(clampTeamWorkerSplitRatio(0.95, 520), 0.65)
+  assert.equal(clampTeamWorkerSplitRatio(0.46, 520), 0.46)
+
+  // Non-finite ratio falls back to default 0.46
+  assert.equal(clampTeamWorkerSplitRatio(Number.NaN, 1000), DEFAULT_TEAM_WORKER_SPLIT_RATIO)
+  assert.equal(clampTeamWorkerSplitRatio(Number.POSITIVE_INFINITY, 0), DEFAULT_TEAM_WORKER_SPLIT_RATIO)
+})
+
+test('clampInlineTopologyHeight respects min 96px, 65% cap, and 180px remaining transcript budget', () => {
+  // 800px tall Worker pane, 62px header chrome:
+  // 65% = 520, remaining budget = 800 - 62 - 180 = 558 -> maxAllowed = 520
+  assert.equal(clampInlineTopologyHeight(40, 800, 62), MIN_INLINE_TOPOLOGY_HEIGHT)
+  assert.equal(clampInlineTopologyHeight(320, 800, 62), 320)
+  assert.equal(clampInlineTopologyHeight(700, 800, 62), 520)
+
+  // Shorter 500px pane, 62px header chrome:
+  // 65% = 325, remaining budget = 500 - 62 - 180 = 258 -> maxAllowed = 258 (guarantees >=180px below)
+  assert.equal(clampInlineTopologyHeight(400, 500, 62), 258)
+
+  // Very short 300px pane: never drops below minHeight (96px)
+  assert.equal(clampInlineTopologyHeight(200, 300, 62), MIN_INLINE_TOPOLOGY_HEIGHT)
+
+  // Unmeasured paneHeight (0): falls back cleanly into [96, 520]
+  assert.equal(clampInlineTopologyHeight(40, 0, 62), MIN_INLINE_TOPOLOGY_HEIGHT)
+  assert.equal(clampInlineTopologyHeight(260, 0, 62), 260)
+  assert.equal(clampInlineTopologyHeight(900, 0, 62), 520)
 })

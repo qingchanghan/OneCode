@@ -3,7 +3,14 @@ import type { AgentTeam, TeamDispatch, TeamNode } from '../../shared/types'
 export type TopologyFilter = 'all' | 'running' | 'question'
 
 export const TOPOLOGY_STORAGE_KEY = 'onecode.teamTopologyMode'
+export const TEAM_WORKER_SPLIT_STORAGE_KEY = 'onecode.teamWorkerSplitRatio'
+export const TEAM_TOPOLOGY_HEIGHT_STORAGE_KEY = 'onecode.teamTopologyHeight'
 export const SMALL_TEAM_AUTO_EXPAND_LIMIT = 6
+export const DEFAULT_TEAM_WORKER_SPLIT_RATIO = 0.46
+export const DEFAULT_INLINE_TOPOLOGY_MAX_HEIGHT = 220
+export const MIN_INLINE_TOPOLOGY_HEIGHT = 96
+export const MIN_WORKER_PANE_REMAINING_HEIGHT = 180
+export const MIN_TEAM_SPLIT_PANE_WIDTH = 300
 
 export interface TreeLayoutOptions {
   /** Column width for L0 Lead node (px) */
@@ -163,6 +170,72 @@ function clamp(val: number, min: number, max: number): number {
 export function normalizeEpochMs(ts: number | null | undefined): number {
   if (typeof ts !== 'number' || !Number.isFinite(ts) || ts <= 0) return 0
   return ts < 1e12 ? ts * 1000 : ts
+}
+
+/**
+ * Clamps the Worker split ratio within safe Lead & Worker minimum-width guardrails.
+ * Guarantees neither side can ever be dragged to zero, even in narrow containers.
+ */
+export function clampTeamWorkerSplitRatio(
+  ratio: number,
+  containerWidth: number,
+  options?: {
+    minLeadWidth?: number
+    minWorkerWidth?: number
+    minRatio?: number
+    maxRatio?: number
+  }
+): number {
+  const minLeadWidth = options?.minLeadWidth ?? MIN_TEAM_SPLIT_PANE_WIDTH
+  const minWorkerWidth = options?.minWorkerWidth ?? MIN_TEAM_SPLIT_PANE_WIDTH
+  const minRatio = options?.minRatio ?? 0.2
+  const maxRatio = options?.maxRatio ?? 0.8
+
+  const base = Number.isFinite(ratio) ? ratio : DEFAULT_TEAM_WORKER_SPLIT_RATIO
+  if (!Number.isFinite(containerWidth) || containerWidth <= 0) {
+    return clamp(base, minRatio, maxRatio)
+  }
+
+  if (containerWidth <= minLeadWidth + minWorkerWidth) {
+    // Narrow fallback: keep both sides safely visible (35%–65%)
+    return clamp(base, 0.35, 0.65)
+  }
+
+  const effectiveMin = Math.max(minRatio, minWorkerWidth / containerWidth)
+  const effectiveMax = Math.min(maxRatio, (containerWidth - minLeadWidth) / containerWidth)
+  if (effectiveMin > effectiveMax) {
+    return clamp(base, 0.35, 0.65)
+  }
+  return clamp(base, effectiveMin, effectiveMax)
+}
+
+/**
+ * Clamps the inline topology tree container height within [minHeight, maxAllowed],
+ * capping at both 65% of the Worker pane height and leaving at least 180px for transcript + composer.
+ */
+export function clampInlineTopologyHeight(
+  requestedHeight: number,
+  paneHeight: number,
+  headerChromeHeight = 62,
+  options?: {
+    minHeight?: number
+    maxPaneFraction?: number
+    minRemainingHeight?: number
+  }
+): number {
+  const minHeight = options?.minHeight ?? MIN_INLINE_TOPOLOGY_HEIGHT
+  const maxPaneFraction = options?.maxPaneFraction ?? 0.65
+  const minRemainingHeight = options?.minRemainingHeight ?? MIN_WORKER_PANE_REMAINING_HEIGHT
+
+  const base = Number.isFinite(requestedHeight) ? requestedHeight : DEFAULT_INLINE_TOPOLOGY_MAX_HEIGHT
+  if (!Number.isFinite(paneHeight) || paneHeight <= 0) {
+    return Math.round(clamp(base, minHeight, 520))
+  }
+
+  const byFraction = Math.floor(paneHeight * maxPaneFraction)
+  const byRemaining = Math.floor(paneHeight - Math.max(0, headerChromeHeight) - minRemainingHeight)
+  const maxAllowed = Math.max(minHeight, Math.min(byFraction, byRemaining))
+  return Math.round(clamp(base, minHeight, maxAllowed))
 }
 
 /**

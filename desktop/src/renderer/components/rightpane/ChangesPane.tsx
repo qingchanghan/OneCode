@@ -36,6 +36,27 @@ interface ChangesPaneProps {
   onClose: () => void
 }
 
+const CHANGES_FILE_LIST_HEIGHT_KEY = 'onecode.changesFileListHeight'
+const DEFAULT_CHANGES_FILE_LIST_MAX_HEIGHT = 210
+
+function readSavedChangesListHeight(): number | null {
+  try {
+    const raw = window.localStorage.getItem(CHANGES_FILE_LIST_HEIGHT_KEY)
+    if (raw !== null) {
+      const parsed = Number(raw)
+      if (Number.isFinite(parsed) && parsed > 0) return Math.round(parsed)
+    }
+  } catch {}
+  return null
+}
+
+function writeSavedChangesListHeight(height: number | null): void {
+  try {
+    if (height === null) window.localStorage.removeItem(CHANGES_FILE_LIST_HEIGHT_KEY)
+    else window.localStorage.setItem(CHANGES_FILE_LIST_HEIGHT_KEY, String(Math.round(height)))
+  } catch {}
+}
+
 type ChangeScope = 'working' | 'staged' | 'branch'
 
 export const ChangesPane: React.FC<ChangesPaneProps> = ({
@@ -59,6 +80,60 @@ export const ChangesPane: React.FC<ChangesPaneProps> = ({
   const [loadingPatch, setLoadingPatch] = useState(false)
   const [autoFallbackDone, setAutoFallbackDone] = useState(false)
   const [seq, setSeq] = useState(0)
+  const [fileListHeight, setFileListHeight] = useState<number | null>(() => readSavedChangesListHeight())
+  const [resizingFileList, setResizingFileList] = useState(false)
+  const changesSplitRef = useRef<HTMLDivElement>(null)
+  const fileListRef = useRef<HTMLDivElement>(null)
+  const fileListDragCleanupRef = useRef<(() => void) | null>(null)
+
+  useEffect(() => {
+    return () => {
+      fileListDragCleanupRef.current?.()
+    }
+  }, [])
+
+  const startFileListResize = (e: React.MouseEvent): void => {
+    e.preventDefault()
+    fileListDragCleanupRef.current?.()
+    const startY = e.clientY
+    const startH =
+      fileListRef.current?.getBoundingClientRect().height || DEFAULT_CHANGES_FILE_LIST_MAX_HEIGHT
+    setResizingFileList(true)
+    const prevCursor = document.body.style.cursor
+    const prevSelect = document.body.style.userSelect
+    document.body.style.cursor = 'row-resize'
+    document.body.style.userSelect = 'none'
+    const clampListH = (h: number): number => {
+      const totalH = changesSplitRef.current?.clientHeight || 0
+      const maxH = totalH > 0 ? Math.max(80, Math.min(Math.floor(totalH * 0.65), totalH - 180)) : 460
+      return Math.round(Math.max(80, Math.min(maxH, h)))
+    }
+    let latestH = clampListH(startH)
+
+    const onMove = (ev: MouseEvent): void => {
+      const nextH = clampListH(startH + (ev.clientY - startY))
+      latestH = nextH
+      setFileListHeight(nextH)
+    }
+
+    const cleanup = (): void => {
+      setResizingFileList(false)
+      document.body.style.cursor = prevCursor
+      document.body.style.userSelect = prevSelect
+      window.removeEventListener('mousemove', onMove)
+      window.removeEventListener('mouseup', onUp)
+      if (fileListDragCleanupRef.current === cleanup) fileListDragCleanupRef.current = null
+    }
+
+    const onUp = (): void => {
+      cleanup()
+      writeSavedChangesListHeight(latestH)
+    }
+
+    fileListDragCleanupRef.current = cleanup
+    window.addEventListener('mousemove', onMove)
+    window.addEventListener('mouseup', onUp)
+  }
 
   // Inline code review commenting (single line or Shift+click multi-line range)
   const [commentAnchor, setCommentAnchor] = useState<{ startIdx: number; endIdx: number } | null>(null)
@@ -448,7 +523,7 @@ export const ChangesPane: React.FC<ChangesPaneProps> = ({
           <div>{index?.note || '当前范围没有文件变更'}</div>
         </div>
       ) : (
-        <div className="flex-1 min-h-0 flex flex-col">
+        <div ref={changesSplitRef} className="flex-1 min-h-0 flex flex-col">
           {/* File list summary */}
           <div className="px-3 py-1.5 border-b flex items-center justify-between text-[11.5px]" style={{ borderColor: 'var(--border)', color: 'var(--text-3)' }}>
             <span>{index.files.length} 个文件</span>
@@ -458,31 +533,58 @@ export const ChangesPane: React.FC<ChangesPaneProps> = ({
             </span>
           </div>
 
-          <div className="max-h-[210px] overflow-y-auto border-b p-1.5 space-y-0.5 shrink-0" style={{ borderColor: 'var(--border)' }}>
-            {index.files.map((f: ChangeFile) => {
-              const active = f.path === selectedFile
-              return (
-                <button
-                  key={f.path}
-                  onClick={() => setSelectedFile(f.path)}
-                  className="w-full px-2 py-1 rounded-[6px] flex items-center gap-2 text-left text-[12px] hover:bg-[var(--hover)]"
-                  style={{ background: active ? 'var(--selected)' : undefined }}
-                >
-                  <ChevronRight size={11} style={{ color: 'var(--text-3)' }} className="shrink-0" />
-                  <span className="font-mono truncate flex-1">{f.path}</span>
-                  {f.untracked ? (
-                    <span className="text-[10.5px] px-1 rounded" style={{ color: 'var(--ok)', background: 'var(--ok-soft)' }}>
-                      U
-                    </span>
-                  ) : (
-                    <span className="text-[11px] font-mono tabular-nums shrink-0 space-x-1">
-                      {f.added != null && f.added > 0 && <span style={{ color: 'var(--ok)' }}>+{f.added}</span>}
-                      {f.removed != null && f.removed > 0 && <span style={{ color: 'var(--error)' }}>-{f.removed}</span>}
-                    </span>
-                  )}
-                </button>
-              )
-            })}
+          <div className="relative shrink-0">
+            <div
+              ref={fileListRef}
+              className="overflow-y-auto border-b p-1.5 space-y-0.5"
+              style={{
+                borderColor: 'var(--border)',
+                ...(fileListHeight !== null
+                  ? { height: fileListHeight, maxHeight: '65%' }
+                  : { maxHeight: DEFAULT_CHANGES_FILE_LIST_MAX_HEIGHT })
+              }}
+            >
+              {index.files.map((f: ChangeFile) => {
+                const active = f.path === selectedFile
+                return (
+                  <button
+                    key={f.path}
+                    onClick={() => setSelectedFile(f.path)}
+                    className="w-full px-2 py-1 rounded-[6px] flex items-center gap-2 text-left text-[12px] hover:bg-[var(--hover)]"
+                    style={{ background: active ? 'var(--selected)' : undefined }}
+                  >
+                    <ChevronRight size={11} style={{ color: 'var(--text-3)' }} className="shrink-0" />
+                    <span className="font-mono truncate flex-1">{f.path}</span>
+                    {f.untracked ? (
+                      <span className="text-[10.5px] px-1 rounded" style={{ color: 'var(--ok)', background: 'var(--ok-soft)' }}>
+                        U
+                      </span>
+                    ) : (
+                      <span className="text-[11px] font-mono tabular-nums shrink-0 space-x-1">
+                        {f.added != null && f.added > 0 && <span style={{ color: 'var(--ok)' }}>+{f.added}</span>}
+                        {f.removed != null && f.removed > 0 && <span style={{ color: 'var(--error)' }}>-{f.removed}</span>}
+                      </span>
+                    )}
+                  </button>
+                )
+              })}
+            </div>
+            <div
+              onMouseDown={startFileListResize}
+              onDoubleClick={() => {
+                setFileListHeight(null)
+                writeSavedChangesListHeight(null)
+              }}
+              title="拖动调整高度，双击重置"
+              className="absolute left-0 right-0 bottom-0 h-[6px] -mb-[3px] z-20 cursor-row-resize group flex items-center select-none"
+            >
+              <div
+                className="h-[2px] w-full transition-colors group-hover:bg-[var(--accent)]/50"
+                style={{
+                  background: resizingFileList ? 'var(--accent)' : undefined
+                }}
+              />
+            </div>
           </div>
 
           {/* Staged batch comments bar or send confirmation toast */}

@@ -47,6 +47,28 @@ import { NewTeamModal } from './components/team/NewTeamModal'
 import { dismissActiveTeamTopologySheet } from './components/team/TeamTopologyGraph'
 import { findTeamForSession, MobileTeamStrip, TeamControlBar } from './components/team/TeamWorkspace'
 import { WorkerSessionPane } from './components/team/WorkerSessionPane'
+import {
+  DEFAULT_TEAM_WORKER_SPLIT_RATIO,
+  TEAM_WORKER_SPLIT_STORAGE_KEY,
+  clampTeamWorkerSplitRatio
+} from './lib/teamTreeLayout'
+
+function readSavedWorkerSplitRatio(): number {
+  try {
+    const raw = window.localStorage.getItem(TEAM_WORKER_SPLIT_STORAGE_KEY)
+    if (raw) {
+      const parsed = Number(raw)
+      if (Number.isFinite(parsed) && parsed > 0 && parsed < 1) return parsed
+    }
+  } catch {}
+  return DEFAULT_TEAM_WORKER_SPLIT_RATIO
+}
+
+function writeSavedWorkerSplitRatio(ratio: number): void {
+  try {
+    window.localStorage.setItem(TEAM_WORKER_SPLIT_STORAGE_KEY, ratio.toFixed(4))
+  } catch {}
+}
 
 const ConversationWorkspace: React.FC<{ session: Session; mobile?: boolean; onBackMobile?: () => void }> = ({
   session,
@@ -352,10 +374,80 @@ const ConversationWorkspace: React.FC<{ session: Session; mobile?: boolean; onBa
   const isInspector = rightPane?.kind === 'inspector'
   const rightWidth = mobile || rightPaneExpanded ? '100%' : isInspector ? inspectorWidth : rightPaneWidth
   const [resizingRight, setResizingRight] = useState(false)
+  const [resizingWorkerSplit, setResizingWorkerSplit] = useState(false)
+  const [workerSplitRatio, setWorkerSplitRatio] = useState<number>(() => readSavedWorkerSplitRatio())
+  const [splitContainerWidth, setSplitContainerWidth] = useState(0)
+  const splitContainerRef = useRef<HTMLDivElement>(null)
+  const activeDragCleanupRef = useRef<(() => void) | null>(null)
   const swipeStartRef = useRef<{ x: number; y: number } | null>(null)
+
+  useEffect(() => {
+    return () => {
+      activeDragCleanupRef.current?.()
+    }
+  }, [])
+
+  useEffect(() => {
+    const el = splitContainerRef.current
+    if (!showTeamSplit || !el || typeof ResizeObserver === 'undefined') return
+    const update = (): void => {
+      const w = el.clientWidth
+      if (w > 0) setSplitContainerWidth(w)
+    }
+    update()
+    const obs = new ResizeObserver(update)
+    obs.observe(el)
+    return () => obs.disconnect()
+  }, [showTeamSplit])
+
+  const effectiveWorkerRatio = clampTeamWorkerSplitRatio(workerSplitRatio, splitContainerWidth)
+  const workerPaneWidth: number | string =
+    splitContainerWidth > 0
+      ? Math.round(splitContainerWidth * effectiveWorkerRatio)
+      : `${(effectiveWorkerRatio * 100).toFixed(2)}%`
+
+  const startWorkerSplitResize = (e: React.MouseEvent): void => {
+    e.preventDefault()
+    activeDragCleanupRef.current?.()
+    const container = splitContainerRef.current
+    if (!container) return
+    setResizingWorkerSplit(true)
+    const prevCursor = document.body.style.cursor
+    const prevSelect = document.body.style.userSelect
+    document.body.style.cursor = 'col-resize'
+    document.body.style.userSelect = 'none'
+    let latestRatio = effectiveWorkerRatio
+
+    const onMove = (ev: MouseEvent): void => {
+      const rect = container.getBoundingClientRect()
+      if (rect.width <= 0) return
+      const nextRatio = clampTeamWorkerSplitRatio((rect.right - ev.clientX) / rect.width, rect.width)
+      latestRatio = nextRatio
+      setWorkerSplitRatio(nextRatio)
+    }
+
+    const cleanup = (): void => {
+      setResizingWorkerSplit(false)
+      document.body.style.cursor = prevCursor
+      document.body.style.userSelect = prevSelect
+      window.removeEventListener('mousemove', onMove)
+      window.removeEventListener('mouseup', onUp)
+      if (activeDragCleanupRef.current === cleanup) activeDragCleanupRef.current = null
+    }
+
+    const onUp = (): void => {
+      cleanup()
+      writeSavedWorkerSplitRatio(latestRatio)
+    }
+
+    activeDragCleanupRef.current = cleanup
+    window.addEventListener('mousemove', onMove)
+    window.addEventListener('mouseup', onUp)
+  }
 
   const startRightResize = (e: React.MouseEvent): void => {
     e.preventDefault()
+    activeDragCleanupRef.current?.()
     setResizingRight(true)
     const prevCursor = document.body.style.cursor
     const prevSelect = document.body.style.userSelect
@@ -367,14 +459,19 @@ const ConversationWorkspace: React.FC<{ session: Session; mobile?: boolean; onBa
       if (isInspector) setInspectorWidth(latestW)
       else setRightPaneWidth(latestW, false)
     }
-    const onUp = (): void => {
+    const cleanup = (): void => {
       setResizingRight(false)
       document.body.style.cursor = prevCursor
       document.body.style.userSelect = prevSelect
-      if (!isInspector) setRightPaneWidth(latestW, true)
       window.removeEventListener('mousemove', onMove)
       window.removeEventListener('mouseup', onUp)
+      if (activeDragCleanupRef.current === cleanup) activeDragCleanupRef.current = null
     }
+    const onUp = (): void => {
+      cleanup()
+      if (!isInspector) setRightPaneWidth(latestW, true)
+    }
+    activeDragCleanupRef.current = cleanup
     window.addEventListener('mousemove', onMove)
     window.addEventListener('mouseup', onUp)
   }
@@ -765,7 +862,7 @@ const ConversationWorkspace: React.FC<{ session: Session; mobile?: boolean; onBa
           )}
 
           {/* Main Area: Single Transcript OR Left-Lead + Right-Multi-Worker Split View */}
-          <div className="flex-1 min-h-0 flex overflow-hidden">
+          <div ref={splitContainerRef} className="flex-1 min-h-0 flex overflow-hidden">
             <div
               className="flex-1 min-w-0 flex flex-col min-h-0 transition-shadow duration-300"
               style={{
@@ -817,9 +914,25 @@ const ConversationWorkspace: React.FC<{ session: Session; mobile?: boolean; onBa
 
             {showTeamSplit && activeTeam && (
               <div
-                className="w-[46%] min-w-[360px] max-w-[60%] h-full border-l flex flex-col min-h-0 shrink-0"
-                style={{ borderColor: 'var(--border)' }}
+                className="h-full border-l flex flex-col min-h-0 shrink-0 relative"
+                style={{ width: workerPaneWidth, borderColor: 'var(--border)' }}
               >
+                <div
+                  onMouseDown={startWorkerSplitResize}
+                  onDoubleClick={() => {
+                    setWorkerSplitRatio(DEFAULT_TEAM_WORKER_SPLIT_RATIO)
+                    writeSavedWorkerSplitRatio(DEFAULT_TEAM_WORKER_SPLIT_RATIO)
+                  }}
+                  title="拖动调整宽度，双击重置"
+                  className="absolute left-0 top-0 bottom-0 w-[6px] -ml-[3px] z-30 cursor-col-resize group flex justify-center select-none"
+                >
+                  <div
+                    className="w-[2px] h-full transition-colors group-hover:bg-[var(--accent)]/50"
+                    style={{
+                      background: resizingWorkerSplit ? 'var(--accent)' : undefined
+                    }}
+                  />
+                </div>
                 <WorkerSessionPane
                   team={activeTeam}
                   selectedWorkerKey={activeWorkerKey}
@@ -843,8 +956,8 @@ const ConversationWorkspace: React.FC<{ session: Session; mobile?: boolean; onBa
                   if (isInspector) setInspectorWidth(320)
                   else setRightPaneWidth(500, true)
                 }}
-                title="左右拖动调节宽度（双击恢复默认）"
-                className="absolute left-0 top-0 bottom-0 w-[6px] -ml-[3px] z-30 cursor-col-resize group flex justify-center"
+                title="拖动调整宽度，双击重置"
+                className="absolute left-0 top-0 bottom-0 w-[6px] -ml-[3px] z-30 cursor-col-resize group flex justify-center select-none"
               >
                 <div
                   className="w-[2px] h-full transition-colors group-hover:bg-[var(--accent)]/50"
@@ -963,9 +1076,16 @@ export const App: React.FC = () => {
   } = useWorkspaceStore()
 
   const searchInputRef = useRef<HTMLInputElement | null>(null)
-  const draggingRef = useRef(false)
+  const sidebarDragCleanupRef = useRef<(() => void) | null>(null)
+  const [resizingSidebar, setResizingSidebar] = useState(false)
   const [isMobile, setIsMobile] = useState(() => isMobileShell() || window.innerWidth < 768)
   const [mobileScreen, setMobileScreen] = useState<'list' | 'chat'>('list')
+
+  useEffect(() => {
+    return () => {
+      sidebarDragCleanupRef.current?.()
+    }
+  }, [])
 
   useEffect(() => {
     const onResize = (): void => setIsMobile(isMobileShell() || window.innerWidth < 768)
@@ -1340,28 +1460,44 @@ export const App: React.FC = () => {
           <div
             onMouseDown={(e) => {
               e.preventDefault()
-              draggingRef.current = true
+              sidebarDragCleanupRef.current?.()
+              setResizingSidebar(true)
+              const prevCursor = document.body.style.cursor
               const prevSelect = document.body.style.userSelect
+              document.body.style.cursor = 'col-resize'
               document.body.style.userSelect = 'none'
               let latestW = sidebarWidth
               const onMove = (ev: MouseEvent): void => {
-                if (draggingRef.current) {
-                  latestW = ev.clientX
-                  setSidebarWidth(latestW, false)
-                }
+                latestW = ev.clientX
+                setSidebarWidth(latestW, false)
               }
-              const onUp = (): void => {
-                draggingRef.current = false
+              const cleanup = (): void => {
+                setResizingSidebar(false)
+                document.body.style.cursor = prevCursor
                 document.body.style.userSelect = prevSelect
-                setSidebarWidth(latestW, true)
                 window.removeEventListener('mousemove', onMove)
                 window.removeEventListener('mouseup', onUp)
+                if (sidebarDragCleanupRef.current === cleanup) sidebarDragCleanupRef.current = null
               }
+              const onUp = (): void => {
+                cleanup()
+                setSidebarWidth(latestW, true)
+              }
+              sidebarDragCleanupRef.current = cleanup
               window.addEventListener('mousemove', onMove)
               window.addEventListener('mouseup', onUp)
             }}
-            className="absolute right-0 top-0 bottom-0 w-1 cursor-col-resize hover:bg-[var(--accent)]/40 transition-colors"
-          />
+            onDoubleClick={() => setSidebarWidth(288, true)}
+            title="拖动调整宽度，双击重置"
+            className="absolute right-0 top-0 bottom-0 w-[6px] -mr-[3px] z-30 cursor-col-resize group flex justify-center select-none"
+          >
+            <div
+              className="w-[2px] h-full transition-colors group-hover:bg-[var(--accent)]/50"
+              style={{
+                background: resizingSidebar ? 'var(--accent)' : undefined
+              }}
+            />
+          </div>
         </div>
       )}
 
