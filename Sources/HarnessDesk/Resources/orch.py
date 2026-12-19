@@ -864,7 +864,29 @@ def _clean_role(raw):
     return cleaned[:ROLE_MAX_CHARS]
 
 
-def _infer_role_from_brief(brief):
+_GENERIC_HEADING_TERM = (
+    r"(?:"
+    r"核心职责|任务目标|任务背景|任务说明|任务要求|任务范围|本轮任务|当前任务|核心任务|"
+    r"工作目标|核心目标|职责说明|职责范围|职责边界|工作范围|角色定位|你的职责|当前职责|节点职责|你的角色|"
+    r"背景说明|背景介绍|执行要求|工作要求|协作要求|输出要求|排查范围|必查项|注意事项|"
+    r"角色|目标|任务|职责|定位|背景|说明|要求|范围|约束|上下文|概述|简介|边界|前提|"
+    r"your\s+role|task\s+goals?|core\s+responsibilities|current\s+task|"
+    r"roles?|goals?|objectives?|tasks?|mission|background|context|scope|responsibilit(?:y|ies)|"
+    r"overview|summary|description|requirements?|constraints?|boundar(?:y|ies)|instructions?"
+    r")"
+)
+_GENERIC_HEADING_SEP = r"(?:\s*(?:与|和|及|以及|、|/|／|&|\+|,)\s*|\s+and\s+)"
+_GENERIC_HEADING_RE = re.compile(
+    rf"^(?:【|\[)?\s*{_GENERIC_HEADING_TERM}(?:{_GENERIC_HEADING_SEP}{_GENERIC_HEADING_TERM})*\s*(?:】|\])?\s*[:：]?$",
+    re.IGNORECASE,
+)
+_GENERIC_HEADING_PREFIX_RE = re.compile(
+    rf"^(?:【\s*)?{_GENERIC_HEADING_TERM}(?:{_GENERIC_HEADING_SEP}{_GENERIC_HEADING_TERM})*(?:\s*】\s*[:：]?|\s*[:：])\s*",
+    re.IGNORECASE,
+)
+
+
+def _infer_role_from_brief(brief, alias=""):
     if not isinstance(brief, str) or not brief.strip():
         return ""
     text = brief.strip()
@@ -888,11 +910,16 @@ def _infer_role_from_brief(brief):
         if in_fence:
             continue
         # Strip leading markdown heading / list / quote markers and inline markdown
-        s = re.sub(r"^(?:[#>*+\-•·]+|\d+[.)、])\s*", "", s).strip()
+        s = re.sub(r"^(?:(?:[#>*+\-•·]+\s*|\d+[.)]\s+|\d+、\s*))+", "", s).strip()
         s = re.sub(r"!\[([^\]]*)\]\([^)]+\)", r"\1", s)
         s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
-        s = re.sub(r"[`*_~]+", "", s).strip()
-        # Iteratively peel wrapper headers, label prefixes, and polite boilerplate
+        s = re.sub(r"`([^`]+)`", r"\1", s)
+        s = re.sub(r"\*\*([^*]+)\*\*", r"\1", s)
+        s = re.sub(r"__([^_]+)__", r"\1", s)
+        s = re.sub(r"~~([^~]+)~~", r"\1", s)
+        s = re.sub(r"(?:^|(?<=\s))\*([^*\n]+)\*(?=\s|$|[。！？；;，,：:])", r"\1", s)
+        s = re.sub(r"[`*]+", "", s).strip()
+        # Iteratively peel wrapper headers, generic section titles/prefixes, and polite boilerplate
         for _ in range(4):
             prev = s
             s = re.sub(
@@ -901,26 +928,20 @@ def _infer_role_from_brief(brief):
                 s,
                 flags=re.IGNORECASE,
             ).strip()
-            s = re.sub(
-                r"^【\s*(?:你的职责|当前职责|节点职责|核心职责|职责说明|职责|任务目标|本轮任务|当前任务|核心任务|任务说明|目标|任务)\s*】\s*[:：]?\s*",
-                "",
-                s,
-            ).strip()
-            if re.fullmatch(
-                r"(?:你的职责|当前职责|节点职责|核心职责|职责说明|职责|任务目标|本轮任务|当前任务|核心任务|任务说明|目标|任务|Role|Task)\s*[:：]?",
-                s,
-                flags=re.IGNORECASE,
-            ):
+            if not s or _GENERIC_HEADING_RE.fullmatch(s):
+                s = ""
+                break
+            s = _GENERIC_HEADING_PREFIX_RE.sub("", s).strip()
+            if not s or _GENERIC_HEADING_RE.fullmatch(s):
                 s = ""
                 break
             s = re.sub(
-                r"^(?:你的职责|当前职责|节点职责|核心职责|职责说明|职责|任务目标|本轮任务|当前任务|核心任务|任务说明|目标|任务|Role|Task)\s*[:：]\s*",
+                r"^(?:你现在是|你是|请你作为|请你担任)[^，,。.\n]{0,48}[，,]\s*(?:主要负责|专门负责|请负责|负责)?\s*",
                 "",
                 s,
-                flags=re.IGNORECASE,
             ).strip()
             s = re.sub(
-                r"^(?:你现在是|你是|请你作为|请你担任)[^，,。.\n]{0,48}[，,]\s*(?:主要负责|专门负责|请负责|负责)?\s*",
+                r"^(?:你现在是|你是|你主要负责|你专门负责|你负责)\s*[:：，,]?\s*",
                 "",
                 s,
             ).strip()
@@ -937,7 +958,17 @@ def _infer_role_from_brief(brief):
             continue
         if re.match(r"^新会话\s*[（(]尚无消息[）)]", s):
             continue
-        first = re.split(r"[。！？；;\n]", s, maxsplit=1)[0].strip() or s
+        first = re.split(r"[。！？；;\n]|(?<!\d)\.(?=\s|$)", s, maxsplit=1)[0].strip() or s
+        alias_clean = (alias or "").strip()
+        if alias_clean:
+            stripped_alias = re.sub(
+                rf"\s*[（(]\s*{re.escape(alias_clean)}\s*[）)]\s*$",
+                "",
+                first,
+                flags=re.IGNORECASE,
+            ).strip()
+            if stripped_alias:
+                first = stripped_alias
         first = re.sub(r"[,，:：、\s]+$", "", first).strip() or first
         if len(first) > INFERRED_ROLE_MAX_CHARS:
             return first[: INFERRED_ROLE_MAX_CHARS - 1].rstrip() + "…"
@@ -970,8 +1001,9 @@ def _resolve_node_role(team, node):
         and d["text"].strip()
     ]
     candidates.sort(key=lambda d: (int(d.get("startedAt") or 0), int(d.get("turn") or 0)))
+    node_alias = node.get("alias") or ""
     for d in candidates:
-        inferred = _infer_role_from_brief(d["text"])
+        inferred = _infer_role_from_brief(d["text"], alias=node_alias)
         if inferred:
             return inferred
     return None
@@ -1056,7 +1088,7 @@ def build_agent_briefing(team, node, cli_path, token_file, user_task=""):
         f"[OneCode Agent Team · 角色: {role_title} ({node['alias']})]",
         f"团队名称: {team['title']}",
     ]
-    node_role = _resolve_node_role(team, node) or ""
+    node_role = _clean_role(node.get("role") or "")
     if node_role:
         lines.append(f"你的职责: {node_role}")
     lines.extend([
@@ -2061,7 +2093,7 @@ class TeamEngine:
                     upward_cmd=upward_cmd,
                     depth=child.get("depth", 1),
                     parent_alias=parent_node.get("alias") or "Lead",
-                    node_role=_resolve_node_role(team, child) or "",
+                    node_role=child.get("role") or "",
                 )
             if mark_briefed:
                 child["briefed"] = True
@@ -2342,7 +2374,7 @@ class TeamEngine:
                 if not alias:
                     return {"ok": False, "error": "missing_alias", "message": "请提供 --alias 角色别名"}, None
                 explicit_role = _clean_role(body.get("role") or "")
-                final_role = explicit_role or _infer_role_from_brief(brief)
+                final_role = explicit_role or _infer_role_from_brief(brief, alias=body.get("alias") or "")
                 allowed = list(team.get("allowedAgents") or DEFAULT_ALLOWED_AGENTS)
                 agent = (body.get("agent") or allowed[0]).strip()
                 if agent not in allowed:

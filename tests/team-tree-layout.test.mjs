@@ -11,6 +11,7 @@ import {
   computeAdaptiveCompactOptions,
   getTeamAncestorChain,
   inferLegacyNodeRole,
+  isGenericSectionHeading,
   layoutTeamTree,
   normalizeEpochMs,
   normalizeNodeRole,
@@ -897,4 +898,177 @@ test('inferLegacyNodeRole and layoutTeamTree infer concise roles from earliest d
     searchRes.nodes.map((n) => n.key),
     [lead.sessionKey, wFromDispatch.sessionKey, sFromTitle.sessionKey]
   )
+})
+
+test('inferLegacyNodeRole skips pure generic Chinese/English section headings and reads next substantive line', () => {
+  // Direct generic section heading recognition (single words + connectors, without false positives)
+  for (const heading of [
+    '角色与目标',
+    '任务目标',
+    '核心职责',
+    '背景与目标',
+    '职责与范围',
+    '任务背景',
+    '角色',
+    '职责',
+    '定位',
+    '目标',
+    '任务',
+    '背景',
+    '说明',
+    '要求',
+    '范围',
+    '约束',
+    '上下文',
+    '背景、目标与范围',
+    '角色和职责',
+    '任务及要求',
+    '职责 & 约束',
+    '【角色与目标】：',
+    'Role',
+    'Goal',
+    'Goals',
+    'Objective',
+    'Objectives',
+    'Task',
+    'Tasks',
+    'Mission',
+    'Background',
+    'Context',
+    'Scope',
+    'Responsibilities',
+    'Overview',
+    'Role & Goal',
+    'Role & Objective',
+    'Role and Objectives',
+    'Background / Context',
+    'Mission, Goals, and Scope',
+    'Responsibilities & Scope:'
+  ]) {
+    assert.equal(isGenericSectionHeading(heading), true, `expected generic heading: ${heading}`)
+  }
+
+  for (const substantive of [
+    '重构树形节点图布局算法',
+    '职责推断逻辑修复',
+    '上下文压缩模块优化',
+    'Implement task scheduler',
+    'Role-based access control',
+    'Context window compaction'
+  ]) {
+    assert.equal(isGenericSectionHeading(substantive), false, `expected substantive text: ${substantive}`)
+  }
+
+  // 1) "## 角色与目标\n..." skips heading and extracts substantive sentence below
+  assert.equal(
+    inferLegacyNodeRole(
+      { alias: 'engine-worker', depth: 1 },
+      '[OneCode Team · From「Lead」· 第 1 轮]\n## 角色与目标\n你是后端引擎 Worker，负责优化分布式调度器内存与并发锁。同时补齐回归单测。',
+      null,
+      'OneCode Team'
+    ),
+    '优化分布式调度器内存与并发锁'
+  )
+
+  // 2) "## Role & Objective\n..." skips English heading (with stacked headings / bullets / bold / colons)
+  assert.equal(
+    inferLegacyNodeRole(
+      { alias: 'perf-worker', depth: 1 },
+      '## Role & Objective\n### **Background / Context:**\n- Scope:\nOptimize GPU KV-cache eviction',
+      null,
+      'dspark refine team'
+    ),
+    'Optimize GPU KV-cache eviction'
+  )
+
+  // 3) Multiple stacked Chinese headings (numbered / bold / bracketed) followed by substantive list item
+  assert.equal(
+    inferLegacyNodeRole(
+      { alias: 'ui-worker', depth: 1 },
+      '# 1. 任务背景与目标：\n- **核心职责与范围**：\n【约束与要求】\n1. 修复移动端分屏手势冲突与返回栈同步。',
+      null,
+      'OneCode Team'
+    ),
+    '修复移动端分屏手势冲突与返回栈同步'
+  )
+
+  // 4) Single-line generic heading prefix + colon + real content keeps the content after colon
+  assert.equal(
+    inferLegacyNodeRole(
+      { alias: 'api-worker', depth: 1 },
+      '## 角色与目标：负责实现向上异步上报协议与队列去重',
+      null,
+      'OneCode Team'
+    ),
+    '实现向上异步上报协议与队列去重'
+  )
+
+  // 5) Substantive Markdown heading is NOT skipped
+  assert.equal(
+    inferLegacyNodeRole(
+      { alias: 'graph-worker', depth: 1 },
+      '## 重构树形节点图布局算法\n补充详细实现细节。',
+      null,
+      'OneCode Team'
+    ),
+    '重构树形节点图布局算法'
+  )
+
+  // 6) Generic-only first dispatch falls through to next chronological downward dispatch in layoutTeamTree
+  const lead = makeNode('gh-l0', 'Lead', null, 0, 'Antigravity')
+  const w1 = makeNode('gh-w1', 'worker-1', lead.sessionKey, 1, 'Codex')
+  const w2 = makeNode('gh-w2', 'worker-2', lead.sessionKey, 1, 'Codex')
+  const res = layoutTeamTree(
+    {
+      rootKey: lead.sessionKey,
+      title: 'OneCode Team',
+      nodes: [lead, w1, w2],
+      dispatches: [
+        {
+          id: 'd-heading-only',
+          fromAlias: 'Lead',
+          fromKey: lead.sessionKey,
+          toAlias: w1.alias,
+          toKey: w1.sessionKey,
+          turn: 1,
+          direction: 'downward',
+          text: '## 角色与目标\n### Background & Scope:',
+          status: 'completed',
+          startedAt: 1_700_000_100_000
+        },
+        {
+          id: 'd-real',
+          fromAlias: 'Lead',
+          fromKey: lead.sessionKey,
+          toAlias: w1.alias,
+          toKey: w1.sessionKey,
+          turn: 2,
+          direction: 'downward',
+          text: '## Role & Goal\nRefactor team topology renderer',
+          status: 'completed',
+          startedAt: 1_700_000_200_000
+        },
+        {
+          id: 'd-heading-only-w2',
+          fromAlias: 'Lead',
+          fromKey: lead.sessionKey,
+          toAlias: w2.alias,
+          toKey: w2.sessionKey,
+          turn: 1,
+          direction: 'downward',
+          text: '## 任务目标：',
+          status: 'completed',
+          startedAt: 1_700_000_150_000
+        }
+      ]
+    },
+    {
+      sessionTitleByKey: new Map([[w2.sessionKey, '修复 WebSocket 断线重连 · OneCode Team']])
+    }
+  )
+  const byKey = new Map(res.nodes.map((n) => [n.key, n]))
+  assert.equal(byKey.get(w1.sessionKey).role, 'Refactor team topology renderer')
+  assert.equal(byKey.get(w1.sessionKey).roleInferred, true)
+  assert.equal(byKey.get(w2.sessionKey).role, '修复 WebSocket 断线重连')
+  assert.equal(byKey.get(w2.sessionKey).roleInferred, true)
 })

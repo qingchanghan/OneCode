@@ -603,7 +603,8 @@ class AgentTeamEngineTest(unittest.TestCase):
             idx_brief = t1.index("[OneCode Agent Team · 角色: Worker (domain-w)]")
             idx_contract = t1.index("[Worker 协作约定]")
             idx_section = t1.index("## 本轮任务")
-            idx_task = t1.index("LONG_TASK_MARKER")
+            idx_task = t1.rindex("LONG_TASK_MARKER")
+            self.assertIn("## 本轮任务\nLONG_TASK_MARKER:", t1)
             self.assertTrue(idx_brief < idx_contract < idx_section < idx_task)
 
             # Worker spawns a sub-agent (depth=2) to verify live remainingNodes updates in follow-up reminder & node_list
@@ -721,7 +722,8 @@ class AgentTeamEngineTest(unittest.TestCase):
             self.assertIn("Sub-agent 派生决策矩阵", init_text)
             self.assertIn('--agent "Claude Code"', init_text)
             self.assertLess(init_text.index("[Worker 协作约定]"), init_text.index("## 本轮任务"))
-            self.assertLess(init_text.index("## 本轮任务"), init_text.index("MIDTURN_SPAWN"))
+            self.assertIn("## 本轮任务\nMIDTURN_SPAWN: analyze subsystem A and B", init_text)
+            self.assertLess(init_text.index("## 本轮任务"), init_text.rindex("MIDTURN_SPAWN"))
 
             cc_node = next(n for n in raw_team["nodes"] if n["alias"] == "cc-worker")
             self.assertTrue(cc_node.get("briefed"))
@@ -2912,6 +2914,54 @@ class AgentTeamEngineTest(unittest.TestCase):
                 "[OneCode Agent Team · 角色: Worker (w1)]\n团队名称: Demo\n\n## 本轮任务\n请直接验证远端接口兼容性。"
             ),
             "验证远端接口兼容性",
+        )
+        # Generic section heading lines (Chinese & English single/combined) must be skipped
+        self.assertEqual(
+            self.orch._infer_role_from_brief("## 角色与目标\n负责排查解码性能瓶颈与内存泄漏。"),
+            "负责排查解码性能瓶颈与内存泄漏",
+        )
+        self.assertEqual(
+            self.orch._infer_role_from_brief(
+                "# 角色与目标\n你是 **链路诊断专家 (`link-diag`)**。背景说明如下。",
+                alias="link-diag",
+            ),
+            "链路诊断专家",
+        )
+        self.assertEqual(
+            self.orch._infer_role_from_brief("### **背景与目标**：\n【职责与范围】\n你负责梳理队列调度瓶颈。"),
+            "梳理队列调度瓶颈",
+        )
+        self.assertEqual(
+            self.orch._infer_role_from_brief("## Role & Goal\nInspect daemon reload lifecycle. More details follow."),
+            "Inspect daemon reload lifecycle",
+        )
+        en_long = self.orch._infer_role_from_brief(
+            "### 1. Background / Context and Responsibilities:\nAudit concurrency locks, state persistence, and recovery paths."
+        )
+        self.assertTrue(en_long.startswith("Audit concurrency locks"))
+        self.assertLessEqual(len(en_long), 36)
+        self.assertTrue(en_long.endswith("…"))
+        self.assertEqual(
+            self.orch._infer_role_from_brief("## 角色与目标：修复跨端状态同步。"),
+            "修复跨端状态同步",
+        )
+        # Substantive lines starting with heading words (without colon) or version numbers must NOT be mangled
+        self.assertEqual(
+            self.orch._infer_role_from_brief("任务调度器锁粒度重构。"),
+            "任务调度器锁粒度重构",
+        )
+        self.assertEqual(
+            self.orch._infer_role_from_brief("Scope validation for admin routes."),
+            "Scope validation for admin routes",
+        )
+        self.assertEqual(
+            self.orch._infer_role_from_brief("2.0 版本升级兼容性检查。"),
+            "2.0 版本升级兼容性检查",
+        )
+        # Underscores inside code/filenames remain readable
+        self.assertEqual(
+            self.orch._infer_role_from_brief("审查 `orch_test.py` 并发锁边界。"),
+            "审查 orch_test.py 并发锁边界",
         )
 
         async def run():

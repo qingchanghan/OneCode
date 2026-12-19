@@ -192,6 +192,21 @@ export function normalizeNodeRole(role: string | null | undefined): string {
 
 const MAX_INFERRED_ROLE_LEN = 36
 
+const CN_HEADING_ATOM =
+  '(?:(?:你的|当前|本轮|本次|节点|核心|主要|具体|工作|项目|团队|基本|总体|整体|文件|执行)?(?:角色|职责|定位|目标|任务|背景|说明|要求|范围|约束|上下文|边界|分工|概述|简介|摘要)(?:说明|目标|背景|范围|要求|定位|职责|任务|边界|约束|条件|上下文)?)'
+const CN_HEADING_CONNECTOR = '(?:\\s*(?:与|和|及|、|&|/|·|\\+|＋)\\s*)'
+const CN_GENERIC_HEADING_EXPR = `${CN_HEADING_ATOM}(?:${CN_HEADING_CONNECTOR}${CN_HEADING_ATOM}){0,3}`
+
+const EN_HEADING_ATOM =
+  '(?:(?:your|current|core|main|primary|key|node|worker|team|project|brief)\\s+)?(?:roles?|goals?|objectives?|tasks?|mission|background|context|scope|responsibilit(?:y|ies)|overview|summary|description|requirements?|constraints?)(?:\\s+(?:roles?|goals?|objectives?|tasks?|mission|background|context|scope|responsibilit(?:y|ies)|overview|summary|description|requirements?|constraints?))?'
+const EN_HEADING_CONNECTOR = '(?:\\s*(?:&|/)\\s*|\\s*,?\\s+and\\s+|\\s*,\\s*)'
+const EN_GENERIC_HEADING_EXPR = `${EN_HEADING_ATOM}(?:${EN_HEADING_CONNECTOR}${EN_HEADING_ATOM}){0,3}`
+
+const GENERIC_HEADING_CORE_EXPR = `(?:${CN_GENERIC_HEADING_EXPR}|${EN_GENERIC_HEADING_EXPR})(?:\\s*[（(]\\s*(?:${CN_GENERIC_HEADING_EXPR}|${EN_GENERIC_HEADING_EXPR})\\s*[)）])?`
+const GENERIC_HEADING_FULL_RE = new RegExp(`^${GENERIC_HEADING_CORE_EXPR}$`, 'i')
+const GENERIC_HEADING_BRACKET_PREFIX_RE = new RegExp(`^【\\s*${GENERIC_HEADING_CORE_EXPR}\\s*】\\s*[:：]?\\s*`, 'i')
+const GENERIC_HEADING_COLON_PREFIX_RE = new RegExp(`^${GENERIC_HEADING_CORE_EXPR}\\s*[:：]\\s*`, 'i')
+
 function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
@@ -205,6 +220,21 @@ function stripMarkdownInline(raw: string): string {
     .replace(/__([^_]+)__/g, '$1')
     .replace(/~~([^~]+)~~/g, '$1')
     .replace(/(^|\s)\*([^*\n]+)\*(?=\s|$)/g, '$1$2')
+    .replace(/^(?:[*~`]+|_{2,})|(?:[*~`]+|_{2,})$/g, '')
+}
+
+export function isGenericSectionHeading(line: string): boolean {
+  const normalized = line
+    .trim()
+    .replace(/[:：]+$/, '')
+    .trim()
+    .replace(/^[【[]\s*/, '')
+    .replace(/\s*[】\]]$/, '')
+    .replace(/[:：]+$/, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!normalized) return false
+  return GENERIC_HEADING_FULL_RE.test(normalized)
 }
 
 function cleanInferredRoleCandidate(
@@ -217,76 +247,109 @@ function cleanInferredRoleCandidate(
   let text = raw.trim()
   if (!text) return ''
 
-  // Strip OneCode system wrappers / footers
-  text = text
-    .replace(/^\[OneCode Team[^\]]*\]\s*\n?/i, '')
-    .replace(/\n{1,2}\[OneCode Agent Team\s*·\s*角色:[\s\S]*$/, '')
-    .replace(/\n{1,2}\[协作提醒:[\s\S]*$/, '')
-    .trim()
-
-  if (!text) return ''
-  if (/^新会话\s*[（(]尚无消息[）)]/.test(text)) return ''
-  if (/^\[OneCode Team\b/i.test(text)) return ''
-
-  // Prefer the section immediately after "## 任务目标" if present in a multi-line brief
-  const goalMatch = text.match(/##\s*任务目标\s*\n+([^\n]+)/)
-  if (goalMatch && goalMatch[1].trim()) {
-    text = goalMatch[1].trim()
-  } else {
-    // Pick the first substantive non-decoration line
-    const firstLine =
-      text
-        .split('\n')
-        .map((l) => l.trim())
-        .find((l) => l.length > 0 && !/^[-=_*`]{3,}$/.test(l) && !/^\[OneCode\b/i.test(l)) || ''
-    text = firstLine
-  }
-
-  if (!text) return ''
-
-  // For session titles, strip trailing "· <teamTitle>" and redundant leading "<alias> ·"
-  if (fromSessionTitle) {
-    const cleanTeamTitle = teamTitle.trim()
-    if (cleanTeamTitle) {
-      const suffixRe = new RegExp(`\\s*[·•\\-|–—]\\s*${escapeRegExp(cleanTeamTitle)}\\s*$`, 'i')
-      text = text.replace(suffixRe, '').trim()
-    }
-    const cleanAlias = alias.trim()
-    if (cleanAlias) {
-      const prefixRe = new RegExp(`^${escapeRegExp(cleanAlias)}\\s*[·•:\\-：]\\s*`, 'i')
-      text = text.replace(prefixRe, '').trim()
+  // Strip OneCode system wrappers / footers; if a briefing block leads the text, jump to "## 本轮任务" when present
+  const teamBlockMatch = text.match(/(?:^|\n)\[OneCode Agent Team\s*·\s*角色:/)
+  if (teamBlockMatch && teamBlockMatch.index !== undefined) {
+    if (teamBlockMatch.index > 0) {
+      text = text.slice(0, teamBlockMatch.index)
+    } else {
+      const turnMatch = text.match(/(?:^|\n)##\s*本轮任务\s*\n+/)
+      text = turnMatch && turnMatch.index !== undefined ? text.slice(turnMatch.index + turnMatch[0].length) : ''
     }
   }
-
-  // Strip Markdown headings/bullets/quotes and inline syntax
   text = text
-    .replace(/^#{1,6}\s+/, '')
-    .replace(/^(?:[-*•>]\s+|\d+[.)、]\s+)/, '')
-    .trim()
-  text = stripMarkdownInline(text)
-
-  // Strip common prompt lead-in boilerplate (e.g. "你是...Worker，负责...", "请负责", "任务目标：")
-  text = text
-    .replace(/^你是[^，,。.\n]{0,48}[，,]\s*(?:主要负责|专门负责|负责)?\s*/, '')
-    .replace(/^(?:请你负责|请负责|请你先|请你|请帮我|帮我|请先|请|主要负责|专门负责|负责)\s*[:：，,]?\s*/, '')
-    .replace(/^(?:任务目标|本轮任务|当前任务|核心职责|职责|目标)\s*[:：]\s*/, '')
-    .replace(/\s+/g, ' ')
-    .replace(/[。；;，,：:]+$/, '')
+    .replace(/\n{1,2}\[协作提醒\s*[:：][\s\S]*$/, '')
     .trim()
 
   if (!text) return ''
-  if (/^新会话\s*[（(]尚无消息[）)]/.test(text)) return ''
-  if (/^\[OneCode Team\b/i.test(text)) return ''
 
-  const lower = text.toLowerCase()
-  if (lower === 'lead') return ''
-  if (alias.trim() && lower === alias.trim().toLowerCase()) return ''
-  if (teamTitle.trim() && lower === teamTitle.trim().toLowerCase()) return ''
+  const aliasLower = alias.trim().toLowerCase()
+  const teamTitleLower = teamTitle.trim().toLowerCase()
+  const cleanTeamTitle = teamTitle.trim()
+  const cleanAlias = alias.trim()
+  const teamSuffixRe =
+    fromSessionTitle && cleanTeamTitle
+      ? new RegExp(`\\s*[·•\\-|–—]\\s*${escapeRegExp(cleanTeamTitle)}\\s*$`, 'i')
+      : null
+  const aliasPrefixRe =
+    fromSessionTitle && cleanAlias ? new RegExp(`^${escapeRegExp(cleanAlias)}\\s*[·•:\\-：]\\s*`, 'i') : null
 
-  if (text.length > MAX_INFERRED_ROLE_LEN) {
-    text = text.slice(0, MAX_INFERRED_ROLE_LEN - 1).trimEnd() + '…'
+  let inFence = false
+  for (const rawLine of text.split(/\r?\n/)) {
+    let s = rawLine.trim()
+    if (!s) continue
+    if (s.startsWith('```') || s.startsWith('~~~')) {
+      inFence = !inFence
+      continue
+    }
+    if (inFence) continue
+    if (/^[-=_*`~]{3,}$/.test(s)) continue
+
+    // For session titles, strip trailing "· <teamTitle>" and redundant leading "<alias> ·"
+    if (teamSuffixRe) s = s.replace(teamSuffixRe, '').trim()
+    if (aliasPrefixRe) s = s.replace(aliasPrefixRe, '').trim()
+
+    // Strip leading markdown heading / blockquote / list / numbering markers and inline syntax
+    for (let i = 0; i < 3; i++) {
+      const prev = s
+      s = s
+        .replace(/^#{1,6}(?:\s+|(?=[^\d\s]))/, '')
+        .replace(/^[>•·]+\s*/, '')
+        .replace(/^[-*+]\s+/, '')
+        .replace(/^(?:\d+[.)、]|[一二三四五六七八九十]+[、.．]|[（(]\d+[)）])\s*/, '')
+        .trim()
+      if (s === prev) break
+    }
+    s = stripMarkdownInline(s).trim()
+
+    // Iteratively peel OneCode wrappers, pure generic section headings, label prefixes, and polite boilerplate
+    for (let i = 0; i < 4; i++) {
+      const prev = s
+      s = s
+        .replace(/^(?:\[(?:OneCode(?:\s+Agent)?\s+Team|协作提醒|Worker\s*协作约定)[^\]]*\]\s*)+/i, '')
+        .trim()
+      s = s.replace(GENERIC_HEADING_BRACKET_PREFIX_RE, '').trim()
+      if (!s || isGenericSectionHeading(s)) {
+        s = ''
+        break
+      }
+      s = s.replace(GENERIC_HEADING_COLON_PREFIX_RE, '').trim()
+      s = s
+        .replace(/^(?:你现在是|你是|请你作为|请你担任)[^，,。.\n]{0,48}[，,]\s*(?:主要负责|专门负责|请负责|负责)?\s*/, '')
+        .trim()
+      s = s
+        .replace(
+          /^(?:请你现在直接|请你现在|请你负责|请负责|请你帮忙|请你先|请你直接|请你|请帮我|请协助|请直接|请先|麻烦你|帮我|主要负责|专门负责|负责)\s*[:：，,]?\s*/,
+          ''
+        )
+        .trim()
+      s = s.replace(/^[:：\-—–·•、，,\s]+/, '').trim()
+      if (s === prev) break
+    }
+
+    s = s.replace(/\s+/g, ' ').trim()
+    if (!s || /^[-=_*#`[\]()（）【】·•.,，。:：;；!?！？]+$/.test(s)) continue
+    if (/^新会话\s*[（(]尚无消息[）)]/.test(s)) continue
+    if (/^\[OneCode\b/i.test(s)) continue
+    if (isGenericSectionHeading(s)) continue
+
+    // Keep the first substantive clause/sentence and clean trailing punctuation
+    let first = s.split(/[。！？；;]/, 1)[0].trim() || s
+    first = first.replace(/[。！？；;，,：:、\s]+$/, '').trim()
+    if (!first || isGenericSectionHeading(first)) continue
+
+    const lower = first.toLowerCase()
+    if (lower === 'lead') continue
+    if (aliasLower && lower === aliasLower) continue
+    if (teamTitleLower && lower === teamTitleLower) continue
+
+    if (first.length > MAX_INFERRED_ROLE_LEN) {
+      return first.slice(0, MAX_INFERRED_ROLE_LEN - 1).trimEnd() + '…'
+    }
+    return first
   }
-  return text
+
+  return ''
 }
 
 /**
@@ -628,7 +691,7 @@ export function layoutTeamTree(
   // Upward member reports still update LRU activity for both fromKey and toKey, but never overwrite
   // a node's "latest received task" card summary (e.g. Lead card).
   const latestDispatchByKey = new Map<string, TeamDispatch>()
-  const earliestDownwardDispatchByKey = new Map<string, TeamDispatch>()
+  const downwardDispatchesByKey = new Map<string, TeamDispatch[]>()
   const dispatchActivityByKey = new Map<string, number>()
   for (const d of team.dispatches || []) {
     if (!d) continue
@@ -642,14 +705,13 @@ export function layoutTeamTree(
         if (!prevLatest || startedMs >= normalizeEpochMs(prevLatest.startedAt)) {
           latestDispatchByKey.set(d.toKey, d)
         }
-        const prevEarliest = earliestDownwardDispatchByKey.get(d.toKey)
-        if (
-          !prevEarliest ||
-          (startedMs > 0 &&
-            (normalizeEpochMs(prevEarliest.startedAt) === 0 ||
-              startedMs < normalizeEpochMs(prevEarliest.startedAt)))
-        ) {
-          earliestDownwardDispatchByKey.set(d.toKey, d)
+        if (typeof d.text === 'string' && d.text.trim()) {
+          let list = downwardDispatchesByKey.get(d.toKey)
+          if (!list) {
+            list = []
+            downwardDispatchesByKey.set(d.toKey, list)
+          }
+          list.push(d)
         }
       }
       if (activityMs > (dispatchActivityByKey.get(d.toKey) || 0)) {
@@ -674,12 +736,47 @@ export function layoutTeamTree(
     const rawNode = tree.byKey.get(k)!
     const effectiveDepth = tree.depthByKey.get(k) ?? rawNode.depth ?? 0
     const hasExplicitRole = typeof rawNode.role === 'string'
-    const resolvedRole = inferLegacyNodeRole(
-      { alias: rawNode.alias, depth: effectiveDepth, role: rawNode.role },
-      earliestDownwardDispatchByKey.get(k)?.text,
-      readSessionTitle(k),
-      team.title
-    )
+    let resolvedRole = ''
+    if (hasExplicitRole) {
+      resolvedRole = normalizeNodeRole(rawNode.role)
+    } else if (effectiveDepth >= 1) {
+      const candidates = downwardDispatchesByKey.get(k)
+      if (candidates && candidates.length > 0) {
+        const sorted =
+          candidates.length === 1
+            ? candidates
+            : [...candidates].sort((a, b) => {
+                const sa = normalizeEpochMs(a.startedAt)
+                const sb = normalizeEpochMs(b.startedAt)
+                if (sa !== sb) {
+                  if (sa === 0) return 1
+                  if (sb === 0) return -1
+                  return sa - sb
+                }
+                return (a.turn ?? 0) - (b.turn ?? 0)
+              })
+        for (const d of sorted) {
+          const fromDispatch = inferLegacyNodeRole(
+            { alias: rawNode.alias, depth: effectiveDepth, role: rawNode.role },
+            d.text,
+            null,
+            team.title
+          )
+          if (fromDispatch) {
+            resolvedRole = fromDispatch
+            break
+          }
+        }
+      }
+      if (!resolvedRole) {
+        resolvedRole = inferLegacyNodeRole(
+          { alias: rawNode.alias, depth: effectiveDepth, role: rawNode.role },
+          null,
+          readSessionTitle(k),
+          team.title
+        )
+      }
+    }
     roleByKey.set(k, resolvedRole)
     roleInferredByKey.set(k, !hasExplicitRole && resolvedRole.length > 0)
     if (resolvedRole) hasAnyRole = true
