@@ -58,6 +58,7 @@ interface ComposerPanelProps {
   onRefreshHistory: () => Promise<void>
   onRefreshInfo: () => Promise<void>
   mobile?: boolean
+  autoFocus?: boolean
 }
 
 function formatFileBytes(bytes: number): string {
@@ -109,7 +110,8 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
   onRefreshStatus,
   onRefreshHistory,
   onRefreshInfo,
-  mobile = false
+  mobile = false,
+  autoFocus
 }) => {
   const key = sessionKey(session)
   const readingSize = useWorkspaceStore((s) => s.settings.readingSize)
@@ -709,7 +711,7 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
                 initialValue={initialDraft}
                 placeholder={placeholder}
                 fontSize={readingSize}
-                autoFocus={!mobile}
+                autoFocus={autoFocus ?? !mobile}
                 onChange={(txt) => {
                   const nonEmpty = Boolean(txt.trim())
                   if (nonEmpty !== hasText) setHasText(nonEmpty)

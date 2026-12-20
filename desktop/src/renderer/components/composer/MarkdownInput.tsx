@@ -5,6 +5,15 @@ import { defaultKeymap, history, historyKeymap, indentLess, indentMore } from '@
 import { markdown } from '@codemirror/lang-markdown'
 import { HighlightStyle, syntaxHighlighting } from '@codemirror/language'
 import { tags } from '@lezer/highlight'
+import {
+  createDeferredReconfigState,
+  createInitialSelection,
+  createMarkdownEditorCompartments,
+  flushDeferredReconfigs,
+  planFontSizeReconfig,
+  planPlaceholderReconfig,
+  shouldAutoFocusEditor
+} from './markdownInputLogic'
 
 export type MarkdownFormatOp = 'bold' | 'italic' | 'code' | 'codeBlock' | 'link' | 'bullet' | 'quote' | 'table'
 
@@ -114,10 +123,43 @@ function smartListNewline(view: EditorView): boolean {
   return false
 }
 
+function buildEditorTheme(fontSize: number) {
+  return EditorView.theme({
+    '&': {
+      backgroundColor: 'transparent',
+      color: 'var(--text-1)',
+      fontSize: `${fontSize}px`,
+      maxHeight: '220px'
+    },
+    '.cm-scroller': {
+      fontFamily: '-apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif',
+      lineHeight: '1.58',
+      overflowY: 'auto'
+    },
+    '.cm-content': {
+      padding: '2px 0',
+      caretColor: 'var(--accent)',
+      minHeight: '24px'
+    },
+    '.cm-line': {
+      padding: '0 2px'
+    },
+    '&.cm-focused': {
+      outline: 'none'
+    },
+    '.cm-placeholder': {
+      color: 'var(--text-3)'
+    }
+  })
+}
+
 export const MarkdownInput = React.forwardRef<MarkdownInputHandle, MarkdownInputProps>(
   ({ initialValue, placeholder, fontSize, autoFocus = true, onChange, onSubmit, onTogglePreview, onPasteFiles, onPasteClipboardFiles, onFocusChange }, ref) => {
     const hostRef = useRef<HTMLDivElement>(null)
     const viewRef = useRef<EditorView | null>(null)
+    const compartmentsRef = useRef(createMarkdownEditorCompartments())
+    const reconfigStateRef = useRef(createDeferredReconfigState(placeholder, fontSize))
+    const initialMountRef = useRef({ initialValue, placeholder, fontSize, autoFocus })
     const cbRef = useRef({ onChange, onSubmit, onTogglePreview, onPasteFiles, onPasteClipboardFiles, onFocusChange })
     cbRef.current = { onChange, onSubmit, onTogglePreview, onPasteFiles, onPasteClipboardFiles, onFocusChange }
 
@@ -226,45 +268,23 @@ export const MarkdownInput = React.forwardRef<MarkdownInputHandle, MarkdownInput
         ])
       )
 
-      const theme = EditorView.theme({
-        '&': {
-          backgroundColor: 'transparent',
-          color: 'var(--text-1)',
-          fontSize: `${fontSize}px`,
-          maxHeight: '220px'
-        },
-        '.cm-scroller': {
-          fontFamily: '-apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif',
-          lineHeight: '1.58',
-          overflowY: 'auto'
-        },
-        '.cm-content': {
-          padding: '2px 0',
-          caretColor: 'var(--accent)',
-          minHeight: '24px'
-        },
-        '.cm-line': {
-          padding: '0 2px'
-        },
-        '&.cm-focused': {
-          outline: 'none'
-        },
-        '.cm-placeholder': {
-          color: 'var(--text-3)'
-        }
-      })
+      const { initialValue: mountDoc, placeholder: mountPlaceholder, fontSize: mountFontSize, autoFocus: mountAutoFocus } =
+        initialMountRef.current
+      const compartments = compartmentsRef.current
+      reconfigStateRef.current = createDeferredReconfigState(mountPlaceholder, mountFontSize)
 
       const state = EditorState.create({
-        doc: initialValue,
+        doc: mountDoc,
+        selection: createInitialSelection(mountDoc),
         extensions: [
           history(),
           markdown(),
           syntaxHighlighting(mdHighlight),
           EditorView.lineWrapping,
-          cmPlaceholder(placeholder),
+          compartments.placeholder.of(cmPlaceholder(mountPlaceholder)),
           customKeys,
           keymap.of([...defaultKeymap, ...historyKeymap]),
-          theme,
+          compartments.theme.of(buildEditorTheme(mountFontSize)),
           EditorView.updateListener.of((u) => {
             if (u.docChanged) {
               cbRef.current.onChange(u.state.doc.toString())
@@ -272,7 +292,17 @@ export const MarkdownInput = React.forwardRef<MarkdownInputHandle, MarkdownInput
           }),
           EditorView.domEventHandlers({
             compositionend: (_event, view) => {
-              requestAnimationFrame(() => cbRef.current.onChange(view.state.doc.toString()))
+              requestAnimationFrame(() => {
+                if (viewRef.current !== view) return
+                cbRef.current.onChange(view.state.doc.toString())
+                const effects = flushDeferredReconfigs(
+                  reconfigStateRef.current,
+                  compartments,
+                  cmPlaceholder,
+                  buildEditorTheme
+                )
+                if (effects.length > 0) view.dispatch({ effects })
+              })
             },
             focus: () => {
               cbRef.current.onFocusChange?.(true)
@@ -306,12 +336,49 @@ export const MarkdownInput = React.forwardRef<MarkdownInputHandle, MarkdownInput
 
       const view = new EditorView({ state, parent: hostRef.current })
       viewRef.current = view
-      if (autoFocus) view.focus()
+      const activeEl = document.activeElement
+      if (
+        shouldAutoFocusEditor(
+          mountAutoFocus,
+          activeEl instanceof HTMLElement ? activeEl : null,
+          activeEl === document.body
+        )
+      ) {
+        view.focus()
+      }
       return () => {
         view.destroy()
         viewRef.current = null
       }
-    }, [placeholder, fontSize])
+    }, [])
+
+    // Dynamically update placeholder via Compartment without destroying EditorView or moving cursor
+    useEffect(() => {
+      const view = viewRef.current
+      if (!view) return
+      const effects = planPlaceholderReconfig(
+        reconfigStateRef.current,
+        compartmentsRef.current,
+        placeholder,
+        view.composing,
+        cmPlaceholder
+      )
+      if (effects.length > 0) view.dispatch({ effects })
+    }, [placeholder])
+
+    // Dynamically update font size theme via Compartment without destroying EditorView or moving cursor
+    useEffect(() => {
+      const view = viewRef.current
+      if (!view) return
+      const effects = planFontSizeReconfig(
+        reconfigStateRef.current,
+        compartmentsRef.current,
+        fontSize,
+        view.composing,
+        buildEditorTheme
+      )
+      if (effects.length > 0) view.dispatch({ effects })
+    }, [fontSize])
 
     return <div ref={hostRef} className="w-full" />
   }

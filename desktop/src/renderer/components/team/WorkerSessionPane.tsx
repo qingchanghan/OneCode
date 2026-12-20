@@ -214,6 +214,7 @@ export const WorkerSessionPane: React.FC<{
                 : cachedHistory?.pendingQuestions || []
             }
             beforePaging={false}
+            autoFocus={false}
             onSentOptimistic={(txt, queued) => {
               if (!queued && txt.trim()) setPendingMsgs((p) => [...p, txt.trim()])
             }}

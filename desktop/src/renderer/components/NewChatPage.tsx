@@ -86,11 +86,15 @@ export const NewChatPage: React.FC<{ mobile?: boolean }> = ({ mobile = false }) 
   draftRef.current = draft
 
   useEffect(() => {
-    if (!composingRef.current && draft.project !== localProject) setLocalProject(draft.project)
+    if (!composingRef.current && !persistTimerRef.current && draft.project !== localProject) {
+      setLocalProject(draft.project)
+    }
   }, [draft.project])
 
   useEffect(() => {
-    if (!composingRef.current && draft.message !== localMessage) setLocalMessage(draft.message)
+    if (!composingRef.current && !persistTimerRef.current && draft.message !== localMessage) {
+      setLocalMessage(draft.message)
+    }
   }, [draft.message])
 
   const [busy, setBusy] = useState(false)
