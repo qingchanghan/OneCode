@@ -190,6 +190,35 @@ export function normalizeNodeRole(role: string | null | undefined): string {
   return typeof role === 'string' ? role.trim() : ''
 }
 
+/**
+ * Whether an existing Agent Team currently has a finite turn budget and can be switched to unlimited turns.
+ * Applies across all statuses (active, paused, exhausted, completed); hidden once maxTurns is null.
+ */
+export function canSwitchTeamToUnlimitedTurns(
+  team: Pick<AgentTeam, 'maxTurns'> | null | undefined
+): boolean {
+  return Boolean(team && team.maxTurns != null)
+}
+
+/**
+ * Whether a team has reached or exhausted its finite turn budget.
+ */
+export function isTeamTurnsExhausted(
+  team: Pick<AgentTeam, 'maxTurns' | 'usedTurns' | 'status'> | null | undefined
+): boolean {
+  if (!team) return false
+  if (team.status === 'exhausted') return true
+  return team.maxTurns != null && team.usedTurns >= team.maxTurns
+}
+
+/**
+ * Formats the compact header turn usage display ("used / max" or "used / ∞" when unlimited).
+ */
+export function formatTeamTurnsBudget(usedTurns: number, maxTurns: number | null | undefined): string {
+  const safeUsed = Number.isFinite(usedTurns) && usedTurns >= 0 ? usedTurns : 0
+  return maxTurns != null ? `${safeUsed} / ${maxTurns}` : `${safeUsed} / ∞`
+}
+
 const MAX_INFERRED_ROLE_LEN = 36
 
 const CN_HEADING_ATOM =

@@ -894,10 +894,16 @@ export function installPwaBridge(): void {
     },
 
     extendTeamTurns: async (p) => {
+      const payload: Record<string, unknown> = { teamId: p.teamId }
+      if (p.unlimitedTurns) {
+        payload.unlimitedTurns = true
+      } else {
+        payload.delta = p.delta ?? 20
+      }
       const res = await callRelay<{ team?: unknown }>(p.host, {
         op: 'team',
         action: 'extend',
-        payload: { teamId: p.teamId, delta: p.delta ?? 20 }
+        payload
       })
       return (res.team || res) as never
     },

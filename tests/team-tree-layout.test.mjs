@@ -6,12 +6,15 @@ import {
   DEFAULT_TEAM_WORKER_SPLIT_RATIO,
   MIN_INLINE_TOPOLOGY_HEIGHT,
   OVERLAY_LAYOUT_PRESET,
+  canSwitchTeamToUnlimitedTurns,
   clampInlineTopologyHeight,
   clampTeamWorkerSplitRatio,
   computeAdaptiveCompactOptions,
+  formatTeamTurnsBudget,
   getTeamAncestorChain,
   inferLegacyNodeRole,
   isGenericSectionHeading,
+  isTeamTurnsExhausted,
   layoutTeamTree,
   normalizeEpochMs,
   normalizeNodeRole,
@@ -1071,4 +1074,31 @@ test('inferLegacyNodeRole skips pure generic Chinese/English section headings an
   assert.equal(byKey.get(w1.sessionKey).roleInferred, true)
   assert.equal(byKey.get(w2.sessionKey).role, '修复 WebSocket 断线重连')
   assert.equal(byKey.get(w2.sessionKey).roleInferred, true)
+})
+
+test('team turn budget helpers detect finite/unlimited eligibility, exhaustion, and formatted header display', () => {
+  // Finite maxTurns is always eligible regardless of team status
+  for (const status of ['active', 'paused', 'exhausted', 'completed']) {
+    assert.equal(canSwitchTeamToUnlimitedTurns({ maxTurns: 30, status }), true)
+  }
+  assert.equal(canSwitchTeamToUnlimitedTurns({ maxTurns: 0 }), true)
+
+  // Already unlimited (maxTurns === null) or missing team hides the action
+  assert.equal(canSwitchTeamToUnlimitedTurns({ maxTurns: null }), false)
+  assert.equal(canSwitchTeamToUnlimitedTurns(null), false)
+  assert.equal(canSwitchTeamToUnlimitedTurns(undefined), false)
+
+  // Exhaustion detection covers both explicit status="exhausted" and usedTurns >= maxTurns
+  assert.equal(isTeamTurnsExhausted({ status: 'exhausted', usedTurns: 10, maxTurns: 20 }), true)
+  assert.equal(isTeamTurnsExhausted({ status: 'active', usedTurns: 30, maxTurns: 30 }), true)
+  assert.equal(isTeamTurnsExhausted({ status: 'paused', usedTurns: 31, maxTurns: 30 }), true)
+  assert.equal(isTeamTurnsExhausted({ status: 'active', usedTurns: 12, maxTurns: 30 }), false)
+  assert.equal(isTeamTurnsExhausted({ status: 'active', usedTurns: 999, maxTurns: null }), false)
+  assert.equal(isTeamTurnsExhausted(null), false)
+
+  // Header turns budget formatting switches cleanly from finite "used / max" to unlimited "used / ∞"
+  assert.equal(formatTeamTurnsBudget(12, 30), '12 / 30')
+  assert.equal(formatTeamTurnsBudget(12, null), '12 / ∞')
+  assert.equal(formatTeamTurnsBudget(0, undefined), '0 / ∞')
+  assert.equal(formatTeamTurnsBudget(-5, null), '0 / ∞')
 })

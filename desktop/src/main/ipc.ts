@@ -3,7 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { execFile } from 'node:child_process'
 import { app, BrowserWindow, clipboard, ipcMain, nativeImage, nativeTheme } from 'electron'
-import type { AppSettings, PriceSpec, Session, TeamCreateInput } from '@shared/types'
+import type { AppSettings, PriceSpec, Session, TeamCreateInput, TeamExtendTurnsInput } from '@shared/types'
 import { HostConnectionPool } from './host-pool'
 import { TeamManager } from './orchestration'
 import { RunWatcher } from './run-watcher'
@@ -147,8 +147,11 @@ export function registerIpcHandlers(
   })
   ipcMain.handle('team:pause', (_e, p: { host: string; teamId: string }) => teams.pauseTeam(p.host, p.teamId))
   ipcMain.handle('team:resume', (_e, p: { host: string; teamId: string }) => teams.resumeTeam(p.host, p.teamId))
-  ipcMain.handle('team:extend', (_e, p: { host: string; teamId: string; delta?: number }) =>
-    teams.extendTurns(p.host, p.teamId, p.delta ?? 20)
+  ipcMain.handle('team:extend', (_e, p: TeamExtendTurnsInput) =>
+    teams.extendTurns(p.host, p.teamId, {
+      delta: p.delta,
+      unlimitedTurns: p.unlimitedTurns
+    })
   )
   ipcMain.handle('team:extendNodes', (_e, p: { host: string; teamId: string; delta?: number }) =>
     teams.extendNodes(p.host, p.teamId, p.delta ?? 8)

@@ -17,7 +17,8 @@ import type {
   RemoteFilePayload,
   Session,
   SessionIndex,
-  TeamCreateInput
+  TeamCreateInput,
+  TeamExtendTurnsInput
 } from '@shared/types'
 
 export interface OneCodeAPI {
@@ -121,7 +122,7 @@ export interface OneCodeAPI {
   removeTeamMember: (params: { host: string; teamId: string; sessionKey: string }) => Promise<AgentTeam>
   pauseTeam: (params: { host: string; teamId: string }) => Promise<{ team: AgentTeam; interrupted: string[] }>
   resumeTeam: (params: { host: string; teamId: string }) => Promise<AgentTeam>
-  extendTeamTurns: (params: { host: string; teamId: string; delta?: number }) => Promise<AgentTeam>
+  extendTeamTurns: (params: TeamExtendTurnsInput) => Promise<AgentTeam>
   extendTeamNodes?: (params: { host: string; teamId: string; delta?: number }) => Promise<AgentTeam>
   renameTeam?: (params: { host: string; teamId: string; title: string }) => Promise<AgentTeam>
   deleteTeam: (params: { host: string; teamId: string }) => Promise<boolean>

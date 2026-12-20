@@ -1896,16 +1896,25 @@ class TeamEngine:
                     self._upward_drain_event.set()
                 return self._public_team(team)
 
-    async def extend_turns(self, team_id, delta=20):
+    async def extend_turns(self, team_id, delta=20, *, unlimited_turns=False):
         async with self._write_guard():
             async with self._lock:
                 team = self.state["teams"].get(team_id)
                 if not team:
                     raise ValueError("协作树不存在")
-                if team["maxTurns"] is not None:
-                    team["maxTurns"] += int(delta)
-                if team["status"] in ("paused", "completed"):
+                if unlimited_turns:
+                    team["maxTurns"] = None
+                    team.pop("maxSubagentTurns", None)
+                else:
+                    step = int(delta)
+                    if step <= 0:
+                        raise ValueError("续轮数必须大于 0")
+                    if team["maxTurns"] is not None:
+                        team["maxTurns"] += step
+                if team.get("status") in ("paused", "completed", "exhausted"):
                     team["status"] = "active"
+                for stale_key in ("exhaustedAt", "exhaustedReason", "budgetExceeded"):
+                    team.pop(stale_key, None)
                 team["updatedAt"] = now_ms()
                 self._persist()
                 if team.get("upwardQueue"):
@@ -3808,7 +3817,16 @@ def build_web_app(engine, admin_token, on_reload=None, port=None):
     async def admin_remove(r): check_admin(r); b = await read_json(r); return await wrap(engine.remove_member(b["teamId"], b["sessionKey"]))
     async def admin_pause(r): check_admin(r); b = await read_json(r); return await wrap(engine.pause_team(b["teamId"]))
     async def admin_resume(r): check_admin(r); b = await read_json(r); return await wrap(engine.resume_team(b["teamId"]))
-    async def admin_extend(r): check_admin(r); b = await read_json(r); return await wrap(engine.extend_turns(b["teamId"], b.get("delta", 20)))
+    async def admin_extend(r):
+        check_admin(r)
+        b = await read_json(r)
+        unlimited = b.get("unlimitedTurns") is True
+        raw_delta = b.get("delta")
+        if raw_delta is None:
+            raw_delta = b.get("addTurns")
+        if raw_delta is None:
+            raw_delta = 20
+        return await wrap(engine.extend_turns(b["teamId"], raw_delta, unlimited_turns=unlimited))
     async def admin_extend_nodes(r): check_admin(r); b = await read_json(r); return await wrap(engine.extend_nodes(b["teamId"], b.get("delta", 8)))
     async def admin_rename(r): check_admin(r); b = await read_json(r); return await wrap(engine.rename_team(b["teamId"], b.get("title", "")))
     async def admin_delete(r): check_admin(r); b = await read_json(r); return await wrap(engine.delete_team(b["teamId"]))
@@ -4170,7 +4188,9 @@ def admin_cli_call(op, payload, host_label, port):
             out["upgradePending"] = True
         return out
 
-    is_idempotent = op in IDEMPOTENT_ADMIN_OPS
+    is_idempotent = (op in IDEMPOTENT_ADMIN_OPS) or (
+        op == "extend" and isinstance(payload, dict) and payload.get("unlimitedTurns") is True
+    )
     for attempt in range(3):
         req = urllib.request.Request(
             f"{info['url']}/admin/{op}",

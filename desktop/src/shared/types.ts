@@ -431,7 +431,7 @@ export interface AgentTeam {
   title: string
   host: string
   rootKey: string
-  status: 'active' | 'paused' | 'completed'
+  status: 'active' | 'paused' | 'completed' | 'exhausted'
   workerMode: 'auto' | 'manual'
   allowedAgents: string[]
   defaultProject?: string
@@ -477,6 +477,13 @@ export interface TeamCreateInput {
   maxNodes: number
   allowSubspawn: boolean
   questionPolicy: 'parent_first' | 'ask_human'
+}
+
+export interface TeamExtendTurnsInput {
+  host: string
+  teamId: string
+  delta?: number
+  unlimitedTurns?: boolean
 }
 
 export interface AppSettings {

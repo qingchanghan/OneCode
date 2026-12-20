@@ -3193,6 +3193,214 @@ class AgentTeamEngineTest(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_extend_turns_unlimited_active_exhausted_idempotent_and_compat(self):
+        """/admin/extend with unlimitedTurns=True converts finite/exhausted teams to unlimited (maxTurns=None), is idempotent, and preserves delta/extendNodes compat."""
+        from unittest.mock import patch
+        from aiohttp.test_utils import TestClient, TestServer
+
+        async def run():
+            rt = MockRuntime()
+            eng = self.orch.TeamEngine(
+                rt,
+                "http://127.0.0.1:18477",
+                host_label="test-host",
+                state={"version": 1, "webhooks": [], "teams": {}},
+            )
+            # Team 1: active finite-turns team -> switch to unlimitedTurns=True (without delta)
+            t_active = await eng.create_team({
+                "title": "Active Finite Team",
+                "host": "test-host",
+                "workerMode": "manual",
+                "maxTurns": 2,
+                "maxDepth": 2,
+                "maxNodes": 8,
+                "lead": {"agent": "Codex", "project": "/tmp/repo"},
+                "workers": [{"alias": "w1", "agent": "Codex", "project": "/tmp/repo"}],
+            })
+            raw_active = eng.state["teams"][t_active["id"]]
+            lead_tok1 = raw_active["nodes"][0]["token"]
+            w1_tok = raw_active["nodes"][1]["token"]
+            # Spawn L2 sub-agent to verify maxSubagentTurns also transitions to None
+            sp_sub = await eng.node_spawn(w1_tok, {"alias": "sub1", "agent": "Codex", "wait": False})
+            self.assertTrue(sp_sub["ok"])
+            self.assertEqual(sp_sub["maxSubagentTurns"], 20)
+
+            # Team 2: exhausted finite-turns team (usedTurns == maxTurns, subagentTurns == maxSubagentTurns, status="exhausted")
+            t_exh = await eng.create_team({
+                "title": "Exhausted Finite Team",
+                "host": "test-host",
+                "workerMode": "manual",
+                "maxTurns": 1,
+                "maxDepth": 2,
+                "maxNodes": 8,
+                "lead": {"agent": "Codex", "project": "/tmp/repo"},
+                "workers": [{"alias": "w2", "agent": "Codex", "project": "/tmp/repo"}],
+            })
+            raw_exh = eng.state["teams"][t_exh["id"]]
+            lead_tok2 = raw_exh["nodes"][0]["token"]
+            w2_tok = raw_exh["nodes"][1]["token"]
+            sp_sub2 = await eng.node_spawn(w2_tok, {"alias": "sub2", "agent": "Codex", "wait": False})
+            self.assertTrue(sp_sub2["ok"])
+
+            # Exhaust Team 2 Lead turn budget
+            r_ok = await eng.node_send(lead_tok2, {"alias": "w2", "text": "turn 1", "wait": False})
+            self.assertTrue(r_ok["ok"])
+            r_blocked = await eng.node_send(lead_tok2, {"alias": "w2", "text": "turn 2 blocked", "wait": False})
+            self.assertFalse(r_blocked["ok"])
+            self.assertEqual(r_blocked["error"], "budget_exceeded")
+            # Exhaust Team 2 Sub-agent turn budget too and mark status="exhausted" with stale markers
+            raw_exh["subagentTurns"] = 20
+            sub_blocked = await eng.node_send(w2_tok, {"alias": "sub2", "text": "sub blocked", "wait": False})
+            self.assertFalse(sub_blocked["ok"])
+            self.assertEqual(sub_blocked["error"], "subagent_turn_budget_exhausted")
+            raw_exh["status"] = "exhausted"
+            raw_exh["exhaustedReason"] = "budget_exceeded"
+            raw_exh["budgetExceeded"] = True
+            raw_exh["upwardQueue"].append({
+                "id": "uq-exh-1",
+                "dispatchId": "d-exh-1",
+                "fromKey": raw_exh["nodes"][1]["sessionKey"],
+                "fromAlias": "w2",
+                "toKey": raw_exh["nodes"][0]["sessionKey"],
+                "toAlias": "Lead",
+                "text": "queued while exhausted",
+                "priority": "normal",
+                "retries": 0,
+                "nextRetryAt": 0,
+                "createdAt": self.orch.now_ms(),
+            })
+
+            # Team 3: compatibility checks (normal delta/+20, addTurns alias, delta<=0 rejection, extendNodes)
+            t_compat = await eng.create_team({
+                "title": "Compat Finite Team",
+                "host": "test-host",
+                "workerMode": "manual",
+                "maxTurns": 5,
+                "maxDepth": 2,
+                "maxNodes": 8,
+                "lead": {"agent": "Codex", "project": "/tmp/repo"},
+                "workers": [{"alias": "w3", "agent": "Codex", "project": "/tmp/repo"}],
+            })
+
+            app = self.orch.build_web_app(eng, "adm")
+            async with TestClient(TestServer(app)) as client:
+                # 1. Active finite team -> unlimitedTurns: True (alone, no delta required)
+                r1 = await client.post(
+                    "/admin/extend",
+                    headers={"Authorization": "Bearer adm"},
+                    json={"teamId": t_active["id"], "unlimitedTurns": True},
+                )
+                self.assertEqual(r1.status, 200)
+                j1 = await r1.json()
+                self.assertIsNone(j1["maxTurns"])
+                self.assertEqual(j1["status"], "active")
+                self.assertIsNone(self.orch.load_state()["teams"][t_active["id"]]["maxTurns"])
+
+                nl1 = await eng.node_list(lead_tok1)
+                self.assertIsNone(nl1["maxTurns"])
+                self.assertIsNone(nl1["remainingTurns"])
+                self.assertIsNone(nl1["maxSubagentTurns"])
+
+                # Dispatch beyond old limit (2 turns) succeeds cleanly
+                for i in range(4):
+                    s_res = await eng.node_send(lead_tok1, {"alias": "w1", "text": f"unlim turn {i}", "wait": False})
+                    self.assertTrue(s_res["ok"], s_res)
+                    self.assertIsNone(s_res["remainingTurns"])
+                self.assertEqual(raw_active["usedTurns"], 4)
+
+                # 2. Exhausted team -> unlimitedTurns: True (even with delta also passed, unlimitedTurns wins)
+                eng._upward_drain_event.clear()
+                r2 = await client.post(
+                    "/admin/extend",
+                    headers={"Authorization": "Bearer adm"},
+                    json={"teamId": t_exh["id"], "unlimitedTurns": True, "delta": 20, "addTurns": 10},
+                )
+                self.assertEqual(r2.status, 200)
+                j2 = await r2.json()
+                self.assertIsNone(j2["maxTurns"])
+                self.assertEqual(j2["status"], "active")
+                self.assertNotIn("exhaustedReason", raw_exh)
+                self.assertNotIn("budgetExceeded", raw_exh)
+                self.assertTrue(eng._upward_drain_event.is_set())
+                self.assertIsNone(self.orch.load_state()["teams"][t_exh["id"]]["maxTurns"])
+                self.assertEqual(self.orch.load_state()["teams"][t_exh["id"]]["status"], "active")
+
+                # Both Lead and Sub-agent dispatches are immediately unblocked
+                lead_after = await eng.node_send(lead_tok2, {"alias": "w2", "text": "after unlim", "wait": False})
+                self.assertTrue(lead_after["ok"], lead_after)
+                self.assertIsNone(lead_after["remainingTurns"])
+                sub_after = await eng.node_send(w2_tok, {"alias": "sub2", "text": "sub after unlim", "wait": False})
+                self.assertTrue(sub_after["ok"], sub_after)
+                self.assertIsNone(sub_after["maxSubagentTurns"])
+
+                # 3. Idempotent call on already-unlimited team (via HTTP and via admin_cli_call)
+                r3 = await client.post(
+                    "/admin/extend",
+                    headers={"Authorization": "Bearer adm"},
+                    json={"teamId": t_exh["id"], "unlimitedTurns": True},
+                )
+                self.assertEqual(r3.status, 200)
+                j3 = await r3.json()
+                self.assertIsNone(j3["maxTurns"])
+                self.assertEqual(j3["status"], "active")
+
+                base_url = str(client.make_url("")).rstrip("/")
+                fake_info = {"pid": os.getpid(), "port": 1, "url": base_url, "adminToken": "adm", "host": "test-host"}
+                loop = asyncio.get_running_loop()
+                with patch.object(self.orch, "ensure_daemon_running", return_value=fake_info):
+                    cli_res = await loop.run_in_executor(
+                        None,
+                        self.orch.admin_cli_call,
+                        "extend",
+                        {"teamId": t_exh["id"], "unlimitedTurns": True},
+                        "test-host",
+                        0,
+                    )
+                self.assertIsNone(cli_res["maxTurns"])
+                self.assertEqual(cli_res["status"], "active")
+
+                # 4. Backwards compatibility: delta / addTurns / default +20 / delta<=0 validation / extendNodes
+                r_c1 = await client.post(
+                    "/admin/extend",
+                    headers={"Authorization": "Bearer adm"},
+                    json={"teamId": t_compat["id"], "delta": 10},
+                )
+                self.assertEqual(r_c1.status, 200)
+                self.assertEqual((await r_c1.json())["maxTurns"], 15)
+
+                r_c2 = await client.post(
+                    "/admin/extend",
+                    headers={"Authorization": "Bearer adm"},
+                    json={"teamId": t_compat["id"], "addTurns": 5},
+                )
+                self.assertEqual(r_c2.status, 200)
+                self.assertEqual((await r_c2.json())["maxTurns"], 20)
+
+                r_c3 = await client.post(
+                    "/admin/extend",
+                    headers={"Authorization": "Bearer adm"},
+                    json={"teamId": t_compat["id"]},
+                )
+                self.assertEqual(r_c3.status, 200)
+                self.assertEqual((await r_c3.json())["maxTurns"], 40)
+
+                r_bad = await client.post(
+                    "/admin/extend",
+                    headers={"Authorization": "Bearer adm"},
+                    json={"teamId": t_compat["id"], "delta": 0},
+                )
+                self.assertEqual(r_bad.status, 400)
+
+                r_nodes = await client.post(
+                    "/admin/extendNodes",
+                    headers={"Authorization": "Bearer adm"},
+                    json={"teamId": t_compat["id"], "delta": 4},
+                )
+                self.assertEqual(r_nodes.status, 200)
+                self.assertEqual((await r_nodes.json())["maxNodes"], 12)
+
+        asyncio.run(run())
+
 
 if __name__ == "__main__":
     unittest.main()

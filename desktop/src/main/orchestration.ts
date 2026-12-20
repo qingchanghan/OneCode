@@ -236,8 +236,19 @@ export class TeamManager {
     return this.callHostAdmin<AgentTeam>(host, 'resume', { teamId }, 20_000)
   }
 
-  async extendTurns(host: string, teamId: string, delta = 20): Promise<AgentTeam> {
-    return this.callHostAdmin<AgentTeam>(host, 'extend', { teamId, delta }, 20_000)
+  async extendTurns(
+    host: string,
+    teamId: string,
+    deltaOrOpts: number | { delta?: number; unlimitedTurns?: boolean } = 20
+  ): Promise<AgentTeam> {
+    const opts = typeof deltaOrOpts === 'number' ? { delta: deltaOrOpts } : deltaOrOpts || {}
+    const payload: Record<string, unknown> = { teamId }
+    if (opts.unlimitedTurns) {
+      payload.unlimitedTurns = true
+    } else {
+      payload.delta = opts.delta ?? 20
+    }
+    return this.callHostAdmin<AgentTeam>(host, 'extend', payload, 20_000)
   }
 
   async extendNodes(host: string, teamId: string, delta = 8): Promise<AgentTeam> {

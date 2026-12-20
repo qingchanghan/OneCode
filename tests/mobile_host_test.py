@@ -140,6 +140,16 @@ class RequestValidationTest(unittest.TestCase):
                 self.assertEqual(calls[0][0], "updateMember")
                 self.assertEqual(calls[0][1]["role"], "负责移动端测试")
 
+                res_ext = asyncio.run(host.run("f" * 32, {
+                    "op": "team",
+                    "ts": int(time.time()),
+                    "action": "extend",
+                    "payload": {"teamId": "team-1", "unlimitedTurns": True},
+                }))
+                self.assertTrue(res_ext["ok"])
+                self.assertEqual(calls[1][0], "extend")
+                self.assertEqual(calls[1][1], {"teamId": "team-1", "unlimitedTurns": True})
+
                 with self.assertRaises(ValueError):
                     asyncio.run(host.run("e" * 32, {
                         "op": "team",
