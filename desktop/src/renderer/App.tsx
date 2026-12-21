@@ -48,6 +48,12 @@ import { dismissActiveTeamTopologySheet } from './components/team/TeamTopologyGr
 import { findTeamForSession, MobileTeamStrip, TeamControlBar } from './components/team/TeamWorkspace'
 import { WorkerSessionPane } from './components/team/WorkerSessionPane'
 import {
+  createSessionRequestGuard,
+  shouldRefreshNativeInfoOnRunningChange,
+  type RunningTransitionState,
+  type SessionRequestGuard
+} from './lib/nativeInfoRefresh'
+import {
   DEFAULT_TEAM_WORKER_SPLIT_RATIO,
   TEAM_WORKER_SPLIT_STORAGE_KEY,
   clampTeamWorkerSplitRatio
@@ -138,6 +144,17 @@ const ConversationWorkspace: React.FC<{ session: Session; mobile?: boolean; onBa
   const menuRef = useRef<HTMLDivElement>(null)
   const loadingOlderRef = useRef(false)
   const leadHighlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const infoGuardRef = useRef<SessionRequestGuard | null>(null)
+  const prevRunningRef = useRef<RunningTransitionState>({
+    key,
+    running: Boolean(owner?.running)
+  })
+  const getInfoGuard = useCallback((): SessionRequestGuard => {
+    if (!infoGuardRef.current) {
+      infoGuardRef.current = createSessionRequestGuard()
+    }
+    return infoGuardRef.current
+  }, [])
 
   useEffect(() => {
     return () => {
@@ -253,11 +270,24 @@ const ConversationWorkspace: React.FC<{ session: Session; mobile?: boolean; onBa
   }, [session, key, cachedHistory, storeOwner])
 
   const loadInfo = useCallback(async () => {
+    const guard = getInfoGuard()
+    const token = guard.begin(key)
+    if (!token) return
     try {
       const next = await window.onecode.getInfo({ host: session.host, agent: session.agent, id: session.id })
+      if (!guard.isCurrent(token)) return
       storeInfo(key, next)
     } catch {}
-  }, [session.host, session.agent, session.id, key, storeInfo])
+  }, [session.host, session.agent, session.id, key, storeInfo, getInfoGuard])
+
+  // Keep nativeInfo request guard synchronized with active session key & discard stale responses on switch/unmount
+  useEffect(() => {
+    const guard = getInfoGuard()
+    guard.setActiveKey(key)
+    return () => {
+      guard.invalidate()
+    }
+  }, [key, getInfoGuard])
 
   // Initial load + persistent push subscriptions + lightweight status heartbeat
   useEffect(() => {
@@ -291,6 +321,19 @@ const ConversationWorkspace: React.FC<{ session: Session; mobile?: boolean; onBa
       void window.onecode.unsubscribe({ host: session.host, agent: session.agent, id: session.id })
     }
   }, [key])
+
+  // Refresh nativeInfo (model / effort / context usage) once when the same session finishes a turn
+  useEffect(() => {
+    const { shouldRefresh, next } = shouldRefreshNativeInfoOnRunningChange(
+      prevRunningRef.current,
+      key,
+      Boolean(owner?.running)
+    )
+    prevRunningRef.current = next
+    if (shouldRefresh) {
+      void loadInfo()
+    }
+  }, [key, owner?.running, loadInfo])
 
   // Attach live token delta stream as soon as an open session transitions to running
   useEffect(() => {

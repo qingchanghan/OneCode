@@ -3,6 +3,12 @@ import { Bot } from 'lucide-react'
 import { canControlSession, sessionKey, type AgentTeam, type Session } from '@shared/types'
 import { userDisplayText } from '@shared/transcript'
 import { useWorkspaceStore } from '../../stores/workspace'
+import {
+  createSessionRequestGuard,
+  shouldRefreshNativeInfoOnRunningChange,
+  type RunningTransitionState,
+  type SessionRequestGuard
+} from '../../lib/nativeInfoRefresh'
 import { ComposerPanel } from '../composer/ComposerPanel'
 import { TranscriptPanel } from '../transcript/TranscriptPanel'
 import { WorkerDeckHeader } from './TeamWorkspace'
@@ -51,6 +57,17 @@ export const WorkerSessionPane: React.FC<{
   const [pendingMsgs, setPendingMsgs] = useState<string[]>([])
   const paneRef = useRef<HTMLDivElement>(null)
   const [paneHeight, setPaneHeight] = useState(0)
+  const infoGuardRef = useRef<SessionRequestGuard | null>(null)
+  const prevRunningRef = useRef<RunningTransitionState>({
+    key,
+    running: Boolean(owner?.running)
+  })
+  const getInfoGuard = useCallback((): SessionRequestGuard => {
+    if (!infoGuardRef.current) {
+      infoGuardRef.current = createSessionRequestGuard()
+    }
+    return infoGuardRef.current
+  }, [])
 
   useEffect(() => {
     const el = paneRef.current
@@ -116,15 +133,28 @@ export const WorkerSessionPane: React.FC<{
 
   const refreshInfo = useCallback(async () => {
     if (!workerSession || !key || !canControlSession(workerSession)) return
+    const guard = getInfoGuard()
+    const token = guard.begin(key)
+    if (!token) return
     try {
       const inf = await window.onecode.getInfo({
         host: workerSession.host,
         agent: workerSession.agent,
         id: workerSession.id
       })
+      if (!guard.isCurrent(token)) return
       storeInfo(key, inf)
     } catch {}
-  }, [workerSession?.host, workerSession?.agent, workerSession?.id, key, storeInfo])
+  }, [workerSession?.host, workerSession?.agent, workerSession?.id, key, storeInfo, getInfoGuard])
+
+  // Keep nativeInfo request guard synchronized with active worker key & discard stale responses on switch/unmount
+  useEffect(() => {
+    const guard = getInfoGuard()
+    guard.setActiveKey(key)
+    return () => {
+      guard.invalidate()
+    }
+  }, [key, getInfoGuard])
 
   useEffect(() => {
     if (!workerSession || !key) return
@@ -132,6 +162,19 @@ export const WorkerSessionPane: React.FC<{
     void refreshStatus()
     void refreshInfo()
   }, [key])
+
+  // Refresh nativeInfo once when the same worker session finishes a turn (running: true -> false)
+  useEffect(() => {
+    const { shouldRefresh, next } = shouldRefreshNativeInfoOnRunningChange(
+      prevRunningRef.current,
+      key,
+      Boolean(owner?.running)
+    )
+    prevRunningRef.current = next
+    if (shouldRefresh) {
+      void refreshInfo()
+    }
+  }, [key, owner?.running, refreshInfo])
 
   // Subscribe to live fs.watch + periodic poll while Worker pane is mounted
   useEffect(() => {

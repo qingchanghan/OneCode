@@ -1079,6 +1079,286 @@ class AntigravityEmptySessionModelTest(unittest.TestCase):
                 self.assertEqual(live._agy_pending_model("cid-retry"), "")
                 self.assertEqual(live._agy_pending_perm("cid-retry"), "")
 
+    def _ui_step(self, plan_model=None, requested_model=None, ui_requested_model=None, perm_preset=None):
+        pc = {}
+        if plan_model is not None:
+            pc["planModel"] = plan_model
+        if requested_model is not None:
+            pc["requestedModel"] = requested_model
+        if perm_preset:
+            pc["toolConfig"] = {"permissionConfig": {"effectivePermissionPreset": perm_preset}}
+        ui = {}
+        if pc:
+            ui["userConfig"] = {"plannerConfig": pc}
+        if ui_requested_model is not None:
+            ui["requestedModel"] = ui_requested_model
+        return {"type": "CORTEX_STEP_TYPE_USER_INPUT", "userInput": ui}
+
+    def test_step_model_extraction_variants(self):
+        self.assertEqual(
+            live._agy_extract_step_model(self._ui_step(plan_model="MODEL_PLACEHOLDER_M535")),
+            "MODEL_PLACEHOLDER_M535",
+        )
+        self.assertEqual(
+            live._agy_extract_step_model(self._ui_step(requested_model={"model": "MODEL_PLACEHOLDER_M535"})),
+            "MODEL_PLACEHOLDER_M535",
+        )
+        self.assertEqual(
+            live._agy_extract_step_model(self._ui_step(requested_model="MODEL_PLACEHOLDER_M535")),
+            "MODEL_PLACEHOLDER_M535",
+        )
+        self.assertEqual(
+            live._agy_extract_step_model(self._ui_step(ui_requested_model={"model": "MODEL_CLAUDE_HIGH"})),
+            "MODEL_CLAUDE_HIGH",
+        )
+        self.assertEqual(live._agy_extract_step_model({"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE"}), "")
+
+    def test_create_send_then_info_before_gm_reads_user_input_plan_model(self):
+        with tempfile.TemporaryDirectory() as td:
+            perm_file = Path(td) / "agy-pending-perms.json"
+            status = self._catalog_status()
+            state = {"steps": [], "gms": []}
+
+            async def rpc(method, body=None, timeout=15):
+                if method == "GetUserStatus":
+                    return status
+                if method == "RetrieveUserQuotaSummary":
+                    return {"response": {"groups": []}}
+                if method == "StartCascade":
+                    return {"cascadeId": "cid-ui-step0"}
+                if method == "GetCascadeTrajectory":
+                    return {"trajectory": {"steps": list(state["steps"]), "generatorMetadata": list(state["gms"])}}
+                if method == "SendUserCascadeMessage":
+                    pm = ((body.get("cascadeConfig") or {}).get("plannerConfig") or {}).get("planModel")
+                    state["steps"].append(self._ui_step(plan_model=pm))
+                    return {}
+                raise live.NativeError(f"unexpected rpc {method}")
+
+            async def _client(reuse_http=False):
+                return rpc, None, False
+
+            with (
+                patch.object(live, "_agy_rpc_client", side_effect=_client),
+                patch.object(live, "_agy_pending_perm_path", return_value=perm_file),
+            ):
+                asyncio.run(live.antigravity({
+                    "op": "create",
+                    "agent": "Antigravity",
+                    "project": td,
+                    "text": "",
+                    "options": {"model": "gemini-neon", "effort": "xhigh"},
+                }))
+                asyncio.run(live.antigravity({
+                    "op": "send",
+                    "agent": "Antigravity",
+                    "id": "antigravity:cid-ui-step0",
+                    "text": "hello",
+                }))
+                # Pending model is already popped, gm is still empty [], step[0] holds M535
+                self.assertEqual(live._agy_pending_model("cid-ui-step0"), "")
+                self.assertEqual(len(state["steps"]), 1)
+                self.assertEqual(state["gms"], [])
+
+                info = asyncio.run(live.antigravity({
+                    "op": "info",
+                    "agent": "Antigravity",
+                    "id": "antigravity:cid-ui-step0",
+                }))
+                self.assertEqual(info["model"], "gemini-neon")
+                self.assertEqual(info["effort"], "xhigh")
+
+    def test_switch_high_to_xhigh_mid_session_info_prefers_newer_user_input_step(self):
+        status = self._catalog_status()
+        # Case A: gm has real Antigravity stepIndices=[1], newer USER_INPUT is at step 2
+        tr_with_indices = {
+            "steps": [
+                self._ui_step(plan_model="MODEL_PLACEHOLDER_M532"),
+                {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE"},
+                self._ui_step(plan_model="MODEL_PLACEHOLDER_M535"),
+            ],
+            "generatorMetadata": [
+                {"stepIndices": [1], "chatModel": {"model": "MODEL_PLACEHOLDER_M532"}},
+            ],
+        }
+        # Case B: gm lacks stepIndices, no PLANNER_RESPONSE after step 2 yet
+        tr_without_indices = {
+            "steps": list(tr_with_indices["steps"]),
+            "generatorMetadata": [
+                {"chatModel": {"model": "MODEL_PLACEHOLDER_M532"}},
+            ],
+        }
+        for label, tr in (("with_stepIndices", tr_with_indices), ("without_stepIndices", tr_without_indices)):
+            async def rpc(method, body=None, timeout=15, _tr=tr):
+                if method == "GetUserStatus":
+                    return status
+                if method == "RetrieveUserQuotaSummary":
+                    return {"response": {"groups": []}}
+                if method == "GetCascadeTrajectory":
+                    return {"trajectory": _tr}
+                raise live.NativeError(f"unexpected rpc {method}")
+
+            async def _client(reuse_http=False, _rpc=rpc):
+                return _rpc, None, False
+
+            with patch.object(live, "_agy_rpc_client", side_effect=_client):
+                info = asyncio.run(live.antigravity({
+                    "op": "info",
+                    "agent": "Antigravity",
+                    "id": f"antigravity:cid-switch-{label}",
+                }))
+            self.assertEqual(info["model"], "gemini-neon", label)
+            self.assertEqual(info["effort"], "xhigh", label)
+
+    def test_steer_during_empty_gm_window_inherits_user_input_model_without_downgrade(self):
+        with tempfile.TemporaryDirectory() as td:
+            perm_file = Path(td) / "agy-pending-perms.json"
+            status = self._catalog_status()
+            state = {"steps": [], "gms": []}
+            send_calls = []
+
+            async def rpc(method, body=None, timeout=15):
+                if method == "GetUserStatus":
+                    return status
+                if method == "StartCascade":
+                    return {"cascadeId": "cid-steer-win"}
+                if method == "GetCascadeTrajectory":
+                    return {"trajectory": {"steps": list(state["steps"]), "generatorMetadata": list(state["gms"])}}
+                if method == "SendUserCascadeMessage":
+                    send_calls.append(body)
+                    pm = ((body.get("cascadeConfig") or {}).get("plannerConfig") or {}).get("planModel")
+                    state["steps"].append(self._ui_step(plan_model=pm))
+                    return {}
+                raise live.NativeError(f"unexpected rpc {method}")
+
+            async def _client(reuse_http=False):
+                return rpc, None, False
+
+            with (
+                patch.object(live, "_agy_rpc_client", side_effect=_client),
+                patch.object(live, "_agy_pending_perm_path", return_value=perm_file),
+            ):
+                asyncio.run(live.antigravity({
+                    "op": "create",
+                    "agent": "Antigravity",
+                    "project": td,
+                    "text": "",
+                    "options": {"model": "gemini-neon", "effort": "xhigh"},
+                }))
+                asyncio.run(live.antigravity({
+                    "op": "send",
+                    "agent": "Antigravity",
+                    "id": "antigravity:cid-steer-win",
+                    "text": "turn 1",
+                }))
+                # gm is still empty [] and pending_model is popped; now send steer without options
+                self.assertEqual(live._agy_pending_model("cid-steer-win"), "")
+                asyncio.run(live.antigravity({
+                    "op": "steer",
+                    "agent": "Antigravity",
+                    "id": "antigravity:cid-steer-win",
+                    "text": "补充要求",
+                }))
+
+            self.assertEqual(len(send_calls), 2)
+            steer_planner = send_calls[1]["cascadeConfig"]["plannerConfig"]
+            self.assertEqual(steer_planner["planModel"], "MODEL_PLACEHOLDER_M535")
+            self.assertEqual(steer_planner["requestedModel"], {"model": "MODEL_PLACEHOLDER_M535"})
+
+    def test_newer_gm_step_wins_over_older_user_input_step(self):
+        status = self._catalog_status()
+        tr_with_indices = {
+            "steps": [
+                self._ui_step(plan_model="MODEL_PLACEHOLDER_M535"),
+                {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE"},
+                self._ui_step(),  # native IDE turn without planModel
+                {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE"},
+            ],
+            "generatorMetadata": [
+                {"stepIndices": [1], "chatModel": {"model": "MODEL_PLACEHOLDER_M535"}},
+                {"stepIndices": [3], "chatModel": {"model": "MODEL_PLACEHOLDER_M532"}},
+            ],
+        }
+        tr_without_indices = {
+            "steps": list(tr_with_indices["steps"]),
+            "generatorMetadata": [
+                {"chatModel": {"model": "MODEL_PLACEHOLDER_M535"}},
+                {"chatModel": {"model": "MODEL_PLACEHOLDER_M532"}},
+            ],
+        }
+        for label, tr in (("with_stepIndices", tr_with_indices), ("without_stepIndices", tr_without_indices)):
+            async def rpc(method, body=None, timeout=15, _tr=tr):
+                if method == "GetUserStatus":
+                    return status
+                if method == "RetrieveUserQuotaSummary":
+                    return {"response": {"groups": []}}
+                if method == "GetCascadeTrajectory":
+                    return {"trajectory": _tr}
+                raise live.NativeError(f"unexpected rpc {method}")
+
+            async def _client(reuse_http=False, _rpc=rpc):
+                return _rpc, None, False
+
+            with patch.object(live, "_agy_rpc_client", side_effect=_client):
+                info = asyncio.run(live.antigravity({
+                    "op": "info",
+                    "agent": "Antigravity",
+                    "id": f"antigravity:cid-older-ui-{label}",
+                }))
+            self.assertEqual(info["model"], "gemini-neon", label)
+            self.assertEqual(info["effort"], "high", label)
+
+    def test_transient_recent_sent_model_covers_lag_and_yields_once_flushed(self):
+        with tempfile.TemporaryDirectory() as td:
+            status = self._catalog_status()
+            state = {"steps": [], "gms": []}
+
+            async def rpc(method, body=None, timeout=15):
+                if method == "GetUserStatus":
+                    return status
+                if method == "RetrieveUserQuotaSummary":
+                    return {"response": {"groups": []}}
+                if method == "StartCascade":
+                    return {"cascadeId": "cid-lag"}
+                if method == "GetCascadeTrajectory":
+                    return {"trajectory": {"steps": list(state["steps"]), "generatorMetadata": list(state["gms"])}}
+                if method == "SendUserCascadeMessage":
+                    # Simulate extreme 0~50ms lag: step not yet flushed to GetCascadeTrajectory
+                    return {}
+                raise live.NativeError(f"unexpected rpc {method}")
+
+            async def _client(reuse_http=False):
+                return rpc, None, False
+
+            with patch.object(live, "_agy_rpc_client", side_effect=_client):
+                asyncio.run(live.antigravity({
+                    "op": "create",
+                    "agent": "Antigravity",
+                    "project": td,
+                    "text": "hello",
+                    "options": {"model": "gemini-neon", "effort": "xhigh"},
+                }))
+                # Trajectory still has 0 steps: transient fallback preserves xhigh
+                info_lag = asyncio.run(live.antigravity({
+                    "op": "info",
+                    "agent": "Antigravity",
+                    "id": "antigravity:cid-lag",
+                }))
+                self.assertEqual(info_lag["effort"], "xhigh")
+
+                # Once trajectory flushes real steps (len > 0), transient cache clears and trajectory wins
+                state["steps"] = [
+                    self._ui_step(plan_model="MODEL_PLACEHOLDER_M532"),
+                    {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE"},
+                ]
+                state["gms"] = [{"stepIndices": [1], "chatModel": {"model": "MODEL_PLACEHOLDER_M532"}}]
+                info_flushed = asyncio.run(live.antigravity({
+                    "op": "info",
+                    "agent": "Antigravity",
+                    "id": "antigravity:cid-lag",
+                }))
+                self.assertEqual(info_flushed["effort"], "high")
+                self.assertNotIn("cid-lag", live._AGY_RECENT_SENT_MODEL)
+
 
 if __name__ == "__main__":
     unittest.main()

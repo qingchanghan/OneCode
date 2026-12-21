@@ -1283,6 +1283,138 @@ def _agy_pending_model(cid, *, set_val=None, pop=False):
     return _agy_pending_kv(_agy_pending_model_path(), cid, set_val=set_val, pop=pop)
 
 
+_AGY_RECENT_SENT_MODEL = {}
+_AGY_RECENT_SENT_LOCK = threading.Lock()
+_AGY_RECENT_SENT_TTL = 5.0
+
+
+def _agy_recent_sent_model_set(cid, model_id, pre_send_steps=0):
+    if not cid or not model_id:
+        return
+    now = time.monotonic()
+    with _AGY_RECENT_SENT_LOCK:
+        _AGY_RECENT_SENT_MODEL[cid] = (str(model_id), int(pre_send_steps), now + _AGY_RECENT_SENT_TTL)
+        if len(_AGY_RECENT_SENT_MODEL) > 64:
+            expired = [k for k, v in _AGY_RECENT_SENT_MODEL.items() if v[2] <= now]
+            for k in expired:
+                _AGY_RECENT_SENT_MODEL.pop(k, None)
+            if len(_AGY_RECENT_SENT_MODEL) > 64:
+                for k in list(_AGY_RECENT_SENT_MODEL.keys())[:-64]:
+                    _AGY_RECENT_SENT_MODEL.pop(k, None)
+
+
+def _agy_recent_sent_model_get(cid, cur_step_count, valid_ids=None):
+    if not cid:
+        return ""
+    now = time.monotonic()
+    with _AGY_RECENT_SENT_LOCK:
+        entry = _AGY_RECENT_SENT_MODEL.get(cid)
+        if not entry:
+            return ""
+        model_id, pre_send_steps, expires_at = entry
+        if now >= expires_at or cur_step_count > pre_send_steps:
+            _AGY_RECENT_SENT_MODEL.pop(cid, None)
+            return ""
+    if valid_ids is not None and model_id not in valid_ids:
+        return ""
+    return model_id
+
+
+def _agy_extract_model_id(val):
+    if isinstance(val, str):
+        return val.strip()
+    if isinstance(val, dict):
+        m = val.get("model")
+        if isinstance(m, str):
+            return m.strip()
+    return ""
+
+
+def _agy_extract_step_model(step):
+    """Extract planModel / requestedModel from a CORTEX_STEP_TYPE_USER_INPUT step."""
+    if not isinstance(step, dict) or step.get("type") != "CORTEX_STEP_TYPE_USER_INPUT":
+        return ""
+    ui = step.get("userInput") or {}
+    if not isinstance(ui, dict):
+        return ""
+    pc = (ui.get("userConfig") or {}).get("plannerConfig") or {}
+    if isinstance(pc, dict):
+        for cand in (pc.get("planModel"), pc.get("requestedModel")):
+            mid = _agy_extract_model_id(cand)
+            if mid:
+                return mid
+    return _agy_extract_model_id(ui.get("requestedModel"))
+
+
+def _agy_extract_gm_step_index(gm):
+    if not isinstance(gm, dict):
+        return None
+    indices = gm.get("stepIndices")
+    if isinstance(indices, list):
+        nums = []
+        for x in indices:
+            if isinstance(x, bool):
+                continue
+            if isinstance(x, int):
+                nums.append(x)
+            elif isinstance(x, str) and x.isdigit():
+                nums.append(int(x))
+        if nums:
+            return max(nums)
+    si = gm.get("stepIndex")
+    if not isinstance(si, bool):
+        if isinstance(si, int):
+            return si
+        if isinstance(si, str) and si.isdigit():
+            return int(si)
+    return None
+
+
+def _agy_latest_trajectory_model(tr, valid_ids=None):
+    """Resolve the active model ID from a trajectory by comparing latest USER_INPUT step and generatorMetadata."""
+    if not isinstance(tr, dict):
+        return ""
+    steps = tr.get("steps") or []
+    gms = tr.get("generatorMetadata") or []
+
+    ui_idx = -1
+    ui_model = ""
+    for idx in range(len(steps) - 1, -1, -1):
+        mid = _agy_extract_step_model(steps[idx])
+        if mid and (valid_ids is None or mid in valid_ids):
+            ui_idx = idx
+            ui_model = mid
+            break
+
+    gm_idx = None
+    gm_model = ""
+    for gm in reversed(gms):
+        if not isinstance(gm, dict):
+            continue
+        cm = gm.get("chatModel") or {}
+        if not isinstance(cm, dict):
+            continue
+        mid = _agy_extract_model_id(cm.get("model")) or _agy_extract_model_id((cm.get("usage") or {}).get("model"))
+        if mid and (valid_ids is None or mid in valid_ids):
+            gm_model = mid
+            gm_idx = _agy_extract_gm_step_index(gm)
+            break
+
+    if ui_model and not gm_model:
+        return ui_model
+    if gm_model and not ui_model:
+        return gm_model
+    if not ui_model and not gm_model:
+        return ""
+    if gm_idx is not None:
+        return ui_model if ui_idx >= gm_idx else gm_model
+    has_response_after_ui = any(
+        isinstance(s, dict) and s.get("type") == "CORTEX_STEP_TYPE_PLANNER_RESPONSE"
+        for s in steps[ui_idx + 1:]
+    )
+    return gm_model if has_response_after_ui else ui_model
+
+
 def _agy_cascade_config(placeholder_id="", permission=""):
     planner = {}
     if placeholder_id:
@@ -1632,6 +1764,8 @@ async def antigravity(req, reuse_http=False):
                 if cc:
                     send_body["cascadeConfig"] = cc
                 await rpc("SendUserCascadeMessage", send_body, timeout=30 if media_payload else 20)
+                if placeholder:
+                    _agy_recent_sent_model_set(cid, placeholder, 0)
             else:
                 if opts.get("permission"):
                     _agy_pending_perm(cid, set_val=opts["permission"])
@@ -1653,9 +1787,13 @@ async def antigravity(req, reuse_http=False):
             models, _, id_to_pair, plan, limits = _agy_parse_models(us.get("userStatus"))
             cur_model, cur_effort, cur_perm, context, activity = None, None, None, None, None
             if sid:
+                traj_loaded = False
+                steps = []
                 try:
                     tr = (await rpc("GetCascadeTrajectory", {"cascadeId": sid}, timeout=8)).get("trajectory") or {}
-                    for step in reversed(tr.get("steps") or []):
+                    traj_loaded = True
+                    steps = tr.get("steps") or []
+                    for step in reversed(steps):
                         if step.get("type") != "CORTEX_STEP_TYPE_USER_INPUT":
                             continue
                         tc = (((step.get("userInput") or {}).get("userConfig") or {}).get("plannerConfig") or {}).get("toolConfig") or {}
@@ -1707,20 +1845,24 @@ async def antigravity(req, reuse_http=False):
                         if ttft_steps > 0:
                             activity["ttftMs"] = round(ttft_ms)
                             activity["ttftSteps"] = ttft_steps
+                    recent_mid = _agy_recent_sent_model_get(sid, len(steps), valid_ids=id_to_pair)
+                    resolved_mid = recent_mid or _agy_latest_trajectory_model(tr, valid_ids=id_to_pair)
+                    if resolved_mid and resolved_mid in id_to_pair:
+                        cur_model, cur_effort = id_to_pair[resolved_mid]
                     for gm in reversed(gms):
                         cm = gm.get("chatModel") or {}
-                        mid = cm.get("model") or (cm.get("usage") or {}).get("model")
-                        if mid and mid in id_to_pair:
-                            cur_model, cur_effort = id_to_pair[mid]
                         u = cm.get("usage") or {}
                         in_tok = int(u.get("inputTokens") or 0) + int(u.get("cacheReadTokens") or 0)
                         if in_tok > 0:
                             win = 200_000 if (cur_model and "claude" in cur_model) else 1_000_000
                             context = {"contextWindow": win, "pressureTokens": in_tok, "projectedTokens": in_tok}
-                        if cur_model or context:
                             break
                 except NativeError:
                     pass
+                if not cur_model and not traj_loaded:
+                    recent_mid = _agy_recent_sent_model_get(sid, -1, valid_ids=id_to_pair)
+                    if recent_mid and recent_mid in id_to_pair:
+                        cur_model, cur_effort = id_to_pair[recent_mid]
             if not cur_model and sid:
                 pending_m = _agy_pending_model(sid)
                 if pending_m and pending_m in id_to_pair:
@@ -1875,15 +2017,17 @@ async def antigravity(req, reuse_http=False):
             # inherit the conversation's existing permission preset (e.g. TURBO from Turn 1) and active model on every turn!
             inherited_model = ""
             inherited_perm = ""
+            pre_send_steps = 0
+            traj_loaded = False
             try:
                 tr = (await rpc("GetCascadeTrajectory", {"cascadeId": sid}, timeout=6)).get("trajectory") or {}
-                for gm in reversed(tr.get("generatorMetadata") or []):
-                    mid = (gm.get("chatModel") or {}).get("model")
-                    if mid:
-                        inherited_model = mid
-                        break
+                traj_loaded = True
+                steps = tr.get("steps") or []
+                pre_send_steps = len(steps)
+                recent_m = _agy_recent_sent_model_get(sid, pre_send_steps)
+                inherited_model = recent_m or _agy_latest_trajectory_model(tr)
                 if not perm:
-                    for step in reversed(tr.get("steps") or []):
+                    for step in reversed(steps):
                         if step.get("type") != "CORTEX_STEP_TYPE_USER_INPUT":
                             continue
                         tc = (((step.get("userInput") or {}).get("userConfig") or {}).get("plannerConfig") or {}).get("toolConfig") or {}
@@ -1899,7 +2043,9 @@ async def antigravity(req, reuse_http=False):
                             inherited_perm = "read-only"
                             break
             except NativeError:
-                pass
+                recent_m = _agy_recent_sent_model_get(sid, -1)
+                if recent_m:
+                    inherited_model = recent_m
             if not perm and inherited_perm:
                 perm = inherited_perm
             pending_p = _agy_pending_perm(sid)
@@ -1907,7 +2053,7 @@ async def antigravity(req, reuse_http=False):
                 perm = pending_p
             pending_m = _agy_pending_model(sid)
             fallback_id = inherited_model or pending_m
-            if opts.get("model") or opts.get("effort") or perm or pending_m:
+            if opts.get("model") or opts.get("effort") or perm or fallback_id:
                 if opts.get("model") or opts.get("effort") or not fallback_id:
                     try:
                         us = await rpc("GetUserStatus", {})
@@ -1926,6 +2072,8 @@ async def antigravity(req, reuse_http=False):
             if cc:
                 send_body["cascadeConfig"] = cc
             await rpc("SendUserCascadeMessage", send_body, timeout=30 if media_payload else 20)
+            if placeholder:
+                _agy_recent_sent_model_set(sid, placeholder, pre_send_steps if traj_loaded else 0)
             if pending_p:
                 _agy_pending_perm(sid, pop=True)
             if pending_m:

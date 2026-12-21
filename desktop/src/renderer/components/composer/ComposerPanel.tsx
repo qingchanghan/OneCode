@@ -121,7 +121,6 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
   const setDraftText = useWorkspaceStore((s) => s.setDraftText)
   const setDraftImages = useWorkspaceStore((s) => s.setDraftImages)
   const setDraftFiles = useWorkspaceStore((s) => s.setDraftFiles)
-  const storeInfo = useWorkspaceStore((s) => s.storeInfo)
 
   const editorRef = useRef<MarkdownInputHandle>(null)
   const [hasText, setHasText] = useState(Boolean(initialDraft.trim()))
@@ -801,10 +800,7 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
                           setAttachMenuOpen(false)
                           setMdMenuOpen(false)
                           if (opening) {
-                            void window.onecode
-                              .getInfo({ host: session.host, agent: session.agent, id: session.id })
-                              .then((fresh) => storeInfo(key, fresh))
-                              .catch(() => {})
+                            void onRefreshInfo()
                           }
                         }}
                         className="h-7 px-2 rounded-[7px] inline-flex items-center gap-1 text-[12px] whitespace-nowrap shrink-0 max-w-[168px] hover:bg-[var(--hover)] disabled:opacity-50"
