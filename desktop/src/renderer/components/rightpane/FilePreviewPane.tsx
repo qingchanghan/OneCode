@@ -8,19 +8,27 @@ import {
   Copy,
   CornerLeftUp,
   Download,
+  ExternalLink,
   Eye,
   FileCode2,
   FileText,
   Folder,
   FolderOpen,
   GitBranch,
+  Info,
   Maximize2,
   Minimize2,
   Plus,
+  RefreshCw,
   WrapText,
   X
 } from 'lucide-react'
-import type { FilePreviewTarget, RemoteDirEntry, RemoteFilePayload } from '@shared/types'
+import type {
+  FilePreviewTarget,
+  HtmlPreviewSession,
+  RemoteDirEntry,
+  RemoteFilePayload
+} from '@shared/types'
 import { formatReviewCommentsPrompt } from '@shared/diff'
 import { isMobileShell, triggerHaptic } from '../../mobile-bridge'
 import { useWorkspaceStore } from '../../stores/workspace'
@@ -28,6 +36,16 @@ import { AccentSpinner } from '../AgentMark'
 import { MarkdownView } from '../markdown/MarkdownView'
 import { highlightCodeLines } from '../markdown/shiki'
 import { InlineCommentBox } from './InlineCommentBox'
+import {
+  buildReloadablePreviewUrl,
+  detectHtmlPreviewRuntime,
+  getHtmlIframeSandbox,
+  getInitialHtmlViewMode,
+  isHtmlFilePath,
+  isSafeLoopbackPreviewUrl,
+  shouldShowPwaCspHint,
+  type HtmlViewMode
+} from './htmlPreviewLogic'
 
 function formatSize(n?: number | null): string {
   if (n == null || n < 0) return ''
@@ -66,6 +84,10 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
 }) => {
   const dark = useWorkspaceStore((s) => s.dark)
   const mobile = isMobileShell()
+  const runtime = detectHtmlPreviewRuntime({
+    mobile,
+    hasWebkitBridge: Boolean(typeof window !== 'undefined' && window.webkit?.messageHandlers?.onecode)
+  })
   const [payload, setPayload] = useState<RemoteFilePayload | null>(null)
   const [commentRange, setCommentRange] = useState<{ start: number; end: number } | null>(null)
   const [sendingComment, setSendingComment] = useState(false)
@@ -74,6 +96,18 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [renderMd, setRenderMd] = useState(target.line == null)
+  const [htmlViewMode, setHtmlViewMode] = useState<HtmlViewMode>(() => getInitialHtmlViewMode(target.line))
+  const [htmlSession, setHtmlSession] = useState<HtmlPreviewSession | null>(null)
+  const [htmlDoc, setHtmlDoc] = useState<string | null>(null)
+  const [htmlDocPath, setHtmlDocPath] = useState<string | null>(null)
+  const [htmlDocSize, setHtmlDocSize] = useState<number | null>(null)
+  const [htmlLoading, setHtmlLoading] = useState(false)
+  const [htmlError, setHtmlError] = useState('')
+  const [htmlReloadNonce, setHtmlReloadNonce] = useState(0)
+  const [htmlFetchTick, setHtmlFetchTick] = useState(0)
+  const [sourceRefreshTick, setSourceRefreshTick] = useState(0)
+  const [iframeLoaded, setIframeLoaded] = useState(false)
+  const [pwaCspHintDismissed, setPwaCspHintDismissed] = useState(false)
   const [wrap, setWrap] = useState(false)
   const [copied, setCopied] = useState(false)
   const [downloadingPath, setDownloadingPath] = useState<string | null>(null)
@@ -83,6 +117,8 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
   const [pdfUrl, setPdfUrl] = useState<string | null>(null)
   const codeBoxRef = useRef<HTMLDivElement>(null)
   const [codePaneWidth, setCodePaneWidth] = useState<number>(460)
+  const htmlReqSeqRef = useRef(0)
+  const fileReqSeqRef = useRef(0)
 
   useEffect(() => {
     if (payload?.kind !== 'pdf' || !payload.data) {
@@ -111,14 +147,19 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
     return () => ro.disconnect()
   }, [loading, payload?.path])
 
-  const resolvedPath = payload?.path || target.path
+  const targetIsHtml = isHtmlFilePath(target.path)
+  const isDir = payload?.kind === 'dir' || payload?.kind === 'directory'
+  const resolvedPath = htmlSession?.resolvedPath || htmlDocPath || payload?.path || target.path
   const displayName = resolvedPath.split('/').pop() || resolvedPath
   const isMd = /\.(md|markdown)$/i.test(resolvedPath)
+  const isHtml = !isDir && (targetIsHtml || isHtmlFilePath(resolvedPath))
   const ext = resolvedPath.split('.').pop()?.toLowerCase() || ''
+  const showingRenderedPreview = (isMd && renderMd) || (isHtml && htmlViewMode === 'preview')
+  const displaySize = htmlDocSize ?? payload?.size
 
   useEffect(() => {
     let alive = true
-    if (payload?.kind !== 'text' || !payload.text || (isMd && renderMd)) {
+    if (payload?.kind !== 'text' || !payload.text || showingRenderedPreview) {
       setTokenLines(null)
       return
     }
@@ -128,34 +169,125 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
     return () => {
       alive = false
     }
-  }, [payload?.text, payload?.kind, ext, dark, isMd, renderMd])
+  }, [payload?.text, payload?.kind, ext, dark, showingRenderedPreview])
 
+  // Reset per-file view mode when target changes
   useEffect(() => {
     setRenderMd(target.line == null)
+    setHtmlViewMode(getInitialHtmlViewMode(target.line))
+    setCommentRange(null)
+    setPwaCspHintDismissed(false)
+  }, [target.host, target.path, target.root, target.line])
+
+  // Load source/metadata via readFile (with request sequence guard against rapid file switching)
+  useEffect(() => {
+    const seq = ++fileReqSeqRef.current
     let alive = true
     setLoading(true)
     setError('')
+    setPayload(null)
     void window.onecode
       .readFile({ host: target.host, path: target.path, root: target.root })
       .then((res) => {
-        if (alive) setPayload(res)
+        if (alive && fileReqSeqRef.current === seq) setPayload(res)
       })
       .catch((err) => {
-        if (alive) setError(err instanceof Error ? err.message : String(err))
+        if (alive && fileReqSeqRef.current === seq) {
+          setError(err instanceof Error ? err.message : String(err))
+        }
       })
       .finally(() => {
-        if (alive) setLoading(false)
+        if (alive && fileReqSeqRef.current === seq) setLoading(false)
       })
     return () => {
       alive = false
     }
-  }, [target.host, target.path, target.root, target.line])
+  }, [target.host, target.path, target.root, sourceRefreshTick])
+
+  // Load HTML preview independently of readFile (avoids 512 KB truncation blocking large 5~20 MB reports)
+  useEffect(() => {
+    const seq = ++htmlReqSeqRef.current
+    let alive = true
+    if (!targetIsHtml) {
+      setHtmlSession(null)
+      setHtmlDoc(null)
+      setHtmlDocPath(null)
+      setHtmlDocSize(null)
+      setHtmlError('')
+      setHtmlLoading(false)
+      setIframeLoaded(false)
+      setHtmlReloadNonce(0)
+      return
+    }
+
+    setHtmlLoading(true)
+    setHtmlError('')
+    setHtmlSession(null)
+    setHtmlDoc(null)
+    setHtmlDocPath(null)
+    setHtmlDocSize(null)
+    setIframeLoaded(false)
+    setHtmlReloadNonce(0)
+
+    const loadHtmlPreview = async (): Promise<void> => {
+      const req = { host: target.host, path: target.path, root: target.root }
+      if (runtime === 'desktop' && typeof window.onecode.createHtmlPreview === 'function') {
+        try {
+          const session = await window.onecode.createHtmlPreview(req)
+          if (!alive || htmlReqSeqRef.current !== seq) return
+          if (session && isSafeLoopbackPreviewUrl(session.url)) {
+            setHtmlSession(session)
+            setHtmlDocPath(session.resolvedPath || null)
+            setHtmlLoading(false)
+            return
+          }
+        } catch (err) {
+          if (!alive || htmlReqSeqRef.current !== seq) return
+          // Fall through to readHtmlFile (srcDoc fallback) if proxy creation failed
+          const proxyErr = err instanceof Error ? err.message : String(err)
+          if (typeof window.onecode.readHtmlFile !== 'function') {
+            setHtmlError(proxyErr)
+            setHtmlLoading(false)
+            return
+          }
+        }
+      }
+
+      if (typeof window.onecode.readHtmlFile === 'function') {
+        try {
+          const res = await window.onecode.readHtmlFile(req)
+          if (!alive || htmlReqSeqRef.current !== seq) return
+          if (res?.ok && typeof res.html === 'string') {
+            setHtmlDoc(res.html)
+            setHtmlDocPath(res.path || null)
+            setHtmlDocSize(typeof res.size === 'number' ? res.size : null)
+            setHtmlLoading(false)
+            return
+          }
+          setHtmlError(res?.error || '无法读取 HTML 文件内容')
+        } catch (err) {
+          if (!alive || htmlReqSeqRef.current !== seq) return
+          setHtmlError(err instanceof Error ? err.message : String(err))
+        } finally {
+          if (alive && htmlReqSeqRef.current === seq) setHtmlLoading(false)
+        }
+      } else if (alive && htmlReqSeqRef.current === seq) {
+        setHtmlError('当前环境暂不支持 HTML 预览')
+        setHtmlLoading(false)
+      }
+    }
+
+    void loadHtmlPreview()
+    return () => {
+      alive = false
+    }
+  }, [target.host, target.path, target.root, targetIsHtml, htmlFetchTick, runtime])
 
   useEffect(() => {
-    if (!target.line || loading || (isMd && renderMd)) return
+    if (!target.line || loading || showingRenderedPreview) return
     const el = codeBoxRef.current?.querySelector(`[data-line="${target.line}"]`)
     if (el) el.scrollIntoView({ block: 'center' })
-  }, [target.line, loading, isMd, renderMd, payload?.path])
+  }, [target.line, loading, showingRenderedPreview, payload?.path])
 
   const activeComment =
     target.comments && target.activeCommentIndex != null ? target.comments[target.activeCommentIndex] : null
@@ -166,7 +298,25 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
     setTimeout(() => setCopied(false), 1200)
   }
 
-  const isDir = payload?.kind === 'dir' || payload?.kind === 'directory'
+  const hasValidProxyUrl = Boolean(htmlSession && isSafeLoopbackPreviewUrl(htmlSession.url))
+  const proxyPreviewUrl =
+    hasValidProxyUrl && htmlSession ? buildReloadablePreviewUrl(htmlSession.url, htmlReloadNonce) : null
+  const effectiveHtmlDoc =
+    htmlDoc ?? (payload?.kind === 'text' && typeof payload.text === 'string' ? payload.text : null)
+
+  const handleRefresh = (): void => {
+    triggerHaptic('light')
+    if (isHtml && htmlViewMode === 'preview') {
+      if (proxyPreviewUrl) {
+        setIframeLoaded(false)
+        setHtmlReloadNonce(Date.now())
+      } else {
+        setHtmlFetchTick((n) => n + 1)
+      }
+    } else {
+      setSourceRefreshTick((n) => n + 1)
+    }
+  }
 
   const triggerDownload = async (filePath: string): Promise<void> => {
     if (downloadingPath) return
@@ -210,58 +360,101 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
       <div className="h-[46px] px-3 border-b flex items-center gap-1.5 shrink-0" style={{ background: 'var(--shelf)', borderColor: 'var(--border)' }}>
         <button
           onClick={onSwitchChanges}
-          className="px-2 h-6 rounded-[6px] inline-flex items-center gap-1 text-[11.5px] hover:bg-[var(--hover)] shrink-0"
+          className="px-2 h-6 rounded-[6px] inline-flex items-center gap-1 text-[11.5px] whitespace-nowrap hover:bg-[var(--hover)] shrink-0"
           style={{ color: 'var(--text-2)', background: 'var(--subtle)' }}
           title="切回 Git 变更"
         >
-          <GitBranch size={11.5} />
+          <GitBranch size={11.5} className="shrink-0" />
           <span>变更</span>
         </button>
-        <span className="text-[13px] font-semibold truncate flex-1 pl-1">{displayName}</span>
+        <span className="text-[13px] font-semibold truncate flex-1 min-w-0 pl-1">{displayName}</span>
         {payload?.kind === 'text' && isMd && (
           <button
             onClick={() => setRenderMd((v) => !v)}
-            className="px-2 h-6 rounded-[6px] inline-flex items-center gap-1 text-[11px] font-medium shrink-0"
+            className="px-2 h-6 rounded-[6px] inline-flex items-center gap-1 text-[11px] font-medium whitespace-nowrap shrink-0"
             style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
           >
-            {renderMd ? <Code2 size={11} /> : <Eye size={11} />}
+            {renderMd ? <Code2 size={11} className="shrink-0" /> : <Eye size={11} className="shrink-0" />}
             <span>{renderMd ? '源码' : '预览'}</span>
           </button>
         )}
-        {payload && !isDir && (
+        {isHtml && (
+          <button
+            onClick={() => {
+              triggerHaptic('light')
+              setHtmlViewMode((m) => (m === 'preview' ? 'source' : 'preview'))
+            }}
+            title={htmlViewMode === 'preview' ? '查看 HTML 源码' : '切换到 HTML 渲染预览'}
+            className="px-2 h-6 rounded-[6px] inline-flex items-center gap-1 text-[11px] font-medium whitespace-nowrap shrink-0"
+            style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+          >
+            {htmlViewMode === 'preview' ? <Code2 size={11} className="shrink-0" /> : <Eye size={11} className="shrink-0" />}
+            <span>{htmlViewMode === 'preview' ? '源码' : '预览'}</span>
+          </button>
+        )}
+        {isHtml && hasValidProxyUrl && htmlSession && (
+          <button
+            onClick={() => void window.onecode.openExternal(htmlSession.url)}
+            title="在浏览器中打开（支持完整交互与相对资源）"
+            aria-label="在浏览器中打开"
+            className="px-2 h-6 rounded-[6px] inline-flex items-center gap-1 text-[11px] font-medium whitespace-nowrap hover:bg-[var(--hover)] shrink-0"
+            style={{ background: 'var(--subtle)', color: 'var(--text-1)' }}
+          >
+            <ExternalLink size={11} className="shrink-0" />
+            <span>浏览器打开</span>
+          </button>
+        )}
+        {isHtml && (
+          <button
+            onClick={handleRefresh}
+            title={htmlViewMode === 'preview' ? '刷新 HTML 预览（跳过远端缓存）' : '重新读取 HTML 源码'}
+            className="w-7 h-7 rounded-[6px] flex items-center justify-center hover:bg-[var(--hover)] shrink-0"
+            style={{ color: 'var(--text-2)' }}
+          >
+            <RefreshCw
+              size={13}
+              className={
+                (htmlViewMode === 'preview' ? htmlLoading || (Boolean(proxyPreviewUrl) && !iframeLoaded) : loading)
+                  ? 'animate-spin'
+                  : undefined
+              }
+            />
+          </button>
+        )}
+        {(payload || htmlSession || htmlDoc !== null) && !isDir && (
           <button
             disabled={downloadingPath !== null}
             onClick={() => void triggerDownload(resolvedPath)}
             title={target.host === 'local' ? '另存为副本' : `从 ${target.host} 下载到本地`}
-            className="px-2 h-6 rounded-[6px] inline-flex items-center gap-1 text-[11px] font-medium hover:bg-[var(--hover)] disabled:opacity-50 shrink-0"
+            className="px-2 h-6 rounded-[6px] inline-flex items-center gap-1 text-[11px] font-medium whitespace-nowrap hover:bg-[var(--hover)] disabled:opacity-50 shrink-0"
             style={{ background: 'var(--subtle)', color: 'var(--text-1)' }}
           >
-            <Download size={11.5} />
+            <Download size={11.5} className="shrink-0" />
             <span>{downloadingPath === resolvedPath ? '下载中…' : '下载'}</span>
           </button>
         )}
-        {payload?.kind === 'text' && (!isMd || !renderMd) && (
+        {payload?.kind === 'text' && !showingRenderedPreview && (
           <button
             onClick={() => setWrap((v) => !v)}
             title={wrap ? '取消换行' : '自动换行'}
-            className="w-7 h-7 rounded-[6px] flex items-center justify-center hover:bg-[var(--hover)]"
+            className="w-7 h-7 rounded-[6px] flex items-center justify-center hover:bg-[var(--hover)] shrink-0"
             style={{ color: wrap ? 'var(--accent)' : 'var(--text-2)' }}
           >
             <WrapText size={13} />
           </button>
         )}
-        <button onClick={copyPath} title="复制路径" className="w-7 h-7 rounded-[6px] flex items-center justify-center hover:bg-[var(--hover)]" style={{ color: copied ? 'var(--ok)' : 'var(--text-2)' }}>
+        <button onClick={copyPath} title="复制路径" className="w-7 h-7 rounded-[6px] flex items-center justify-center hover:bg-[var(--hover)] shrink-0" style={{ color: copied ? 'var(--ok)' : 'var(--text-2)' }}>
           {copied ? <Check size={13} /> : <Copy size={13} />}
         </button>
-        {target.host === 'local' && (
-          <button onClick={() => void window.onecode.openFinder(resolvedPath)} title="在访达中显示" className="w-7 h-7 rounded-[6px] flex items-center justify-center hover:bg-[var(--hover)]" style={{ color: 'var(--text-2)' }}>
+        {target.host === 'local' && !mobile && (
+          <button onClick={() => void window.onecode.openFinder(resolvedPath)} title="在访达中显示" className="w-7 h-7 rounded-[6px] flex items-center justify-center hover:bg-[var(--hover)] shrink-0" style={{ color: 'var(--text-2)' }}>
             <FolderOpen size={13} />
           </button>
         )}
-        <button onClick={onToggleExpand} className="w-7 h-7 rounded-[6px] flex items-center justify-center hover:bg-[var(--hover)]" style={{ color: 'var(--text-2)' }}>
+        <button onClick={onToggleExpand} className="w-7 h-7 rounded-[6px] flex items-center justify-center hover:bg-[var(--hover)] shrink-0" style={{ color: 'var(--text-2)' }}>
           {expanded ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
         </button>
-        <button onClick={onClose} className="w-7 h-7 rounded-[6px] flex items-center justify-center hover:bg-[var(--hover)]" style={{ color: 'var(--text-2)' }}>
+        <button onClick={onClose} className="w-7 h-7 rounded-[6px] flex items-center justify-center hover:bg-[var(--hover)] shrink-0" style={{ color: 'var(--text-2)' }}>
           <X size={14} />
         </button>
       </div>
@@ -312,8 +505,8 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
             {resolvedPath}
           </button>
         )}
-        {payload?.size != null && !isDir && (
-          <span className="shrink-0 tabular-nums opacity-75">{formatSize(payload.size)}</span>
+        {displaySize != null && !isDir && (
+          <span className="shrink-0 tabular-nums opacity-75">{formatSize(displaySize)}</span>
         )}
         {target.host !== 'local' && (
           <span className="px-1.5 py-0.5 rounded-[4px] shrink-0" style={{ background: 'var(--subtle)' }}>
@@ -380,8 +573,101 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
       )}
 
       {/* Body */}
-      <div ref={codeBoxRef} className="flex-1 overflow-auto">
-        {loading ? (
+      <div ref={codeBoxRef} className="flex-1 min-h-0 overflow-auto">
+        {isHtml && htmlViewMode === 'preview' ? (
+          htmlLoading && !proxyPreviewUrl && effectiveHtmlDoc === null ? (
+            <div className="py-16 flex items-center justify-center gap-2 text-[12.5px]" style={{ color: 'var(--text-3)' }}>
+              <AccentSpinner size={13} />
+              <span>正在加载 HTML 预览…</span>
+            </div>
+          ) : proxyPreviewUrl && htmlSession ? (
+            <div className="relative w-full h-full flex flex-col bg-white">
+              {!iframeLoaded && (
+                <div
+                  className="absolute inset-0 z-10 flex items-center justify-center gap-2 text-[12.5px]"
+                  style={{ background: 'var(--canvas)', color: 'var(--text-3)' }}
+                >
+                  <AccentSpinner size={13} />
+                  <span>正在渲染 HTML 页面…</span>
+                </div>
+              )}
+              <iframe
+                key={`${htmlSession.previewId}:${htmlReloadNonce}`}
+                src={proxyPreviewUrl}
+                sandbox={getHtmlIframeSandbox('proxy-url')}
+                title={displayName}
+                onLoad={() => setIframeLoaded(true)}
+                onError={() => setIframeLoaded(true)}
+                className="w-full flex-1 border-0 block bg-white"
+              />
+            </div>
+          ) : effectiveHtmlDoc !== null ? (
+            <div className="w-full h-full flex flex-col bg-white">
+              {shouldShowPwaCspHint(runtime, 'srcdoc') && !pwaCspHintDismissed && (
+                <div
+                  className="px-3 py-1.5 border-b flex items-center gap-2 text-[11.5px] shrink-0"
+                  style={{
+                    background: 'var(--shelf)',
+                    borderColor: 'var(--border)',
+                    color: 'var(--text-2)'
+                  }}
+                >
+                  <Info size={12.5} className="shrink-0" style={{ color: 'var(--accent)' }} />
+                  <span className="flex-1 min-w-0 leading-snug">
+                    网页端受安全策略限制可能拦截内联脚本；如需完整交互，可下载后用浏览器打开。
+                  </span>
+                  <button
+                    type="button"
+                    disabled={downloadingPath !== null}
+                    onClick={() => void triggerDownload(resolvedPath)}
+                    className="px-2 h-5 rounded-[5px] text-[11px] font-medium whitespace-nowrap shrink-0 hover:bg-[var(--hover)]"
+                    style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+                  >
+                    下载
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPwaCspHintDismissed(true)}
+                    aria-label="关闭提示"
+                    className="w-5 h-5 rounded flex items-center justify-center hover:bg-[var(--hover)] shrink-0"
+                    style={{ color: 'var(--text-3)' }}
+                  >
+                    <X size={11.5} />
+                  </button>
+                </div>
+              )}
+              <iframe
+                key={`srcdoc:${resolvedPath}:${htmlFetchTick}`}
+                srcDoc={effectiveHtmlDoc}
+                sandbox={getHtmlIframeSandbox('srcdoc')}
+                title={displayName}
+                className="w-full flex-1 border-0 block bg-white"
+              />
+            </div>
+          ) : (
+            <div className="py-16 px-6 text-center space-y-3 text-[12.5px]" style={{ color: 'var(--text-2)' }}>
+              <div>{htmlError || error || 'HTML 预览加载失败'}</div>
+              <div className="flex items-center justify-center gap-2">
+                <button
+                  onClick={() => setHtmlFetchTick((n) => n + 1)}
+                  className="px-3 h-7 rounded-[7px] text-[12px] font-medium inline-flex items-center gap-1.5"
+                  style={{ background: 'var(--accent)', color: 'var(--accent-fg)' }}
+                >
+                  <RefreshCw size={12} />
+                  <span>重试</span>
+                </button>
+                <button
+                  onClick={() => setHtmlViewMode('source')}
+                  className="px-3 h-7 rounded-[7px] border text-[12px] inline-flex items-center gap-1.5 hover:bg-[var(--hover)]"
+                  style={{ borderColor: 'var(--border-strong)', color: 'var(--text-1)' }}
+                >
+                  <Code2 size={12} />
+                  <span>查看源码</span>
+                </button>
+              </div>
+            </div>
+          )
+        ) : loading ? (
           <div className="py-16 flex items-center justify-center gap-2 text-[12.5px]" style={{ color: 'var(--text-3)' }}>
             <AccentSpinner size={13} />
             <span>正在读取文件…</span>
@@ -420,6 +706,17 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
               {sentNote && (
                 <div className="mx-3 mb-2 px-3 py-1.5 rounded-[8px] font-sans text-[12px]" style={{ background: 'var(--ok-soft)', color: 'var(--ok)' }}>
                   {sentNote}
+                </div>
+              )}
+              {isHtml && payload.truncated && (
+                <div
+                  className="mx-3 mb-2 px-3 py-1.5 rounded-[8px] border font-sans text-[11.5px] flex items-center gap-2"
+                  style={{ background: 'var(--shelf)', borderColor: 'var(--border)', color: 'var(--text-2)' }}
+                >
+                  <Info size={12} className="shrink-0" style={{ color: 'var(--accent)' }} />
+                  <span className="flex-1">
+                    文件较大，源码视图仅展示前 512 KB；可切换「预览」{hasValidProxyUrl ? '或「在浏览器中打开」' : ''}查看完整页面。
+                  </span>
                 </div>
               )}
               {(() => {
@@ -547,7 +844,7 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
             ) : (
               dirItems.map((entry) => {
                 const full = `${resolvedPath.replace(/\/+$/, '')}/${entry.name}`
-                const isCode = /\.(py|ts|tsx|js|jsx|cu|c|cc|cpp|h|rs|go|sh|json|yaml|yml|md|toml|sql)$/i.test(entry.name)
+                const isCode = /\.(py|ts|tsx|js|jsx|html?|css|cu|c|cc|cpp|h|rs|go|sh|json|yaml|yml|md|toml|sql)$/i.test(entry.name)
                 return (
                   <div
                     key={entry.name}

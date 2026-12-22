@@ -464,6 +464,28 @@ final class MobileWebBridge: NSObject, ObservableObject, WKScriptMessageHandler,
             if let root = p["root"] as? String { cmd["root"] = root }
             return try await relayForHost(host).callRaw(cmd)
 
+        case "host:readHtmlFile":
+            let p = args.first as? [String: Any] ?? [:]
+            let host = p["host"] as? String ?? ""
+            var cmd: [String: Any] = ["op": "fileBytes", "path": p["path"] ?? ""]
+            if let root = p["root"] as? String, !root.isEmpty { cmd["root"] = root }
+            do {
+                guard let res = try await relayForHost(host).callRaw(cmd) as? [String: Any],
+                      let b64 = res["data"] as? String,
+                      let data = Data(base64Encoded: b64) else {
+                    return ["ok": false, "error": "无法读取 HTML 文件内容"]
+                }
+                let html = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
+                return [
+                    "ok": true,
+                    "path": (res["path"] as? String) ?? (p["path"] as? String ?? ""),
+                    "size": (res["size"] as? Int) ?? data.count,
+                    "html": html
+                ]
+            } catch {
+                return ["ok": false, "error": error.localizedDescription]
+            }
+
         case "host:downloadFile":
             let p = args.first as? [String: Any] ?? [:]
             let host = p["host"] as? String ?? ""

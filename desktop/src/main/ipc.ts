@@ -3,8 +3,16 @@ import os from 'node:os'
 import path from 'node:path'
 import { execFile } from 'node:child_process'
 import { app, BrowserWindow, clipboard, ipcMain, nativeImage, nativeTheme } from 'electron'
-import type { AppSettings, PriceSpec, Session, TeamCreateInput, TeamExtendTurnsInput } from '@shared/types'
+import type {
+  AppSettings,
+  HtmlFileContentResult,
+  PriceSpec,
+  Session,
+  TeamCreateInput,
+  TeamExtendTurnsInput
+} from '@shared/types'
 import { HostConnectionPool } from './host-pool'
+import { HtmlPreviewServer } from './html-preview-server'
 import { TeamManager } from './orchestration'
 import { RunWatcher } from './run-watcher'
 import { SettingsStore } from './settings'
@@ -55,7 +63,8 @@ export function registerIpcHandlers(
   pool: HostConnectionPool,
   watcher: RunWatcher,
   store: SettingsStore,
-  teams: TeamManager
+  teams: TeamManager,
+  htmlPreview: HtmlPreviewServer
 ): void {
   const sendToRenderer = (channel: string, payload: unknown): void => {
     const win = getWindow()
@@ -240,6 +249,42 @@ export function registerIpcHandlers(
     if (params.root) req.root = params.root
     return pool.queryChannel(params.host).call(req, 25_000)
   })
+
+  ipcMain.handle('host:createHtmlPreview', async (_e, params: { host: string; path: string; root?: string }) => {
+    return htmlPreview.createSession(params)
+  })
+
+  ipcMain.handle(
+    'host:readHtmlFile',
+    async (_e, params: { host: string; path: string; root?: string }): Promise<HtmlFileContentResult> => {
+      try {
+        const req: Record<string, unknown> = {
+          op: 'fileBytes',
+          path: params.path,
+          maxBytes: 8 * 1024 * 1024
+        }
+        if (params.root) req.root = params.root
+        const res = await pool
+          .queryChannel(params.host)
+          .call<{ path?: string; size?: number; data?: string }>(req, 30_000)
+        if (!res || typeof res.data !== 'string') {
+          return { ok: false, error: '无法读取 HTML 文件内容' }
+        }
+        const html = Buffer.from(res.data, 'base64').toString('utf8')
+        return {
+          ok: true,
+          path: res.path || params.path,
+          size: typeof res.size === 'number' ? res.size : Buffer.byteLength(html, 'utf8'),
+          html
+        }
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err)
+        }
+      }
+    }
+  )
 
   ipcMain.handle('host:downloadFile', async (_e, params: { host: string; path: string; root?: string }) => {
     let targetPath = params.path

@@ -1518,13 +1518,62 @@ function readFilePreview(request) {
   } finally { fs.closeSync(fd) }
 }
 
+function expandHomeDir(raw) {
+  const s = String(raw || '').trim()
+  if (s === '~') return os.homedir()
+  if (s.startsWith('~/')) return path.join(os.homedir(), s.slice(2))
+  return s
+}
+
+function isPathInsideScope(realTarget, realScopeDir) {
+  const rel = path.relative(realScopeDir, realTarget)
+  if (rel === '') return true
+  if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) return false
+  const scopePrefix = realScopeDir.endsWith(path.sep) ? realScopeDir : realScopeDir + path.sep
+  return realTarget.startsWith(scopePrefix)
+}
+
 function readFileBytes(request) {
-  const target=resolveRemotePath(request)
-  const st=fs.statSync(target)
+  const scopeRaw = request.scopeRoot ? expandHomeDir(request.scopeRoot) : ''
+  let realScope = null
+  if (scopeRaw) {
+    if (!fs.existsSync(scopeRaw)) throw new Error('作用域目录不存在：' + request.scopeRoot)
+    realScope = fs.realpathSync(scopeRaw)
+    if (!fs.statSync(realScope).isDirectory()) throw new Error('作用域路径不是目录：' + request.scopeRoot)
+  }
+  const target = resolveRemotePath(realScope && !request.root ? { ...request, root: realScope } : request)
+  const realTarget = fs.realpathSync(target)
+  if (realScope && !isPathInsideScope(realTarget, realScope)) {
+    throw new Error('拒绝访问作用域之外的文件：' + String(request.path || ''))
+  }
+  const st = fs.statSync(realTarget)
   if (!st.isFile()) throw new Error('无法下载目录，请选择具体文件')
-  const maxBytes=Number(request.maxBytes) || 8*1024*1024
-  if (st.size>maxBytes) throw new Error('文件超过 '+Math.round(maxBytes/(1024*1024))+' MB，请在 Mac 桌面端直接流式下载')
-  return {path:target, name:path.basename(target), size:st.size, data:fs.readFileSync(target).toString('base64')}
+  const hardMax = 25 * 1024 * 1024
+  const reqMax = Number(request.maxBytes)
+  const maxBytes = Number.isFinite(reqMax) && reqMax > 0
+    ? Math.min(Math.floor(reqMax), hardMax)
+    : 8 * 1024 * 1024
+  if (st.size > maxBytes) {
+    throw new Error('文件超过 ' + Math.round(maxBytes / (1024 * 1024)) + ' MB，请在 Mac 桌面端直接流式下载')
+  }
+  let realRoot = null
+  if (request.root) {
+    try {
+      const expandedRoot = expandHomeDir(request.root)
+      if (expandedRoot && fs.existsSync(expandedRoot)) {
+        const rr = fs.realpathSync(expandedRoot)
+        if (fs.statSync(rr).isDirectory()) realRoot = rr
+      }
+    } catch {}
+  }
+  const result = {
+    path: realTarget,
+    name: path.basename(target),
+    size: st.size,
+    data: fs.readFileSync(realTarget).toString('base64')
+  }
+  if (realRoot) result.realRoot = realRoot
+  return result
 }
 
 async function searchAllSessions(query) {
@@ -2194,7 +2243,7 @@ async function runDaemon() {
       send({id, ok:true, value:{unsubscribed:true}})
       return
     }
-    const run = ['changes','readFile','quota','priceRead','priceSave','folders'].includes(req.op)
+    const run = ['changes','readFile','fileBytes','quota','priceRead','priceSave','folders'].includes(req.op)
       ? Promise.resolve().then(() => handle(req))
       : serialized(() => handle(req))
     run.then(value => send({id, ok:true, value}), e => send({id, ok:false, error:e?.message || String(e)}))

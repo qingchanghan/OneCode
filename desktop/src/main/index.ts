@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { app, BrowserWindow, Menu, nativeTheme, powerMonitor, screen, shell } from 'electron'
 import { HostConnectionPool } from './host-pool'
+import { HtmlPreviewServer, type RemoteFileBytesResult } from './html-preview-server'
 import { registerIpcHandlers } from './ipc'
 import { TeamManager } from './orchestration'
 import { RunWatcher } from './run-watcher'
@@ -12,6 +13,7 @@ let pool: HostConnectionPool | null = null
 let watcher: RunWatcher | null = null
 let store: SettingsStore | null = null
 let teams: TeamManager | null = null
+let htmlPreview: HtmlPreviewServer | null = null
 const isTourRun = process.argv.includes('--tour')
 
 // Never pop Electron's scary modal dialog on benign broken-pipe / Wi-Fi drop errors
@@ -253,8 +255,21 @@ if (!isTourRun && !app.requestSingleInstanceLock()) {
     pool = new HostConnectionPool()
     watcher = new RunWatcher(pool, store, () => Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isFocused() && mainWindow.isVisible()))
     teams = new TeamManager(store)
+    htmlPreview = new HtmlPreviewServer({
+      readFileBytes: (host, params) =>
+        pool!.queryChannel(host).call<RemoteFileBytesResult>(
+          {
+            op: 'fileBytes',
+            path: params.path,
+            ...(params.root ? { root: params.root } : {}),
+            ...(params.scopeRoot ? { scopeRoot: params.scopeRoot } : {}),
+            ...(params.maxBytes ? { maxBytes: params.maxBytes } : {})
+          },
+          30_000
+        )
+    })
     buildAppMenu()
-    registerIpcHandlers(() => mainWindow, pool, watcher, store, teams)
+    registerIpcHandlers(() => mainWindow, pool, watcher, store, teams, htmlPreview)
     mainWindow = createWindow()
     void runTourIfRequested(mainWindow)
 
@@ -273,6 +288,7 @@ if (!isTourRun && !app.requestSingleInstanceLock()) {
 }
 
 app.on('before-quit', () => {
+  void htmlPreview?.dispose()
   watcher?.stop()
   pool?.shutdownAll()
   store?.flushNow()

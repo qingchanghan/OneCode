@@ -8,6 +8,7 @@ import { Check, ChevronUp, Copy, ExternalLink, FileCode2, Maximize2, Minimize2, 
 import type { CodeComment } from '@shared/types'
 import { escapeSnakeCase, splitRichSegments, type VisualizeDirective } from '@shared/transcript'
 import { AccentSpinner } from '../AgentMark'
+import { stripHtmlLinkQueryOrFragment } from '../rightpane/htmlPreviewLogic'
 import { CodeBlock } from './CodeBlock'
 import { MermaidBlock } from './MermaidBlock'
 
@@ -211,9 +212,9 @@ function parseFileTarget(href: string): { path: string; line?: number; endLine?:
   if (m) {
     const start = Number(m[2] || m[4])
     const end = m[3] || m[5] ? Number(m[3] || m[5]) : undefined
-    return { path: decodeFilePath(m[1]), line: start, endLine: end }
+    return { path: stripHtmlLinkQueryOrFragment(decodeFilePath(m[1])), line: start, endLine: end }
   }
-  return { path: decodeFilePath(clean) }
+  return { path: stripHtmlLinkQueryOrFragment(decodeFilePath(clean)) }
 }
 
 function extractPlainText(node: React.ReactNode): string {

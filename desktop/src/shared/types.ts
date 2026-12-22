@@ -364,6 +364,22 @@ export interface FilePreviewTarget {
   activeCommentIndex?: number
 }
 
+export interface HtmlPreviewSession {
+  url: string
+  previewId: string
+  resolvedPath: string
+  scopeDir: string
+  host: string
+}
+
+export interface HtmlFileContentResult {
+  ok: boolean
+  path?: string
+  size?: number
+  html?: string
+  error?: string
+}
+
 export interface RemoteDirectory {
   path: string
   parent: string

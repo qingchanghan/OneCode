@@ -105,6 +105,8 @@ if (!window.onecode && window.webkit?.messageHandlers?.onecode) {
     getImage: (p) => invoke('host:image', p),
     getChanges: (p) => invoke('host:changes', p),
     readFile: (p) => invoke('host:readFile', p),
+    createHtmlPreview: () => Promise.reject(new Error('移动端暂不支持本地 HTTP 预览代理，请使用内置 HTML 预览')),
+    readHtmlFile: (p) => invoke('host:readHtmlFile', p),
     downloadFile: (p) => invoke('host:downloadFile', p),
     readLocalFile: () => Promise.resolve(null),
     listFolders: (p) => invoke('host:folders', p),

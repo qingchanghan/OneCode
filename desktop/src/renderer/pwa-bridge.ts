@@ -570,6 +570,34 @@ export function installPwaBridge(): void {
       }),
 
     readFile: (p) => callRelay(p.host, { op: 'readFile', path: p.path, ...(p.root ? { root: p.root } : {}) }),
+    createHtmlPreview: () => Promise.reject(new Error('网页端暂不支持本地 HTTP 预览代理，请使用内置 HTML 预览')),
+    readHtmlFile: async (p) => {
+      try {
+        const res = await callRelay<{ path?: string; size?: number; data?: string }>(p.host, {
+          op: 'fileBytes',
+          path: p.path,
+          ...(p.root ? { root: p.root } : {})
+        })
+        if (!res || typeof res.data !== 'string') {
+          return { ok: false, error: '无法读取 HTML 文件内容' }
+        }
+        const bin = atob(res.data)
+        const bytes = new Uint8Array(bin.length)
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
+        const html = dec.decode(bytes)
+        return {
+          ok: true,
+          path: res.path || p.path,
+          size: typeof res.size === 'number' ? res.size : bytes.byteLength,
+          html
+        }
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err)
+        }
+      }
+    },
     downloadFile: async (p) => {
       const res = await callRelay<{ name: string; data: string }>(p.host, {
         op: 'fileBytes',
