@@ -4,6 +4,7 @@ import {
   ArrowUp,
   Check,
   ChevronRight,
+  ClipboardCopy,
   Code2,
   Copy,
   CornerLeftUp,
@@ -46,6 +47,10 @@ import {
   shouldShowPwaCspHint,
   type HtmlViewMode
 } from './htmlPreviewLogic'
+import {
+  executeCopyFileContent,
+  getCopyContentCapability
+} from './filePreviewCopyLogic'
 
 function formatSize(n?: number | null): string {
   if (n == null || n < 0) return ''
@@ -110,6 +115,12 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
   const [pwaCspHintDismissed, setPwaCspHintDismissed] = useState(false)
   const [wrap, setWrap] = useState(false)
   const [copied, setCopied] = useState(false)
+  const [copyContentState, setCopyContentState] = useState<
+    | { status: 'idle' }
+    | { status: 'copying' }
+    | { status: 'copied'; label: string; truncated?: boolean }
+    | { status: 'error'; message: string }
+  >({ status: 'idle' })
   const [downloadingPath, setDownloadingPath] = useState<string | null>(null)
   const [downloadBanner, setDownloadBanner] = useState<{ ok: boolean; text: string; savePath?: string } | null>(null)
   const [editingPath, setEditingPath] = useState(false)
@@ -119,6 +130,9 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
   const [codePaneWidth, setCodePaneWidth] = useState<number>(460)
   const htmlReqSeqRef = useRef(0)
   const fileReqSeqRef = useRef(0)
+  const copyContentSeqRef = useRef(0)
+  const copyContentTimerRef = useRef<number | null>(null)
+  const copyPathTimerRef = useRef<number | null>(null)
 
   useEffect(() => {
     if (payload?.kind !== 'pdf' || !payload.data) {
@@ -171,13 +185,33 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
     }
   }, [payload?.text, payload?.kind, ext, dark, showingRenderedPreview])
 
-  // Reset per-file view mode when target changes
+  // Reset per-file view mode & cancel pending copy timers when target changes
   useEffect(() => {
     setRenderMd(target.line == null)
     setHtmlViewMode(getInitialHtmlViewMode(target.line))
     setCommentRange(null)
     setPwaCspHintDismissed(false)
+    copyContentSeqRef.current += 1
+    if (copyContentTimerRef.current !== null) {
+      window.clearTimeout(copyContentTimerRef.current)
+      copyContentTimerRef.current = null
+    }
+    setCopyContentState({ status: 'idle' })
   }, [target.host, target.path, target.root, target.line])
+
+  useEffect(() => {
+    return () => {
+      copyContentSeqRef.current += 1
+      if (copyContentTimerRef.current !== null) {
+        window.clearTimeout(copyContentTimerRef.current)
+        copyContentTimerRef.current = null
+      }
+      if (copyPathTimerRef.current !== null) {
+        window.clearTimeout(copyPathTimerRef.current)
+        copyPathTimerRef.current = null
+      }
+    }
+  }, [])
 
   // Load source/metadata via readFile (with request sequence guard against rapid file switching)
   useEffect(() => {
@@ -295,7 +329,11 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
   const copyPath = (): void => {
     void window.onecode.copyText(resolvedPath)
     setCopied(true)
-    setTimeout(() => setCopied(false), 1200)
+    if (copyPathTimerRef.current !== null) window.clearTimeout(copyPathTimerRef.current)
+    copyPathTimerRef.current = window.setTimeout(() => {
+      copyPathTimerRef.current = null
+      setCopied(false)
+    }, 1200)
   }
 
   const hasValidProxyUrl = Boolean(htmlSession && isSafeLoopbackPreviewUrl(htmlSession.url))
@@ -303,6 +341,86 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
     hasValidProxyUrl && htmlSession ? buildReloadablePreviewUrl(htmlSession.url, htmlReloadNonce) : null
   const effectiveHtmlDoc =
     htmlDoc ?? (payload?.kind === 'text' && typeof payload.text === 'string' ? payload.text : null)
+
+  const copyContentCapability = getCopyContentCapability({
+    payload,
+    isHtml,
+    hasHtmlPreviewSource: Boolean(htmlDoc !== null || hasValidProxyUrl),
+    hasCopyImage: typeof window !== 'undefined' && typeof window.onecode?.copyImage === 'function'
+  })
+
+  const handleCopyContent = async (): Promise<void> => {
+    if (!copyContentCapability || copyContentState.status === 'copying') return
+    const seq = ++copyContentSeqRef.current
+    if (copyContentTimerRef.current !== null) {
+      window.clearTimeout(copyContentTimerRef.current)
+      copyContentTimerRef.current = null
+    }
+    setCopyContentState({ status: 'copying' })
+
+    const writeText = async (text: string): Promise<boolean> => {
+      try {
+        if (typeof window.onecode?.copyText === 'function') {
+          const ok = await window.onecode.copyText(text)
+          if (ok !== false) return true
+        }
+      } catch {}
+      try {
+        if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(text)
+          return true
+        }
+      } catch {}
+      return false
+    }
+
+    const writeImage =
+      typeof window.onecode?.copyImage === 'function'
+        ? async (dataUrl: string): Promise<boolean> => {
+            try {
+              return Boolean(await window.onecode.copyImage(dataUrl))
+            } catch {
+              return false
+            }
+          }
+        : undefined
+
+    const readFullText =
+      typeof window.onecode?.readHtmlFile === 'function'
+        ? () => window.onecode.readHtmlFile({ host: target.host, path: target.path, root: target.root })
+        : undefined
+
+    const outcome = await executeCopyFileContent({
+      mode: copyContentCapability.mode,
+      payload,
+      htmlDoc,
+      readFullText,
+      writeText,
+      writeImage
+    })
+
+    if (copyContentSeqRef.current !== seq) return
+
+    if (outcome.ok) {
+      triggerHaptic('success')
+      setCopyContentState({
+        status: 'copied',
+        label: outcome.label,
+        truncated: outcome.truncated
+      })
+      copyContentTimerRef.current = window.setTimeout(() => {
+        copyContentTimerRef.current = null
+        setCopyContentState({ status: 'idle' })
+      }, 1800)
+    } else {
+      const msg = outcome.error || '复制失败'
+      setCopyContentState({ status: 'error', message: msg })
+      copyContentTimerRef.current = window.setTimeout(() => {
+        copyContentTimerRef.current = null
+        setCopyContentState({ status: 'idle' })
+      }, 2800)
+    }
+  }
 
   const handleRefresh = (): void => {
     triggerHaptic('light')
@@ -421,6 +539,46 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
             />
           </button>
         )}
+        {copyContentCapability && (
+          <button
+            type="button"
+            disabled={copyContentState.status === 'copying'}
+            onClick={() => void handleCopyContent()}
+            title={
+              copyContentState.status === 'error'
+                ? `复制失败：${copyContentState.message}`
+                : copyContentState.status === 'copied' && copyContentState.truncated
+                  ? '文件超过 8 MB，已复制当前已加载的前 512 KB 内容'
+                  : copyContentCapability.title
+            }
+            aria-label={copyContentCapability.label}
+            className="px-2 h-6 rounded-[6px] inline-flex items-center gap-1 text-[11px] font-medium whitespace-nowrap hover:bg-[var(--hover)] disabled:opacity-60 shrink-0 transition-colors"
+            style={
+              copyContentState.status === 'copied'
+                ? { background: 'var(--ok-soft)', color: 'var(--ok)' }
+                : copyContentState.status === 'error'
+                  ? { background: 'var(--error-soft)', color: 'var(--error)' }
+                  : { background: 'var(--subtle)', color: 'var(--text-1)' }
+            }
+          >
+            {copyContentState.status === 'copying' ? (
+              <AccentSpinner size={11} />
+            ) : copyContentState.status === 'copied' ? (
+              <Check size={11.5} className="shrink-0" />
+            ) : (
+              <ClipboardCopy size={11.5} className="shrink-0" />
+            )}
+            <span>
+              {copyContentState.status === 'copying'
+                ? '复制中…'
+                : copyContentState.status === 'copied'
+                  ? copyContentState.label
+                  : copyContentState.status === 'error'
+                    ? '复制失败'
+                    : copyContentCapability.label}
+            </span>
+          </button>
+        )}
         {(payload || htmlSession || htmlDoc !== null) && !isDir && (
           <button
             disabled={downloadingPath !== null}
@@ -514,6 +672,28 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
           </span>
         )}
       </div>
+
+      {/* Copy content error toast */}
+      {copyContentState.status === 'error' && (
+        <div
+          className="px-3.5 py-1.5 border-b flex items-center gap-2 text-[11.5px] shrink-0"
+          style={{
+            borderColor: 'var(--border)',
+            background: 'var(--error-soft)',
+            color: 'var(--error)'
+          }}
+        >
+          <span className="flex-1 truncate">复制内容失败：{copyContentState.message}</span>
+          <button
+            type="button"
+            onClick={() => setCopyContentState({ status: 'idle' })}
+            aria-label="关闭复制失败提示"
+            style={{ color: 'inherit' }}
+          >
+            <X size={12} />
+          </button>
+        </div>
+      )}
 
       {/* Download status toast */}
       {downloadBanner && (
