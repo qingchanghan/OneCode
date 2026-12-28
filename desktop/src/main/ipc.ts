@@ -319,7 +319,13 @@ export function registerIpcHandlers(
   })
 
   ipcMain.handle('host:priceSave', async (_e, params: { host: string; provider: string; model: string; price: PriceSpec }) => {
-    return pool.queryChannel(params.host).call({ op: 'priceSave', provider: params.provider, model: params.model, price: params.price }, 20_000)
+    const res = await pool
+      .queryChannel(params.host)
+      .call({ op: 'priceSave', provider: params.provider, model: params.model, price: params.price }, 20_000)
+    if (params.host === 'local') {
+      void pool.syncLocalPricesToRemote(undefined, { forceExport: true }).catch(() => {})
+    }
+    return res
   })
 
   ipcMain.handle('host:priceLookup', async (_e, serviceId: string) => {

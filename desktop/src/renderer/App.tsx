@@ -31,7 +31,12 @@ import {
   type Session
 } from '@shared/types'
 import { shortTitle } from '@shared/format'
-import { userDisplayText } from '@shared/transcript'
+import {
+  createOptimisticMessage,
+  reconcileOptimisticMessages,
+  userDisplayText,
+  type OptimisticMessage
+} from '@shared/transcript'
 import { useWorkspaceStore } from './stores/workspace'
 import { AgentMark } from './components/AgentMark'
 import { Sidebar } from './components/Sidebar'
@@ -136,7 +141,7 @@ const ConversationWorkspace: React.FC<{ session: Session; mobile?: boolean; onBa
   const [loading, setLoading] = useState(!cachedHistory)
   const [loadingOlder, setLoadingOlder] = useState(false)
   const [ownerError, setOwnerError] = useState('')
-  const [pendingMsgs, setPendingMsgs] = useState<string[]>([])
+  const [pendingMsgs, setPendingMsgs] = useState<OptimisticMessage[]>([])
   const [findOpen, setFindOpen] = useState(false)
   const [findQuery, setFindQuery] = useState('')
   const [menuOpen, setMenuOpen] = useState(false)
@@ -200,21 +205,7 @@ const ConversationWorkspace: React.FC<{ session: Session; mobile?: boolean; onBa
   // Reconcile optimistic pending user bubbles against both recorded transcript AND active DSH inbox queue
   useEffect(() => {
     if (pendingMsgs.length === 0) return
-    const recorded = (cachedHistory?.items || [])
-      .filter((e) => e.kind === 'user')
-      .slice(-10)
-      .map((e) => userDisplayText(e).trim())
-      .filter(Boolean)
-    const inQueue = (owner?.queued || []).map((q) => q.text.trim()).filter(Boolean)
-    const allKnown = [...recorded, ...inQueue]
-    if (!allKnown.length) return
-    setPendingMsgs((prev) =>
-      prev.filter((m) => {
-        const needle = m.trim()
-        if (!needle) return false
-        return !allKnown.some((known) => known === needle || known.includes(needle))
-      })
-    )
+    setPendingMsgs((prev) => reconcileOptimisticMessages(prev, cachedHistory, owner?.queued))
   }, [cachedHistory?.revision, cachedHistory?.items.length, owner?.queued, pendingMsgs.length])
 
   const loadHistory = useCallback(async () => {
@@ -398,7 +389,8 @@ const ConversationWorkspace: React.FC<{ session: Session; mobile?: boolean; onBa
         expectedTurnId: op === 'steer' ? curOwner?.turn : undefined
       })
       if (!res.accepted) throw new Error('原生服务未确认这条评论，请检查会话状态')
-      setPendingMsgs((prev) => [...prev, prompt])
+      const curHist = useWorkspaceStore.getState().historyCache[key]?.data || null
+      setPendingMsgs((prev) => [...prev, createOptimisticMessage({ text: prompt }, curHist, prev)])
       await Promise.all([refreshStatus(), loadHistory()])
     },
     [session, key, refreshStatus, loadHistory]
@@ -944,9 +936,9 @@ const ConversationWorkspace: React.FC<{ session: Session; mobile?: boolean; onBa
                 metrics={cachedHistory?.metrics}
                 beforePaging={false}
                 mobile={mobile}
-                onSentOptimistic={(text, queuedToNextTurn) => {
-                  if (!queuedToNextTurn && text.trim()) {
-                    setPendingMsgs((prev) => [...prev, text])
+                onSentOptimistic={(sent, queuedToNextTurn) => {
+                  if (!queuedToNextTurn && (sent.text.trim() || (sent.images && sent.images.length > 0))) {
+                    setPendingMsgs((prev) => [...prev, createOptimisticMessage(sent, cachedHistory, prev)])
                   }
                 }}
                 onRefreshStatus={refreshStatus}

@@ -544,7 +544,7 @@ function antigravityBuildLiveEvents(tr) {
       if (cleanTxt && cleanTxt.trim()) {
         push('user', cleanTxt, undefined, mediaRefs.length ? { images: mediaRefs, _agyUi: ui } : {}, at)
       } else if (mediaRefs.length) {
-        push('user', '图片附件', undefined, { images: mediaRefs, _agyUi: ui }, at)
+        all.push({ kind: 'user', text: '', truncated: false, images: mediaRefs, _agyUi: ui, ...(at ? { at } : {}) })
       }
     } else if (t === 'CORTEX_STEP_TYPE_PLANNER_RESPONSE') {
       const pr = s.plannerResponse || {}
@@ -660,30 +660,242 @@ function codexContextKind(text) {
       value.endsWith(instructionsEnd) && value.indexOf(instructionsEnd) === value.length - instructionsEnd.length) return 'instructions'
 }
 
+const PRICE_RATE_FIELDS = ['input', 'output', 'cacheRead', 'cacheWrite', 'cacheWrite5m', 'cacheWrite1h']
+const FORBIDDEN_RATE_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+
+function cordisProfilePath() {
+  return path.join(dsh, 'profiles', process.platform === 'darwin' ? 'desktop' : 'web', 'cordis.patch.yml')
+}
+function pricesDir() {
+  return path.join(settingsDir(), 'prices')
+}
+function fallbackPricesFile() {
+  return path.join(settingsDir(), 'prices-fallback.json')
+}
+
+function sanitizePriceSpec(raw, fallbackCurrency) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const currency = typeof raw.currency === 'string' && /^[A-Z]{3}$/.test(raw.currency)
+    ? raw.currency
+    : (typeof fallbackCurrency === 'string' && /^[A-Z]{3}$/.test(fallbackCurrency) ? fallbackCurrency : null)
+  if (!currency) return null
+  if (!Number.isFinite(raw.input) || raw.input < 0 || !Number.isFinite(raw.output) || raw.output < 0) return null
+  const out = { currency }
+  for (const k of PRICE_RATE_FIELDS) {
+    if (raw[k] == null) continue
+    if (!Number.isFinite(raw[k]) || raw[k] < 0) return null
+    out[k] = raw[k]
+  }
+  if (typeof raw.requireCacheWriteUsage === 'boolean') {
+    out.requireCacheWriteUsage = raw.requireCacheWriteUsage
+  }
+  if (Array.isArray(raw.tiers)) {
+    const cleanTiers = []
+    for (const t of raw.tiers) {
+      if (!t || typeof t !== 'object' || Array.isArray(t)) continue
+      if (!Number.isSafeInteger(t.abovePromptTokens) || t.abovePromptTokens < 0) continue
+      const tier = { abovePromptTokens: t.abovePromptTokens }
+      let valid = true
+      for (const k of PRICE_RATE_FIELDS) {
+        if (t[k] == null) continue
+        if (!Number.isFinite(t[k]) || t[k] < 0) { valid = false; break }
+        tier[k] = t[k]
+      }
+      if (valid) cleanTiers.push(tier)
+    }
+    if (cleanTiers.length) out.tiers = cleanTiers
+  }
+  return out
+}
+
+function sanitizeRatesMap(rawRates, defaultCurrency) {
+  const out = Object.create(null)
+  if (!rawRates || typeof rawRates !== 'object' || Array.isArray(rawRates)) return out
+  for (const provider of Object.keys(rawRates).sort()) {
+    if (!provider || provider.length > 256 || FORBIDDEN_RATE_KEYS.has(provider)) continue
+    const models = rawRates[provider]
+    if (!models || typeof models !== 'object' || Array.isArray(models)) continue
+    const cleanModels = Object.create(null)
+    for (const model of Object.keys(models).sort()) {
+      if (!model || model.length > 256 || FORBIDDEN_RATE_KEYS.has(model)) continue
+      const spec = sanitizePriceSpec(models[model], defaultCurrency)
+      if (spec) cleanModels[model] = spec
+    }
+    if (Object.keys(cleanModels).length) out[provider] = cleanModels
+  }
+  return out
+}
+
 let nativePrices
-function nativePrice(provider,model) {
+let fallbackPrices
+let cachedPriceVersion = null
+let priceReloadNonce = 0
+let lastPriceStatAt = 0
+let lastPriceStatVer = null
+const PRICE_VERSION_TTL_MS = 500
+const resolvedPrices = new Map()
+
+function statSigShort(filePath) {
+  try {
+    const s = fs.statSync(filePath, { bigint: true })
+    return `${s.ino}:${s.size}:${s.mtimeNs}`
+  } catch {
+    return ''
+  }
+}
+
+function getPriceVersion(force = false) {
+  const now = Date.now()
+  if (!force && lastPriceStatVer !== null && now - lastPriceStatAt < PRICE_VERSION_TTL_MS) {
+    return lastPriceStatVer
+  }
+  const dir = pricesDir()
+  const parts = [
+    String(priceReloadNonce),
+    statSigShort(cordisProfilePath()),
+    statSigShort(fallbackPricesFile()),
+    statSigShort(dir)
+  ]
+  try {
+    const names = fs.readdirSync(dir).filter(n => n.endsWith('.json')).sort()
+    for (const n of names) {
+      parts.push(n + '=' + statSigShort(path.join(dir, n)))
+    }
+  } catch {}
+  lastPriceStatVer = createHash('sha1').update(parts.join('|')).digest('hex')
+  lastPriceStatAt = now
+  return lastPriceStatVer
+}
+
+function invalidatePriceCache() {
+  priceReloadNonce++
+  lastPriceStatAt = 0
+  lastPriceStatVer = null
+  nativePrices = undefined
+  fallbackPrices = undefined
+  resolvedPrices.clear()
+  cachedPriceVersion = null
+}
+
+function ensureFreshPrices(force = false) {
+  const ver = getPriceVersion(force)
+  if (cachedPriceVersion !== ver) {
+    nativePrices = undefined
+    fallbackPrices = undefined
+    resolvedPrices.clear()
+    cachedPriceVersion = ver
+  }
+  return ver
+}
+
+function loadNativePricingDoc() {
   if (nativePrices === undefined) {
-    nativePrices={}
-    const profile=path.join(dsh,'profiles',process.platform==='darwin'?'desktop':'web','cordis.patch.yml')
+    nativePrices = {}
+    const profile = cordisProfilePath()
     if (fs.existsSync(profile)) {
       try {
-        const parser=createRequire(profile)('yaml')
-        const doc=parser.parse(fs.readFileSync(profile,'utf8'))
-        nativePrices=doc.find(v=>v?.id==='ui-chat')?.config?.modelPricing || {}
+        const parser = createRequire(profile)('yaml')
+        const doc = parser.parse(fs.readFileSync(profile, 'utf8'))
+        nativePrices = (Array.isArray(doc) ? doc.find(v => v?.id === 'ui-chat')?.config?.modelPricing : null) || {}
       } catch {
-        const script="import json,sys,yaml; doc=yaml.safe_load(open(sys.argv[1])); print(json.dumps(next((x.get('config',{}).get('modelPricing',{}) for x in doc if isinstance(x,dict) and x.get('id')=='ui-chat'),{})))"
-        for (const py of ['python3.9','python3']) {
-          const run=spawnSync(py,['-c',script,profile],{encoding:'utf8',timeout:3000,maxBuffer:262144})
-          if (run.status===0) { try { nativePrices=JSON.parse(run.stdout) } catch {} break }
+        const script = "import json,sys,yaml; doc=yaml.safe_load(open(sys.argv[1])); print(json.dumps(next((x.get('config',{}).get('modelPricing',{}) for x in doc if isinstance(x,dict) and x.get('id')=='ui-chat'),{})))"
+        for (const py of ['python3.9', 'python3']) {
+          const run = spawnSync(py, ['-c', script, profile], { encoding: 'utf8', timeout: 3000, maxBuffer: 262144 })
+          if (run.status === 0) { try { nativePrices = JSON.parse(run.stdout) || {} } catch {} break }
         }
       }
     }
   }
-  const p=nativePrices?.rates?.[provider]?.[model]
-  return p ? {...p,currency:nativePrices.currency} : null
+  return nativePrices
 }
 
-const resolvedPrices=new Map()
+function nativePrice(provider, model) {
+  const doc = loadNativePricingDoc()
+  const rates = doc?.rates
+  if (!rates || typeof rates !== 'object' || !Object.hasOwn(rates, provider)) return null
+  const models = rates[provider]
+  if (!models || typeof models !== 'object' || !Object.hasOwn(models, model)) return null
+  return sanitizePriceSpec(models[model], doc.currency)
+}
+
+function loadFallbackPricingDoc() {
+  if (fallbackPrices === undefined) {
+    const raw = readJSON(fallbackPricesFile())
+    fallbackPrices = sanitizeRatesMap(raw?.rates, raw?.currency)
+  }
+  return fallbackPrices
+}
+
+function fallbackPrice(provider, model) {
+  const rates = loadFallbackPricingDoc()
+  if (!rates || !Object.hasOwn(rates, provider)) return null
+  const models = rates[provider]
+  if (!models || !Object.hasOwn(models, model)) return null
+  return models[model] || null
+}
+
+function resolvePrice(provider, model) {
+  ensureFreshPrices()
+  const key = JSON.stringify([provider, model])
+  if (!resolvedPrices.has(key)) {
+    const manual = readJSON(priceFile(provider, model))
+    resolvedPrices.set(key, manual ?? nativePrice(provider, model) ?? fallbackPrice(provider, model))
+  }
+  return resolvedPrices.get(key)
+}
+
+function exportSanitizedPrices() {
+  ensureFreshPrices(true)
+  const doc = loadNativePricingDoc()
+  const merged = sanitizeRatesMap(doc?.rates, doc?.currency)
+  const dir = pricesDir()
+  try {
+    for (const name of fs.readdirSync(dir).filter(n => n.endsWith('.json')).sort()) {
+      const full = path.join(dir, name)
+      const raw = readJSON(full)
+      if (!raw || typeof raw.provider !== 'string' || typeof raw.model !== 'string') continue
+      if (FORBIDDEN_RATE_KEYS.has(raw.provider) || FORBIDDEN_RATE_KEYS.has(raw.model)) continue
+      try {
+        if (priceFile(raw.provider, raw.model) !== full) continue
+      } catch {
+        continue
+      }
+      const spec = sanitizePriceSpec(raw)
+      if (!spec) continue
+      if (!Object.hasOwn(merged, raw.provider)) merged[raw.provider] = Object.create(null)
+      merged[raw.provider][raw.model] = spec
+    }
+  } catch {}
+  const rates = sanitizeRatesMap(merged)
+  const version = createHash('sha256').update(JSON.stringify(rates)).digest('hex').slice(0, 16)
+  return { version, rates }
+}
+
+function syncFallbackPrices(request) {
+  const cleanRates = sanitizeRatesMap(request?.rates, request?.currency)
+  let count = 0
+  for (const models of Object.values(cleanRates)) count += Object.keys(models).length
+  const target = fallbackPricesFile()
+  const serialized = JSON.stringify({ rates: cleanRates })
+  let prev = null
+  try {
+    if (fs.existsSync(target)) prev = fs.readFileSync(target, 'utf8')
+  } catch {}
+  let changed = false
+  if (prev !== serialized) {
+    fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 })
+    const tmp = target + '.' + randomUUID()
+    try {
+      fs.writeFileSync(tmp, serialized, { mode: 0o600, flag: 'wx' })
+      fs.renameSync(tmp, target)
+    } finally {
+      fs.rmSync(tmp, { force: true })
+    }
+    invalidatePriceCache()
+    changed = true
+  }
+  return { ok: true, changed, count, priceVersion: getPriceVersion(true) }
+}
 const validCount = n => Number.isSafeInteger(n) && n>=0
 function settlementUsage(data) {
   if (data?.usage) return data.usage
@@ -698,9 +910,7 @@ function settlementUsage(data) {
 function pricedAttempt(u,route) {
   let p
   if (route?.provider && route.model) {
-    const key=JSON.stringify([route.provider,route.model])
-    if (!resolvedPrices.has(key)) resolvedPrices.set(key,readJSON(priceFile(route.provider,route.model)) ?? nativePrice(route.provider,route.model))
-    p=resolvedPrices.get(key)
+    p = resolvePrice(route.provider, route.model)
   }
   const reads=u.cacheReadTokens ?? 0, writes=u.cacheWriteTokens ?? 0
   if (![u.inputTokens,u.outputTokens,reads,writes].every(validCount)) return {partial:true}
@@ -858,16 +1068,37 @@ function priceFile(provider,model) {
   return path.join(settingsDir(),'prices',key+'.json')
 }
 function imageBlock(block) {
+  if (!block || typeof block !== 'object') return
   const ref = block.attachment
-  if (ref?.attachmentId && /^image\/(png|jpeg|webp|gif)$/.test(ref.mediaType))
-    return {name:ref.name || '图片', nativeId:ref.attachmentId}
+  if (ref?.attachmentId && /^image\/(png|jpeg|jpg|webp|gif)$/.test(ref.mediaType)) {
+    const mediaType = ref.mediaType === 'image/jpg' ? 'image/jpeg' : ref.mediaType
+    return {name:ref.name || '图片', mediaType, nativeId:ref.attachmentId}
+  }
   const src = block.source
   const uri = typeof block.image_url === 'string' ? block.image_url : block.image_url?.url || block.url
-  const data = typeof uri === 'string' ? uri.match(/^data:(image\/(?:png|jpeg|webp|gif));base64,([A-Za-z0-9+/=]+)$/) : null
-  const mediaType = data?.[1] || src?.media_type
-  const bytes = data?.[2] || (src?.type === 'base64' && src.data)
-  if (typeof bytes === 'string' && bytes.length <= 8*1024*1024 && /^image\/(png|jpeg|webp|gif)$/.test(mediaType))
+  const data = typeof uri === 'string' ? uri.match(/^data:(image\/(?:png|jpeg|jpg|webp|gif));base64,([A-Za-z0-9+/=\s]+)$/) : null
+  const rawMime = data?.[1] || src?.media_type
+  const mediaType = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime
+  const rawBytes = data?.[2] || (src?.type === 'base64' && src.data)
+  const bytes = typeof rawBytes === 'string' ? rawBytes.replace(/\s+/g, '') : null
+  if (typeof bytes === 'string' && bytes.length > 0 && bytes.length <= 8*1024*1024 && /^image\/(png|jpeg|webp|gif)$/.test(mediaType))
     return {name:'图片', mediaType, data:bytes}
+  if (['localImage', 'local_image'].includes(block.type) && typeof block.path === 'string' && block.path.trim()) {
+    const p = block.path.trim()
+    if (path.isAbsolute(p)) {
+      const ext = path.extname(p).toLowerCase()
+      const mimeMap = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif' }
+      const localMime = mimeMap[ext]
+      if (localMime) {
+        try {
+          const st = fs.statSync(p)
+          if (st.isFile() && st.size <= 6*1024*1024) {
+            return {name:path.basename(p) || '图片', mediaType:localMime, localPath:p}
+          }
+        } catch {}
+      }
+    }
+  }
 }
 
 function firstToken(stream) {
@@ -890,7 +1121,7 @@ function firstToken(stream) {
 
 // Latest-page reads of large append-only transcripts resume from a checkpoint saved at the
 // end of the previous read, instead of parsing the whole file again.
-const HISTORY_CACHE_VERSION = 12
+const HISTORY_CACHE_VERSION = 13
 // Primary user/assistant messages allow long reports (up to 120K chars); raw tool logs stay capped at 12K.
 const messageTextLimit = (kind, activityType) =>
   ((kind === 'assistant' || kind === 'user') && (!activityType || activityType === 'commentary')) ? 120000 : 12000
@@ -926,23 +1157,31 @@ function fileFingerprint(file, offset) {
     return createHash('sha1').update(head).update(tail).digest('hex')
   } finally { fs.closeSync(fd) }
 }
-function loadHistoryCheckpoint(agent, file) {
+function loadHistoryCheckpoint(agent, file, expectedPriceVersion = null) {
   try {
     const where = historyCachePath(agent, file)
     if (!where) return null
     const saved = JSON.parse(fs.readFileSync(where, 'utf8'))
     if (saved.version !== HISTORY_CACHE_VERSION) return null
+    if (agent === 'DeepSeek Harness' && saved.priceVersion !== (expectedPriceVersion ?? getPriceVersion())) return null
     const size = fs.statSync(file).size
     if (size < saved.offset || fileFingerprint(file, saved.offset) !== saved.fingerprint) return null
     return saved
   } catch { return null }
 }
-function saveHistoryCheckpoint(agent, file, offset, state) {
+function saveHistoryCheckpoint(agent, file, offset, state, priceVersion = null) {
   try {
     const target = historyCachePath(agent, file)
     if (!target) return
     const staging = target + '.' + process.pid
-    fs.writeFileSync(staging, JSON.stringify({version: HISTORY_CACHE_VERSION, offset, fingerprint: fileFingerprint(file, offset), state}), {mode: 0o600})
+    const payload = {
+      version: HISTORY_CACHE_VERSION,
+      offset,
+      fingerprint: fileFingerprint(file, offset),
+      ...(agent === 'DeepSeek Harness' ? { priceVersion: priceVersion ?? getPriceVersion() } : {}),
+      state
+    }
+    fs.writeFileSync(staging, JSON.stringify(payload), {mode: 0o600})
     fs.renameSync(staging, target)
     // Keep the 300 most recently used checkpoints.
     const dir = path.dirname(target), files = fs.readdirSync(dir).filter(n => n.endsWith('.json'))
@@ -959,6 +1198,14 @@ function imagePage(event, index, request) {
   if (request.op==='image' && index===request.index) {
     const img = images[request.part]
     if (img?.data) return {data:img.data,mediaType:img.mediaType}
+    if (img?.localPath && img?.mediaType && fs.existsSync(img.localPath)) {
+      try {
+        const st = fs.statSync(img.localPath)
+        if (st.isFile() && st.size <= 6*1024*1024) {
+          return {data:fs.readFileSync(img.localPath).toString('base64'),mediaType:img.mediaType}
+        }
+      } catch {}
+    }
     throw new Error('此图片字节未保存在原生记录中')
   }
   return {...rest, images:images.map((img,part)=>({name:img.name,nativeId:img.nativeId,index,part}))}
@@ -1068,11 +1315,46 @@ function publicItems(agent,r) {
   }
   function blocks(role,content,activityType) {
     if (typeof content === 'string') { push(role,content,activityType); return }
-    for (const b of Array.isArray(content) ? content : []) {
+    const arr = Array.isArray(content) ? content : []
+    if (role === 'user') {
+      const startLen = items.length
+      const userImages = []
+      let sawImageBlock = false
+      for (const b of arr) {
+        if (!b || typeof b !== 'object') continue
+        if (['text','input_text','output_text'].includes(b.type)) push(role,b.text,activityType)
+        if (['image','input_image','image_url','local_image','localImage'].includes(b.type)) {
+          sawImageBlock = true
+          const image = imageBlock(b)
+          if (image) userImages.push(image)
+        }
+        if (['tool_use','toolCall','tool_call'].includes(b.type)) push('tool',b.name,undefined,toolMeta(b.name,b.input,b.id))
+        if (b.type === 'tool_result') push('tool',visibleText(b.content),'result',{callID:b.tool_use_id,toolStatus:b.is_error===true?'failed':undefined})
+      }
+      if (sawImageBlock) {
+        const hostUser = items.slice(startLen).find(it => it.kind === 'user' && !it.activityType && !isSystemText(it.text))
+        if (hostUser) {
+          if (userImages.length) {
+            hostUser.images = [...(hostUser.images || []), ...userImages]
+          }
+        } else {
+          items.push({
+            kind: 'user',
+            text: userImages.length ? '' : '图片附件',
+            ...(userImages.length ? { images: userImages } : {}),
+            ...(activityType ? { activityType } : {}),
+            ...(at ? { at } : {})
+          })
+        }
+      }
+      return
+    }
+    for (const b of arr) {
+      if (!b || typeof b !== 'object') continue
       if (['text','input_text','output_text'].includes(b.type)) push(role,b.text,activityType)
-      if (['image','input_image','image_url'].includes(b.type)) {
+      if (['image','input_image','image_url','local_image','localImage'].includes(b.type)) {
         const image=imageBlock(b)
-        items.push({kind:'attachment',text:image?.name || '图片附件', images:image ? [image] : [], ...(role==='user' ? {fromUser:true} : {})})
+        items.push({kind:'attachment',text:image?.name || '图片附件', images:image ? [image] : [], ...(at ? {at} : {})})
       }
       if (['tool_use','toolCall','tool_call'].includes(b.type)) push('tool',b.name,undefined,toolMeta(b.name,b.input,b.id))
       if (b.type === 'tool_result') push('tool',visibleText(b.content),'result',{callID:b.tool_use_id,toolStatus:b.is_error===true?'failed':undefined})
@@ -1220,11 +1502,24 @@ function codexStoredItem(item) {
     ['image','localImage'].includes(block?.type) ? '图片附件' : block?.text).filter(t => typeof t === 'string').join('\n')
   let kind = 'tool', text, activityType, images
   switch (item.type) {
-    case 'userMessage':
-      kind='user'; text=textOf(item.content)
-      images=(item.content || []).map(imageBlock).filter(Boolean)
+    case 'userMessage': {
+      kind='user'
+      const contentArr = Array.isArray(item.content) ? item.content : []
+      images=contentArr.map(imageBlock).filter(Boolean)
+      const isImgBlock = block => ['image','input_image','image_url','localImage','local_image'].includes(block?.type)
+      const plainText = contentArr.filter(block => !isImgBlock(block)).map(block => block?.text).filter(t => typeof t === 'string' && t.trim()).join('\n')
+      if (plainText) {
+        text = plainText
+      } else if (images.length > 0) {
+        text = ''
+      } else if (contentArr.some(isImgBlock)) {
+        text = '图片附件'
+      } else {
+        text = ''
+      }
       activityType=codexContextKind(text)
       break
+    }
     case 'agentMessage': kind='assistant'; text=item.text; if (item.phase==='commentary') activityType='commentary'; break
     case 'reasoning': kind='summary'; text=item.summary.filter(t => typeof t==='string').join('\n'); break
     case 'plan': kind='summary'; text=item.text; break
@@ -1238,7 +1533,7 @@ function codexStoredItem(item) {
     case 'subAgentActivity': text=item.kind; break
     case 'contextCompaction': text='压缩上下文'; break
   }
-  if (typeof text!=='string' || !text.trim()) text = item.type
+  if ((typeof text!=='string' || !text.trim()) && !(kind==='user' && images?.length)) text = item.type
   const meta=item.type==='commandExecution'?{toolName:'Shell',command:typeof item.command==='string'?item.command.slice(0,12000):undefined,
     toolStatus:Number.isInteger(item.exitCode)?(item.exitCode===0?'completed':'failed'):item.status}:undefined
   const cap=messageTextLimit(kind,activityType)
@@ -1251,10 +1546,13 @@ async function sourceRevision(file, agent, after, noWait = false) {
     ? entries(codex).map(e=>e.name).filter(n=>/^thread_history_\d+\.sqlite$/.test(n))
       .flatMap(n=>[path.join(codex,n),path.join(codex,n)+'-wal'])
     : []
-  const revision = () => createHash('sha256').update(JSON.stringify(files.map(f=>{
-    try {const s=fs.statSync(f,{bigint:true});return [s.ino,s.size,s.mtimeNs].map(String)}
-    catch {return null}
-  }))).digest('hex')
+  const revision = () => createHash('sha256').update(JSON.stringify([
+    files.map(f=>{
+      try {const s=fs.statSync(f,{bigint:true});return [s.ino,s.size,s.mtimeNs].map(String)}
+      catch {return null}
+    }),
+    agent==='DeepSeek Harness' ? getPriceVersion(true) : null
+  ])).digest('hex')
   const initial=revision()
   if (noWait || !files.length || after!==initial) return initial
   return await new Promise(resolve=>{
@@ -1672,7 +1970,10 @@ async function handle(request) {
   if (request.op==='fileBytes') return readFileBytes(request)
   if (request.op==='searchAll') return await searchAllSessions(request.query)
   if (request.op==='quota') return quotaSnapshot(request.agent)
+  if (request.op==='priceExport') return exportSanitizedPrices()
+  if (request.op==='priceSyncFallback') return syncFallbackPrices(request)
   if (request.op==='priceRead' || request.op==='priceSave') {
+    ensureFreshPrices(true)
     const file=priceFile(request.provider,request.model)
     if (request.op==='priceSave') {
       const p=request.price
@@ -1683,14 +1984,15 @@ async function handle(request) {
       if (p.tiers!=null && (!Array.isArray(p.tiers) || p.tiers.some(t=>
         !Number.isSafeInteger(t?.abovePromptTokens) || t.abovePromptTokens<0 ||
         !['input','output','cacheRead','cacheWrite',...optionalRates].every(k=>t[k]==null || Number.isFinite(t[k]) && t[k]>=0)))) throw new Error('上下文阶梯价格无效')
-      const next={...nativePrice(request.provider,request.model),...readJSON(file),...p}
+      const next={...fallbackPrice(request.provider,request.model),...nativePrice(request.provider,request.model),...readJSON(file),...p,provider:request.provider,model:request.model}
       for (const k of optionalRates) if (p[k]===null) delete next[k]
       fs.mkdirSync(path.dirname(file),{recursive:true,mode:0o700})
       const tmp=file+'.'+randomUUID()
       try { fs.writeFileSync(tmp,JSON.stringify(next),{mode:0o600,flag:'wx'}); fs.renameSync(tmp,file) }
       finally { fs.rmSync(tmp,{force:true}) }
+      invalidatePriceCache()
     }
-    return {price:readJSON(file) ?? nativePrice(request.provider,request.model)}
+    return {price:resolvePrice(request.provider,request.model)}
   }
   if (request.op==='folders') {
     let dir = request.path || home
@@ -1784,6 +2086,7 @@ async function handle(request) {
   const agyLivePendingSteps = [...agyLiveMediaSteps.keys()].sort((a, b) => a - b)
   const agyMatchedSteps = new Set()
   let agyPendingCursor = 0
+  const readPriceVersion = request.agent === 'DeepSeek Harness' ? ensureFreshPrices(true) : null
   // Only the default newest page of an uncompressed file is checkpointed.
   // Skip checkpointing when live Antigravity media is merged so event indices stay 100% consistent with `op === 'image'`.
   const resumable=request.op==='history' && before===Infinity && !file.endsWith('.zstd') && !process.env.ONECODE_NO_HISTORY_CACHE && agyLiveMediaSteps.size===0
@@ -1792,7 +2095,7 @@ async function handle(request) {
   const pos={offset:0}
   let from=0
   if (resumable) {
-    const saved=loadHistoryCheckpoint(request.agent,file)
+    const saved=loadHistoryCheckpoint(request.agent,file,readPriceVersion)
     if (saved) { restore(saved.state); from=saved.offset; pos.offset=from }
   }
   const codexOutputs=new Set(['reasoning','function_call','custom_tool_call','local_shell_call','web_search_call'])
@@ -1912,7 +2215,7 @@ async function handle(request) {
         const entry = agyLiveMediaSteps.get(missedStep)
         const hit = acceptItem({
           kind: 'user',
-          text: entry.cleanTxt || '图片附件',
+          text: entry.cleanTxt || (entry.mediaRefs?.length ? '' : '图片附件'),
           images: entry.mediaRefs,
           _agyStepIdx: missedStep,
           ...(entry.at ? { at: entry.at } : {})
@@ -2061,7 +2364,7 @@ async function handle(request) {
           const at = safeTime(r.created_at) || matchedEntry.at
           emitted.push({
             kind: 'user',
-            text: matchedEntry.cleanTxt || '图片附件',
+            text: matchedEntry.cleanTxt || (matchedEntry.mediaRefs?.length ? '' : '图片附件'),
             images: matchedEntry.mediaRefs,
             _agyStepIdx: matchedEntry.stepIdx,
             ...(at ? { at } : {})
@@ -2082,7 +2385,7 @@ async function handle(request) {
       const entry = agyLiveMediaSteps.get(tailStep)
       const hit = acceptItem({
         kind: 'user',
-        text: entry.cleanTxt || '图片附件',
+        text: entry.cleanTxt || (entry.mediaRefs?.length ? '' : '图片附件'),
         images: entry.mediaRefs,
         _agyStepIdx: tailStep,
         ...(entry.at ? { at: entry.at } : {})
@@ -2098,8 +2401,11 @@ async function handle(request) {
     }
     throw new Error('找不到图片事件')
   }
-  // Save before the derived fields below are applied; skip files that end mid-line (still being written).
-  if (resumable && !pos.partial && pos.offset>from) saveHistoryCheckpoint(request.agent,file,pos.offset,snapshot())
+  // Save before the derived fields below are applied; skip files that end mid-line (still being written)
+  // or if DSH prices changed mid-scan (e.g. external edit to cordis.patch.yml) to avoid mixed-price checkpoints.
+  if (resumable && !pos.partial && pos.offset>from && (readPriceVersion === null || getPriceVersion(true) === readPriceVersion)) {
+    saveHistoryCheckpoint(request.agent,file,pos.offset,snapshot(),readPriceVersion)
+  }
   if (items.length>limit) items.splice(0,items.length-limit)
   for (const item of items) {
     if (durations.has(item.turnId)) item.turnDurationMs=durations.get(item.turnId)
@@ -2204,8 +2510,11 @@ async function runDaemon() {
     for (const wf of watchFiles) {
       try { watchers.push(fs.watch(wf, schedule).on('error', () => {})) } catch {}
     }
-    // Lightweight stat fallback (1.5 s) catches NFS / rotated files / newly created WALs without polling history.
-    const statSig = () => watchFiles.map(wf => { try { const st = fs.statSync(wf); return `${st.size}:${st.mtimeMs}` } catch { return '' } }).join('|')
+    // Lightweight stat fallback (1.5 s) catches NFS / rotated files / newly created WALs / DSH price updates without polling history.
+    const statSig = () => {
+      const base = watchFiles.map(wf => { try { const st = fs.statSync(wf); return `${st.size}:${st.mtimeMs}` } catch { return '' } }).join('|')
+      return req.agent === 'DeepSeek Harness' ? base + '#p:' + getPriceVersion(true) : base
+    }
     let lastSig = statSig()
     const interval = setInterval(() => {
       if (closed) return
@@ -2243,7 +2552,7 @@ async function runDaemon() {
       send({id, ok:true, value:{unsubscribed:true}})
       return
     }
-    const run = ['changes','readFile','fileBytes','quota','priceRead','priceSave','folders'].includes(req.op)
+    const run = ['changes','readFile','fileBytes','quota','priceRead','priceExport','folders'].includes(req.op)
       ? Promise.resolve().then(() => handle(req))
       : serialized(() => handle(req))
     run.then(value => send({id, ok:true, value}), e => send({id, ok:false, error:e?.message || String(e)}))

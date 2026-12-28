@@ -34,6 +34,7 @@ import {
   type TurnOptions
 } from '@shared/types'
 import { effortLabel } from '@shared/format'
+import type { OptimisticMessageInput } from '@shared/transcript'
 import { useWorkspaceStore } from '../../stores/workspace'
 import { triggerHaptic } from '../../mobile-bridge'
 import { AccentSpinner } from '../AgentMark'
@@ -53,7 +54,7 @@ interface ComposerPanelProps {
   pendingQuestions: PendingQuestionBatch[]
   metrics?: SessionMetrics | null
   beforePaging: boolean
-  onSentOptimistic: (text: string, queuedToNextTurn: boolean) => void
+  onSentOptimistic: (message: OptimisticMessageInput, queuedToNextTurn: boolean) => void
   onRefreshStatus: () => Promise<void>
   onRefreshHistory: () => Promise<void>
   onRefreshInfo: () => Promise<void>
@@ -369,6 +370,7 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
       if (res.accepted) {
         triggerHaptic('success')
         const sentFiles = attachedFiles
+        const sentImages = images.map(({ name, mediaType, data }) => ({ name, mediaType, data }))
         setDraftImages(key, [])
         setDraftFiles(key, [])
         editorRef.current?.setText('')
@@ -390,7 +392,10 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
         const optimisticText =
           text.trim() ||
           (sentFiles.length ? `已发送 ${sentFiles.length} 个文件：${sentFiles.map((f) => f.name).join('、')}` : '')
-        onSentOptimistic(optimisticText, heldInDshInbox)
+        onSentOptimistic(
+          { text: optimisticText, images: sentImages.length ? sentImages : undefined },
+          heldInDshInbox
+        )
         if (heldInDshInbox) await onRefreshStatus()
       } else {
         setFeedback({ text: '原生服务未确认这条消息，请先核对记录', error: true })

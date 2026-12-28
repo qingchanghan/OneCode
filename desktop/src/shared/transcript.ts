@@ -491,9 +491,44 @@ export function buildTranscriptBlocks(events: Event[], start: number, isRunning:
   let i = 0
   let turnHasByline = false
   let pendingUserImages: ImageReference[] = []
+  let pendingUserImagesEvent: Event | null = null
+  let pendingUserImagesId: number | null = null
   let pendingContext: Event[] = []
 
+  const flushPendingUserImages = (): void => {
+    if (pendingUserImages.length === 0) return
+    const imgs = pendingUserImages
+    const ev =
+      pendingUserImagesEvent ||
+      ({
+        kind: 'user',
+        text: '',
+        truncated: false,
+        images: imgs
+      } as Event)
+    const id = pendingUserImagesId ?? start + blocks.length
+    const ctx = pendingContext
+    pendingUserImages = []
+    pendingUserImagesEvent = null
+    pendingUserImagesId = null
+    pendingContext = []
+    blocks.push({
+      kind: 'user',
+      id,
+      event: ev,
+      displayText: '',
+      images: imgs,
+      attachments: ctx,
+      questions: null
+    })
+    turnHasByline = false
+  }
+
   const attachContextToLastUser = (ev: Event): void => {
+    if (pendingUserImages.length > 0) {
+      pendingContext.push(ev)
+      return
+    }
     for (let j = blocks.length - 1; j >= 0; j--) {
       if (blocks[j].kind === 'user') {
         ;(blocks[j] as Extract<TranscriptBlock, { kind: 'user' }>).attachments.push(ev)
@@ -514,6 +549,12 @@ export function buildTranscriptBlocks(events: Event[], start: number, isRunning:
       if (prev && prev.kind === 'user') {
         prev.images.push(...ev.images)
       } else {
+        if (pendingUserImages.length === 0) {
+          pendingUserImagesEvent = ev
+          pendingUserImagesId = absId
+        } else if (!pendingUserImagesEvent?.at && ev.at) {
+          pendingUserImagesEvent = ev
+        }
         pendingUserImages.push(...ev.images)
       }
       i++
@@ -522,6 +563,7 @@ export function buildTranscriptBlocks(events: Event[], start: number, isRunning:
 
     const notice = parseBackgroundNotice(ev)
     if (notice) {
+      flushPendingUserImages()
       blocks.push({ kind: 'notice', id: absId, notice, at: ev.at })
       i++
       continue
@@ -529,6 +571,7 @@ export function buildTranscriptBlocks(events: Event[], start: number, isRunning:
 
     // Context compaction checkpoints (merged into one quiet collapsible divider instead of fake user bubbles)
     if (isCompactionEvent(ev)) {
+      flushPendingUserImages()
       const parts: string[] = []
       const cleanChunk = (raw: string): string =>
         raw
@@ -557,6 +600,8 @@ export function buildTranscriptBlocks(events: Event[], start: number, isRunning:
       const display = userDisplayText(ev)
       const imgs = [...pendingUserImages, ...(ev.images || [])]
       pendingUserImages = []
+      pendingUserImagesEvent = null
+      pendingUserImagesId = null
       const ctx = pendingContext
       pendingContext = []
       const qa = parseQuestionReplies(ev)
@@ -579,6 +624,7 @@ export function buildTranscriptBlocks(events: Event[], start: number, isRunning:
     }
 
     if (isActivityEvent(ev)) {
+      flushPendingUserImages()
       const group: Event[] = [ev]
       const firstModel = ev.model
       while (i + 1 < events.length && isActivityEvent(events[i + 1])) {
@@ -603,6 +649,7 @@ export function buildTranscriptBlocks(events: Event[], start: number, isRunning:
 
     // Assistant reply (or commentary)
     if (ev.kind === 'assistant' || ev.kind === 'attachment') {
+      flushPendingUserImages()
       blocks.push({
         kind: 'assistant',
         id: absId,
@@ -616,6 +663,8 @@ export function buildTranscriptBlocks(events: Event[], start: number, isRunning:
     }
     i++
   }
+
+  flushPendingUserImages()
 
   // Mark active process blocks in the currently running turn + mark final reply of each completed turn
   let lastUserIdx = -1
@@ -649,7 +698,10 @@ export function extractLiveStatus(
   let tailStart = 0
   for (let i = events.length - 1; i >= 0; i--) {
     const e = events[i]
-    if (e.kind === 'user' && !isContextWrapper(e) && !parseBackgroundNotice(e)) {
+    if (
+      (e.kind === 'user' && !isContextWrapper(e) && !parseBackgroundNotice(e)) ||
+      (e.kind === 'attachment' && Boolean(e.fromUser))
+    ) {
       tailStart = i + 1
       break
     }
@@ -1125,4 +1177,135 @@ export function findActiveTurnBlockId(anchors: readonly TurnAnchor[], baselineY:
     else hi = mid - 1
   }
   return anchors[lo].blockId
+}
+
+export interface OptimisticImagePreview {
+  name: string
+  mediaType: string
+  data: string
+}
+
+export interface OptimisticMessageInput {
+  text: string
+  images?: OptimisticImagePreview[]
+}
+
+export interface OptimisticMessage {
+  id: string
+  text: string
+  images?: OptimisticImagePreview[]
+  sentAt: number
+  hadBaselineHistory: boolean
+  baselineEndIndex: number
+  baselineImageTurnCount: number
+  baselineMaxImageBlockId: number
+  priorPendingImageCount: number
+}
+
+function normalizeEventMs(at: number | null | undefined): number {
+  if (typeof at !== 'number' || !Number.isFinite(at) || at <= 0) return 0
+  return at < 1e12 ? at * 1000 : at
+}
+
+let optimisticSeq = 0
+
+/**
+ * Creates a tracked optimistic message snapshot anchored against the current history baseline
+ * so both text and image-only user turns reconcile cleanly once recorded in transcript history.
+ */
+export function createOptimisticMessage(
+  input: OptimisticMessageInput,
+  history: { items: Event[]; start: number } | null | undefined,
+  existingPending: readonly OptimisticMessage[] = [],
+  nowMs = Date.now()
+): OptimisticMessage {
+  const trimmedText = input.text.trim()
+  const images = input.images?.length ? input.images : undefined
+  const hadBaselineHistory = Boolean(history)
+  const items = history?.items || []
+  const start = history?.start ?? 0
+  const blocks = items.length ? buildTranscriptBlocks(items, start, false) : []
+  const imageUserBlocks = blocks.filter(
+    (b): b is Extract<TranscriptBlock, { kind: 'user' }> => b.kind === 'user' && b.images.length > 0
+  )
+  const baselineMaxImageBlockId = imageUserBlocks.length
+    ? imageUserBlocks[imageUserBlocks.length - 1].id
+    : -1
+  const priorPendingImageCount = existingPending.filter(
+    (m) => !m.text.trim() && (m.images?.length || 0) > 0
+  ).length
+
+  optimisticSeq += 1
+  return {
+    id: `opt-${nowMs}-${optimisticSeq}`,
+    text: trimmedText,
+    images,
+    sentAt: nowMs,
+    hadBaselineHistory,
+    baselineEndIndex: start + items.length,
+    baselineImageTurnCount: imageUserBlocks.length,
+    baselineMaxImageBlockId,
+    priorPendingImageCount
+  }
+}
+
+/**
+ * Reconciles pending optimistic user messages against recorded transcript history and
+ * active native queue items. Returns the original array reference when nothing changes.
+ */
+export function reconcileOptimisticMessages(
+  pending: readonly OptimisticMessage[],
+  history: { items: Event[]; start: number } | null | undefined,
+  queued?: ReadonlyArray<{ text: string }> | null
+): OptimisticMessage[] {
+  if (pending.length === 0) return pending as OptimisticMessage[]
+  const items = history?.items || []
+  const start = history?.start ?? 0
+  const blocks = items.length ? buildTranscriptBlocks(items, start, false) : []
+
+  const recordedTexts = items
+    .filter((e) => e.kind === 'user')
+    .slice(-10)
+    .map((e) => userDisplayText(e).trim())
+    .filter(Boolean)
+  const queuedTexts = (queued || []).map((q) => q.text.trim()).filter(Boolean)
+  const allKnownTexts = [...recordedTexts, ...queuedTexts]
+
+  const imageUserBlocks = blocks.filter(
+    (b): b is Extract<TranscriptBlock, { kind: 'user' }> => b.kind === 'user' && b.images.length > 0
+  )
+
+  const next = pending.filter((msg) => {
+    const needle = msg.text.trim()
+    const hasImages = Boolean(msg.images && msg.images.length > 0)
+
+    if (!needle && !hasImages) return false
+
+    if (needle) {
+      if (!allKnownTexts.length) return true
+      return !allKnownTexts.some((known) => known === needle || known.includes(needle))
+    }
+
+    // Image-only optimistic message reconciliation:
+    if (!imageUserBlocks.length) return true
+
+    if (!msg.hadBaselineHistory) {
+      const matchedByTime = imageUserBlocks.filter(
+        (b) => normalizeEventMs(b.event.at) >= msg.sentAt - 5_000
+      ).length
+      return matchedByTime <= msg.priorPendingImageCount
+    }
+
+    const newAfterBaselineIndex = imageUserBlocks.filter(
+      (b) => b.id > msg.baselineMaxImageBlockId && b.id >= msg.baselineEndIndex
+    ).length
+    const newByCount = Math.max(0, imageUserBlocks.length - msg.baselineImageTurnCount)
+    const newByTimestampAfterPrev = imageUserBlocks.filter(
+      (b) => b.id > msg.baselineMaxImageBlockId && normalizeEventMs(b.event.at) >= msg.sentAt - 5_000
+    ).length
+    const matchedNewTurns = Math.max(newAfterBaselineIndex, newByCount, newByTimestampAfterPrev)
+    return matchedNewTurns <= msg.priorPendingImageCount
+  })
+
+  return next.length === pending.length ? (pending as OptimisticMessage[]) : next
 }

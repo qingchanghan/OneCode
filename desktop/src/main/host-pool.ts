@@ -146,6 +146,10 @@ export class HostChannel extends EventEmitter {
     }
   }
 
+  isReady(): boolean {
+    return this.ready && Boolean(this.proc && !this.proc.killed)
+  }
+
   /** Drop the current pipe while keeping active subscriptions so the next call reconnects cleanly (e.g. after sleep/Wi-Fi switch). */
   reset(): void {
     this.teardown('网络变化或系统唤醒，正在重建连接')
@@ -274,6 +278,7 @@ export class HostChannel extends EventEmitter {
                   clearTimeout(handshakeTimer)
                   resolve()
                 }
+                this.emit('ready')
                 this.resubscribeAll()
               } else {
                 this.handleMessage(msg)
@@ -398,15 +403,99 @@ export class HostChannel extends EventEmitter {
 export class HostConnectionPool extends EventEmitter {
   private queryChannels = new Map<string, HostChannel>()
   private liveChannels = new Map<string, HostChannel>()
+  private disposed = false
+  private lastExportCheckAt = 0
+  private cachedLocalExport: { version: string; rates: Record<string, Record<string, unknown>> } | null = null
+  private syncedVersionByHost = new Map<string, string>()
+  private syncingHosts = new Set<string>()
 
   queryChannel(host: string): HostChannel {
     let ch = this.queryChannels.get(host)
     if (!ch) {
       ch = new HostChannel(host, 'query')
       ch.on('history', (ev) => this.emit('history', ev))
+      if (host === 'local') {
+        ch.on('ready', () => {
+          if (this.disposed) return
+          void this.syncLocalPricesToRemote().catch(() => {})
+        })
+      } else {
+        ch.on('ready', () => {
+          if (this.disposed) return
+          this.syncedVersionByHost.delete(host)
+          void this.syncLocalPricesToRemote(host).catch(() => {})
+        })
+      }
       this.queryChannels.set(host, ch)
     }
     return ch
+  }
+
+  async syncLocalPricesToRemote(targetHost?: string, opts?: { forceExport?: boolean }): Promise<void> {
+    if (this.disposed) return
+    if (targetHost !== undefined) {
+      if (targetHost === 'local') return
+      if (!this.queryChannels.get(targetHost)?.isReady()) return
+    }
+    const now = Date.now()
+    if (opts?.forceExport || !this.cachedLocalExport || now - this.lastExportCheckAt >= 15_000) {
+      const localCh = this.queryChannels.get('local')
+      if (!localCh?.isReady()) {
+        if (!this.cachedLocalExport) return
+      } else {
+        this.lastExportCheckAt = now
+        try {
+          const exported = await localCh.call<{
+            version: string
+            rates: Record<string, Record<string, unknown>>
+          }>({ op: 'priceExport' }, 10_000)
+          if (this.disposed) return
+          if (exported && typeof exported.version === 'string' && exported.rates && typeof exported.rates === 'object') {
+            this.cachedLocalExport = exported
+          }
+        } catch {
+          return
+        }
+      }
+    }
+    if (this.disposed) return
+    const payload = this.cachedLocalExport
+    if (!payload || !payload.version) return
+
+    const targets = targetHost
+      ? targetHost !== 'local' && this.queryChannels.get(targetHost)?.isReady()
+        ? [targetHost]
+        : []
+      : [...this.queryChannels.entries()]
+          .filter(([h, ch]) => h !== 'local' && ch.isReady())
+          .map(([h]) => h)
+
+    await Promise.all(
+      targets.map(async (host) => {
+        if (this.disposed) return
+        const ch = this.queryChannels.get(host)
+        if (!ch?.isReady()) return
+        if (this.syncedVersionByHost.get(host) === payload.version) return
+        if (this.syncingHosts.has(host)) return
+        this.syncingHosts.add(host)
+        let needFollowUp = false
+        try {
+          if (this.disposed || !ch.isReady()) return
+          await ch.call({ op: 'priceSyncFallback', rates: payload.rates }, 15_000)
+          this.syncedVersionByHost.set(host, payload.version)
+          if (this.cachedLocalExport && this.cachedLocalExport.version !== payload.version) {
+            needFollowUp = true
+          }
+        } catch {
+          // Best-effort: older remote host or transient disconnect must never block normal operations
+        } finally {
+          this.syncingHosts.delete(host)
+        }
+        if (needFollowUp && !this.disposed && this.queryChannels.get(host)?.isReady()) {
+          void this.syncLocalPricesToRemote(host).catch(() => {})
+        }
+      })
+    )
   }
 
   liveChannel(host: string): HostChannel {
@@ -453,6 +542,9 @@ export class HostConnectionPool extends EventEmitter {
       if (r.ok) online.push(r.host)
     }
     sessions.sort((a, b) => (b.updated || 0) - (a.updated || 0))
+    if (online.some((h) => h !== 'local')) {
+      void this.syncLocalPricesToRemote().catch(() => {})
+    }
     return { sessions, warnings, online }
   }
 
@@ -507,6 +599,7 @@ export class HostConnectionPool extends EventEmitter {
   }
 
   resetRemoteChannels(): void {
+    this.syncedVersionByHost.clear()
     for (const [host, ch] of this.queryChannels.entries()) {
       if (host !== 'local') ch.reset()
     }
@@ -516,6 +609,9 @@ export class HostConnectionPool extends EventEmitter {
   }
 
   shutdownAll(): void {
+    this.disposed = true
+    this.syncedVersionByHost.clear()
+    this.syncingHosts.clear()
     for (const ch of this.queryChannels.values()) ch.shutdown()
     for (const ch of this.liveChannels.values()) ch.shutdown()
     this.queryChannels.clear()

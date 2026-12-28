@@ -11,6 +11,7 @@ import {
   findActiveTurnBlockId,
   parseTeamMessageSource,
   stabilizeStreamingMarkdown,
+  type OptimisticMessage,
   type TranscriptBlock
 } from '@shared/transcript'
 import { useWorkspaceStore } from '../../stores/workspace'
@@ -202,7 +203,7 @@ const UserBubble: React.FC<{
             </div>
           </div>
         )}
-        {shown && (
+        {(shown || Boolean(block.event.at)) && (
           <div
             className={`h-[22px] flex items-center justify-end gap-2 text-[11.5px] transition-opacity ${
               copied ? 'opacity-100' : 'opacity-50 sm:opacity-0 sm:group-hover/user:opacity-100'
@@ -210,15 +211,17 @@ const UserBubble: React.FC<{
             style={{ color: 'var(--text-3)' }}
           >
             {block.event.at && <span>{relativeStamp(block.event.at)}</span>}
-            <button
-              onClick={copyUserText}
-              title="复制消息内容"
-              className="inline-flex items-center gap-1 px-1.5 h-[22px] rounded-[5px] hover:bg-[var(--hover)]"
-              style={{ color: copied ? 'var(--ok)' : 'var(--text-2)' }}
-            >
-              {copied ? <Check size={11} /> : <Copy size={11} />}
-              <span>{copied ? '已复制' : '复制'}</span>
-            </button>
+            {shown && (
+              <button
+                onClick={copyUserText}
+                title="复制消息内容"
+                className="inline-flex items-center gap-1 px-1.5 h-[22px] rounded-[5px] hover:bg-[var(--hover)]"
+                style={{ color: copied ? 'var(--ok)' : 'var(--text-2)' }}
+              >
+                {copied ? <Check size={11} /> : <Copy size={11} />}
+                <span>{copied ? '已复制' : '复制'}</span>
+              </button>
+            )}
           </div>
         )}
         {block.attachments.length > 0 && (
@@ -314,7 +317,7 @@ export interface TranscriptPanelProps {
   loadingOlder: boolean
   isRunning: boolean
   liveDelta: LiveDelta | null
-  pendingMessages: string[]
+  pendingMessages: OptimisticMessage[]
   findOpen: boolean
   findQuery: string
   onFindOpenChange: (open: boolean) => void
@@ -815,17 +818,46 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
           )}
 
           {/* Optimistic pending user bubbles */}
-          {pendingMessages.map((msg, i) => (
-              <div key={`pending:${i}`} className="flex justify-end items-end gap-2">
-                <AccentSpinner size={11} className="mb-2" />
-                <div
-                  className="max-w-[82%] px-4 py-2.5 rounded-[16px] text-[1em] whitespace-pre-wrap opacity-75"
-                  style={{ background: 'var(--subtle)', color: 'var(--text-2)' }}
-                >
-                  {msg}
+          {pendingMessages.map((msg) => {
+            const imgs = msg.images || []
+            const hasInlineImgData = imgs.some((im) => Boolean(im.data))
+            const fallbackPlaceholder =
+              !msg.text && imgs.length > 0
+                ? imgs.length === 1
+                  ? '[图片]'
+                  : `[图片 ×${imgs.length}]`
+                : ''
+            return (
+              <div key={msg.id} className="flex justify-end items-end gap-2">
+                <AccentSpinner size={11} className="mb-2 shrink-0" />
+                <div className="flex flex-col items-end gap-1.5 max-w-[82%]">
+                  {hasInlineImgData && (
+                    <div className="flex flex-wrap justify-end gap-2">
+                      {imgs
+                        .filter((im) => Boolean(im.data))
+                        .map((im, idx) => (
+                          <img
+                            key={`${msg.id}:img:${idx}`}
+                            src={`data:${im.mediaType || 'image/png'};base64,${im.data}`}
+                            alt={im.name || '图片'}
+                            className="max-w-[220px] max-h-[180px] rounded-[12px] object-cover border opacity-80"
+                            style={{ borderColor: 'var(--border)' }}
+                          />
+                        ))}
+                    </div>
+                  )}
+                  {(msg.text || (!hasInlineImgData && fallbackPlaceholder)) && (
+                    <div
+                      className="px-4 py-2.5 rounded-[16px] text-[1em] whitespace-pre-wrap opacity-75"
+                      style={{ background: 'var(--subtle)', color: 'var(--text-2)' }}
+                    >
+                      {msg.text || fallbackPlaceholder}
+                    </div>
+                  )}
                 </div>
               </div>
-            ))}
+            )
+          })}
 
           {/* Real-time token-by-token streaming preview (full MarkdownView + auto-closed trailing syntax) */}
           {streamingNow && liveDelta && (

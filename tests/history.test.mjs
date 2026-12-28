@@ -586,7 +586,7 @@ test('Antigravity disk transcript merges live media, inserts pure-image steps, c
 
   // Missing pure-image step 2 inserted right before step 3 at index 3, capped to 8 items
   assert.equal(hist.items[3].kind, 'user')
-  assert.equal(hist.items[3].text, '图片附件')
+  assert.equal(hist.items[3].text, '')
   assert.equal(hist.items[3].images.length, 8)
   assert.equal(hist.items[3].images[0].index, 3)
   assert.equal(hist.items[3].images[0].part, 0)
@@ -641,4 +641,456 @@ test('Antigravity disk transcript degrades silently when language_server is unav
     { env: { ...process.env, HOME: home, ANTIGRAVITY_GEMINI_DIR: home, DSH_HOME: home, CODEX_HOME: home, CLAUDE_CONFIG_DIR: home } }
   ))
   assert.deepEqual(hist.items.map(x => [x.kind, x.text.trim()]), [['user', '离线消息'], ['assistant', '离线回复']])
+})
+
+test('pure-image and mixed user messages produce user events with timestamps and exact image indexing across Codex, Claude Code, and DSH', async t => {
+  const { DatabaseSync } = await import('node:sqlite')
+  const home = mkdtempSync(join(tmpdir(), 'harnessdesk-pure-img-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+
+  const pngA = Buffer.from('\x89PNG\r\n\x1a\nIMG_A', 'latin1').toString('base64')
+  const jpgB = Buffer.from('\xff\xd8\xff\xe0IMG_B', 'latin1').toString('base64')
+  const pngC = Buffer.from('\x89PNG\r\n\x1a\nIMG_C', 'latin1').toString('base64')
+
+  const run = req => JSON.parse(execFileSync(
+    process.execPath,
+    ['--no-warnings', worker, Buffer.from(JSON.stringify(req)).toString('base64')],
+    {
+      env: {
+        ...process.env,
+        HOME: home,
+        DSH_HOME: home,
+        CODEX_HOME: home,
+        CLAUDE_CONFIG_DIR: home,
+        ANTIGRAVITY_GEMINI_DIR: home,
+        ONECODE_NO_HISTORY_CACHE: '1'
+      }
+    }
+  ))
+
+  // 1) Codex JSONL: pure single input_image, pure multi input_image, and mixed [image, text, image]
+  const codexRollout = join(home, 'rollout-codex-img.jsonl')
+  const codexId = 'codex-img-session-1'
+  const t1 = '2026-12-28T08:21:32.658Z'
+  const t2 = '2026-12-28T08:22:00.000Z'
+  const t3 = '2026-12-28T08:23:00.000Z'
+  const codexLines = [
+    {
+      timestamp: t1,
+      type: 'response_item',
+      payload: {
+        type: 'message',
+        role: 'user',
+        content: [{ type: 'input_image', image_url: `data:image/png;base64,${pngA}` }]
+      }
+    },
+    {
+      timestamp: '2026-12-28T08:21:35.000Z',
+      type: 'response_item',
+      payload: {
+        type: 'message',
+        role: 'assistant',
+        content: [{ type: 'output_text', text: '收到纯图' }]
+      }
+    },
+    {
+      timestamp: t2,
+      type: 'response_item',
+      payload: {
+        type: 'message',
+        role: 'user',
+        content: [
+          { type: 'input_image', image_url: `data:image/png;base64,${pngA}` },
+          { type: 'input_text', text: '对比这两张图' },
+          { type: 'input_image', image_url: `data:image/jpeg;base64,${jpgB}` }
+        ]
+      }
+    },
+    {
+      timestamp: t3,
+      type: 'response_item',
+      payload: {
+        type: 'message',
+        role: 'user',
+        content: [
+          { type: 'input_text', text: '<environment_context>\n<cwd>/repo</cwd>\n</environment_context>' },
+          { type: 'input_image', image_url: `data:image/png;base64,${pngC}` }
+        ]
+      }
+    }
+  ]
+  writeFileSync(codexRollout, codexLines.map(r => JSON.stringify(r)).join('\n') + '\n')
+  const stateDb = new DatabaseSync(join(home, 'state_5.sqlite'))
+  stateDb.exec('CREATE TABLE threads(id TEXT, title TEXT, cwd TEXT, updated_at INTEGER, rollout_path TEXT, archived INTEGER, source TEXT)')
+  stateDb.prepare('INSERT INTO threads VALUES(?,?,?,?,?,?,?)').run(codexId, 'Codex 纯图测试', '/repo', 1798446180, codexRollout, 0, 'cli')
+  stateDb.close()
+
+  const codexHist = run({ op: 'history', agent: 'Codex', id: codexId })
+  assert.equal(codexHist.items.length, 5)
+  // Event 0: pure image user message with timestamp and empty text
+  assert.equal(codexHist.items[0].kind, 'user')
+  assert.equal(codexHist.items[0].text, '')
+  assert.equal(codexHist.items[0].at, Date.parse(t1))
+  assert.deepEqual(codexHist.items[0].images, [{ name: '图片', index: 0, part: 0 }])
+  assert.deepEqual(run({ op: 'image', agent: 'Codex', id: codexId, index: 0, part: 0 }), {
+    data: pngA,
+    mediaType: 'image/png'
+  })
+
+  // Event 1: assistant reply
+  assert.equal(codexHist.items[1].kind, 'assistant')
+
+  // Event 2: mixed [image, text, image] -> single user event with both images in order, no duplicate attachment
+  assert.equal(codexHist.items[2].kind, 'user')
+  assert.equal(codexHist.items[2].text, '对比这两张图')
+  assert.equal(codexHist.items[2].at, Date.parse(t2))
+  assert.deepEqual(codexHist.items[2].images, [
+    { name: '图片', index: 2, part: 0 },
+    { name: '图片', index: 2, part: 1 }
+  ])
+  assert.deepEqual(run({ op: 'image', agent: 'Codex', id: codexId, index: 2, part: 0 }), {
+    data: pngA,
+    mediaType: 'image/png'
+  })
+  assert.deepEqual(run({ op: 'image', agent: 'Codex', id: codexId, index: 2, part: 1 }), {
+    data: jpgB,
+    mediaType: 'image/jpeg'
+  })
+
+  // Event 3 & 4: environment_context stays context, image gets its own pure-image user event (not attached to context!)
+  assert.equal(codexHist.items[3].kind, 'user')
+  assert.equal(codexHist.items[3].activityType, 'environment')
+  assert.equal(codexHist.items[3].images, undefined)
+  assert.equal(codexHist.items[4].kind, 'user')
+  assert.equal(codexHist.items[4].text, '')
+  assert.equal(codexHist.items[4].at, Date.parse(t3))
+  assert.deepEqual(codexHist.items[4].images, [{ name: '图片', index: 4, part: 0 }])
+  assert.deepEqual(run({ op: 'image', agent: 'Codex', id: codexId, index: 4, part: 0 }), {
+    data: pngC,
+    mediaType: 'image/png'
+  })
+
+  // 2) Codex SQLite: pure localImage resolves bytes from block.path with text: '', missing file falls back to '图片附件'
+  const localPngPath = join(home, 'shot.png')
+  writeFileSync(localPngPath, Buffer.from(pngC, 'base64'))
+  const sqlId = 'codex-sqlite-local-img'
+  const histDb = new DatabaseSync(join(home, 'thread_history_1.sqlite'))
+  histDb.exec('CREATE TABLE thread_turns(thread_id TEXT, turn_id TEXT, duration_ms INTEGER)')
+  histDb.exec('CREATE TABLE thread_items(thread_id TEXT, rollout_ordinal INTEGER, item_type TEXT, item_json TEXT, turn_id TEXT)')
+  histDb.prepare('INSERT INTO thread_items VALUES(?,?,?,?,?)').run(
+    sqlId, 0, 'userMessage', JSON.stringify({ type: 'userMessage', content: [{ type: 'localImage', path: localPngPath }] }), '1'
+  )
+  histDb.prepare('INSERT INTO thread_items VALUES(?,?,?,?,?)').run(
+    sqlId, 1, 'userMessage', JSON.stringify({ type: 'userMessage', content: [{ type: 'localImage', path: join(home, 'missing.png') }] }), '2'
+  )
+  histDb.close()
+  const stateDb2 = new DatabaseSync(join(home, 'state_5.sqlite'))
+  stateDb2.prepare('INSERT INTO threads VALUES(?,?,?,?,?,?,?)').run(sqlId, 'Codex SQLite 纯图', '/repo', 1798446190, '', 0, 'cli')
+  stateDb2.close()
+
+  const sqlHist = run({ op: 'history', agent: 'Codex', id: sqlId })
+  assert.equal(sqlHist.items[0].kind, 'user')
+  assert.equal(sqlHist.items[0].text, '')
+  assert.deepEqual(sqlHist.items[0].images, [{ name: 'shot.png', index: 0, part: 0 }])
+  assert.deepEqual(run({ op: 'image', agent: 'Codex', id: sqlId, index: 0, part: 0 }), {
+    data: pngC,
+    mediaType: 'image/png'
+  })
+  assert.equal(sqlHist.items[1].kind, 'user')
+  assert.equal(sqlHist.items[1].text, '图片附件')
+  assert.equal(sqlHist.items[1].images, undefined)
+
+  // 3) Claude Code: pure base64 image user message
+  const claudeDir = join(home, 'projects', 'demo')
+  mkdirSync(claudeDir, { recursive: true })
+  const claudeId = 'claude-img-1'
+  const claudeTs = '2026-12-28T08:25:00.000Z'
+  writeFileSync(
+    join(claudeDir, `${claudeId}.jsonl`),
+    [
+      {
+        type: 'user',
+        uuid: 'u1',
+        timestamp: claudeTs,
+        cwd: '/repo',
+        message: {
+          role: 'user',
+          content: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: pngA } }]
+        }
+      },
+      {
+        type: 'assistant',
+        uuid: 'a1',
+        timestamp: '2026-12-28T08:25:02.000Z',
+        message: { role: 'assistant', content: [{ type: 'text', text: '看到了' }] }
+      }
+    ].map(r => JSON.stringify(r)).join('\n') + '\n'
+  )
+  const claudeHist = run({ op: 'history', agent: 'Claude Code', id: claudeId })
+  assert.equal(claudeHist.items[0].kind, 'user')
+  assert.equal(claudeHist.items[0].text, '')
+  assert.equal(claudeHist.items[0].at, Date.parse(claudeTs))
+  assert.deepEqual(claudeHist.items[0].images, [{ name: '图片', index: 0, part: 0 }])
+  assert.deepEqual(run({ op: 'image', agent: 'Claude Code', id: claudeId, index: 0, part: 0 }), {
+    data: pngA,
+    mediaType: 'image/png'
+  })
+
+  // 4) DeepSeek Harness: pure image user/message (attachment ref + inline image_url)
+  const dshDir = join(home, 'sessions', 'repo', 'dsh-img-1')
+  mkdirSync(dshDir, { recursive: true })
+  const dshAt = 1798446400000
+  writeFileSync(
+    join(dshDir, 'session.v4.jsonl'),
+    [
+      { type: 'session', id: 'dsh-img-1', cwd: '/repo' },
+      {
+        type: 'user/message',
+        time: dshAt,
+        data: {
+          content: [
+            { type: 'image', attachment: { attachmentId: 'att-42', mediaType: 'image/png', name: 'paste.png' } },
+            { type: 'image', image_url: `data:image/jpeg;base64,${jpgB}` }
+          ]
+        }
+      }
+    ].map(r => JSON.stringify(r)).join('\n') + '\n'
+  )
+  const dshHist = run({ op: 'history', agent: 'DeepSeek Harness', id: 'dsh-img-1' })
+  assert.equal(dshHist.items.length, 1)
+  assert.equal(dshHist.items[0].kind, 'user')
+  assert.equal(dshHist.items[0].text, '')
+  assert.equal(dshHist.items[0].at, dshAt)
+  assert.deepEqual(dshHist.items[0].images, [
+    { name: 'paste.png', nativeId: 'att-42', index: 0, part: 0 },
+    { name: '图片', index: 0, part: 1 }
+  ])
+  assert.deepEqual(run({ op: 'image', agent: 'DeepSeek Harness', id: 'dsh-img-1', index: 0, part: 1 }), {
+    data: jpgB,
+    mediaType: 'image/jpeg'
+  })
+})
+
+test('daemon hot-reloads DSH prices across 3 priority tiers, invalidates checkpoints & revisions, and strictly sanitizes priceExport', async t => {
+  const { spawn } = await import('node:child_process')
+  const home = mkdtempSync(join(tmpdir(), 'harnessdesk-price-hot-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+
+  const sessDir = join(home, 'sessions', 'repo', 'opus-session')
+  mkdirSync(sessDir, { recursive: true })
+  const sessionFile = join(sessDir, 'session.v4.jsonl')
+  const rows = [
+    { type: 'session', id: 'opus-session', cwd: '/repo' },
+    { type: 'request/header', data: { header: { config: { provider: 'anthropic-56', model: 'claude-opus-5-6' } } } },
+    { type: 'user/message', time: 1798440000000, data: { content: 'calculate cost' } },
+    {
+      type: 'assistant/message',
+      time: 1798440005000,
+      data: {
+        turn: 1,
+        step: 1,
+        message: { content: [{ type: 'text', text: 'done' }] },
+        usage: { inputTokens: 100000, outputTokens: 10000, cacheReadTokens: 0, cacheWriteTokens: 0 }
+      }
+    }
+  ]
+  writeFileSync(sessionFile, rows.map(r => JSON.stringify(r)).join('\n') + '\n')
+
+  // Enable history checkpoints (isolated under home via XDG_CACHE_HOME) to verify checkpoint invalidation on price change
+  const proc = spawn(process.execPath, ['--no-warnings', worker, '--daemon'], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    env: {
+      ...process.env,
+      HOME: home,
+      XDG_CACHE_HOME: join(home, 'cache'),
+      DSH_HOME: home,
+      HARNESSDESK_HOME: join(home, 'state'),
+      CODEX_HOME: home,
+      CLAUDE_CONFIG_DIR: home,
+      ANTIGRAVITY_GEMINI_DIR: home
+    }
+  })
+  t.after(() => proc.kill())
+
+  let buf = ''
+  const pending = new Map()
+  let readyResolve
+  const readyP = new Promise(r => { readyResolve = r })
+  proc.stdout.on('data', chunk => {
+    buf += chunk.toString('utf8')
+    let nl = buf.indexOf('\n')
+    while (nl >= 0) {
+      const line = buf.slice(0, nl).trim()
+      buf = buf.slice(nl + 1)
+      if (line) {
+        const msg = JSON.parse(line)
+        if (msg.ready) readyResolve()
+        else if (pending.has(msg.id)) {
+          const { resolve, reject } = pending.get(msg.id)
+          pending.delete(msg.id)
+          if (msg.ok) resolve(msg.value)
+          else reject(new Error(msg.error))
+        }
+      }
+      nl = buf.indexOf('\n')
+    }
+  })
+  await readyP
+
+  let nextId = 1
+  const call = req => new Promise((resolve, reject) => {
+    const id = nextId++
+    pending.set(id, { resolve, reject })
+    proc.stdin.write(JSON.stringify({ id, req }) + '\n')
+  })
+
+  // 1) Baseline: no prices anywhere -> unpriced, writes checkpoint with initial revision
+  const h0 = await call({ op: 'history', agent: 'DeepSeek Harness', id: 'opus-session' })
+  assert.equal(h0.metrics.tokens.unpriced, 1)
+  assert.equal(h0.metrics.tokens.cost, undefined)
+  assert.ok(h0.revision)
+
+  // 2) Tier 3 fallback sync (with extra non-rate secret keys that must be stripped)
+  const sync1 = await call({
+    op: 'priceSyncFallback',
+    rates: {
+      'anthropic-56': {
+        'claude-opus-5-6': {
+          currency: 'CNY',
+          input: 20,
+          output: 100,
+          cacheRead: 1,
+          cacheWrite: 0,
+          cacheWrite5m: 25,
+          cacheWrite1h: 40,
+          apiKey: 'sk-should-be-stripped',
+          secret: 'nope'
+        }
+      }
+    }
+  })
+  assert.equal(sync1.ok, true)
+  assert.equal(sync1.changed, true)
+  assert.equal(sync1.count, 1)
+
+  // Idempotent second sync reports changed: false
+  const sync2 = await call({
+    op: 'priceSyncFallback',
+    rates: {
+      'anthropic-56': {
+        'claude-opus-5-6': {
+          currency: 'CNY',
+          input: 20,
+          output: 100,
+          cacheRead: 1,
+          cacheWrite: 0,
+          cacheWrite5m: 25,
+          cacheWrite1h: 40
+        }
+      }
+    }
+  })
+  assert.equal(sync2.changed, false)
+
+  // Same daemon immediately invalidates checkpoint & sourceRevision and computes Tier 3 cost: (100k*20 + 10k*100)/1e6 = 3.0 CNY
+  const h1 = await call({ op: 'history', agent: 'DeepSeek Harness', id: 'opus-session' })
+  assert.notEqual(h1.revision, h0.revision)
+  assert.equal(h1.metrics.tokens.unpriced, undefined)
+  assert.equal(h1.metrics.tokens.currency, 'CNY')
+  assert.ok(Math.abs(h1.metrics.tokens.cost - 3.0) < 1e-12)
+  assert.ok(Math.abs(h1.metrics.tokens.fees.input - 2.0) < 1e-12)
+  assert.ok(Math.abs(h1.metrics.tokens.fees.output - 1.0) < 1e-12)
+
+  // 3) Tier 2 native cordis.patch.yml overrides Tier 3 fallback on the SAME daemon via mtime hot-reload
+  const profileDir = join(home, 'profiles', process.platform === 'darwin' ? 'desktop' : 'web')
+  mkdirSync(profileDir, { recursive: true })
+  const cordisYaml = [
+    '- id: provider-secret',
+    '  config:',
+    '    apiKey: sk-top-secret-provider-key',
+    '    token: ghp_do_not_export',
+    '- id: ui-chat',
+    '  config:',
+    '    apiKey: sk-should-never-leak',
+    '    modelPricing:',
+    '      currency: CNY',
+    '      secret: should-not-export',
+    '      rates:',
+    '        anthropic-56:',
+    '          claude-opus-5-6:',
+    '            input: 30',
+    '            output: 150',
+    '            cacheRead: 1.5',
+    '            cacheWrite: 0',
+    '            cacheWrite5m: 35',
+    '            cacheWrite1h: 55',
+    '            apiKey: sk-nested-secret',
+    '            secretToken: leaked-if-not-stripped'
+  ].join('\n') + '\n'
+  writeFileSync(join(profileDir, 'cordis.patch.yml'), cordisYaml)
+
+  // Same daemon detects cordis.patch.yml mtime -> cost becomes (100k*30 + 10k*150)/1e6 = 4.5 CNY
+  const h2 = await call({ op: 'history', agent: 'DeepSeek Harness', id: 'opus-session' })
+  assert.notEqual(h2.revision, h1.revision)
+  assert.equal(h2.metrics.tokens.unpriced, undefined)
+  assert.ok(Math.abs(h2.metrics.tokens.cost - 4.5) < 1e-12)
+
+  // priceExport strictly strips apiKey / token / secret / secretToken from cordis.patch.yml
+  const exported = await call({ op: 'priceExport' })
+  assert.ok(exported.version)
+  const exportedStr = JSON.stringify(exported)
+  assert.equal(exportedStr.includes('sk-top-secret'), false)
+  assert.equal(exportedStr.includes('sk-should-never-leak'), false)
+  assert.equal(exportedStr.includes('sk-nested-secret'), false)
+  assert.equal(exportedStr.includes('ghp_do_not_export'), false)
+  assert.equal(exportedStr.includes('secretToken'), false)
+  assert.equal(exportedStr.includes('apiKey'), false)
+  assert.deepEqual(exported.rates['anthropic-56']['claude-opus-5-6'], {
+    currency: 'CNY',
+    input: 30,
+    output: 150,
+    cacheRead: 1.5,
+    cacheWrite: 0,
+    cacheWrite5m: 35,
+    cacheWrite1h: 55
+  })
+
+  // 4) Tier 1 manual priceSave immediately overrides Tier 2 & Tier 3 on the SAME daemon
+  await call({
+    op: 'priceSave',
+    provider: 'anthropic-56',
+    model: 'claude-opus-5-6',
+    price: { currency: 'CNY', input: 50, output: 200, cacheRead: 2, cacheWrite: 0 }
+  })
+  // Cost becomes (100k*50 + 10k*200)/1e6 = 7.0 CNY
+  const h3 = await call({ op: 'history', agent: 'DeepSeek Harness', id: 'opus-session' })
+  assert.notEqual(h3.revision, h2.revision)
+  assert.ok(Math.abs(h3.metrics.tokens.cost - 7.0) < 1e-12)
+
+  // Re-syncing Tier 3 fallback MUST NOT override Tier 1 manual price or Tier 2 native price
+  await call({
+    op: 'priceSyncFallback',
+    rates: {
+      'anthropic-56': {
+        'claude-opus-5-6': { currency: 'CNY', input: 1, output: 1, cacheRead: 0, cacheWrite: 0 }
+      }
+    }
+  })
+  const h4 = await call({ op: 'history', agent: 'DeepSeek Harness', id: 'opus-session' })
+  assert.ok(Math.abs(h4.metrics.tokens.cost - 7.0) < 1e-12)
+
+  // priceExport includes Tier 1 override cleanly without leaking internal provider/model keys
+  const exportedAfterSave = await call({ op: 'priceExport' })
+  assert.notEqual(exportedAfterSave.version, exported.version)
+  assert.equal(exportedAfterSave.rates['anthropic-56']['claude-opus-5-6'].input, 50)
+  assert.equal(exportedAfterSave.rates['anthropic-56']['claude-opus-5-6'].provider, undefined)
+  assert.equal(exportedAfterSave.rates['anthropic-56']['claude-opus-5-6'].model, undefined)
+
+  // Prototype-chain keys (`toString`, `valueOf`, `constructor`) must never resolve as prices or pollute exports
+  const protoRead1 = await call({ op: 'priceRead', provider: 'toString', model: 'valueOf' })
+  assert.equal(protoRead1.price, null)
+  const protoRead2 = await call({ op: 'priceRead', provider: 'anthropic-56', model: 'toString' })
+  assert.equal(protoRead2.price, null)
+  assert.equal(Object.hasOwn(exportedAfterSave.rates, 'toString'), false)
+  assert.equal(Object.hasOwn(exportedAfterSave.rates['anthropic-56'], 'valueOf'), false)
 })

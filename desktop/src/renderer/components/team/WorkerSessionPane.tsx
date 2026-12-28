@@ -1,7 +1,11 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { Bot } from 'lucide-react'
 import { canControlSession, sessionKey, type AgentTeam, type Session } from '@shared/types'
-import { userDisplayText } from '@shared/transcript'
+import {
+  createOptimisticMessage,
+  reconcileOptimisticMessages,
+  type OptimisticMessage
+} from '@shared/transcript'
 import { useWorkspaceStore } from '../../stores/workspace'
 import {
   createSessionRequestGuard,
@@ -54,7 +58,7 @@ export const WorkerSessionPane: React.FC<{
 
   const [loading, setLoading] = useState(false)
   const [ownerError, setOwnerError] = useState('')
-  const [pendingMsgs, setPendingMsgs] = useState<string[]>([])
+  const [pendingMsgs, setPendingMsgs] = useState<OptimisticMessage[]>([])
   const paneRef = useRef<HTMLDivElement>(null)
   const [paneHeight, setPaneHeight] = useState(0)
   const infoGuardRef = useRef<SessionRequestGuard | null>(null)
@@ -89,14 +93,8 @@ export const WorkerSessionPane: React.FC<{
 
   useEffect(() => {
     if (pendingMsgs.length === 0 || !cachedHistory) return
-    const recorded = cachedHistory.items
-      .filter((e) => e.kind === 'user')
-      .slice(-10)
-      .map((e) => userDisplayText(e).trim())
-      .filter(Boolean)
-    if (!recorded.length) return
-    setPendingMsgs((prev) => prev.filter((m) => !recorded.some((r) => r === m.trim() || r.includes(m.trim()))))
-  }, [cachedHistory?.revision, cachedHistory?.items.length, pendingMsgs.length])
+    setPendingMsgs((prev) => reconcileOptimisticMessages(prev, cachedHistory, owner?.queued))
+  }, [cachedHistory?.revision, cachedHistory?.items.length, owner?.queued, pendingMsgs.length])
 
   const loadHistory = useCallback(async () => {
     if (!workerSession || !key) return
@@ -258,8 +256,10 @@ export const WorkerSessionPane: React.FC<{
             }
             beforePaging={false}
             autoFocus={false}
-            onSentOptimistic={(txt, queued) => {
-              if (!queued && txt.trim()) setPendingMsgs((p) => [...p, txt.trim()])
+            onSentOptimistic={(sent, queued) => {
+              if (!queued && (sent.text.trim() || (sent.images && sent.images.length > 0))) {
+                setPendingMsgs((p) => [...p, createOptimisticMessage(sent, cachedHistory, p)])
+              }
             }}
             onRefreshStatus={refreshStatus}
             onRefreshHistory={loadHistory}
