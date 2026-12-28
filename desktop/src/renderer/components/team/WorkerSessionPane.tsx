@@ -59,6 +59,7 @@ export const WorkerSessionPane: React.FC<{
   const [loading, setLoading] = useState(false)
   const [ownerError, setOwnerError] = useState('')
   const [pendingMsgs, setPendingMsgs] = useState<OptimisticMessage[]>([])
+  const [scrollToBottomToken, setScrollToBottomToken] = useState(0)
   const paneRef = useRef<HTMLDivElement>(null)
   const [paneHeight, setPaneHeight] = useState(0)
   const infoGuardRef = useRef<SessionRequestGuard | null>(null)
@@ -88,6 +89,7 @@ export const WorkerSessionPane: React.FC<{
 
   useEffect(() => {
     setPendingMsgs([])
+    setScrollToBottomToken(0)
     setOwnerError('')
   }, [key])
 
@@ -235,6 +237,7 @@ export const WorkerSessionPane: React.FC<{
             loadingOlder={false}
             liveDelta={delta}
             pendingMessages={pendingMsgs}
+            scrollToBottomToken={scrollToBottomToken}
             isRunning={Boolean(owner?.running)}
             findOpen={false}
             findQuery=""
@@ -257,10 +260,12 @@ export const WorkerSessionPane: React.FC<{
             beforePaging={false}
             autoFocus={false}
             onSentOptimistic={(sent, queued) => {
+              setScrollToBottomToken((n) => n + 1)
               if (!queued && (sent.text.trim() || (sent.images && sent.images.length > 0))) {
                 setPendingMsgs((p) => [...p, createOptimisticMessage(sent, cachedHistory, p)])
               }
             }}
+            onScrollToBottom={() => setScrollToBottomToken((n) => n + 1)}
             onRefreshStatus={refreshStatus}
             onRefreshHistory={loadHistory}
             onRefreshInfo={refreshInfo}

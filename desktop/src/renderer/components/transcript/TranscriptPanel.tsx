@@ -19,6 +19,12 @@ import { AccentSpinner, AgentMark } from '../AgentMark'
 import { MarkdownView, type MarkdownCallbacks } from '../markdown/MarkdownView'
 import { ActivityBlockView } from './ActivityBlock'
 import { TurnNavigatorRail } from './TurnNavigatorRail'
+import {
+  PROGRAMMATIC_SCROLL_LOCK_MS,
+  resolveFollowingOnScroll,
+  shouldPinOnContentResize,
+  shouldUseSmoothScrollToBottom
+} from './transcriptScrollLogic'
 
 function hasMarkdownSyntax(s: string): boolean {
   if (s.includes('```') || s.includes('**') || s.includes('](')) return true
@@ -318,6 +324,7 @@ export interface TranscriptPanelProps {
   isRunning: boolean
   liveDelta: LiveDelta | null
   pendingMessages: OptimisticMessage[]
+  scrollToBottomToken?: number
   findOpen: boolean
   findQuery: string
   onFindOpenChange: (open: boolean) => void
@@ -369,6 +376,7 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
   isRunning,
   liveDelta,
   pendingMessages,
+  scrollToBottomToken = 0,
   findOpen,
   findQuery,
   onFindOpenChange,
@@ -381,8 +389,10 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
   const openFilePreview = useWorkspaceStore((s) => s.openFilePreview)
 
   const scrollRef = useRef<HTMLDivElement>(null)
+  const contentRef = useRef<HTMLDivElement>(null)
   const findInputRef = useRef<HTMLInputElement>(null)
   const [following, setFollowing] = useState(true)
+  const followingRef = useRef(true)
   const [lightbox, setLightbox] = useState<{ src: string; alt: string } | null>(null)
   const [lightboxCopied, setLightboxCopied] = useState(false)
   const [hitIdx, setHitIdx] = useState(0)
@@ -395,11 +405,19 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
   const prevStartRef = useRef<number | null>(null)
   const prependAnchorRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null)
 
-  // rAF-throttled active user turn tracking + jump lock / pulse cleanup
+  // rAF-throttled active user turn tracking + jump lock / pulse cleanup + programmatic scroll-to-bottom settle
   const scrollRafRef = useRef<number | null>(null)
   const jumpLockUntilRef = useRef(0)
   const jumpScrollEndCleanupRef = useRef<(() => void) | null>(null)
   const jumpHighlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const programmaticLockUntilRef = useRef(0)
+  const bottomScrollCleanupRef = useRef<(() => void) | null>(null)
+  const lastHandledScrollTokenRef = useRef(scrollToBottomToken)
+
+  const updateFollowing = useCallback((next: boolean): void => {
+    followingRef.current = next
+    setFollowing((prev) => (prev === next ? prev : next))
+  }, [])
 
   const events = history?.items || []
   const start = history?.start || 0
@@ -421,6 +439,10 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
       if (jumpHighlightTimerRef.current) {
         clearTimeout(jumpHighlightTimerRef.current)
         jumpHighlightTimerRef.current = null
+      }
+      if (bottomScrollCleanupRef.current) {
+        bottomScrollCleanupRef.current()
+        bottomScrollCleanupRef.current = null
       }
     }
   }, [])
@@ -508,11 +530,107 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
     if (el) el.scrollIntoView({ block: 'center', behavior: 'smooth' })
   }, [hitIdx, matchBlockIds])
 
-  const scrollToBottom = (smooth = false): void => {
+  const scrollToBottom = useCallback((smooth = false): void => {
     const el = scrollRef.current
     if (!el) return
     el.scrollTo({ top: el.scrollHeight, behavior: smooth ? 'smooth' : 'auto' })
-  }
+  }, [])
+
+  const forceScrollToBottom = useCallback((): void => {
+    if (bottomScrollCleanupRef.current) {
+      bottomScrollCleanupRef.current()
+      bottomScrollCleanupRef.current = null
+    }
+    if (jumpScrollEndCleanupRef.current) {
+      jumpScrollEndCleanupRef.current()
+      jumpScrollEndCleanupRef.current = null
+    }
+    jumpLockUntilRef.current = 0
+    setJumpHighlightId(null)
+    updateFollowing(true)
+    programmaticLockUntilRef.current = Date.now() + PROGRAMMATIC_SCROLL_LOCK_MS
+
+    let cancelled = false
+    let raf1: number | null = null
+    let raf2: number | null = null
+    let settleTimer: ReturnType<typeof setTimeout> | null = null
+    const el = scrollRef.current
+
+    const onScrollEnd = (): void => {
+      if (cancelled) return
+      if (followingRef.current && scrollRef.current) {
+        scrollRef.current.scrollTop = scrollRef.current.scrollHeight
+      }
+    }
+
+    if (el && 'onscrollend' in window) {
+      el.addEventListener('scrollend', onScrollEnd, { once: true })
+    }
+
+    raf1 = requestAnimationFrame(() => {
+      raf1 = null
+      if (cancelled || !followingRef.current) return
+      const cur = scrollRef.current
+      if (!cur) return
+      const useSmooth = shouldUseSmoothScrollToBottom({
+        scrollHeight: cur.scrollHeight,
+        scrollTop: cur.scrollTop,
+        clientHeight: cur.clientHeight
+      })
+      scrollToBottom(useSmooth)
+      raf2 = requestAnimationFrame(() => {
+        raf2 = null
+        if (cancelled || !followingRef.current || useSmooth) return
+        scrollToBottom(false)
+      })
+    })
+
+    // Final settle pass after smooth glide / image decode / composer collapse finishes
+    settleTimer = setTimeout(() => {
+      settleTimer = null
+      if (cancelled) return
+      if (followingRef.current && scrollRef.current && Date.now() <= programmaticLockUntilRef.current + 120) {
+        scrollRef.current.scrollTop = scrollRef.current.scrollHeight
+      }
+    }, 420)
+
+    bottomScrollCleanupRef.current = () => {
+      cancelled = true
+      if (raf1 !== null) cancelAnimationFrame(raf1)
+      if (raf2 !== null) cancelAnimationFrame(raf2)
+      if (settleTimer !== null) clearTimeout(settleTimer)
+      if (el && 'onscrollend' in window) {
+        el.removeEventListener('scrollend', onScrollEnd)
+      }
+    }
+  }, [scrollToBottom, updateFollowing])
+
+  // Triggered whenever the user actively sends a message in THIS transcript pane
+  useEffect(() => {
+    if (scrollToBottomToken === lastHandledScrollTokenRef.current) return
+    lastHandledScrollTokenRef.current = scrollToBottomToken
+    if (scrollToBottomToken > 0) {
+      forceScrollToBottom()
+    }
+  }, [scrollToBottomToken, forceScrollToBottom])
+
+  // Keep pinned to bottom when inner content grows (optimistic image decode, async thumbnails, Markdown, LiveStatusBar)
+  useEffect(() => {
+    const content = contentRef.current
+    if (!content || typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(() => {
+      if (
+        shouldPinOnContentResize({
+          following: followingRef.current,
+          hasPrependAnchor: Boolean(prependAnchorRef.current)
+        })
+      ) {
+        scrollToBottom(false)
+      }
+    })
+    ro.observe(content)
+    return () => ro.disconnect()
+  }, [scrollToBottom])
 
   const triggerLoadOlder = (): void => {
     const el = scrollRef.current
@@ -543,11 +661,17 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
     if (following) {
       scrollToBottom(false)
     }
-  }, [blocks.length, liveDelta?.text.length, liveDelta?.reasoning.length, pendingMessages.length, following])
+  }, [blocks.length, liveDelta?.text.length, liveDelta?.reasoning.length, pendingMessages.length, isRunning, following, scrollToBottom])
 
   // Initial scroll to bottom when switching sessions (arm upward auto-load only after landing at bottom)
   useEffect(() => {
-    setFollowing(true)
+    if (bottomScrollCleanupRef.current) {
+      bottomScrollCleanupRef.current()
+      bottomScrollCleanupRef.current = null
+    }
+    programmaticLockUntilRef.current = 0
+    lastHandledScrollTokenRef.current = scrollToBottomToken
+    updateFollowing(true)
     setJumpHighlightId(null)
     setActiveTurnId(null)
     jumpLockUntilRef.current = 0
@@ -671,13 +795,29 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
       <div className="flex-1 min-h-0 relative flex flex-col">
         <div
           ref={scrollRef}
+          onWheel={() => {
+            programmaticLockUntilRef.current = 0
+          }}
+          onTouchStart={() => {
+            programmaticLockUntilRef.current = 0
+          }}
           onScroll={(e) => {
             const el = e.currentTarget
-            const dist = el.scrollHeight - el.scrollTop - el.clientHeight
-            setFollowing(dist < 90)
+            const now = Date.now()
+            const nextFollowing = resolveFollowingOnScroll({
+              metrics: {
+                scrollHeight: el.scrollHeight,
+                scrollTop: el.scrollTop,
+                clientHeight: el.clientHeight
+              },
+              nowMs: now,
+              programmaticLockUntilMs: programmaticLockUntilRef.current
+            })
+            updateFollowing(nextFollowing)
             if (
               readyForAutoLoadRef.current &&
-              Date.now() >= jumpLockUntilRef.current &&
+              now >= jumpLockUntilRef.current &&
+              now >= programmaticLockUntilRef.current &&
               el.scrollTop < 280 &&
               start > 0 &&
               !loadingOlder &&
@@ -697,6 +837,7 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
           }`}
         >
         <div
+          ref={contentRef}
           className="mx-auto space-y-5"
           style={{ maxWidth: wideReading ? 1160 : 780, fontSize: readingSize }}
         >
@@ -840,6 +981,16 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
                             key={`${msg.id}:img:${idx}`}
                             src={`data:${im.mediaType || 'image/png'};base64,${im.data}`}
                             alt={im.name || '图片'}
+                            onLoad={() => {
+                              if (
+                                shouldPinOnContentResize({
+                                  following: followingRef.current,
+                                  hasPrependAnchor: Boolean(prependAnchorRef.current)
+                                })
+                              ) {
+                                scrollToBottom(false)
+                              }
+                            }}
                             className="max-w-[220px] max-h-[180px] rounded-[12px] object-cover border opacity-80"
                             style={{ borderColor: 'var(--border)' }}
                           />
@@ -921,8 +1072,7 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
         {!following && events.length > 0 && (
           <button
             onClick={() => {
-              setFollowing(true)
-              scrollToBottom(true)
+              forceScrollToBottom()
             }}
             className="absolute right-6 bottom-3 z-20 h-[28px] px-3 rounded-full border inline-flex items-center gap-1.5 text-[12px] font-medium backdrop-blur-md"
             style={{

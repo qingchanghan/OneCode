@@ -55,6 +55,7 @@ interface ComposerPanelProps {
   metrics?: SessionMetrics | null
   beforePaging: boolean
   onSentOptimistic: (message: OptimisticMessageInput, queuedToNextTurn: boolean) => void
+  onScrollToBottom?: () => void
   onRefreshStatus: () => Promise<void>
   onRefreshHistory: () => Promise<void>
   onRefreshInfo: () => Promise<void>
@@ -108,6 +109,7 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
   metrics,
   beforePaging,
   onSentOptimistic,
+  onScrollToBottom,
   onRefreshStatus,
   onRefreshHistory,
   onRefreshInfo,
@@ -441,7 +443,10 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
         error: false
       })
       await onRefreshStatus()
-      if (action === 'steer') await onRefreshHistory()
+      if (action === 'steer') {
+        onScrollToBottom?.()
+        await onRefreshHistory()
+      }
     } catch (err) {
       setFeedback({ text: err instanceof Error ? err.message : String(err), error: true })
     }
@@ -466,6 +471,7 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
         setDismissedQIds((prev) => new Set([...prev, batch.callId]))
         setTourQuestion(null)
         setFeedback({ text: '已提交回答', error: false })
+        onScrollToBottom?.()
         await Promise.all([onRefreshStatus(), onRefreshHistory()])
       } else {
         setFeedback({ text: '原生服务未确认回答，请检查会话状态', error: true })

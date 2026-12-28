@@ -142,6 +142,7 @@ const ConversationWorkspace: React.FC<{ session: Session; mobile?: boolean; onBa
   const [loadingOlder, setLoadingOlder] = useState(false)
   const [ownerError, setOwnerError] = useState('')
   const [pendingMsgs, setPendingMsgs] = useState<OptimisticMessage[]>([])
+  const [scrollToBottomToken, setScrollToBottomToken] = useState(0)
   const [findOpen, setFindOpen] = useState(false)
   const [findQuery, setFindQuery] = useState('')
   const [menuOpen, setMenuOpen] = useState(false)
@@ -190,6 +191,7 @@ const ConversationWorkspace: React.FC<{ session: Session; mobile?: boolean; onBa
     loadingOlderRef.current = false
     setLoadingOlder(false)
     setPendingMsgs([])
+    setScrollToBottomToken(0)
     setOwnerError('')
     setMenuOpen(false)
     const jumpQuery = consumePendingFind()
@@ -391,6 +393,7 @@ const ConversationWorkspace: React.FC<{ session: Session; mobile?: boolean; onBa
       if (!res.accepted) throw new Error('原生服务未确认这条评论，请检查会话状态')
       const curHist = useWorkspaceStore.getState().historyCache[key]?.data || null
       setPendingMsgs((prev) => [...prev, createOptimisticMessage({ text: prompt }, curHist, prev)])
+      setScrollToBottomToken((n) => n + 1)
       await Promise.all([refreshStatus(), loadHistory()])
     },
     [session, key, refreshStatus, loadHistory]
@@ -913,6 +916,7 @@ const ConversationWorkspace: React.FC<{ session: Session; mobile?: boolean; onBa
                 isRunning={Boolean(owner?.running)}
                 liveDelta={liveDelta}
                 pendingMessages={pendingMsgs}
+                scrollToBottomToken={scrollToBottomToken}
                 findOpen={findOpen}
                 findQuery={findQuery}
                 onFindOpenChange={setFindOpen}
@@ -937,10 +941,12 @@ const ConversationWorkspace: React.FC<{ session: Session; mobile?: boolean; onBa
                 beforePaging={false}
                 mobile={mobile}
                 onSentOptimistic={(sent, queuedToNextTurn) => {
+                  setScrollToBottomToken((n) => n + 1)
                   if (!queuedToNextTurn && (sent.text.trim() || (sent.images && sent.images.length > 0))) {
                     setPendingMsgs((prev) => [...prev, createOptimisticMessage(sent, cachedHistory, prev)])
                   }
                 }}
+                onScrollToBottom={() => setScrollToBottomToken((n) => n + 1)}
                 onRefreshStatus={refreshStatus}
                 onRefreshHistory={() => loadHistory()}
                 onRefreshInfo={loadInfo}

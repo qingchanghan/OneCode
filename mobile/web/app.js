@@ -12,6 +12,7 @@ const storageKey = 'harnessdesk.pair.v1'
 const textarea = document.querySelector('textarea')
 let token, key, sessions = [], active, hostName = '', owner, pageStart = 0
 let cursor, latestSignature, submitting = false, notification, listBusy = false, loadingPage = false
+let forceFollowNextRefresh = false, forceScrollToLatest = () => {}
 // Unsent text per conversation, persisted so it survives reloads and app restarts.
 const drafts = (() => {
   let saved = {}
@@ -683,7 +684,8 @@ async function refresh(s = active) {
     const data = await rpc({...args,op:'history',before:requested,after:requested===undefined?lastHistory?.revision:undefined})
     if (active!==s || requested!==cursor) return
     const timeline=byId('timeline'), sig=JSON.stringify(data.items)
-    const follow = !latestSignature || timeline.scrollHeight-timeline.scrollTop-timeline.clientHeight<90
+    const follow = forceFollowNextRefresh || !latestSignature || timeline.scrollHeight-timeline.scrollTop-timeline.clientHeight<90
+    if (requested===undefined) forceFollowNextRefresh = false
     if (sig!==latestSignature) {
       byId('events').replaceChildren(...timelineItems(data.items, data.start))
       if(!byId('findbar').hidden && byId('findText').value) byId('findText').dispatchEvent(new Event('input'))
@@ -893,12 +895,13 @@ byId('composer').onsubmit=async e=>{
     if(file===attachments.get(k)) attachments.delete(k)
     if(options) choicesByChat.delete(k)
     if(active===s) byId('photo').value=''
-    if(active===s && textarea.value===text) textarea.value=''
+    if(active===s && textarea.value===text) {textarea.value=''; textarea.style.height=''}
     if(drafts.get(draftKey(s))===text) drafts.delete(draftKey(s))
     if(text.trim()) {
       pendingTexts.push({key:draftKey(s),text,at:Date.now()})
-      if(active===s) {byId('events').append(pendingBubble(text));byId('timeline').scrollTop=byId('timeline').scrollHeight}
+      if(active===s) byId('events').append(pendingBubble(text))
     }
+    if(active===s) forceScrollToLatest()
     if(op!=='send') notice(op==='steer'?'已送达当前轮':'已加入队列')
   } catch(e) {notice(e.message)}
   finally {submitting=false;controls();void refresh()}
@@ -940,7 +943,16 @@ document.addEventListener('visibilitychange',()=>{if(!document.hidden && key){if
   const timeline=byId('timeline')
   let pinned=true
   const jump=node('button','↓','jumpLatest');jump.type='button';jump.hidden=true;jump.setAttribute('aria-label','回到最新')
-  jump.onclick=()=>timeline.scrollTo({top:timeline.scrollHeight,behavior:'smooth'})
+  jump.onclick=()=>{pinned=true;jump.hidden=true;timeline.scrollTo({top:timeline.scrollHeight,behavior:'smooth'})}
+  forceScrollToLatest=()=>{
+    cursor=undefined
+    pinned=true
+    forceFollowNextRefresh=true
+    jump.hidden=true
+    const dist=timeline.scrollHeight-timeline.scrollTop-timeline.clientHeight
+    timeline.scrollTo({top:timeline.scrollHeight,behavior:dist>120?'smooth':'auto'})
+    requestAnimationFrame(()=>{if(pinned && cursor===undefined) timeline.scrollTop=timeline.scrollHeight})
+  }
   byId('chat').append(jump)
   timeline.addEventListener('scroll',()=>{
     pinned=timeline.scrollHeight-timeline.scrollTop-timeline.clientHeight<90

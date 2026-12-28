@@ -32,6 +32,7 @@ struct ThreadView: View {
     @State private var planRevision = 1
     @State private var planMemo = TranscriptPlanMemo()
     @State private var following = true
+    @State private var scrollToBottomToken = 0
     @State private var pending = [String]()
     @State private var loadingOlder = false
     @State private var loadingNewer = false
@@ -152,6 +153,18 @@ struct ThreadView: View {
                 proxy.scrollTo("end", anchor: .bottom)
                 // Lazy rows settle their heights after the first pass; land on the real bottom.
                 Task { try? await Task.sleep(for: .milliseconds(120)); if !isPrepending { proxy.scrollTo("end", anchor: .bottom) } }
+            }
+            .onChange(of: scrollToBottomToken) { _, _ in
+                guard !isPrepending, before == nil else { return }
+                following = true
+                withAnimation { proxy.scrollTo("end", anchor: .bottom) }
+                Task {
+                    try? await Task.sleep(for: .milliseconds(140))
+                    if !isPrepending && before == nil {
+                        following = true
+                        proxy.scrollTo("end", anchor: .bottom)
+                    }
+                }
             }
             .scrollDismissesKeyboard(.interactively)
             .onChange(of: findText) { _, _ in hitIndex = max(0, hits.count - 1); jumpTo(proxy) }
@@ -789,11 +802,13 @@ struct ThreadView: View {
                 if draft == text { draft = "" }; photo = nil; picked = nil
                 if command.options != nil { modelID = ""; effort = ""; tier = "" }
                 delivery = op == "send" ? nil : Delivery(text: op == "steer" ? "已送达当前轮" : "已加入队列", error: false)
+                before = nil
                 following = true
                 if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     pending.append(text)
                     Task { try? await Task.sleep(for: .seconds(120)); pending.removeAll { $0 == text } }
                 }
+                scrollToBottomToken += 1
             } catch {
                 delivery = Delivery(text: error.localizedDescription + "。请先核对聊天记录，再决定是否重发。", error: true)
             }
