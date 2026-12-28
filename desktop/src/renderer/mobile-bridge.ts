@@ -146,6 +146,7 @@ if (!window.onecode && window.webkit?.messageHandlers?.onecode) {
     createTeam: (input) => invoke('team:create', input),
     addTeamMember: (p) => invoke('team:addMember', p),
     updateTeamMemberRole: (p) => invoke('team:updateMember', p),
+    updateTeamConfig: (p) => invoke('team:updateConfig', p),
     removeTeamMember: (p) => invoke('team:removeMember', p),
     pauseTeam: (p) => invoke('team:pause', p),
     resumeTeam: (p) => invoke('team:resume', p),

@@ -9,7 +9,8 @@ import type {
   PriceSpec,
   Session,
   TeamCreateInput,
-  TeamExtendTurnsInput
+  TeamExtendTurnsInput,
+  TeamUpdateConfigInput
 } from '@shared/types'
 import { HostConnectionPool } from './host-pool'
 import { HtmlPreviewServer } from './html-preview-server'
@@ -149,6 +150,7 @@ export function registerIpcHandlers(
       return updated
     }
   )
+  ipcMain.handle('team:updateConfig', (_e, p: TeamUpdateConfigInput) => teams.updateConfig(p))
   ipcMain.handle('team:removeMember', async (_e, p: { host: string; teamId: string; sessionKey: string }) => {
     const updated = await teams.removeMember(p.host, p.teamId, p.sessionKey)
     void syncTeamsToWatcher().catch(() => {})

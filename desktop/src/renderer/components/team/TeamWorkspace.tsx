@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
-import { Columns2, Infinity as InfinityIcon, Play, Plus, RefreshCw, Square, X } from 'lucide-react'
+import { AlertTriangle, Columns2, Infinity as InfinityIcon, Play, Plus, RefreshCw, Settings, Square, X } from 'lucide-react'
 import { machineLabel, sessionKey, type AgentTeam, type TeamNode } from '@shared/types'
 import { shortTitle } from '@shared/format'
 import { useWorkspaceStore } from '../../stores/workspace'
@@ -9,11 +9,28 @@ import {
   getTeamAncestorChain,
   isTeamTurnsExhausted
 } from '../../lib/teamTreeLayout'
+import {
+  EMPTY_TEAM_MODEL_SELECTION,
+  buildAddWorkerAllowSyncPayload,
+  canExtendTeamNodes,
+  formatTeamNodesBudget,
+  isTeamNodesFull,
+  modelSelectionFromOptions,
+  orderWorkerAgentChoices,
+  resolveExplicitModelOptions,
+  type TeamModelSelection
+} from '../../lib/teamConfigLogic'
 import { MobileTeamTopologyBar, TeamTopologyHeader } from './TeamTopologyGraph'
+import { TeamModelPickers, TeamSettingsModal, useHostAgentCatalogs } from './TeamSettingsModal'
 
-const DEFAULT_WORKER_AGENTS = ['Codex', 'DeepSeek Harness', 'Antigravity', 'Claude Code'] as const
-
-type ControlBarAction = 'stop' | 'resume' | 'extend' | 'unlimited' | 'extendNodes' | 'addWorker'
+type ControlBarAction =
+  | 'stop'
+  | 'resume'
+  | 'extend'
+  | 'unlimited'
+  | 'extendNodes'
+  | 'unlimitedNodes'
+  | 'addWorker'
 type ControlBarNotice = { kind: 'ok' | 'error'; text: string }
 
 function formatActionError(err: unknown, fallback: string): string {
@@ -45,19 +62,27 @@ export const TeamControlBar: React.FC<{
     setActiveWorkerKey
   } = useWorkspaceStore()
   const [busyAction, setBusyAction] = useState<ControlBarAction | null>(null)
+  const [settingsOpen, setSettingsOpen] = useState(false)
   const [addOpen, setAddOpen] = useState(false)
   const [newAlias, setNewAlias] = useState('worker')
   const [newRole, setNewRole] = useState('')
   const [newAgent, setNewAgent] = useState('Codex')
+  const [newWorkerSel, setNewWorkerSel] = useState<TeamModelSelection>(EMPTY_TEAM_MODEL_SELECTION)
+  const [syncAgentToTeam, setSyncAgentToTeam] = useState(true)
   const [bindSid, setBindSid] = useState('')
+  const [addError, setAddError] = useState('')
   const [notice, setNotice] = useState<ControlBarNotice | null>(null)
   const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   const busy = busyAction !== null
   const canUnlimited = canSwitchTeamToUnlimitedTurns(team)
   const turnsExhausted = isTeamTurnsExhausted(team)
+  const canExtendNodes = canExtendTeamNodes(team)
+  const nodesFull = isTeamNodesFull(team)
   const activeCount = team.nodes.filter((n) => runningKeys.has(n.sessionKey)).length
   const maxDepthActual = team.nodes.reduce((m, n) => Math.max(m, n.depth), 0)
+
+  const { catalogs: addCatalogs } = useHostAgentCatalogs(team.host, addOpen)
 
   const showNotice = (kind: 'ok' | 'error', text: string, durationMs?: number): void => {
     if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current)
@@ -77,6 +102,9 @@ export const TeamControlBar: React.FC<{
       noticeTimerRef.current = null
     }
     setNotice(null)
+    setSettingsOpen(false)
+    setAddOpen(false)
+    setAddError('')
   }, [team.id])
 
   useEffect(
@@ -91,11 +119,29 @@ export const TeamControlBar: React.FC<{
     return sessions.filter((s) => s.host === team.host && !memberKeys.has(sessionKey(s))).slice(0, 20)
   }, [sessions, team])
 
-  const workerAgents = useMemo(() => {
-    const allowed = (team.allowedAgents || []).map((a) => a.trim()).filter(Boolean)
-    return allowed.length > 0 ? Array.from(new Set(allowed)) : [...DEFAULT_WORKER_AGENTS]
-  }, [team.allowedAgents])
-  const selectedAgent = workerAgents.includes(newAgent) ? newAgent : workerAgents[0]
+  const orderedAgentChoices = useMemo(
+    () => orderWorkerAgentChoices(team.allowedAgents),
+    [team.allowedAgents]
+  )
+  const selectedAgent = orderedAgentChoices.some((c) => c.agent === newAgent)
+    ? newAgent
+    : orderedAgentChoices[0].agent
+  const selectedAgentEnabled =
+    orderedAgentChoices.find((c) => c.agent === selectedAgent)?.enabled ?? true
+
+  const handleToggleAddOpen = (): void => {
+    setAddOpen((prev) => {
+      const nextOpen = !prev
+      if (nextOpen) {
+        const defaultAg = orderedAgentChoices[0]?.agent || 'Codex'
+        setNewAgent(defaultAg)
+        setNewWorkerSel(modelSelectionFromOptions(team.workerModelDefaults?.[defaultAg]))
+        setSyncAgentToTeam(true)
+        setAddError('')
+      }
+      return nextOpen
+    })
+  }
 
   const handleStop = async (): Promise<void> => {
     if (busy) return
@@ -171,12 +217,48 @@ export const TeamControlBar: React.FC<{
     if (busy || !window.onecode.extendTeamNodes) return
     setBusyAction('extendNodes')
     setNotice(null)
+    setAddError('')
     try {
       const next = await window.onecode.extendTeamNodes({ host: team.host, teamId: team.id, delta: 8 })
       upsertTeam(next)
-      showNotice('ok', `节点上限已扩至 ${next.maxNodes}`, 2500)
+      showNotice(
+        'ok',
+        next.maxNodes == null ? '节点上限已设为无上限' : `节点上限已扩至 ${next.maxNodes}`,
+        2500
+      )
     } catch (err) {
-      showNotice('error', formatActionError(err, '节点扩容失败'))
+      const msg = formatActionError(err, '节点扩容失败')
+      setAddError(msg)
+      showNotice('error', msg)
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const handleUnlimitedNodes = async (): Promise<void> => {
+    if (busy) return
+    if (!window.onecode.updateTeamConfig) {
+      const msg = '当前客户端桥接层暂不支持无限节点配置'
+      setAddError(msg)
+      showNotice('error', msg)
+      return
+    }
+    setBusyAction('unlimitedNodes')
+    setNotice(null)
+    setAddError('')
+    try {
+      const next = await window.onecode.updateTeamConfig({
+        host: team.host,
+        teamId: team.id,
+        unlimitedNodes: true,
+        maxNodes: null
+      })
+      upsertTeam(next)
+      showNotice('ok', '节点上限已设为无上限', 2500)
+    } catch (err) {
+      const msg = formatActionError(err, '设为无限节点失败')
+      setAddError(msg)
+      showNotice('error', msg)
     } finally {
       setBusyAction(null)
     }
@@ -184,11 +266,24 @@ export const TeamControlBar: React.FC<{
 
   const handleAddWorker = async (): Promise<void> => {
     if (busy) return
+    if (nodesFull) {
+      setAddError('当前节点已满，请先点击上方扩容或改为无限节点')
+      return
+    }
     setBusyAction('addWorker')
     setNotice(null)
+    setAddError('')
     try {
       const trimmedRole = newRole.trim() || undefined
-      let member: { alias: string; role?: string; agent: string; project?: string; sessionId?: string }
+      let member: {
+        alias: string
+        role?: string
+        agent: string
+        project?: string
+        sessionId?: string
+        options?: Record<string, string>
+      }
+      let syncedAllowed = false
       if (bindSid) {
         const hit = candidateSessions.find((s) => s.id === bindSid)
         if (!hit) return
@@ -200,11 +295,24 @@ export const TeamControlBar: React.FC<{
           sessionId: hit.id
         }
       } else {
+        const memberOptions = resolveExplicitModelOptions(newWorkerSel, addCatalogs[selectedAgent])
+        const syncPayload = buildAddWorkerAllowSyncPayload(
+          team,
+          selectedAgent,
+          memberOptions,
+          syncAgentToTeam
+        )
+        if (syncPayload && window.onecode.updateTeamConfig) {
+          const syncedTeam = await window.onecode.updateTeamConfig(syncPayload)
+          upsertTeam(syncedTeam)
+          syncedAllowed = true
+        }
         member = {
           alias: newAlias.trim() || selectedAgent,
           role: trimmedRole,
           agent: selectedAgent,
-          project: team.defaultProject
+          project: team.defaultProject,
+          options: memberOptions
         }
       }
       const next = await window.onecode.addTeamMember({
@@ -219,9 +327,13 @@ export const TeamControlBar: React.FC<{
       setAddOpen(false)
       setBindSid('')
       setNewRole('')
+      setAddError('')
+      showNotice('ok', syncedAllowed ? `已启用 ${selectedAgent} 并添加 Worker` : '已添加 Worker', 2500)
       await onRefresh()
     } catch (err) {
-      showNotice('error', formatActionError(err, '添加 Worker 失败'))
+      const msg = formatActionError(err, '添加 Worker 失败')
+      setAddError(msg)
+      showNotice('error', msg)
     } finally {
       setBusyAction(null)
     }
@@ -257,8 +369,16 @@ export const TeamControlBar: React.FC<{
               · {machineLabel(team.host)} 常驻守护
             </span>
           )}
-          <span className="tabular-nums whitespace-nowrap shrink-0" style={{ color: 'var(--text-2)' }}>
-            · <b>{team.nodes.length}/{team.maxNodes}</b> Agents
+          <span
+            className="tabular-nums whitespace-nowrap shrink-0"
+            style={{ color: nodesFull ? 'var(--warn)' : 'var(--text-2)' }}
+            title={
+              team.maxNodes == null
+                ? `当前 ${team.nodes.length} 个节点（节点数无上限）`
+                : `当前 ${team.nodes.length} / ${team.maxNodes} 节点`
+            }
+          >
+            · <b>{formatTeamNodesBudget(team.nodes.length, team.maxNodes)}</b> Agents
             {activeCount > 0 ? ` (${activeCount} 活跃)` : ''}
             {maxDepthActual > 1 ? ` · L${maxDepthActual}` : ''}
           </span>
@@ -335,31 +455,50 @@ export const TeamControlBar: React.FC<{
             </>
           )}
 
-          {team.maxNodes < 64 && (
+          {canExtendNodes && (
             <button
               type="button"
               disabled={busy}
               aria-busy={busyAction === 'extendNodes'}
               onClick={() => void handleExtendNodes()}
-              title={`当前 ${team.nodes.length}/${team.maxNodes} 节点，点击扩容 +8`}
+              title={`当前 ${formatTeamNodesBudget(team.nodes.length, team.maxNodes)} 节点，点击扩容 +8`}
               className="h-6 px-2 rounded-[6px] border text-[11px] font-medium whitespace-nowrap shrink-0 hover:bg-[var(--hover)] disabled:opacity-40"
               style={{
-                borderColor: team.nodes.length >= team.maxNodes ? 'var(--warn)' : 'var(--border-strong)',
-                background: team.nodes.length >= team.maxNodes ? 'rgba(233,163,76,0.16)' : undefined,
-                color: team.nodes.length >= team.maxNodes ? 'var(--warn)' : 'var(--text-1)'
+                borderColor: nodesFull ? 'var(--warn)' : 'var(--border-strong)',
+                background: nodesFull ? 'rgba(233,163,76,0.16)' : undefined,
+                color: nodesFull ? 'var(--warn)' : 'var(--text-1)'
               }}
             >
               {busyAction === 'extendNodes' ? '扩容中…' : '+ 扩容'}
             </button>
           )}
 
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => {
+              setAddOpen(false)
+              setSettingsOpen(true)
+            }}
+            title="热修改团队可用 Harness、默认模型/档位、节点数上限与最大深度"
+            className="h-6 px-2 rounded-[6px] border text-[11px] font-medium inline-flex items-center gap-1 whitespace-nowrap shrink-0 hover:bg-[var(--hover)] disabled:opacity-40"
+            style={{ borderColor: 'var(--border-strong)', color: 'var(--text-1)' }}
+          >
+            <Settings size={11} className="shrink-0" />
+            <span>设置</span>
+          </button>
+
           {!mobile && (
             <button
               type="button"
               disabled={busy}
-              onClick={() => setAddOpen((v) => !v)}
+              onClick={handleToggleAddOpen}
               className="h-6 px-2 rounded-[6px] border text-[11px] font-medium inline-flex items-center gap-1 whitespace-nowrap shrink-0 hover:bg-[var(--hover)] disabled:opacity-40"
-              style={{ borderColor: 'var(--border-strong)', color: 'var(--text-1)' }}
+              style={{
+                borderColor: addOpen ? 'var(--accent)' : 'var(--border-strong)',
+                background: addOpen ? 'var(--accent-soft)' : undefined,
+                color: addOpen ? 'var(--accent)' : 'var(--text-1)'
+              }}
             >
               <Plus size={11} />
               <span>Worker</span>
@@ -436,15 +575,69 @@ export const TeamControlBar: React.FC<{
       {/* Quick inline Add Worker popover */}
       {addOpen && (
         <div
-          className="absolute right-4 top-10 z-40 w-[320px] rounded-[11px] border p-3 space-y-2.5 text-[12px]"
+          className="absolute right-4 top-10 z-40 w-[356px] max-w-[calc(100vw-24px)] rounded-[11px] border p-3 space-y-2.5 text-[12px]"
           style={{ background: 'var(--raised)', borderColor: 'var(--border-strong)', boxShadow: 'var(--shadow-float)' }}
         >
           <div className="flex items-center justify-between font-semibold">
             <span>添加 Worker 到此 Agent Team</span>
-            <button onClick={() => setAddOpen(false)} style={{ color: 'var(--text-3)' }}>
+            <button
+              type="button"
+              onClick={() => setAddOpen(false)}
+              style={{ color: 'var(--text-3)' }}
+            >
               <X size={13} />
             </button>
           </div>
+
+          {nodesFull && (
+            <div
+              className="p-2.5 rounded-[8px] border space-y-2 text-[11.5px]"
+              style={{
+                background: 'rgba(233,163,76,0.12)',
+                borderColor: 'color-mix(in srgb, var(--warn) 55%, transparent)',
+                color: 'var(--warn)'
+              }}
+            >
+              <div className="flex items-start gap-1.5 leading-snug">
+                <AlertTriangle size={13} className="shrink-0 mt-0.5" />
+                <span>
+                  当前节点已满（{formatTeamNodesBudget(team.nodes.length, team.maxNodes)}），需先扩容后才能添加新 Worker。
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5 flex-wrap">
+                {canExtendNodes && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleExtendNodes()}
+                    className="h-6 px-2 rounded-[6px] border text-[11px] font-semibold whitespace-nowrap shrink-0 hover:bg-[var(--hover)] disabled:opacity-50"
+                    style={{
+                      borderColor: 'var(--warn)',
+                      background: 'var(--raised)',
+                      color: 'var(--warn)'
+                    }}
+                  >
+                    {busyAction === 'extendNodes' ? '扩容中…' : '先扩容 +8'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleUnlimitedNodes()}
+                  className="h-6 px-2 rounded-[6px] border text-[11px] font-semibold inline-flex items-center gap-1 whitespace-nowrap shrink-0 hover:bg-[var(--hover)] disabled:opacity-50"
+                  style={{
+                    borderColor: 'color-mix(in srgb, var(--accent) 55%, var(--border-strong))',
+                    background: 'var(--accent-soft)',
+                    color: 'var(--accent)'
+                  }}
+                >
+                  <InfinityIcon size={11.5} />
+                  <span>{busyAction === 'unlimitedNodes' ? '切换中…' : '改为无限节点'}</span>
+                </button>
+              </div>
+            </div>
+          )}
+
           <div className="space-y-1.5">
             <input
               value={newAlias}
@@ -473,23 +666,80 @@ export const TeamControlBar: React.FC<{
                 </option>
               ))}
             </select>
+
             {!bindSid && (
-              <select
-                value={selectedAgent}
-                onChange={(e) => setNewAgent(e.target.value)}
-                className="w-full h-7 px-2 rounded-[6px] border bg-transparent outline-none"
-                style={{ borderColor: 'var(--border-strong)', background: 'var(--subtle)' }}
-              >
-                {workerAgents.map((ag) => (
-                  <option key={ag} value={ag}>
-                    {ag}
-                  </option>
-                ))}
-              </select>
+              <>
+                <select
+                  value={selectedAgent}
+                  onChange={(e) => {
+                    const nextAg = e.target.value
+                    setNewAgent(nextAg)
+                    setNewWorkerSel(modelSelectionFromOptions(team.workerModelDefaults?.[nextAg]))
+                    setSyncAgentToTeam(true)
+                  }}
+                  className="w-full h-7 px-2 rounded-[6px] border bg-transparent outline-none"
+                  style={{ borderColor: 'var(--border-strong)', background: 'var(--subtle)' }}
+                >
+                  {orderedAgentChoices.map(({ agent, enabled }) => (
+                    <option key={agent} value={agent}>
+                      {enabled ? `${agent}（已启用）` : `${agent}（未在团队列表）`}
+                    </option>
+                  ))}
+                </select>
+
+                {addCatalogs[selectedAgent] && addCatalogs[selectedAgent]!.models.length > 0 && (
+                  <div className="pt-0.5 space-y-1">
+                    <div className="text-[10.5px]" style={{ color: 'var(--text-3)' }}>
+                      模型与思考档位（默认带出团队配置）：
+                    </div>
+                    <TeamModelPickers
+                      agent={selectedAgent}
+                      catalog={addCatalogs[selectedAgent] || null}
+                      sel={newWorkerSel}
+                      allowFollowDefault={false}
+                      showPermission={false}
+                      compact
+                      disabled={busy}
+                      onChange={(nextSel) => setNewWorkerSel(nextSel)}
+                    />
+                  </div>
+                )}
+
+                {!selectedAgentEnabled && (
+                  <label
+                    className="flex items-start gap-2 p-2 rounded-[7px] border cursor-pointer text-[11px] leading-snug"
+                    style={{
+                      background: 'color-mix(in srgb, var(--accent-soft) 35%, var(--subtle))',
+                      borderColor: 'color-mix(in srgb, var(--accent) 35%, var(--border))',
+                      color: 'var(--text-1)'
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={syncAgentToTeam}
+                      onChange={(e) => setSyncAgentToTeam(e.target.checked)}
+                      className="mt-0.5 w-3.5 h-3.5 accent-[var(--accent)] shrink-0"
+                    />
+                    <span>同时将该 Harness 加入团队允许列表（允许 Lead/Worker 自主派生）</span>
+                  </label>
+                )}
+              </>
             )}
           </div>
+
+          {addError && (
+            <div
+              role="alert"
+              className="px-2 py-1.5 rounded-[6px] text-[11px]"
+              style={{ background: 'var(--error-soft)', color: 'var(--error)' }}
+            >
+              {addError}
+            </div>
+          )}
+
           <div className="flex justify-end gap-1.5">
             <button
+              type="button"
               onClick={() => setAddOpen(false)}
               className="h-7 px-2.5 rounded-[6px] text-[11.5px]"
               style={{ color: 'var(--text-3)' }}
@@ -497,16 +747,25 @@ export const TeamControlBar: React.FC<{
               取消
             </button>
             <button
-              disabled={busy}
+              type="button"
+              disabled={busy || nodesFull}
+              title={nodesFull ? '请先扩容或改为无限节点' : undefined}
               onClick={() => void handleAddWorker()}
-              className="h-7 px-3 rounded-[6px] text-[11.5px] font-semibold"
+              className="h-7 px-3 rounded-[6px] text-[11.5px] font-semibold disabled:opacity-45"
               style={{ background: 'var(--accent)', color: 'var(--accent-fg)' }}
             >
-              {busy ? '添加中…' : '确认添加'}
+              {busyAction === 'addWorker' ? '添加中…' : '确认添加'}
             </button>
           </div>
         </div>
       )}
+
+      <TeamSettingsModal
+        team={team}
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        onSaved={() => showNotice('ok', '团队设置已更新', 2500)}
+      />
     </div>
   )
 }

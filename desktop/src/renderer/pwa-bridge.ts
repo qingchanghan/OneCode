@@ -880,7 +880,7 @@ export function installPwaBridge(): void {
       const res = await callRelay<{ team?: unknown }>(p.host, {
         op: 'team',
         action: 'addMember',
-        payload: { teamId: p.teamId, ...p.member }
+        payload: { teamId: p.teamId, parentKey: p.parentKey, member: p.member }
       })
       return (res.team || res) as never
     },
@@ -890,6 +890,21 @@ export function installPwaBridge(): void {
         op: 'team',
         action: 'updateMember',
         payload: { teamId: p.teamId, sessionKey: p.sessionKey, role: p.role }
+      })
+      return (res.team || res) as never
+    },
+
+    updateTeamConfig: async (p) => {
+      const payload: Record<string, unknown> = { teamId: p.teamId }
+      if (p.allowedAgents !== undefined) payload.allowedAgents = p.allowedAgents
+      if (p.workerModelDefaults !== undefined) payload.workerModelDefaults = p.workerModelDefaults
+      if (p.unlimitedNodes !== undefined) payload.unlimitedNodes = p.unlimitedNodes
+      if (p.maxNodes !== undefined) payload.maxNodes = p.maxNodes
+      if (p.maxDepth !== undefined) payload.maxDepth = p.maxDepth
+      const res = await callRelay<{ team?: unknown }>(p.host, {
+        op: 'team',
+        action: 'updateConfig',
+        payload
       })
       return (res.team || res) as never
     },

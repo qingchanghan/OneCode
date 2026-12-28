@@ -3401,6 +3401,292 @@ class AgentTeamEngineTest(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_update_config_allowed_agents_unlimited_nodes_strict_spawn_and_add_member_precheck(self):
+        """/admin/updateConfig updates allowedAgents/workerModelDefaults/maxNodes(None|2..256)/maxDepth; spawn rejects disallowed agents; unlimited nodes & add_member precheck work cleanly."""
+        from unittest.mock import patch
+        from aiohttp.test_utils import TestClient, TestServer
+
+        async def run():
+            rt = MockRuntime()
+            eng = self.orch.TeamEngine(
+                rt,
+                "http://127.0.0.1:18477",
+                host_label="test-host",
+                state={"version": 1, "webhooks": [], "teams": {}},
+            )
+            team = await eng.create_team({
+                "title": "Dynamic Config Team",
+                "host": "test-host",
+                "workerMode": "auto",
+                "allowedAgents": ["Antigravity"],
+                "maxTurns": 20,
+                "maxDepth": 2,
+                "maxNodes": 3,
+                "lead": {"agent": "Antigravity", "project": "/tmp/repo"},
+                "task": "Initial task",
+            })
+            raw = eng.state["teams"][team["id"]]
+            lead = raw["nodes"][0]
+            lead_tok = lead["token"]
+
+            # 1. Explicit disallowed agent MUST return agent_not_allowed (NO silent fallback, NO orphan create)
+            creates_before = len([c for c in rt.calls if c.get("op") == "create"])
+            sp_disallowed = await eng.node_spawn(lead_tok, {
+                "alias": "bad-codex",
+                "agent": "Codex",
+                "wait": False,
+            })
+            self.assertFalse(sp_disallowed["ok"])
+            self.assertEqual(sp_disallowed["error"], "agent_not_allowed")
+            self.assertEqual(sp_disallowed["allowedAgents"], ["Antigravity"])
+            self.assertEqual(len([c for c in rt.calls if c.get("op") == "create"]), creates_before)
+
+            # Omitting agent still defaults to allowed[0] ("Antigravity")
+            sp_default = await eng.node_spawn(lead_tok, {
+                "alias": "agy-w1",
+                "brief": "Initial Antigravity work",
+                "wait": False,
+            })
+            self.assertTrue(sp_default["ok"], sp_default)
+            self.assertEqual(sp_default["agent"], "Antigravity")
+
+            app = self.orch.build_web_app(eng, "adm")
+            async with TestClient(TestServer(app)) as client:
+                # 2. updateConfig adds Codex + DeepSeek Harness (with dedup) & sets workerModelDefaults
+                r_cfg1 = await client.post(
+                    "/admin/updateConfig",
+                    headers={"Authorization": "Bearer adm"},
+                    json={
+                        "teamId": team["id"],
+                        "allowedAgents": ["Antigravity", "Codex", "DeepSeek Harness", "Codex"],
+                        "workerModelDefaults": {
+                            "Codex": {"model": "gpt-5.4", "effort": "high", "serviceTier": "   "},
+                            "DeepSeek Harness": {"model": "ds-r1"},
+                        },
+                    },
+                )
+                self.assertEqual(r_cfg1.status, 200)
+                j_cfg1 = await r_cfg1.json()
+                self.assertEqual(j_cfg1["allowedAgents"], ["Antigravity", "Codex", "DeepSeek Harness"])
+                self.assertEqual(
+                    j_cfg1["workerModelDefaults"],
+                    {
+                        "Codex": {"model": "gpt-5.4", "effort": "high"},
+                        "DeepSeek Harness": {"model": "ds-r1"},
+                    },
+                )
+                self.assertEqual(j_cfg1["maxNodes"], 3)
+
+                # node_list immediately surfaces updated allowedAgents
+                nl = await eng.node_list(lead_tok)
+                self.assertEqual(nl["allowedAgents"], ["Antigravity", "Codex", "DeepSeek Harness"])
+                self.assertEqual(nl["maxNodes"], 3)
+                self.assertEqual(nl["remainingNodes"], 1)
+
+                # Follow-up send to briefed worker includes full updated allowedAgents list in 1-line reminder
+                await eng.node_send(lead_tok, {"alias": "agy-w1", "text": "Phase 2 check", "wait": False})
+                follow_txt = [c for c in rt.calls if c.get("op") == "send"][-1]["text"]
+                self.assertIn("可用 Agent: Antigravity, Codex, DeepSeek Harness", follow_txt)
+
+                # Spawn Codex now succeeds and applies workerModelDefaults["Codex"]
+                sp_codex = await eng.node_spawn(lead_tok, {
+                    "alias": "codex-w1",
+                    "agent": "Codex",
+                    "brief": "Implement backend patch",
+                    "wait": False,
+                })
+                self.assertTrue(sp_codex["ok"], sp_codex)
+                self.assertEqual(sp_codex["agent"], "Codex")
+                codex_create = [c for c in rt.calls if c.get("op") == "create" and c.get("agent") == "Codex"][-1]
+                self.assertEqual(codex_create["options"]["model"], "gpt-5.4")
+                self.assertEqual(codex_create["options"]["effort"], "high")
+                self.assertNotIn("serviceTier", codex_create["options"])
+
+                # 3. Now at maxNodes=3 (3/3 full): _add_member_inner MUST reject BEFORE live_call("create") (no orphan!)
+                self.assertEqual(len(raw["nodes"]), 3)
+                creates_before_full = len([c for c in rt.calls if c.get("op") == "create"])
+                r_full = await client.post(
+                    "/admin/addMember",
+                    headers={"Authorization": "Bearer adm"},
+                    json={
+                        "teamId": team["id"],
+                        "parentKey": lead["sessionKey"],
+                        "member": {"alias": "overflow-w", "agent": "Codex", "project": "/tmp/repo"},
+                    },
+                )
+                self.assertEqual(r_full.status, 400)
+                self.assertEqual(len([c for c in rt.calls if c.get("op") == "create"]), creates_before_full)
+
+                # 4. updateConfig(unlimitedNodes=True) -> maxNodes=None, zero NoneType crashes across all paths
+                r_unlim = await client.post(
+                    "/admin/updateConfig",
+                    headers={"Authorization": "Bearer adm"},
+                    json={"teamId": team["id"], "unlimitedNodes": True},
+                )
+                self.assertEqual(r_unlim.status, 200)
+                j_unlim = await r_unlim.json()
+                self.assertIsNone(j_unlim["maxNodes"])
+                self.assertIsNone(self.orch.load_state()["teams"][team["id"]]["maxNodes"])
+
+                nl_unlim = await eng.node_list(lead_tok)
+                self.assertIsNone(nl_unlim["maxNodes"])
+                self.assertIsNone(nl_unlim["remainingNodes"])
+                self.assertTrue(nl_unlim["canSpawn"])
+
+                # Briefing and follow-up reminder render "无上限" cleanly without None arithmetic crash
+                brief_unlim = self.orch.build_agent_briefing(raw, lead, str(self.orch.CLI_PATH), lead["tokenFile"])
+                self.assertIn("无上限", brief_unlim)
+                agy_node = next(n for n in raw["nodes"] if n["alias"] == "agy-w1")
+                rem_unlim = self.orch.build_worker_subspawn_reminder(
+                    raw, agy_node, str(self.orch.CLI_PATH), agy_node["tokenFile"]
+                )
+                self.assertIn("remainingNodes=无上限", rem_unlim)
+                self.assertIn("可用 Agent: Antigravity, Codex, DeepSeek Harness", rem_unlim)
+
+                # extendNodes on unlimited team stays None (idempotent, no crash)
+                r_ext_unlim = await client.post(
+                    "/admin/extendNodes",
+                    headers={"Authorization": "Bearer adm"},
+                    json={"teamId": team["id"], "delta": 8},
+                )
+                self.assertEqual(r_ext_unlim.status, 200)
+                self.assertIsNone((await r_ext_unlim.json())["maxNodes"])
+
+                # Spawning past the old maxNodes=3 succeeds cleanly (nodes 4 and 5)
+                for idx in (4, 5):
+                    sp_extra = await eng.node_spawn(lead_tok, {
+                        "alias": f"extra-w{idx}",
+                        "agent": "DeepSeek Harness",
+                        "wait": False,
+                    })
+                    self.assertTrue(sp_extra["ok"], sp_extra)
+                    self.assertIsNone(sp_extra["maxNodes"])
+                    self.assertIsNone(sp_extra["remainingNodes"])
+                self.assertEqual(len(raw["nodes"]), 5)
+
+                # 5. Finite maxNodes clamping (min = current nodeCount=5, max = 256) + explicit maxNodes=None + maxDepth
+                r_clamp_low = await client.post(
+                    "/admin/updateConfig",
+                    headers={"Authorization": "Bearer adm"},
+                    json={"teamId": team["id"], "maxNodes": 2},
+                )
+                self.assertEqual(r_clamp_low.status, 200)
+                self.assertEqual((await r_clamp_low.json())["maxNodes"], 5)
+
+                r_clamp_high = await client.post(
+                    "/admin/updateConfig",
+                    headers={"Authorization": "Bearer adm"},
+                    json={"teamId": team["id"], "maxNodes": 999},
+                )
+                self.assertEqual(r_clamp_high.status, 200)
+                self.assertEqual((await r_clamp_high.json())["maxNodes"], 256)
+
+                # extendNodes respects new 256 cap (not old 64)
+                r_set_250 = await client.post(
+                    "/admin/updateConfig",
+                    headers={"Authorization": "Bearer adm"},
+                    json={"teamId": team["id"], "maxNodes": 250},
+                )
+                self.assertEqual((await r_set_250.json())["maxNodes"], 250)
+                r_ext_cap = await client.post(
+                    "/admin/extendNodes",
+                    headers={"Authorization": "Bearer adm"},
+                    json={"teamId": team["id"], "delta": 20},
+                )
+                self.assertEqual(r_ext_cap.status, 200)
+                self.assertEqual((await r_ext_cap.json())["maxNodes"], 256)
+
+                # Explicit maxNodes=None also switches to unlimited, and maxDepth updates allowSubspawn
+                r_null = await client.post(
+                    "/admin/updateConfig",
+                    headers={"Authorization": "Bearer adm"},
+                    json={"teamId": team["id"], "maxNodes": None, "maxDepth": 3},
+                )
+                self.assertEqual(r_null.status, 200)
+                j_null = await r_null.json()
+                self.assertIsNone(j_null["maxNodes"])
+                self.assertEqual(j_null["maxDepth"], 3)
+
+                # 6. Invalid inputs return HTTP 400 without mutating existing team config
+                for bad_payload in (
+                    {"teamId": team["id"], "allowedAgents": []},
+                    {"teamId": team["id"], "allowedAgents": ["Codex", "FakeAgent"]},
+                    {"teamId": team["id"], "maxNodes": True},
+                    {"teamId": team["id"], "maxDepth": False},
+                    {"teamId": team["id"], "workerModelDefaults": {"FakeAgent": {"model": "x"}}},
+                ):
+                    r_err = await client.post(
+                        "/admin/updateConfig",
+                        headers={"Authorization": "Bearer adm"},
+                        json=bad_payload,
+                    )
+                    self.assertEqual(r_err.status, 400, bad_payload)
+                self.assertEqual(raw["allowedAgents"], ["Antigravity", "Codex", "DeepSeek Harness"])
+                self.assertIsNone(raw["maxNodes"])
+
+                # 7. Verify updateConfig is in IDEMPOTENT_ADMIN_OPS and works via admin_cli_call
+                self.assertIn("updateConfig", self.orch.IDEMPOTENT_ADMIN_OPS)
+                base_url = str(client.make_url("")).rstrip("/")
+                fake_info = {"pid": os.getpid(), "port": 1, "url": base_url, "adminToken": "adm", "host": "test-host"}
+                loop = asyncio.get_running_loop()
+                with patch.object(self.orch, "ensure_daemon_running", return_value=fake_info):
+                    cli_cfg = await loop.run_in_executor(
+                        None,
+                        self.orch.admin_cli_call,
+                        "updateConfig",
+                        {"teamId": team["id"], "allowedAgents": ["Codex", "Antigravity"], "maxNodes": 128},
+                        "test-host",
+                        0,
+                    )
+                self.assertEqual(cli_cfg["allowedAgents"], ["Codex", "Antigravity"])
+                self.assertEqual(cli_cfg["maxNodes"], 128)
+
+                # 8. P1-1 regression: allowSubspawn=False team updating maxDepth MUST preserve Lead (depth=0) allowSubspawn=True while keeping Worker (depth=1) allowSubspawn=False
+                t_nosub = await eng.create_team({
+                    "title": "No-Subspawn Team",
+                    "host": "test-host",
+                    "workerMode": "manual",
+                    "allowSubspawn": False,
+                    "allowedAgents": ["Codex"],
+                    "maxDepth": 1,
+                    "maxNodes": 8,
+                    "lead": {"agent": "Codex", "project": "/tmp/repo"},
+                    "workers": [{"alias": "nosub-w1", "agent": "Codex", "project": "/tmp/repo"}],
+                })
+                raw_nosub = eng.state["teams"][t_nosub["id"]]
+                nosub_lead = raw_nosub["nodes"][0]
+                nosub_w1 = raw_nosub["nodes"][1]
+                self.assertTrue(nosub_lead["allowSubspawn"])
+                self.assertFalse(nosub_w1["allowSubspawn"])
+
+                r_nosub_cfg = await client.post(
+                    "/admin/updateConfig",
+                    headers={"Authorization": "Bearer adm"},
+                    json={"teamId": t_nosub["id"], "maxDepth": 2},
+                )
+                self.assertEqual(r_nosub_cfg.status, 200)
+                j_nosub = await r_nosub_cfg.json()
+                self.assertEqual(j_nosub["maxDepth"], 2)
+                self.assertTrue(nosub_lead["allowSubspawn"])
+                self.assertFalse(nosub_w1["allowSubspawn"])
+
+                # Lead can still spawn a new Worker; Worker still cannot spawn a Sub-agent
+                sp_nosub_ok = await eng.node_spawn(nosub_lead["token"], {
+                    "alias": "nosub-w2",
+                    "agent": "Codex",
+                    "wait": False,
+                })
+                self.assertTrue(sp_nosub_ok["ok"], sp_nosub_ok)
+                sp_nosub_w_denied = await eng.node_spawn(nosub_w1["token"], {
+                    "alias": "nosub-sub",
+                    "agent": "Codex",
+                    "wait": False,
+                })
+                self.assertFalse(sp_nosub_w_denied["ok"])
+                self.assertEqual(sp_nosub_w_denied["error"], "depth_limit")
+
+        asyncio.run(run())
+
 
 if __name__ == "__main__":
     unittest.main()

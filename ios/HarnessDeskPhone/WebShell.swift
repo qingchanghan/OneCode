@@ -694,7 +694,7 @@ final class MobileWebBridge: NSObject, ObservableObject, WKScriptMessageHandler,
             teamSilentQuestionWorkerKeys = silentQWorkers
             return allTeams
 
-        case "team:create", "team:addMember", "team:removeMember", "team:pause", "team:resume", "team:extend", "team:extendNodes", "team:rename", "team:delete":
+        case "team:create", "team:addMember", "team:updateMember", "team:updateConfig", "team:removeMember", "team:pause", "team:resume", "team:extend", "team:extendNodes", "team:rename", "team:delete":
             let p = args.first as? [String: Any] ?? [:]
             let host = (p["host"] as? String) ?? ""
             let action = String(method.dropFirst("team:".count))

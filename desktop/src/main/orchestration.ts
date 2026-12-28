@@ -4,7 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { app } from 'electron'
-import type { AgentTeam, TeamCreateInput } from '@shared/types'
+import type { AgentTeam, TeamCreateInput, TeamUpdateConfigInput } from '@shared/types'
 import type { SettingsStore } from './settings'
 
 function resolveEngineDir(): string {
@@ -222,6 +222,16 @@ export class TeamManager {
 
   async updateMember(host: string, teamId: string, sessionKey: string, role: string): Promise<AgentTeam> {
     return this.callHostAdmin<AgentTeam>(host, 'updateMember', { teamId, sessionKey, role }, 20_000)
+  }
+
+  async updateConfig(input: TeamUpdateConfigInput): Promise<AgentTeam> {
+    const payload: Record<string, unknown> = { teamId: input.teamId }
+    if (input.allowedAgents !== undefined) payload.allowedAgents = input.allowedAgents
+    if (input.workerModelDefaults !== undefined) payload.workerModelDefaults = input.workerModelDefaults
+    if (input.unlimitedNodes !== undefined) payload.unlimitedNodes = input.unlimitedNodes
+    if (input.maxNodes !== undefined) payload.maxNodes = input.maxNodes
+    if (input.maxDepth !== undefined) payload.maxDepth = input.maxDepth
+    return this.callHostAdmin<AgentTeam>(input.host, 'updateConfig', payload, 20_000)
   }
 
   async removeMember(host: string, teamId: string, sessionKey: string): Promise<AgentTeam> {

@@ -150,6 +150,21 @@ class RequestValidationTest(unittest.TestCase):
                 self.assertEqual(calls[1][0], "extend")
                 self.assertEqual(calls[1][1], {"teamId": "team-1", "unlimitedTurns": True})
 
+                res_cfg = asyncio.run(host.run("1" * 32, {
+                    "op": "team",
+                    "ts": int(time.time()),
+                    "action": "updateConfig",
+                    "payload": {
+                        "teamId": "team-1",
+                        "allowedAgents": ["Codex", "Antigravity"],
+                        "unlimitedNodes": True,
+                    },
+                }))
+                self.assertTrue(res_cfg["ok"])
+                self.assertEqual(calls[2][0], "updateConfig")
+                self.assertEqual(calls[2][1]["allowedAgents"], ["Codex", "Antigravity"])
+                self.assertTrue(calls[2][1]["unlimitedNodes"])
+
                 with self.assertRaises(ValueError):
                     asyncio.run(host.run("e" * 32, {
                         "op": "team",

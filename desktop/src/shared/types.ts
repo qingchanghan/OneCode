@@ -450,6 +450,7 @@ export interface AgentTeam {
   status: 'active' | 'paused' | 'completed' | 'exhausted'
   workerMode: 'auto' | 'manual'
   allowedAgents: string[]
+  workerModelDefaults?: Record<string, Record<string, string>>
   defaultProject?: string
   nodes: TeamNode[]
   dispatches?: TeamDispatch[]
@@ -457,7 +458,7 @@ export interface AgentTeam {
   usedTurns: number
   subagentTurns?: number
   maxDepth: number
-  maxNodes: number
+  maxNodes: number | null
   allowSubspawn: boolean
   questionPolicy: 'parent_first' | 'ask_human'
   completionSummary?: string
@@ -490,7 +491,7 @@ export interface TeamCreateInput {
   task: string
   maxTurns: number | null
   maxDepth: number
-  maxNodes: number
+  maxNodes: number | null
   allowSubspawn: boolean
   questionPolicy: 'parent_first' | 'ask_human'
 }
@@ -500,6 +501,16 @@ export interface TeamExtendTurnsInput {
   teamId: string
   delta?: number
   unlimitedTurns?: boolean
+}
+
+export interface TeamUpdateConfigInput {
+  host: string
+  teamId: string
+  allowedAgents?: string[]
+  workerModelDefaults?: Record<string, Record<string, string>>
+  maxNodes?: number | null
+  unlimitedNodes?: boolean
+  maxDepth?: number
 }
 
 export interface AppSettings {

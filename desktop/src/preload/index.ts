@@ -20,7 +20,8 @@ import type {
   Session,
   SessionIndex,
   TeamCreateInput,
-  TeamExtendTurnsInput
+  TeamExtendTurnsInput,
+  TeamUpdateConfigInput
 } from '@shared/types'
 
 export interface OneCodeAPI {
@@ -123,6 +124,7 @@ export interface OneCodeAPI {
     sessionKey: string
     role: string
   }) => Promise<AgentTeam>
+  updateTeamConfig?: (params: TeamUpdateConfigInput) => Promise<AgentTeam>
   removeTeamMember: (params: { host: string; teamId: string; sessionKey: string }) => Promise<AgentTeam>
   pauseTeam: (params: { host: string; teamId: string }) => Promise<{ team: AgentTeam; interrupted: string[] }>
   resumeTeam: (params: { host: string; teamId: string }) => Promise<AgentTeam>
@@ -202,6 +204,7 @@ const api: OneCodeAPI = {
   createTeam: (input) => ipcRenderer.invoke('team:create', input),
   addTeamMember: (p) => ipcRenderer.invoke('team:addMember', p),
   updateTeamMemberRole: (p) => ipcRenderer.invoke('team:updateMember', p),
+  updateTeamConfig: (p) => ipcRenderer.invoke('team:updateConfig', p),
   removeTeamMember: (p) => ipcRenderer.invoke('team:removeMember', p),
   pauseTeam: (p) => ipcRenderer.invoke('team:pause', p),
   resumeTeam: (p) => ipcRenderer.invoke('team:resume', p),

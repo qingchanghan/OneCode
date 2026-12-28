@@ -1,8 +1,9 @@
 import React, { useEffect, useMemo, useState } from 'react'
-import { Bot, Folder, Gauge, Plus, Sparkles, Trash2, Users, X, Zap } from 'lucide-react'
+import { Bot, Folder, Gauge, Infinity as InfinityIcon, Plus, Sparkles, Trash2, Users, X, Zap } from 'lucide-react'
 import { SUPPORTED_AGENTS, machineLabel, sessionKey, type ModelChoice, type NativeInfo, type Session, type TeamCreateInput } from '@shared/types'
 import { effortLabel, shortTitle } from '@shared/format'
 import { useWorkspaceStore } from '../../stores/workspace'
+import { MAX_FINITE_TEAM_NODES, MIN_FINITE_TEAM_NODES } from '../../lib/teamConfigLogic'
 import { AccentSpinner, AgentMark } from '../AgentMark'
 import { RemoteFolderModal } from '../RemoteFolderModal'
 
@@ -260,7 +261,7 @@ export const NewTeamModal: React.FC<{ onSwitchSingle?: () => void }> = ({ onSwit
   const [maxTurns, setMaxTurns] = useState<number | null>(30)
   const [allowSubspawn, setAllowSubspawn] = useState(true)
   const [maxDepth, setMaxDepth] = useState(2)
-  const [maxNodes, setMaxNodes] = useState(16)
+  const [maxNodes, setMaxNodes] = useState<number | null>(16)
   const [questionPolicy, setQuestionPolicy] = useState<'parent_first' | 'ask_human'>('parent_first')
 
   const [catalogs, setCatalogs] = useState<Record<string, NativeInfo | null>>({})
@@ -900,19 +901,48 @@ export const NewTeamModal: React.FC<{ onSwitchSingle?: () => void }> = ({ onSwit
                     <option value={3}>3 层</option>
                   </select>
                 </label>
-                <label className="inline-flex items-center gap-1 whitespace-nowrap">
+                <div className="inline-flex items-center gap-1 whitespace-nowrap">
                   <span>上限</span>
-                  <input
-                    type="number"
-                    min={2}
-                    max={64}
-                    value={maxNodes}
-                    onChange={(e) => setMaxNodes(Math.max(2, Math.min(64, Number(e.target.value) || 16)))}
-                    className="w-11 px-1 py-0.5 rounded-[5px] border bg-transparent text-center tabular-nums"
-                    style={{ borderColor: 'var(--border-strong)' }}
-                  />
-                  <span>节点</span>
-                </label>
+                  {maxNodes != null ? (
+                    <>
+                      <input
+                        type="number"
+                        min={MIN_FINITE_TEAM_NODES}
+                        max={MAX_FINITE_TEAM_NODES}
+                        value={maxNodes}
+                        onChange={(e) =>
+                          setMaxNodes(
+                            Math.max(
+                              MIN_FINITE_TEAM_NODES,
+                              Math.min(MAX_FINITE_TEAM_NODES, Number(e.target.value) || 16)
+                            )
+                          )
+                        }
+                        className="w-12 px-1 py-0.5 rounded-[5px] border bg-transparent text-center tabular-nums"
+                        style={{ borderColor: 'var(--border-strong)' }}
+                      />
+                      <span>节点</span>
+                    </>
+                  ) : (
+                    <span className="font-semibold" style={{ color: 'var(--accent)' }}>
+                      无上限
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setMaxNodes((prev) => (prev == null ? 16 : null))}
+                    title={maxNodes == null ? '切换回有限节点上限' : '切换为无限节点上限'}
+                    className="ml-0.5 px-1.5 py-0.5 rounded-[5px] border inline-flex items-center gap-0.5 transition-colors"
+                    style={{
+                      background: maxNodes == null ? 'var(--accent-soft)' : 'transparent',
+                      borderColor: maxNodes == null ? 'var(--accent)' : 'var(--border-strong)',
+                      color: maxNodes == null ? 'var(--accent)' : 'var(--text-2)'
+                    }}
+                  >
+                    <InfinityIcon size={10.5} />
+                    <span>{maxNodes == null ? '改有限' : '无限'}</span>
+                  </button>
+                </div>
               </div>
               <div className="flex items-center gap-2 text-[11px]">
                 <span style={{ color: 'var(--text-3)' }}>提问：</span>

@@ -63,12 +63,13 @@ LOCK_FILE = STATE_DIR / "daemon.lock"
 CLI_PATH = Path(os.getenv("ONECODE_ORCH_BIN") or _resolve_cli_path(BASE_DIR))
 DEFAULT_PORT = int(os.getenv("ONECODE_ORCH_PORT") or "18477")
 DEFAULT_ALLOWED_AGENTS = ["Codex", "DeepSeek Harness", "Antigravity", "Claude Code"]
+MAX_FINITE_NODES = 256
 PROTOCOL_VERSION = 2
 ENGINE_HASH_FILES = ("orch.py", "live.py", "host.mjs")
 ACTIVE_DISPATCH_STATUSES = ("submitting", "running", "question", "queued")
 DEDUP_TTL_MS = 24 * 3600 * 1000
 DEDUP_MAX_ENTRIES = 200
-IDEMPOTENT_ADMIN_OPS = frozenset(("list", "pause", "resume", "rename", "delete", "webhooks", "reload", "ensure", "updateMember"))
+IDEMPOTENT_ADMIN_OPS = frozenset(("list", "pause", "resume", "rename", "delete", "webhooks", "reload", "ensure", "updateMember", "updateConfig"))
 ROLE_MAX_CHARS = 120
 INFERRED_ROLE_MAX_CHARS = 36
 UPWARD_MAX_CONSECUTIVE_PER_NODE = 3
@@ -845,6 +846,79 @@ def _max_subagent_turns(team):
     return max(20, int(max_turns) * 2)
 
 
+def _remaining_nodes(team):
+    max_nodes = team.get("maxNodes")
+    if max_nodes is None:
+        return None
+    return max(0, int(max_nodes) - len(team.get("nodes") or []))
+
+
+def _is_node_limit_reached(team):
+    max_nodes = team.get("maxNodes")
+    if max_nodes is None:
+        return False
+    return len(team.get("nodes") or []) >= int(max_nodes)
+
+
+def _sanitize_allowed_agents(raw):
+    if not isinstance(raw, list) or not raw:
+        raise ValueError("allowedAgents 必须为非空列表")
+    supported = set(DEFAULT_ALLOWED_AGENTS)
+    cleaned = []
+    seen = set()
+    for item in raw:
+        if not isinstance(item, str):
+            raise ValueError(f"不支持的 Agent 类型: {item!r}")
+        name = item.strip()
+        if not name or name not in supported:
+            raise ValueError(f"不支持的 Agent: {name or item!r}（仅支持: {', '.join(DEFAULT_ALLOWED_AGENTS)}）")
+        if name not in seen:
+            seen.add(name)
+            cleaned.append(name)
+    if not cleaned:
+        raise ValueError("allowedAgents 必须为非空列表")
+    return cleaned
+
+
+def _sanitize_worker_model_defaults(raw, existing=None):
+    if not isinstance(raw, dict):
+        raise ValueError("workerModelDefaults 必须为对象")
+    supported = set(DEFAULT_ALLOWED_AGENTS)
+    merged = {}
+    if isinstance(existing, dict):
+        for ag, opts in existing.items():
+            if isinstance(ag, str) and ag in supported and isinstance(opts, dict):
+                clean_prev = {
+                    k.strip(): v.strip() if isinstance(v, str) else str(v).strip()
+                    for k, v in opts.items()
+                    if isinstance(k, str) and k.strip() and v is not None and not isinstance(v, (dict, list))
+                    and (v.strip() if isinstance(v, str) else str(v).strip())
+                }
+                if clean_prev:
+                    merged[ag] = clean_prev
+    for ag, opts in raw.items():
+        if not isinstance(ag, str) or ag.strip() not in supported:
+            raise ValueError(f"workerModelDefaults 包含不支持的 Agent: {ag!r}")
+        ag_name = ag.strip()
+        if opts is None:
+            merged.pop(ag_name, None)
+            continue
+        if not isinstance(opts, dict):
+            raise ValueError(f"workerModelDefaults[{ag_name!r}] 必须为对象")
+        cleaned_opts = {}
+        for k, v in opts.items():
+            if not isinstance(k, str) or not k.strip() or v is None or isinstance(v, (dict, list)):
+                continue
+            val = v.strip() if isinstance(v, str) else str(v).strip()
+            if val:
+                cleaned_opts[k.strip()] = val
+        if cleaned_opts:
+            merged[ag_name] = cleaned_opts
+        else:
+            merged.pop(ag_name, None)
+    return merged
+
+
 def _pick_example_agent(team, node):
     allowed = list(team.get("allowedAgents") or DEFAULT_ALLOWED_AGENTS)
     node_agent = (node.get("agent") or "").strip()
@@ -1048,14 +1122,20 @@ def build_worker_subspawn_reminder(team, node, cli_path, token_file):
     depth = node["depth"]
     max_depth = team["maxDepth"]
     nodes = team.get("nodes") or []
-    max_nodes = team["maxNodes"]
-    remaining_nodes = max(0, max_nodes - len(nodes))
-    if remaining_nodes <= 0:
+    max_nodes = team.get("maxNodes")
+    remaining_nodes = _remaining_nodes(team)
+    if remaining_nodes is not None and remaining_nodes <= 0:
         return ""
+    nodes_desc = (
+        f"remainingNodes=无上限(nodeCount={len(nodes)})"
+        if max_nodes is None
+        else f"remainingNodes={remaining_nodes}/{max_nodes}"
+    )
+    allowed_str = ", ".join(team.get("allowedAgents") or DEFAULT_ALLOWED_AGENTS)
     example_agent = _pick_example_agent(team, node)
     cmd = f"{cli_path} --token-file {token_file}"
     return (
-        f"[协作提醒: depth={depth}/{max_depth}, remainingNodes={remaining_nodes}/{max_nodes}，"
+        f"[协作提醒: depth={depth}/{max_depth}, {nodes_desc}, 可用 Agent: {allowed_str}，"
         f"遇 >=2 个独立分支可并行派生 Sub-agent（不扣 Lead 主轮数）: "
         f"`{cmd} spawn --alias <角色> --agent \"{example_agent}\" --brief-file <任务文件或-> --wait`]"
     )
@@ -1067,8 +1147,8 @@ def build_agent_briefing(team, node, cli_path, token_file, user_task=""):
     can_spawn = bool(node.get("allowSubspawn", True)) and depth < max_depth
     nodes = team.get("nodes") or []
     node_count = len(nodes)
-    max_nodes = team["maxNodes"]
-    remaining_nodes = max(0, max_nodes - node_count)
+    max_nodes = team.get("maxNodes")
+    remaining_nodes = _remaining_nodes(team)
     used_turns = int(team.get("usedTurns") or 0)
     max_turns = team.get("maxTurns")
     subagent_turns = int(team.get("subagentTurns") or 0)
@@ -1083,6 +1163,11 @@ def build_agent_briefing(team, node, cli_path, token_file, user_task=""):
     else:
         main_budget_desc = f"{used_turns}/{max_turns} 轮（剩余 {max(0, max_turns - used_turns)} 轮）"
 
+    if max_nodes is None:
+        node_headroom_desc = f"无上限（nodeCount={node_count}, maxNodes=无上限）"
+    else:
+        node_headroom_desc = f"remainingNodes={remaining_nodes}/{max_nodes}（nodeCount={node_count}, maxNodes={max_nodes}）"
+
     depth_extra = f"可再派生 {max_depth - depth} 层" if can_spawn else "不可再派生"
     lines = [
         f"[OneCode Agent Team · 角色: {role_title} ({node['alias']})]",
@@ -1092,7 +1177,7 @@ def build_agent_briefing(team, node, cli_path, token_file, user_task=""):
     if node_role:
         lines.append(f"你的职责: {node_role}")
     lines.extend([
-        f"当前层级: depth={depth}/{max_depth}（{depth_extra}，maxDepth={max_depth}） | 当前节点余量: remainingNodes={remaining_nodes}/{max_nodes}（nodeCount={node_count}, maxNodes={max_nodes}）",
+        f"当前层级: depth={depth}/{max_depth}（{depth_extra}，maxDepth={max_depth}） | 当前节点余量: {node_headroom_desc}",
         f"主轮数预算: {main_budget_desc}",
     ])
     if depth == 0 or can_spawn:
@@ -1369,6 +1454,10 @@ class TeamEngine:
         base = {k: v for k, v in team.items() if k not in hidden}
         return {
             **base,
+            "allowedAgents": list(team.get("allowedAgents") or DEFAULT_ALLOWED_AGENTS),
+            "workerModelDefaults": dict(team.get("workerModelDefaults") or {}),
+            "maxNodes": team.get("maxNodes"),
+            "maxDepth": int(team.get("maxDepth") or 2),
             "subagentTurns": int(team.get("subagentTurns") or 0),
             "upwardMessages": int(team.get("upwardMessages") or 0),
             "pendingUpwardCount": len(team.get("upwardQueue") or []),
@@ -1559,7 +1648,7 @@ class TeamEngine:
             raise ValueError(f"会话 {session_id} 已经在该 Agent Team 中")
         if parent_key and self._has_ancestor(team, parent_key, sk):
             raise ValueError("不能将祖先节点绑定为子节点（禁止成环）")
-        if len(team["nodes"]) >= team["maxNodes"]:
+        if _is_node_limit_reached(team):
             raise ValueError(f"已达整树节点上限（{team['maxNodes']} 个）")
         if depth > team["maxDepth"]:
             raise ValueError(f"超出最大递归层级限制（最大 {team['maxDepth']} 层）")
@@ -1618,11 +1707,21 @@ class TeamEngine:
         if max_turns is not None:
             max_turns = max(1, int(max_turns))
         max_depth = max(1, min(3, int(cfg.get("maxDepth", 2))))
-        max_nodes = max(2, min(64, int(cfg.get("maxNodes", 16))))
+        if cfg.get("unlimitedNodes") is True or ("maxNodes" in cfg and cfg.get("maxNodes") is None):
+            max_nodes = None
+        else:
+            raw_mn = cfg.get("maxNodes", 16)
+            if isinstance(raw_mn, bool) or not isinstance(raw_mn, int):
+                raise ValueError("maxNodes 必须为整数或 null")
+            max_nodes = max(2, min(MAX_FINITE_NODES, raw_mn))
         allow_subspawn = cfg.get("allowSubspawn", True)
         worker_mode = cfg.get("workerMode") or "auto"
-        allowed_agents = list(cfg.get("allowedAgents") or DEFAULT_ALLOWED_AGENTS)
-        worker_model_defaults = cfg.get("workerModelDefaults") or {}
+        allowed_agents = (
+            _sanitize_allowed_agents(cfg["allowedAgents"])
+            if "allowedAgents" in cfg and cfg["allowedAgents"] is not None
+            else list(DEFAULT_ALLOWED_AGENTS)
+        )
+        worker_model_defaults = _sanitize_worker_model_defaults(cfg.get("workerModelDefaults") or {})
         question_policy = cfg.get("questionPolicy") or "parent_first"
         title = (cfg.get("title") or "").strip() or (cfg.get("task") or "Agent Team").strip().splitlines()[0][:48]
 
@@ -1759,14 +1858,40 @@ class TeamEngine:
             parent = next((n for n in team["nodes"] if n["sessionKey"] == parent_key), None)
             if not parent:
                 parent = next((n for n in team["nodes"] if n["sessionKey"] == team["rootKey"]), None)
+            if not parent:
+                raise ValueError("找不到父节点")
             depth = parent["depth"] + 1
-            defaults = dict((team.get("workerModelDefaults") or {}).get(w.get("agent") or "Codex") or {})
-        w_host = w.get("host") or team["host"]
-        w_agent = w.get("agent") or "Codex"
-        w_proj = w.get("project") or team.get("defaultProject") or ""
-        w_alias = w.get("alias") or w_agent
-        w_sid = w.get("sessionId")
-        w_opts = {**defaults, **(w.get("options") or {})}
+            if depth > team["maxDepth"]:
+                raise ValueError(f"超出最大递归层级限制（最大 {team['maxDepth']} 层）")
+            if _is_node_limit_reached(team):
+                raise ValueError(f"已达整树节点上限（{team['maxNodes']} 个）")
+            w_host = w.get("host") or team["host"]
+            w_agent = (w.get("agent") or "Codex").strip() or "Codex"
+            w_proj = w.get("project") or team.get("defaultProject") or ""
+            base_alias = (w.get("alias") or w_agent).strip() or w_agent
+            w_sid = w.get("sessionId")
+            if w_sid:
+                sk_check = session_key(w_host, w_agent, w_sid)
+                if any(n["sessionKey"] == sk_check for n in team["nodes"]):
+                    raise ValueError(f"会话 {w_sid} 已经在该 Agent Team 中")
+                if parent["sessionKey"] and self._has_ancestor(team, parent["sessionKey"], sk_check):
+                    raise ValueError("不能将祖先节点绑定为子节点（禁止成环）")
+            # Pre-resolve unique sibling alias before creating a backend session
+            existing_aliases = {
+                n["alias"].lower() for n in team["nodes"] if n.get("parentKey") == parent["sessionKey"]
+            }
+            w_alias = base_alias
+            alias_idx = 2
+            while w_alias.lower() in existing_aliases:
+                w_alias = f"{base_alias}-{alias_idx}"
+                alias_idx += 1
+            defaults = dict((team.get("workerModelDefaults") or {}).get(w_agent) or {})
+        explicit_opts = {
+            k.strip(): v.strip() if isinstance(v, str) else v
+            for k, v in (w.get("options") or {}).items()
+            if isinstance(k, str) and k.strip() and v is not None and (not isinstance(v, str) or v.strip())
+        }
+        w_opts = {**defaults, **explicit_opts}
         if not w_sid:
             w_create_opts = {**w_opts, "permission": w_opts.get("permission") or "danger-full-access"}
             w_created = await self.runtime.live_call({
@@ -1796,6 +1921,70 @@ class TeamEngine:
             )
             self._persist()
             return self._public_team(team)
+
+    async def update_config(self, team_id, body):
+        if not isinstance(body, dict):
+            raise ValueError("配置参数必须为对象")
+        async with self._write_guard():
+            async with self._lock:
+                team = self.state["teams"].get(team_id)
+                if not team:
+                    raise ValueError("协作树不存在")
+
+                new_allowed = None
+                if "allowedAgents" in body:
+                    new_allowed = _sanitize_allowed_agents(body.get("allowedAgents"))
+
+                new_defaults = None
+                if "workerModelDefaults" in body and body.get("workerModelDefaults") is not None:
+                    new_defaults = _sanitize_worker_model_defaults(
+                        body.get("workerModelDefaults"),
+                        existing=team.get("workerModelDefaults") or {},
+                    )
+
+                has_max_nodes_update = False
+                new_max_nodes = team.get("maxNodes")
+                if body.get("unlimitedNodes") is True:
+                    has_max_nodes_update = True
+                    new_max_nodes = None
+                elif "maxNodes" in body:
+                    raw_mn = body.get("maxNodes")
+                    has_max_nodes_update = True
+                    if raw_mn is None:
+                        new_max_nodes = None
+                    elif isinstance(raw_mn, bool) or not isinstance(raw_mn, int):
+                        raise ValueError("maxNodes 必须为整数或 null")
+                    else:
+                        min_allowed = max(2, len(team.get("nodes") or []))
+                        new_max_nodes = max(min_allowed, min(MAX_FINITE_NODES, raw_mn))
+
+                has_max_depth_update = False
+                new_max_depth = team.get("maxDepth")
+                if "maxDepth" in body and body.get("maxDepth") is not None:
+                    raw_md = body.get("maxDepth")
+                    if isinstance(raw_md, bool) or not isinstance(raw_md, int):
+                        raise ValueError("maxDepth 必须为 1 到 3 的整数")
+                    has_max_depth_update = True
+                    new_max_depth = max(1, min(3, raw_md))
+
+                if new_allowed is not None:
+                    team["allowedAgents"] = new_allowed
+                if new_defaults is not None:
+                    team["workerModelDefaults"] = new_defaults
+                if has_max_nodes_update:
+                    team["maxNodes"] = new_max_nodes
+                if has_max_depth_update:
+                    team["maxDepth"] = new_max_depth
+                    allow_sub = bool(team.get("allowSubspawn", True))
+                    for n in team.get("nodes") or []:
+                        if n.get("nativeSubagent"):
+                            continue
+                        depth_val = int(n.get("depth") or 0)
+                        n["allowSubspawn"] = (depth_val == 0 or allow_sub) and depth_val < new_max_depth
+
+                team["updatedAt"] = now_ms()
+                self._persist()
+                return self._public_team(team)
 
     async def update_member(self, team_id, session_key_val="", *, alias="", role=""):
         async with self._write_guard():
@@ -1927,8 +2116,13 @@ class TeamEngine:
                 team = self.state["teams"].get(team_id)
                 if not team:
                     raise ValueError("协作树不存在")
-                cur = int(team.get("maxNodes") or 16)
-                team["maxNodes"] = max(len(team.get("nodes") or []) + 1, min(64, cur + int(delta)))
+                if team.get("maxNodes") is not None:
+                    step = int(delta)
+                    if step <= 0:
+                        raise ValueError("扩容节点数必须大于 0")
+                    cur = int(team["maxNodes"])
+                    node_len = len(team.get("nodes") or [])
+                    team["maxNodes"] = max(node_len, min(MAX_FINITE_NODES, max(node_len + 1, cur + step)))
                 team["updatedAt"] = now_ms()
                 self._persist()
                 return self._public_team(team)
@@ -2141,8 +2335,8 @@ class TeamEngine:
                 "hasPendingQuestion": bool(pqs),
             })
         node_count = len(team["nodes"])
-        max_nodes = team["maxNodes"]
-        remaining_nodes = max(0, max_nodes - node_count)
+        max_nodes = team.get("maxNodes")
+        remaining_nodes = _remaining_nodes(team)
         subagent_turns = int(team.get("subagentTurns") or 0)
         rem = None if team["maxTurns"] is None else max(0, team["maxTurns"] - team["usedTurns"])
         res = {
@@ -2153,7 +2347,8 @@ class TeamEngine:
             "yourRole": _resolve_node_role(team, node) or "",
             "yourDepth": node["depth"],
             "maxDepth": team["maxDepth"],
-            "canSpawn": bool(node.get("allowSubspawn")) and node["depth"] < team["maxDepth"] and node_count < max_nodes,
+            "canSpawn": bool(node.get("allowSubspawn")) and node["depth"] < team["maxDepth"] and (not _is_node_limit_reached(team)),
+            "allowedAgents": list(team.get("allowedAgents") or DEFAULT_ALLOWED_AGENTS),
             "nodeCount": node_count,
             "maxNodes": max_nodes,
             "remainingNodes": remaining_nodes,
@@ -2336,7 +2531,7 @@ class TeamEngine:
                                 wait_ctx = (team, node, d_rec, timeout_s)
 
                     node_count = len(team["nodes"])
-                    max_nodes = team["maxNodes"]
+                    max_nodes = team.get("maxNodes")
                     recovered = {
                         "ok": True,
                         "alias": recover_child["alias"],
@@ -2348,7 +2543,7 @@ class TeamEngine:
                         "project": recover_child["project"],
                         "nodeCount": node_count,
                         "maxNodes": max_nodes,
-                        "remainingNodes": max(0, max_nodes - node_count),
+                        "remainingNodes": _remaining_nodes(team),
                         "subagentTurns": int(team.get("subagentTurns") or 0),
                         "maxSubagentTurns": _max_subagent_turns(team),
                     }
@@ -2376,7 +2571,7 @@ class TeamEngine:
                         self._persist()
                 if not node.get("allowSubspawn") or node["depth"] >= team["maxDepth"]:
                     return {"ok": False, "error": "depth_limit", "message": f"当前节点无权派生下一级（最大深度 {team['maxDepth']}）"}, None
-                if len(team["nodes"]) >= team["maxNodes"]:
+                if _is_node_limit_reached(team):
                     return {"ok": False, "error": "node_limit", "message": f"已达整树节点上限（{team['maxNodes']}）"}, None
 
                 alias = (body.get("alias") or "").strip()
@@ -2385,8 +2580,18 @@ class TeamEngine:
                 explicit_role = _clean_role(body.get("role") or "")
                 final_role = explicit_role or _infer_role_from_brief(brief, alias=body.get("alias") or "")
                 allowed = list(team.get("allowedAgents") or DEFAULT_ALLOWED_AGENTS)
-                agent = (body.get("agent") or allowed[0]).strip()
-                if agent not in allowed:
+                raw_agent = (body.get("agent") or "").strip()
+                if raw_agent:
+                    if raw_agent not in allowed:
+                        return {
+                            "ok": False,
+                            "error": "agent_not_allowed",
+                            "agent": raw_agent,
+                            "allowedAgents": allowed,
+                            "message": f"Agent `{raw_agent}` 不在当前团队允许列表内（当前允许: {', '.join(allowed)}）。请改选允许的 Agent，或请用户在团队设置中开启该 Agent。",
+                        }, None
+                    agent = raw_agent
+                else:
                     agent = allowed[0]
                 project = (body.get("project") or node.get("project") or team.get("defaultProject") or "").strip()
                 opts = dict((team.get("workerModelDefaults") or {}).get(agent) or {})
@@ -2424,7 +2629,7 @@ class TeamEngine:
                         async with self._lock:
                             if team["status"] == "paused":
                                 return {"ok": False, "error": "paused_by_user", "message": "用户已暂停或中断当前 Agent Team"}, None
-                            if len(team["nodes"]) >= team["maxNodes"]:
+                            if _is_node_limit_reached(team):
                                 return {"ok": False, "error": "node_limit", "message": f"已达整树节点上限（{team['maxNodes']}）"}, None
                             budget_err = self._check_turn_budget(team, child_depth)
                             if budget_err:
@@ -2635,7 +2840,7 @@ class TeamEngine:
                             initial_send["replyError"] = reply_err
 
                 node_count = len(team["nodes"])
-                max_nodes = team["maxNodes"]
+                max_nodes = team.get("maxNodes")
                 res = {
                     "ok": True,
                     "alias": child["alias"],
@@ -2647,7 +2852,7 @@ class TeamEngine:
                     "project": child["project"],
                     "nodeCount": node_count,
                     "maxNodes": max_nodes,
-                    "remainingNodes": max(0, max_nodes - node_count),
+                    "remainingNodes": _remaining_nodes(team),
                     "subagentTurns": int(team.get("subagentTurns") or 0),
                     "maxSubagentTurns": _max_subagent_turns(team),
                 }
@@ -3814,6 +4019,10 @@ def build_web_app(engine, admin_token, on_reload=None, port=None):
             alias=b.get("alias") or "",
             role=b.get("role") if "role" in b else "",
         ))
+    async def admin_update_config(r):
+        check_admin(r)
+        b = await read_json(r)
+        return await wrap(engine.update_config(b["teamId"], b))
     async def admin_remove(r): check_admin(r); b = await read_json(r); return await wrap(engine.remove_member(b["teamId"], b["sessionKey"]))
     async def admin_pause(r): check_admin(r); b = await read_json(r); return await wrap(engine.pause_team(b["teamId"]))
     async def admin_resume(r): check_admin(r); b = await read_json(r); return await wrap(engine.resume_team(b["teamId"]))
@@ -3857,6 +4066,7 @@ def build_web_app(engine, admin_token, on_reload=None, port=None):
     app.router.add_post("/admin/create", admin_create)
     app.router.add_post("/admin/addMember", admin_add)
     app.router.add_post("/admin/updateMember", admin_update_member)
+    app.router.add_post("/admin/updateConfig", admin_update_config)
     app.router.add_post("/admin/removeMember", admin_remove)
     app.router.add_post("/admin/pause", admin_pause)
     app.router.add_post("/admin/resume", admin_resume)
@@ -4224,7 +4434,7 @@ def main():
     ap.add_argument("--daemon", action="store_true", help="Run persistent HTTP daemon on 127.0.0.1")
     ap.add_argument("--host-label", default="local")
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
-    ap.add_argument("--admin", default="", help="Admin op: ensure|reload|list|create|addMember|updateMember|removeMember|pause|resume|extend|extendNodes|rename|delete|webhooks")
+    ap.add_argument("--admin", default="", help="Admin op: ensure|reload|list|create|addMember|updateMember|updateConfig|removeMember|pause|resume|extend|extendNodes|rename|delete|webhooks")
     ap.add_argument("--force", action="store_true", help="Force reload even if a legacy v1 daemon has active dispatches")
     ap.add_argument("--drain-timeout", type=float, default=None, help="Optional drain timeout in seconds for --admin reload")
     args = ap.parse_args()
