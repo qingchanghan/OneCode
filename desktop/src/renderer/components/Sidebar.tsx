@@ -53,6 +53,11 @@ import { useWorkspaceStore } from '../stores/workspace'
 import { openNativePairing, triggerHaptic } from '../mobile-bridge'
 import { AccentSpinner, AgentMark } from './AgentMark'
 import { QuotaPopover, lowestQuotaRemaining } from './QuotaPopover'
+import {
+  makeTeamExpandKey,
+  makeTeamNodeExpandKey,
+  sortAgentTeams
+} from './sidebarLogic'
 
 interface SidebarProps {
   searchInputRef: React.RefObject<HTMLInputElement | null>
@@ -82,6 +87,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef, mobile = false
     runningKeys,
     pendingQuestionKeys,
     teams,
+    expandedTeamNodes,
     activeWorkerKey,
     drafts,
     draftImages,
@@ -92,6 +98,8 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef, mobile = false
     navigate,
     openGlobalNewChat,
     openNewTeamModal,
+    recordTeamVisit,
+    toggleTeamExpanded,
     setActiveWorkerKey,
     setTeamSplitEnabled,
     setSidebarVisible,
@@ -388,8 +396,31 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef, mobile = false
         activeList.push(team)
       }
     }
-    return { activeTeams: activeList, archivedTeams: archivedList }
-  }, [teams, hostFilter, agentFilter, trimmedSearch, runningOnly, runningKeys, sessionByKey, archivedSet, unarchivedSet])
+    return {
+      activeTeams: sortAgentTeams(activeList, {
+        teamLastVisitedAt: settings.teamLastVisitedAt,
+        pinSet,
+        sessionByKey
+      }),
+      archivedTeams: sortAgentTeams(archivedList, {
+        teamLastVisitedAt: settings.teamLastVisitedAt,
+        pinSet,
+        sessionByKey
+      })
+    }
+  }, [
+    teams,
+    hostFilter,
+    agentFilter,
+    trimmedSearch,
+    runningOnly,
+    runningKeys,
+    sessionByKey,
+    archivedSet,
+    unarchivedSet,
+    settings.teamLastVisitedAt,
+    pinSet
+  ])
 
   const archivedTeamRootKeys = useMemo(() => new Set(archivedTeams.map((t) => t.rootKey)), [archivedTeams])
 
@@ -758,12 +789,13 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef, mobile = false
               const kids = childrenByParent.get(node.sessionKey) || []
               const hasKids = kids.length > 0
               const isLead = node.depth === 0
-              const collapseKey = isLead ? `team:${team.id}` : `teamnode:${team.id}:${node.sessionKey}`
-              const nodeCollapsed = !forceExpand && hasKids && collapsedGroups.has(collapseKey)
-              const toggleNode = (): void => toggleCollapsedGroup(collapseKey)
+              const expandKey = isLead ? makeTeamExpandKey(team) : makeTeamNodeExpandKey(team, node.sessionKey)
+              const nodeCollapsed = !forceExpand && hasKids && !expandedTeamNodes.has(expandKey)
+              const toggleNode = (): void => toggleTeamExpanded(expandKey)
               const isSelected = isLead
                 ? selectedKey === node.sessionKey
                 : activeWorkerKey === node.sessionKey || selectedKey === node.sessionKey
+              const isPinnedLead = isLead && pinSet.has(team.rootKey) && !isArchivedSection
               const isRun = runningKeys.has(node.sessionKey)
               const hasQ = pendingQuestionKeys.has(node.sessionKey)
               const sub = hasKids ? getSubtreeStatus(node.sessionKey) : { count: 0, hasQ: false, runCount: 0 }
@@ -773,6 +805,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef, mobile = false
 
               const activateNode = (): void => {
                 triggerHaptic('light')
+                recordTeamVisit(team)
                 if (mobile) {
                   selectSessionByKey(node.sessionKey)
                   onSelectMobile?.()
@@ -843,6 +876,11 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef, mobile = false
                     >
                       {isLead ? teamDisplayName : node.alias}
                     </span>
+                    {isPinnedLead && (
+                      <span title="已置顶" className="inline-flex items-center shrink-0" style={{ color: 'var(--accent)' }}>
+                        <Pin size={10} />
+                      </span>
+                    )}
                     {nodeCollapsed && sub.count > 0 && (
                       <button
                         type="button"

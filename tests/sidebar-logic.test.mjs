@@ -6,6 +6,18 @@ import {
   isTeamWorkerSession,
   sessionKey
 } from '../desktop/src/shared/types.ts'
+import {
+  createInitialExpandedTeams,
+  findTeamContainingSession,
+  getTeamFallbackActivityMs,
+  makeTeamExpandKey,
+  makeTeamNodeExpandKey,
+  makeTeamVisitKey,
+  normalizeTeamLastVisitedAt,
+  recordTeamVisitInMap,
+  sortAgentTeams,
+  toggleTeamExpanded
+} from '../desktop/src/renderer/components/sidebarLogic.ts'
 
 // Pure state-transition helpers mirroring workspace.ts & QuickSwitcherModal logic
 function applyTogglePin(pins, key) {
@@ -368,4 +380,184 @@ test('initial selection and QuickSwitcher respect pins, archive, hidden, and tea
     alphaQueryList.map((s) => s.id),
     ['pin1', 'h1', 'act1', 'a1']
   )
+})
+
+function makeMockTeam(id, opts = {}) {
+  const host = opts.host ?? 'local'
+  const rootKey = opts.rootKey ?? `${host}\u001fCodex\u001flead-${id}`
+  const workerKey = opts.workerKey ?? `${host}\u001fCodex\u001fworker-${id}`
+  return {
+    id,
+    title: opts.title ?? `Team ${id}`,
+    host,
+    rootKey,
+    status: 'active',
+    workerMode: 'auto',
+    allowedAgents: ['Codex'],
+    nodes: opts.nodes ?? [
+      {
+        sessionKey: rootKey,
+        host,
+        agent: 'Codex',
+        sessionId: `lead-${id}`,
+        alias: 'Lead',
+        parentKey: null,
+        depth: 0,
+        addedAt: opts.createdAt ?? 100
+      },
+      {
+        sessionKey: workerKey,
+        host,
+        agent: 'Codex',
+        sessionId: `worker-${id}`,
+        alias: 'Worker',
+        parentKey: rootKey,
+        depth: 1,
+        addedAt: opts.workerAddedAt ?? opts.createdAt ?? 100
+      }
+    ],
+    dispatches: opts.dispatches ?? [],
+    maxTurns: null,
+    usedTurns: 0,
+    maxDepth: 2,
+    maxNodes: 8,
+    allowSubspawn: true,
+    questionPolicy: 'parent_first',
+    createdAt: opts.createdAt ?? 100,
+    updatedAt: opts.updatedAt ?? 100
+  }
+}
+
+test('sortAgentTeams sorts by LRU teamLastVisitedAt, falls back to activity time for unvisited teams, and preserves pin priority', () => {
+  const teamA = makeMockTeam('alpha', { createdAt: 1000, updatedAt: 1000 })
+  const teamB = makeMockTeam('beta', { createdAt: 2000, updatedAt: 2000 })
+  const teamC = makeMockTeam('gamma', { createdAt: 3000, updatedAt: 3000 })
+  const teamD = makeMockTeam('delta', { host: 'remote-gpu', createdAt: 1500, updatedAt: 1500 })
+
+  // Session activity map: delta's worker has fresher activity (in seconds) than gamma
+  const sessionByKey = new Map([
+    [teamA.rootKey, { updated: 1100 }],
+    [teamB.rootKey, { updated: 2100 }],
+    [teamC.rootKey, { updated: 3100 }],
+    [teamD.nodes[1].sessionKey, { updated: 4500 }]
+  ])
+
+  // 1) Never visited yet: fallback to latest team/member activity descending
+  assert.equal(getTeamFallbackActivityMs(teamD, sessionByKey), 4500 * 1000)
+  const initialOrder = sortAgentTeams([teamA, teamB, teamC, teamD], { sessionByKey })
+  assert.deepEqual(
+    initialOrder.map((t) => t.id),
+    ['delta', 'gamma', 'beta', 'alpha']
+  )
+
+  // 2) Visiting an older team (alpha) promotes it to the very top
+  let visited = recordTeamVisitInMap({}, teamA, 1_700_000_001_000)
+  let ordered = sortAgentTeams([teamA, teamB, teamC, teamD], { teamLastVisitedAt: visited, sessionByKey })
+  assert.deepEqual(
+    ordered.map((t) => t.id),
+    ['alpha', 'delta', 'gamma', 'beta']
+  )
+
+  // 3) Multiple visits follow strict LRU descending order, immune to background updates on other teams
+  visited = recordTeamVisitInMap(visited, teamB, 1_700_000_002_000)
+  visited = recordTeamVisitInMap(visited, teamA, 1_700_000_003_000)
+  visited = recordTeamVisitInMap(visited, teamC, 1_700_000_004_000)
+  // Even if teamD gets a fresh background update, explicitly visited teams stay ordered by LRU above unvisited
+  sessionByKey.set(teamD.rootKey, { updated: 999_999 })
+  ordered = sortAgentTeams([teamA, teamB, teamC, teamD], { teamLastVisitedAt: visited, sessionByKey })
+  assert.deepEqual(
+    ordered.map((t) => t.id),
+    ['gamma', 'alpha', 'beta', 'delta']
+  )
+
+  // 4) Pinned teams always stay ahead of non-pinned teams; within pinned & unpinned groups, LRU applies
+  const pinSet = new Set([teamB.rootKey, teamD.rootKey])
+  ordered = sortAgentTeams([teamA, teamB, teamC, teamD], {
+    teamLastVisitedAt: visited,
+    pinSet,
+    sessionByKey
+  })
+  assert.deepEqual(
+    ordered.map((t) => t.id),
+    ['beta', 'delta', 'gamma', 'alpha']
+  )
+
+  // Visiting pinned delta moves it ahead of pinned beta, while both stay ahead of unpinned gamma & alpha
+  visited = recordTeamVisitInMap(visited, teamD, 1_700_000_005_000)
+  ordered = sortAgentTeams([teamA, teamB, teamC, teamD], {
+    teamLastVisitedAt: visited,
+    pinSet,
+    sessionByKey
+  })
+  assert.deepEqual(
+    ordered.map((t) => t.id),
+    ['delta', 'beta', 'gamma', 'alpha']
+  )
+})
+
+test('teamLastVisitedAt normalization and capping keep settings clean and bounded', () => {
+  const cleaned = normalizeTeamLastVisitedAt({
+    'local\u001ft1': 1000,
+    'local\u001ft2': -5,
+    'local\u001ft3': NaN,
+    '': 2000,
+    'local\u001ft4': 'not-a-number',
+    'remote\u001ft5': 3000
+  })
+  assert.deepEqual(cleaned, {
+    'local\u001ft1': 1000,
+    'remote\u001ft5': 3000
+  })
+
+  // Capping keeps the N most recently visited entries
+  let map = {}
+  const t1 = makeMockTeam('t1')
+  const t2 = makeMockTeam('t2')
+  const t3 = makeMockTeam('t3')
+  map = recordTeamVisitInMap(map, t1, 100, 2)
+  map = recordTeamVisitInMap(map, t2, 200, 2)
+  map = recordTeamVisitInMap(map, t3, 300, 2)
+  assert.deepEqual(Object.keys(map).sort(), [makeTeamVisitKey(t2), makeTeamVisitKey(t3)].sort())
+  assert.equal(map[makeTeamVisitKey(t1)], undefined)
+})
+
+test('findTeamContainingSession locates team from Lead rootKey or Worker sessionKey', () => {
+  const t1 = makeMockTeam('one')
+  const t2 = makeMockTeam('two', { host: 'gpu-1' })
+  assert.equal(findTeamContainingSession([t1, t2], t1.rootKey)?.id, 'one')
+  assert.equal(findTeamContainingSession([t1, t2], t2.nodes[1].sessionKey)?.id, 'two')
+  assert.equal(findTeamContainingSession([t1, t2], 'local\u001fCodex\u001fstandalone'), null)
+  assert.equal(findTeamContainingSession([t1, t2], null), null)
+})
+
+test('Agent Team expansion state initializes empty (all collapsed by default) and toggles per team/node', () => {
+  const t1 = makeMockTeam('one')
+  const t2 = makeMockTeam('two', { host: 'gpu-1' })
+  const k1 = makeTeamExpandKey(t1)
+  const k2 = makeTeamExpandKey(t2)
+  const kWorkerBranch = makeTeamNodeExpandKey(t1, t1.nodes[1].sessionKey)
+
+  // Fresh cold-start expansion Set is empty => every Team starts collapsed
+  const initial = createInitialExpandedTeams()
+  assert.equal(initial.size, 0)
+  assert.equal(initial.has(k1), false)
+  assert.equal(initial.has(k2), false)
+  assert.equal(initial.has(kWorkerBranch), false)
+
+  // Expanding Team 1 only expands Team 1 (immutable Set update)
+  const expanded1 = toggleTeamExpanded(initial, k1)
+  assert.equal(initial.size, 0)
+  assert.equal(expanded1.has(k1), true)
+  assert.equal(expanded1.has(k2), false)
+
+  // Expanding nested Worker branch inside Team 1 leaves Team 2 collapsed
+  const expandedNested = toggleTeamExpanded(expanded1, kWorkerBranch)
+  assert.equal(expandedNested.has(k1), true)
+  assert.equal(expandedNested.has(kWorkerBranch), true)
+  assert.equal(expandedNested.has(k2), false)
+
+  // Toggling Team 1 again collapses it cleanly
+  const collapsed1 = toggleTeamExpanded(expandedNested, k1)
+  assert.equal(collapsed1.has(k1), false)
+  assert.equal(collapsed1.has(kWorkerBranch), true)
 })

@@ -15,6 +15,14 @@ import {
   isTeamWorkerSession,
   sessionKey
 } from '@shared/types'
+import {
+  createInitialExpandedTeams,
+  findTeamContainingSession,
+  makeTeamVisitKey,
+  normalizeTeamLastVisitedAt,
+  recordTeamVisitInMap,
+  toggleTeamExpanded as toggleTeamExpandedSet
+} from '../components/sidebarLogic'
 
 export type RightPaneState =
   | null
@@ -28,6 +36,7 @@ interface WorkspaceState {
   settings: AppSettings
   sessions: Session[]
   teams: AgentTeam[]
+  expandedTeamNodes: Set<string>
   teamSplitEnabled: boolean
   activeWorkerKey: string | null
   newTeamOpen: boolean
@@ -126,6 +135,8 @@ interface WorkspaceState {
   refreshTeams: () => Promise<void>
   upsertTeam: (team: AgentTeam) => void
   removeTeamLocal: (teamId: string) => void
+  recordTeamVisit: (team: Pick<AgentTeam, 'host' | 'id'>, nowMs?: number) => void
+  toggleTeamExpanded: (expandKey: string) => void
   setTeamSplitEnabled: (v: boolean) => void
   setActiveWorkerKey: (key: string | null) => void
   openNewTeamModal: (presetWorkerKey?: string | null) => void
@@ -149,6 +160,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   unread: [],
   archived: [],
   unarchived: [],
+  teamLastVisitedAt: {},
   sidebarMode: 'recent',
   browseOrder: '机器|项目',
   newDraft: { host: 'local', agent: 'DeepSeek Harness', project: '', message: '' }
@@ -181,6 +193,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   settings: DEFAULT_SETTINGS,
   sessions: [],
   teams: [],
+  expandedTeamNodes: createInitialExpandedTeams(),
   teamSplitEnabled: true,
   activeWorkerKey: null,
   newTeamOpen: false,
@@ -244,6 +257,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       unread: Array.isArray(boot.settings.unread) ? boot.settings.unread : [],
       archived: Array.isArray(boot.settings.archived) ? boot.settings.archived : [],
       unarchived: Array.isArray(boot.settings.unarchived) ? boot.settings.unarchived : [],
+      teamLastVisitedAt: normalizeTeamLastVisitedAt(boot.settings.teamLastVisitedAt),
       newDraft: { ...DEFAULT_SETTINGS.newDraft, ...(boot.settings.newDraft || {}) }
     }
     const initialKey = pickInitialSessionKey(boot.cachedSessions, normalizedSettings, get().teams)
@@ -370,6 +384,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     if ((st.settings.unread || []).includes(key)) {
       get().markRead(key)
     }
+    const matchingTeam = findTeamContainingSession(st.teams, key)
+    if (matchingTeam) {
+      get().recordTeamVisit(matchingTeam)
+    }
     set({
       selectedKey: key,
       creating: false,
@@ -383,7 +401,14 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
   selectSessionByKey: (key) => {
     const found = get().sessions.find((s) => sessionKey(s) === key)
-    if (found) get().selectSession(found)
+    if (found) {
+      get().selectSession(found)
+      return
+    }
+    const matchingTeam = findTeamContainingSession(get().teams, key)
+    if (matchingTeam) {
+      get().recordTeamVisit(matchingTeam)
+    }
   },
 
   navigate: (dir) => {
@@ -392,6 +417,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     if (nextIdx < 0 || nextIdx >= st.trail.length) return
     const key = st.trail[nextIdx]
     if (!st.sessions.some((s) => sessionKey(s) === key)) return
+    const matchingTeam = findTeamContainingSession(st.teams, key)
+    if (matchingTeam) {
+      get().recordTeamVisit(matchingTeam)
+    }
     set({ selectedKey: key, creating: false, inheritedNewFrom: null, cursor: nextIdx })
   },
 
@@ -699,8 +728,34 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       return { teams: next }
     }),
   removeTeamLocal: (teamId) => set((st) => ({ teams: st.teams.filter((t) => t.id !== teamId) })),
+  recordTeamVisit: (team, nowMs = Date.now()) => {
+    const curMap = get().settings.teamLastVisitedAt || {}
+    const tk = makeTeamVisitKey(team)
+    const prevTs = curMap[tk] || 0
+    let maxTs = 0
+    for (const v of Object.values(curMap)) {
+      if (v > maxTs) maxTs = v
+    }
+    // Avoid redundant IPC writes if this team was already recorded as the newest within the last second
+    if (prevTs > 0 && prevTs >= maxTs && nowMs - prevTs < 1000) return
+    const nextMap = recordTeamVisitInMap(curMap, team, nowMs)
+    set((st) => ({
+      settings: { ...st.settings, teamLastVisitedAt: nextMap }
+    }))
+    void get().updateSettings({ teamLastVisitedAt: nextMap })
+  },
+  toggleTeamExpanded: (expandKey) =>
+    set((st) => ({
+      expandedTeamNodes: toggleTeamExpandedSet(st.expandedTeamNodes, expandKey)
+    })),
   setTeamSplitEnabled: (v) => set({ teamSplitEnabled: v }),
-  setActiveWorkerKey: (key) => set({ activeWorkerKey: key }),
+  setActiveWorkerKey: (key) => {
+    if (key) {
+      const matchingTeam = findTeamContainingSession(get().teams, key)
+      if (matchingTeam) get().recordTeamVisit(matchingTeam)
+    }
+    set({ activeWorkerKey: key })
+  },
   openNewTeamModal: (presetWorkerKey = null) =>
     set({ newTeamOpen: true, newTeamPresetWorkerKey: presetWorkerKey, creating: false }),
   closeNewTeamModal: () => set({ newTeamOpen: false, newTeamPresetWorkerKey: null }),

@@ -28,6 +28,7 @@ const PWA_DEFAULT_SETTINGS: AppSettings = {
   unread: [],
   archived: [],
   unarchived: [],
+  teamLastVisitedAt: {},
   sidebarMode: 'recent',
   browseOrder: 'host,project,agent',
   newDraft: {
@@ -131,6 +132,12 @@ function loadSavedSettings(): AppSettings {
         ...parsed,
         archived: Array.isArray(parsed.archived) ? parsed.archived : [],
         unarchived: Array.isArray(parsed.unarchived) ? parsed.unarchived : [],
+        teamLastVisitedAt:
+          parsed.teamLastVisitedAt &&
+          typeof parsed.teamLastVisitedAt === 'object' &&
+          !Array.isArray(parsed.teamLastVisitedAt)
+            ? parsed.teamLastVisitedAt
+            : {},
         newDraft: { ...PWA_DEFAULT_SETTINGS.newDraft, ...(parsed.newDraft || {}) }
       }
     }
