@@ -8,13 +8,10 @@ import {
 } from '../desktop/src/shared/types.ts'
 import {
   createInitialExpandedTeams,
-  findTeamContainingSession,
-  getTeamFallbackActivityMs,
+  getTeamLatestReplyMs,
   makeTeamExpandKey,
   makeTeamNodeExpandKey,
-  makeTeamVisitKey,
-  normalizeTeamLastVisitedAt,
-  recordTeamVisitInMap,
+  normalizeEpochMs,
   sortAgentTeams,
   toggleTeamExpanded
 } from '../desktop/src/renderer/components/sidebarLogic.ts'
@@ -428,106 +425,159 @@ function makeMockTeam(id, opts = {}) {
   }
 }
 
-test('sortAgentTeams sorts by LRU teamLastVisitedAt, falls back to activity time for unvisited teams, and preserves pin priority', () => {
-  const teamA = makeMockTeam('alpha', { createdAt: 1000, updatedAt: 1000 })
-  const teamB = makeMockTeam('beta', { createdAt: 2000, updatedAt: 2000 })
-  const teamC = makeMockTeam('gamma', { createdAt: 3000, updatedAt: 3000 })
-  const teamD = makeMockTeam('delta', { host: 'remote-gpu', createdAt: 1500, updatedAt: 1500 })
+test('sortAgentTeams sorts by latest reply across Lead, Workers, and dispatches, and preserves pin priority', () => {
+  const teamA = makeMockTeam('alpha', { createdAt: 1_700_000_100_000, updatedAt: 1_700_000_100_000 })
+  const teamB = makeMockTeam('beta', { createdAt: 1_700_000_200_000, updatedAt: 1_700_000_200_000 })
+  const teamC = makeMockTeam('gamma', { createdAt: 1_700_000_300_000, updatedAt: 1_700_000_300_000 })
+  const teamD = makeMockTeam('delta', { host: 'remote-gpu', createdAt: 1_700_000_150_000, updatedAt: 1_700_000_150_000 })
 
-  // Session activity map: delta's worker has fresher activity (in seconds) than gamma
+  // 1) Lead latest reply ordering (ms timestamps)
   const sessionByKey = new Map([
-    [teamA.rootKey, { updated: 1100 }],
-    [teamB.rootKey, { updated: 2100 }],
-    [teamC.rootKey, { updated: 3100 }],
-    [teamD.nodes[1].sessionKey, { updated: 4500 }]
+    [teamA.rootKey, { updated: 1_700_001_000_000 }],
+    [teamB.rootKey, { updated: 1_700_003_000_000 }],
+    [teamC.rootKey, { updated: 1_700_002_000_000 }],
+    [teamD.rootKey, { updated: 1_700_000_500_000 }]
   ])
-
-  // 1) Never visited yet: fallback to latest team/member activity descending
-  assert.equal(getTeamFallbackActivityMs(teamD, sessionByKey), 4500 * 1000)
-  const initialOrder = sortAgentTeams([teamA, teamB, teamC, teamD], { sessionByKey })
-  assert.deepEqual(
-    initialOrder.map((t) => t.id),
-    ['delta', 'gamma', 'beta', 'alpha']
-  )
-
-  // 2) Visiting an older team (alpha) promotes it to the very top
-  let visited = recordTeamVisitInMap({}, teamA, 1_700_000_001_000)
-  let ordered = sortAgentTeams([teamA, teamB, teamC, teamD], { teamLastVisitedAt: visited, sessionByKey })
+  let ordered = sortAgentTeams([teamA, teamB, teamC, teamD], { sessionByKey })
   assert.deepEqual(
     ordered.map((t) => t.id),
-    ['alpha', 'delta', 'gamma', 'beta']
+    ['beta', 'gamma', 'alpha', 'delta']
   )
 
-  // 3) Multiple visits follow strict LRU descending order, immune to background updates on other teams
-  visited = recordTeamVisitInMap(visited, teamB, 1_700_000_002_000)
-  visited = recordTeamVisitInMap(visited, teamA, 1_700_000_003_000)
-  visited = recordTeamVisitInMap(visited, teamC, 1_700_000_004_000)
-  // Even if teamD gets a fresh background update, explicitly visited teams stay ordered by LRU above unvisited
-  sessionByKey.set(teamD.rootKey, { updated: 999_999 })
-  ordered = sortAgentTeams([teamA, teamB, teamC, teamD], { teamLastVisitedAt: visited, sessionByKey })
-  assert.deepEqual(
-    ordered.map((t) => t.id),
-    ['gamma', 'alpha', 'beta', 'delta']
-  )
-
-  // 4) Pinned teams always stay ahead of non-pinned teams; within pinned & unpinned groups, LRU applies
-  const pinSet = new Set([teamB.rootKey, teamD.rootKey])
-  ordered = sortAgentTeams([teamA, teamB, teamC, teamD], {
-    teamLastVisitedAt: visited,
-    pinSet,
-    sessionByKey
-  })
-  assert.deepEqual(
-    ordered.map((t) => t.id),
-    ['beta', 'delta', 'gamma', 'alpha']
-  )
-
-  // Visiting pinned delta moves it ahead of pinned beta, while both stay ahead of unpinned gamma & alpha
-  visited = recordTeamVisitInMap(visited, teamD, 1_700_000_005_000)
-  ordered = sortAgentTeams([teamA, teamB, teamC, teamD], {
-    teamLastVisitedAt: visited,
-    pinSet,
-    sessionByKey
-  })
+  // 2) Worker latest reply promotes its Team to top even when Lead has NOT updated (mixed seconds & ms)
+  sessionByKey.set(teamD.nodes[1].sessionKey, { updated: 1_700_005_000 }) // seconds -> 1_700_005_000_000 ms
+  assert.equal(getTeamLatestReplyMs(teamD, sessionByKey), 1_700_005_000_000)
+  ordered = sortAgentTeams([teamA, teamB, teamC, teamD], { sessionByKey })
   assert.deepEqual(
     ordered.map((t) => t.id),
     ['delta', 'beta', 'gamma', 'alpha']
   )
+
+  // 3) Dispatch completion time promotes Team even if Worker session isn't in sessionByKey yet
+  const teamWithDispatch = makeMockTeam('alpha', {
+    createdAt: 1_700_000_100_000,
+    updatedAt: 1_700_000_100_000,
+    dispatches: [
+      {
+        id: 'd-1',
+        fromAlias: 'Lead',
+        fromKey: teamA.rootKey,
+        toAlias: 'Worker',
+        toKey: teamA.nodes[1].sessionKey,
+        turn: 1,
+        text: 'check',
+        status: 'completed',
+        startedAt: 1_700_004_000_000,
+        finishedAt: 1_700_006_000_000
+      }
+    ]
+  })
+  assert.equal(getTeamLatestReplyMs(teamWithDispatch, sessionByKey), 1_700_006_000_000)
+  ordered = sortAgentTeams([teamWithDispatch, teamB, teamC, teamD], { sessionByKey })
+  assert.deepEqual(
+    ordered.map((t) => t.id),
+    ['alpha', 'delta', 'beta', 'gamma']
+  )
+
+  // 4) Pinned teams always stay ahead of non-pinned teams; within each group, sort by latest reply desc
+  const pinSet = new Set([teamC.rootKey, teamB.rootKey])
+  ordered = sortAgentTeams([teamWithDispatch, teamB, teamC, teamD], { pinSet, sessionByKey })
+  assert.deepEqual(
+    ordered.map((t) => t.id),
+    ['beta', 'gamma', 'alpha', 'delta']
+  )
 })
 
-test('teamLastVisitedAt normalization and capping keep settings clean and bounded', () => {
-  const cleaned = normalizeTeamLastVisitedAt({
-    'local\u001ft1': 1000,
-    'local\u001ft2': -5,
-    'local\u001ft3': NaN,
-    '': 2000,
-    'local\u001ft4': 'not-a-number',
-    'remote\u001ft5': 3000
+test('getTeamLatestReplyMs ignores pure metadata edits on teams with replies, falls back on brand-new teams, and handles cross-host/completedAt/tie-breaks', () => {
+  // Idle team with an old reply gets a metadata edit (e.g. role change bumps team.updatedAt & node.addedAt)
+  const idleEdited = makeMockTeam('idle-edited', {
+    createdAt: 1_700_000_100_000,
+    updatedAt: 1_700_999_999_000,
+    workerAddedAt: 1_700_999_999_000
   })
-  assert.deepEqual(cleaned, {
-    'local\u001ft1': 1000,
-    'remote\u001ft5': 3000
+  const activeTeam = makeMockTeam('active', {
+    createdAt: 1_700_000_050_000,
+    updatedAt: 1_700_000_050_000
   })
+  const sessionByKey = new Map([
+    [idleEdited.rootKey, { updated: 1_700_001_000_000 }],
+    [activeTeam.rootKey, { updated: 1_700_002_000_000 }]
+  ])
 
-  // Capping keeps the N most recently visited entries
-  let map = {}
-  const t1 = makeMockTeam('t1')
-  const t2 = makeMockTeam('t2')
-  const t3 = makeMockTeam('t3')
-  map = recordTeamVisitInMap(map, t1, 100, 2)
-  map = recordTeamVisitInMap(map, t2, 200, 2)
-  map = recordTeamVisitInMap(map, t3, 300, 2)
-  assert.deepEqual(Object.keys(map).sort(), [makeTeamVisitKey(t2), makeTeamVisitKey(t3)].sort())
-  assert.equal(map[makeTeamVisitKey(t1)], undefined)
-})
+  // Pure metadata updatedAt / addedAt must NOT push idleEdited above activeTeam
+  assert.equal(getTeamLatestReplyMs(idleEdited, sessionByKey), 1_700_001_000_000)
+  const ordered = sortAgentTeams([idleEdited, activeTeam], { sessionByKey })
+  assert.deepEqual(
+    ordered.map((t) => t.id),
+    ['active', 'idle-edited']
+  )
 
-test('findTeamContainingSession locates team from Lead rootKey or Worker sessionKey', () => {
-  const t1 = makeMockTeam('one')
-  const t2 = makeMockTeam('two', { host: 'gpu-1' })
-  assert.equal(findTeamContainingSession([t1, t2], t1.rootKey)?.id, 'one')
-  assert.equal(findTeamContainingSession([t1, t2], t2.nodes[1].sessionKey)?.id, 'two')
-  assert.equal(findTeamContainingSession([t1, t2], 'local\u001fCodex\u001fstandalone'), null)
-  assert.equal(findTeamContainingSession([t1, t2], null), null)
+  // Brand-new team without indexed sessions or dispatches falls back to createdAt/updatedAt
+  const brandNew = makeMockTeam('brand-new', {
+    createdAt: 1_700_005_000, // seconds
+    updatedAt: 1_700_005_500 // seconds
+  })
+  assert.equal(normalizeEpochMs(1_700_005_500), 1_700_005_500_000)
+  assert.equal(getTeamLatestReplyMs(brandNew, sessionByKey), 1_700_005_500_000)
+
+  // Cross-host worker key fallback + legacy completedAt dispatch field
+  const remoteTeam = makeMockTeam('remote', {
+    host: 'gpu-01',
+    nodes: [
+      {
+        sessionKey: 'local\u001fCodex\u001flead-r',
+        host: 'local',
+        agent: 'Codex',
+        sessionId: 'lead-r',
+        alias: 'Lead',
+        parentKey: null,
+        depth: 0,
+        addedAt: 100
+      },
+      {
+        sessionKey: 'local\u001fCodex\u001fworker-r',
+        host: 'local',
+        agent: 'Codex',
+        sessionId: 'worker-r',
+        alias: 'Worker',
+        parentKey: 'local\u001fCodex\u001flead-r',
+        depth: 1,
+        addedAt: 100
+      }
+    ],
+    dispatches: [
+      {
+        id: 'd-legacy',
+        fromAlias: 'Lead',
+        fromKey: 'local\u001fCodex\u001flead-r',
+        toAlias: 'Worker',
+        toKey: 'local\u001fCodex\u001fworker-r',
+        turn: 1,
+        text: 'go',
+        status: 'completed',
+        startedAt: 1_700_001_000_000,
+        completedAt: 1_700_004_000_000
+      }
+    ]
+  })
+  const remoteSessions = new Map([['gpu-01\u001fCodex\u001fworker-r', { updated: 1_700_007_000_000 }]])
+  assert.equal(getTeamLatestReplyMs(remoteTeam, remoteSessions), 1_700_007_000_000)
+  assert.equal(getTeamLatestReplyMs(remoteTeam, new Map()), 1_700_004_000_000)
+
+  // Tie-break when latestReplyMs is equal: createdAt desc, then original index
+  const tieOlder = makeMockTeam('tie-older', { createdAt: 1_700_000_100_000, updatedAt: 1_700_000_100_000 })
+  const tieNewer = makeMockTeam('tie-newer', { createdAt: 1_700_000_200_000, updatedAt: 1_700_000_200_000 })
+  const tieSameCreated = makeMockTeam('tie-same', { createdAt: 1_700_000_200_000, updatedAt: 1_700_000_200_000 })
+  const tieSessions = new Map([
+    [tieOlder.rootKey, { updated: 1_700_009_000_000 }],
+    [tieNewer.rootKey, { updated: 1_700_009_000_000 }],
+    [tieSameCreated.rootKey, { updated: 1_700_009_000_000 }]
+  ])
+  const tieOrdered = sortAgentTeams([tieOlder, tieNewer, tieSameCreated], { sessionByKey: tieSessions })
+  assert.deepEqual(
+    tieOrdered.map((t) => t.id),
+    ['tie-newer', 'tie-same', 'tie-older']
+  )
 })
 
 test('Agent Team expansion state initializes empty (all collapsed by default) and toggles per team/node', () => {

@@ -1,12 +1,5 @@
 import type { AgentTeam, Session } from '@shared/types'
 
-export const MAX_TEAM_LAST_VISITED_ENTRIES = 200
-
-/** Stable unique key for an Agent Team across multiple hosts. */
-export function makeTeamVisitKey(team: Pick<AgentTeam, 'host' | 'id'>): string {
-  return `${team.host}\u001f${team.id}`
-}
-
 /** Expand/collapse key for a Team's Lead row in the sidebar. */
 export function makeTeamExpandKey(team: Pick<AgentTeam, 'host' | 'id'>): string {
   return `team:${team.host}\u001f${team.id}`
@@ -33,128 +26,100 @@ export function toggleTeamExpanded(prev: ReadonlySet<string>, expandKey: string)
   return next
 }
 
-/**
- * Sanitizes persisted `teamLastVisitedAt` map from settings JSON, dropping invalid
- * keys or non-positive timestamps and capping to the most recent entries.
- */
-export function normalizeTeamLastVisitedAt(
-  raw: unknown,
-  maxEntries = MAX_TEAM_LAST_VISITED_ENTRIES
-): Record<string, number> {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
-  const entries: Array<[string, number]> = []
-  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
-    if (typeof k === 'string' && k.length > 0 && typeof v === 'number' && Number.isFinite(v) && v > 0) {
-      entries.push([k, v])
-    }
-  }
-  if (entries.length > maxEntries) {
-    entries.sort((a, b) => b[1] - a[1])
-    entries.length = maxEntries
-  }
-  const out: Record<string, number> = {}
-  for (const [k, v] of entries) out[k] = v
-  return out
-}
-
-/**
- * Records a visit timestamp for a Team and trims oldest entries beyond `maxEntries`
- * so persisted settings stay bounded.
- */
-export function recordTeamVisitInMap(
-  prev: Readonly<Record<string, number>> | undefined,
-  team: Pick<AgentTeam, 'host' | 'id'>,
-  nowMs: number,
-  maxEntries = MAX_TEAM_LAST_VISITED_ENTRIES
-): Record<string, number> {
-  const key = makeTeamVisitKey(team)
-  const merged: Record<string, number> = { ...(prev || {}), [key]: nowMs }
-  return normalizeTeamLastVisitedAt(merged, maxEntries)
-}
-
-function normalizeEpochMs(raw: unknown): number {
+/** Normalizes epoch timestamps (seconds or milliseconds) into milliseconds. */
+export function normalizeEpochMs(raw: unknown): number {
   if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) return 0
   return raw < 1e12 ? raw * 1000 : raw
 }
 
-/**
- * Computes fallback activity timestamp for historical Teams that have never been visited yet:
- * max across team.updatedAt, team.createdAt, member session updated timestamps, node.addedAt, and dispatch times.
- */
-export function getTeamFallbackActivityMs(
-  team: AgentTeam,
-  sessionByKey?: ReadonlyMap<string, Pick<Session, 'updated'>>
-): number {
-  let latest = Math.max(normalizeEpochMs(team.updatedAt), normalizeEpochMs(team.createdAt))
-  for (const node of team.nodes || []) {
-    const nodeAdded = normalizeEpochMs(node.addedAt)
-    if (nodeAdded > latest) latest = nodeAdded
-    const sess = sessionByKey?.get(node.sessionKey)
-    const sessUpdated = normalizeEpochMs(sess?.updated)
-    if (sessUpdated > latest) latest = sessUpdated
-  }
-  for (const d of team.dispatches || []) {
-    const fin = normalizeEpochMs(d.finishedAt)
-    const start = normalizeEpochMs(d.startedAt)
-    if (fin > latest) latest = fin
-    if (start > latest) latest = start
-  }
-  return latest
+type TeamDispatchLike = NonNullable<AgentTeam['dispatches']>[number] & {
+  completedAt?: number
+}
+
+type AgentTeamWithQueue = AgentTeam & {
+  upwardQueue?: Array<{ createdAt?: number }>
 }
 
 /**
- * Finds the Agent Team that owns a given sessionKey (either Lead rootKey or any Worker/Sub-agent node).
+ * Computes the latest reply / interaction timestamp (ms) for an Agent Team:
+ * 1. Maximum `session.updated` across the Lead (`team.rootKey`) and all Worker/Sub-agent nodes
+ *    (matching the regular "Recent" session list, plus host-rewritten key fallback);
+ * 2. Also incorporates `team.dispatches` (`finishedAt` / `completedAt` / `startedAt`) and
+ *    pending `upwardQueue` timestamps so recent remote collaboration replies are captured even
+ *    before a Worker session appears in the session index;
+ * 3. Only falls back to `team.createdAt` / `team.updatedAt` when no member session or dispatch
+ *    timestamp exists yet (e.g. a brand-new Team), so pure metadata edits (role/budget changes)
+ *    never bump an idle Team above recently active ones.
  */
-export function findTeamContainingSession(teams: readonly AgentTeam[], key: string | null): AgentTeam | null {
-  if (!key) return null
-  for (const team of teams) {
-    if (team.rootKey === key) return team
-    if (team.nodes?.some((n) => n.sessionKey === key)) return team
+export function getTeamLatestReplyMs(
+  team: AgentTeam,
+  sessionByKey?: ReadonlyMap<string, Pick<Session, 'updated'>>
+): number {
+  let latest = 0
+  const consider = (raw: unknown): void => {
+    const ms = normalizeEpochMs(raw)
+    if (ms > latest) latest = ms
   }
-  return null
+
+  if (sessionByKey) {
+    consider(sessionByKey.get(team.rootKey)?.updated)
+    for (const node of team.nodes || []) {
+      const direct = sessionByKey.get(node.sessionKey)
+      if (direct) {
+        consider(direct.updated)
+      } else if (node.agent && node.sessionId) {
+        const hostKey = `${team.host}\u001f${node.agent}\u001f${node.sessionId}`
+        consider(sessionByKey.get(hostKey)?.updated)
+      }
+    }
+  }
+
+  for (const d of (team.dispatches || []) as TeamDispatchLike[]) {
+    consider(d.finishedAt)
+    consider(d.completedAt)
+    consider(d.startedAt)
+  }
+
+  const upwardQueue = (team as AgentTeamWithQueue).upwardQueue
+  if (Array.isArray(upwardQueue)) {
+    for (const item of upwardQueue) {
+      consider(item?.createdAt)
+    }
+  }
+
+  if (latest > 0) return latest
+  return Math.max(normalizeEpochMs(team.createdAt), normalizeEpochMs(team.updatedAt))
 }
 
 /**
  * Sorts Agent Teams for the sidebar:
  * 1. Pinned teams (whose Lead `rootKey` is in `pinSet`) come before non-pinned teams;
- * 2. Within each group, visited teams (present in `teamLastVisitedAt`) come before never-visited teams,
- *    ordered by `teamLastVisitedAt` descending (strict LRU, immune to background update jitter);
- * 3. Never-visited historical teams fall back to latest team/member activity timestamp descending;
- * 4. Ties preserve original input order (stable sort).
+ * 2. Within each group, strictly ordered by latest reply timestamp descending (`getTeamLatestReplyMs`);
+ * 3. Ties break by `team.createdAt` descending, then original input index (stable sort).
  */
 export function sortAgentTeams(
   teams: readonly AgentTeam[],
   options: {
-    teamLastVisitedAt?: Readonly<Record<string, number>>
     pinSet?: ReadonlySet<string>
     sessionByKey?: ReadonlyMap<string, Pick<Session, 'updated'>>
   } = {}
 ): AgentTeam[] {
   if (teams.length <= 1) return [...teams]
-  const visitedMap = options.teamLastVisitedAt || {}
   const pinSet = options.pinSet
   const sessionByKey = options.sessionByKey
 
-  const decorated = teams.map((team, idx) => {
-    const vk = makeTeamVisitKey(team)
-    const rawVisited = visitedMap[vk]
-    const visitedAt = typeof rawVisited === 'number' && Number.isFinite(rawVisited) && rawVisited > 0 ? rawVisited : 0
-    const pinned = Boolean(pinSet && pinSet.has(team.rootKey))
-    const fallbackActivity = visitedAt > 0 ? 0 : getTeamFallbackActivityMs(team, sessionByKey)
-    return { team, idx, pinned, visitedAt, fallbackActivity }
-  })
+  const decorated = teams.map((team, idx) => ({
+    team,
+    idx,
+    pinned: Boolean(pinSet && pinSet.has(team.rootKey)),
+    latestReplyMs: getTeamLatestReplyMs(team, sessionByKey),
+    createdAtMs: normalizeEpochMs(team.createdAt)
+  }))
 
   decorated.sort((a, b) => {
     if (a.pinned !== b.pinned) return a.pinned ? -1 : 1
-    const aVisited = a.visitedAt > 0
-    const bVisited = b.visitedAt > 0
-    if (aVisited !== bVisited) return aVisited ? -1 : 1
-    if (aVisited && bVisited && a.visitedAt !== b.visitedAt) {
-      return b.visitedAt - a.visitedAt
-    }
-    if (!aVisited && !bVisited && a.fallbackActivity !== b.fallbackActivity) {
-      return b.fallbackActivity - a.fallbackActivity
-    }
+    if (a.latestReplyMs !== b.latestReplyMs) return b.latestReplyMs - a.latestReplyMs
+    if (a.createdAtMs !== b.createdAtMs) return b.createdAtMs - a.createdAtMs
     return a.idx - b.idx
   })
 

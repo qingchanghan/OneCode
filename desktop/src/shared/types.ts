@@ -518,7 +518,6 @@ export interface AppSettings {
   unread: string[]
   archived: string[]
   unarchived?: string[]
-  teamLastVisitedAt?: Record<string, number>
   sidebarMode: 'recent' | 'grouped'
   browseOrder: string
   sidebarWidth?: number
@@ -533,10 +532,6 @@ export interface AppSettings {
 
 export function sessionKey(s: Pick<Session, 'host' | 'agent' | 'id'>): string {
   return `${s.host}\u001f${s.agent}\u001f${s.id}`
-}
-
-export function teamVisitKey(t: Pick<AgentTeam, 'host' | 'id'>): string {
-  return `${t.host}\u001f${t.id}`
 }
 
 export function machineLabel(host: string): string {

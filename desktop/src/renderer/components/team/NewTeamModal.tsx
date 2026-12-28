@@ -231,7 +231,6 @@ export const NewTeamModal: React.FC<{ onSwitchSingle?: () => void }> = ({ onSwit
     infoCache,
     storeInfo,
     upsertTeam,
-    recordTeamVisit,
     refreshSessions,
     selectSessionByKey,
     setActiveWorkerKey,
@@ -463,7 +462,6 @@ export const NewTeamModal: React.FC<{ onSwitchSingle?: () => void }> = ({ onSwit
       }
       const created = await window.onecode.createTeam(input)
       upsertTeam(created)
-      recordTeamVisit(created)
       await refreshSessions()
       closeNewTeamModal()
       setTeamSplitEnabled(true)

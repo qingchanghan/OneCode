@@ -35,7 +35,6 @@ const DEFAULT_SETTINGS: AppSettings = {
   unread: [],
   archived: [],
   unarchived: [],
-  teamLastVisitedAt: {},
   sidebarMode: 'recent',
   browseOrder: '机器|项目',
   rightPaneWidth: 500,
@@ -119,12 +118,6 @@ export class SettingsStore {
             ...rawSettings,
             archived: Array.isArray(rawSettings.archived) ? rawSettings.archived : [],
             unarchived: Array.isArray(rawSettings.unarchived) ? rawSettings.unarchived : [],
-            teamLastVisitedAt:
-              rawSettings.teamLastVisitedAt &&
-              typeof rawSettings.teamLastVisitedAt === 'object' &&
-              !Array.isArray(rawSettings.teamLastVisitedAt)
-                ? rawSettings.teamLastVisitedAt
-                : {},
             newDraft: { ...DEFAULT_SETTINGS.newDraft, ...(rawSettings.newDraft || {}) }
           },
           drafts: parsed.drafts || {},

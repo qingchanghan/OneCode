@@ -98,7 +98,6 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef, mobile = false
     navigate,
     openGlobalNewChat,
     openNewTeamModal,
-    recordTeamVisit,
     toggleTeamExpanded,
     setActiveWorkerKey,
     setTeamSplitEnabled,
@@ -397,16 +396,8 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef, mobile = false
       }
     }
     return {
-      activeTeams: sortAgentTeams(activeList, {
-        teamLastVisitedAt: settings.teamLastVisitedAt,
-        pinSet,
-        sessionByKey
-      }),
-      archivedTeams: sortAgentTeams(archivedList, {
-        teamLastVisitedAt: settings.teamLastVisitedAt,
-        pinSet,
-        sessionByKey
-      })
+      activeTeams: sortAgentTeams(activeList, { pinSet, sessionByKey }),
+      archivedTeams: sortAgentTeams(archivedList, { pinSet, sessionByKey })
     }
   }, [
     teams,
@@ -418,7 +409,6 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef, mobile = false
     sessionByKey,
     archivedSet,
     unarchivedSet,
-    settings.teamLastVisitedAt,
     pinSet
   ])
 
@@ -805,7 +795,6 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef, mobile = false
 
               const activateNode = (): void => {
                 triggerHaptic('light')
-                recordTeamVisit(team)
                 if (mobile) {
                   selectSessionByKey(node.sessionKey)
                   onSelectMobile?.()
