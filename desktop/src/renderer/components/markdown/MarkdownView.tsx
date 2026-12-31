@@ -8,9 +8,9 @@ import { Check, ChevronUp, Copy, ExternalLink, FileCode2, Maximize2, Minimize2, 
 import type { CodeComment } from '@shared/types'
 import { escapeSnakeCase, splitRichSegments, type VisualizeDirective } from '@shared/transcript'
 import { AccentSpinner } from '../AgentMark'
-import { stripHtmlLinkQueryOrFragment } from '../rightpane/htmlPreviewLogic'
 import { CodeBlock } from './CodeBlock'
 import { MermaidBlock } from './MermaidBlock'
+import { classifyMarkdownHref, slugifyHeading } from './markdownLinkLogic'
 
 const remoteImageCache = new Map<string, string>()
 
@@ -193,28 +193,6 @@ export interface MarkdownCallbacks {
   projectRoot: string
   onOpenFile: (path: string, line?: number, endLine?: number, comments?: CodeComment[], idx?: number) => void
   onOpenImage: (src: string, alt: string) => void
-}
-
-function decodeFilePath(raw: string): string {
-  const noScheme = raw.replace(/^file:\/\//, '')
-  if (!noScheme.includes('%')) return noScheme
-  try {
-    return decodeURIComponent(noScheme)
-  } catch {
-    return noScheme
-  }
-}
-
-function parseFileTarget(href: string): { path: string; line?: number; endLine?: number } | null {
-  const clean = href.replace(/^<|>$/g, '').trim()
-  if (!clean || /^(https?:|mailto:|#)/i.test(clean)) return null
-  const m = clean.match(/^(.+?)(?:#L(\d+)(?:-L?(\d+))?|:(\d+)(?:-(\d+))?)$/)
-  if (m) {
-    const start = Number(m[2] || m[4])
-    const end = m[3] || m[5] ? Number(m[3] || m[5]) : undefined
-    return { path: stripHtmlLinkQueryOrFragment(decodeFilePath(m[1])), line: start, endLine: end }
-  }
-  return { path: stripHtmlLinkQueryOrFragment(decodeFilePath(clean)) }
 }
 
 function extractPlainText(node: React.ReactNode): string {
@@ -504,10 +482,40 @@ export const MarkdownView: React.FC<{
   callbacks?: MarkdownCallbacks
   className?: string
 }> = React.memo(({ text, callbacks, className = '' }) => {
+  const containerRef = useRef<HTMLDivElement>(null)
   const segments = useMemo(() => splitRichSegments(text), [text])
+  const headingSlugCounts = new Map<string, number>()
+
+  const getHeadingDataAttrs = (children: React.ReactNode): { 'data-heading-slug'?: string; 'data-heading-base-slug'?: string } => {
+    const baseSlug = slugifyHeading(extractPlainText(children))
+    if (!baseSlug) return {}
+    const count = headingSlugCounts.get(baseSlug) || 0
+    headingSlugCounts.set(baseSlug, count + 1)
+    const uniqueSlug = count > 0 ? `${baseSlug}-${count}` : baseSlug
+    return {
+      'data-heading-slug': uniqueSlug,
+      'data-heading-base-slug': baseSlug
+    }
+  }
+
+  const scrollToHeadingAnchor = (rawAnchor: string, normalizedAnchor: string): void => {
+    const root = containerRef.current
+    if (!root) return
+    const headings = Array.from(root.querySelectorAll<HTMLElement>('[data-heading-slug]'))
+    if (!headings.length) return
+    const rawLower = rawAnchor.trim().toLowerCase()
+    const match =
+      headings.find((el) => el.dataset.headingSlug === rawLower) ||
+      (normalizedAnchor ? headings.find((el) => el.dataset.headingSlug === normalizedAnchor) : undefined) ||
+      (normalizedAnchor ? headings.find((el) => el.dataset.headingBaseSlug === normalizedAnchor) : undefined) ||
+      (normalizedAnchor ? headings.find((el) => slugifyHeading(el.textContent || '') === normalizedAnchor) : undefined)
+    if (match) {
+      match.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    }
+  }
 
   return (
-    <div className={`onecode-md space-y-2.5 break-words ${className}`}>
+    <div ref={containerRef} className={`onecode-md space-y-2.5 break-words ${className}`}>
       {segments.map((seg, idx) => {
         if (seg.kind === 'codeComments') {
           return (
@@ -539,10 +547,36 @@ export const MarkdownView: React.FC<{
             remarkPlugins={[remarkGfm, remarkMath, remarkBrTag]}
             rehypePlugins={[[rehypeKatex, { strict: false, throwOnError: false }]]}
             components={{
-              h1: ({ children }) => <h1 className="text-[1.42em] font-semibold mt-5 mb-2 leading-snug">{children}</h1>,
-              h2: ({ children }) => <h2 className="text-[1.26em] font-semibold mt-4 mb-1.5 leading-snug">{children}</h2>,
-              h3: ({ children }) => <h3 className="text-[1.15em] font-semibold mt-3.5 mb-1 leading-snug">{children}</h3>,
-              h4: ({ children }) => <h4 className="text-[1.06em] font-semibold mt-3 mb-1 leading-snug">{children}</h4>,
+              h1: ({ children }) => (
+                <h1 {...getHeadingDataAttrs(children)} className="text-[1.42em] font-semibold mt-5 mb-2 leading-snug scroll-mt-3">
+                  {children}
+                </h1>
+              ),
+              h2: ({ children }) => (
+                <h2 {...getHeadingDataAttrs(children)} className="text-[1.26em] font-semibold mt-4 mb-1.5 leading-snug scroll-mt-3">
+                  {children}
+                </h2>
+              ),
+              h3: ({ children }) => (
+                <h3 {...getHeadingDataAttrs(children)} className="text-[1.15em] font-semibold mt-3.5 mb-1 leading-snug scroll-mt-3">
+                  {children}
+                </h3>
+              ),
+              h4: ({ children }) => (
+                <h4 {...getHeadingDataAttrs(children)} className="text-[1.06em] font-semibold mt-3 mb-1 leading-snug scroll-mt-3">
+                  {children}
+                </h4>
+              ),
+              h5: ({ children }) => (
+                <h5 {...getHeadingDataAttrs(children)} className="text-[1.0em] font-semibold mt-2.5 mb-1 leading-snug scroll-mt-3">
+                  {children}
+                </h5>
+              ),
+              h6: ({ children }) => (
+                <h6 {...getHeadingDataAttrs(children)} className="text-[0.95em] font-semibold mt-2 mb-1 leading-snug scroll-mt-3" style={{ color: 'var(--text-2)' }}>
+                  {children}
+                </h6>
+              ),
               p: ({ children }) => <p className="leading-[1.72] my-2">{children}</p>,
               ul: ({ children }) => <ul className="list-disc pl-5 my-2 space-y-1.5 leading-[1.7]">{children}</ul>,
               ol: ({ children }) => <ol className="list-decimal pl-5 my-2 space-y-1.5 leading-[1.7]">{children}</ol>,
@@ -558,13 +592,27 @@ export const MarkdownView: React.FC<{
               ),
               a: ({ href, children }) => {
                 const rawHref = href || ''
-                const isWeb = /^(https?:|mailto:)/i.test(rawHref)
-                const fileTarget = !isWeb ? parseFileTarget(rawHref) : null
-                if (fileTarget && callbacks) {
+                const parsed = classifyMarkdownHref(rawHref)
+                if (parsed?.kind === 'anchor') {
+                  return (
+                    <a
+                      href={rawHref}
+                      onClick={(e) => {
+                        e.preventDefault()
+                        scrollToHeadingAnchor(parsed.anchor, parsed.normalizedAnchor)
+                      }}
+                      className="underline decoration-1 underline-offset-2 hover:opacity-80 cursor-pointer"
+                      style={{ color: 'var(--accent)' }}
+                    >
+                      {children}
+                    </a>
+                  )
+                }
+                if (parsed?.kind === 'file' && callbacks) {
                   return (
                     <button
                       type="button"
-                      onClick={() => callbacks.onOpenFile(fileTarget.path, fileTarget.line, fileTarget.endLine)}
+                      onClick={() => callbacks.onOpenFile(parsed.path, parsed.line, parsed.endLine)}
                       className="inline-flex items-center gap-1 px-1.5 py-[1px] mx-[1px] rounded-[5px] text-[0.92em] align-baseline hover:brightness-110 transition cursor-pointer"
                       style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
                     >
@@ -573,18 +621,25 @@ export const MarkdownView: React.FC<{
                     </button>
                   )
                 }
+                if (parsed?.kind === 'external') {
+                  return (
+                    <a
+                      href={parsed.url}
+                      onClick={(e) => {
+                        e.preventDefault()
+                        void window.onecode.openExternal(parsed.url)
+                      }}
+                      className="underline decoration-1 underline-offset-2 hover:opacity-80"
+                      style={{ color: 'var(--accent)' }}
+                    >
+                      {children}
+                    </a>
+                  )
+                }
                 return (
-                  <a
-                    href={rawHref}
-                    onClick={(e) => {
-                      e.preventDefault()
-                      if (rawHref) void window.onecode.openExternal(rawHref)
-                    }}
-                    className="underline decoration-1 underline-offset-2 hover:opacity-80"
-                    style={{ color: 'var(--accent)' }}
-                  >
+                  <span className="underline decoration-1 underline-offset-2 opacity-75" style={{ color: 'var(--accent)' }}>
                     {children}
-                  </a>
+                  </span>
                 )
               },
               img: ({ src, alt }) => (

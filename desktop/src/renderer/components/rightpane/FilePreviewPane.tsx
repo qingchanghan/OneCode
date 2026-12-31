@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowDown,
   ArrowUp,
@@ -35,7 +35,8 @@ import type { FileTabViewState } from '../../lib/fileTabsLogic'
 import { isMobileShell, triggerHaptic } from '../../mobile-bridge'
 import { useWorkspaceStore } from '../../stores/workspace'
 import { AccentSpinner } from '../AgentMark'
-import { MarkdownView } from '../markdown/MarkdownView'
+import { MarkdownView, type MarkdownCallbacks } from '../markdown/MarkdownView'
+import { resolvePosixPath } from '../markdown/markdownLinkLogic'
 import { highlightCodeLines } from '../markdown/shiki'
 import { InlineCommentBox } from './InlineCommentBox'
 import {
@@ -115,6 +116,7 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
   onClose
 }) => {
   const dark = useWorkspaceStore((s) => s.dark)
+  const openFilePreviewFromStore = useWorkspaceStore((s) => s.openFilePreview)
   const mobile = isMobileShell()
   const runtime = detectHtmlPreviewRuntime({
     mobile,
@@ -155,6 +157,8 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
   const [editingPath, setEditingPath] = useState(false)
   const [pathDraft, setPathDraft] = useState('')
   const [pdfUrl, setPdfUrl] = useState<string | null>(null)
+  const [lightbox, setLightbox] = useState<{ src: string; alt: string } | null>(null)
+  const [lightboxCopied, setLightboxCopied] = useState(false)
   const codeBoxRef = useRef<HTMLDivElement>(null)
   const [codePaneWidth, setCodePaneWidth] = useState<number>(460)
   const htmlReqSeqRef = useRef(0)
@@ -244,6 +248,8 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
     setWrap(Boolean(savedViewStateRef.current?.wrap))
     setCommentRange(null)
     setPwaCspHintDismissed(false)
+    setLightbox(null)
+    setLightboxCopied(false)
     copyContentSeqRef.current += 1
     if (copyContentTimerRef.current !== null) {
       window.clearTimeout(copyContentTimerRef.current)
@@ -405,6 +411,49 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
     })
     return () => cancelAnimationFrame(raf)
   }, [tabId, target.host, target.path, target.root, target.line, loading, payload])
+
+  useEffect(() => {
+    if (!lightbox) return
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') {
+        setLightbox(null)
+        setLightboxCopied(false)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [lightbox])
+
+  const currentDir = useMemo(() => parentPath(resolvedPath), [resolvedPath])
+
+  const markdownCallbacks = useMemo<MarkdownCallbacks>(
+    () => ({
+      host: target.host,
+      projectRoot: currentDir,
+      onOpenFile: (filePath, line, endLine, comments, activeIdx) => {
+        const nextPath = resolvePosixPath(currentDir, filePath)
+        const nextTarget: FilePreviewTarget = {
+          host: target.host,
+          path: nextPath,
+          root: target.root || currentDir,
+          line: line ?? null,
+          endLine: endLine ?? null,
+          comments,
+          activeCommentIndex: activeIdx
+        }
+        if (onOpenFileInNewTab) {
+          onOpenFileInNewTab(nextTarget)
+        } else {
+          openFilePreviewFromStore(nextTarget)
+        }
+      },
+      onOpenImage: (src, alt) => {
+        setLightboxCopied(false)
+        setLightbox({ src, alt })
+      }
+    }),
+    [target.host, target.root, currentDir, onOpenFileInNewTab, openFilePreviewFromStore]
+  )
 
   const activeComment =
     target.comments && target.activeCommentIndex != null ? target.comments[target.activeCommentIndex] : null
@@ -1010,7 +1059,7 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
         ) : payload?.kind === 'text' ? (
           isMd && renderMd ? (
             <div className="p-5 text-[13.5px]">
-              <MarkdownView text={payload.text || ''} />
+              <MarkdownView text={payload.text || ''} callbacks={markdownCallbacks} />
             </div>
           ) : (
             <div className="py-2 font-mono text-[12px] leading-[1.6]">
@@ -1237,6 +1286,57 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
           </div>
         )}
       </div>
+
+      {/* Image Lightbox Modal */}
+      {lightbox && (
+        <div
+          data-no-swipe-back="true"
+          className="fixed inset-0 z-50 bg-black/75 flex flex-col items-center justify-center p-8"
+          onClick={() => {
+            setLightbox(null)
+            setLightboxCopied(false)
+          }}
+        >
+          <div
+            className="max-w-[92vw] max-h-[86vh] flex flex-col items-center gap-3"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <img
+              src={lightbox.src}
+              alt={lightbox.alt}
+              className="max-w-full max-h-[80vh] rounded-[10px] object-contain shadow-2xl"
+            />
+            <div className="flex items-center gap-3 text-[12.5px] text-white/80">
+              {lightbox.alt && <span className="max-w-[50vw] truncate">{lightbox.alt}</span>}
+              <button
+                type="button"
+                onClick={() => {
+                  void window.onecode.copyImage(lightbox.src).then((ok) => {
+                    if (ok) {
+                      setLightboxCopied(true)
+                      setTimeout(() => setLightboxCopied(false), 1500)
+                    }
+                  })
+                }}
+                className="px-3 py-1 rounded-[6px] bg-white/15 hover:bg-white/25 text-white inline-flex items-center gap-1.5"
+              >
+                {lightboxCopied ? <Check size={12} /> : <Copy size={12} />}
+                <span>{lightboxCopied ? '已复制图片' : '复制图片'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setLightbox(null)
+                  setLightboxCopied(false)
+                }}
+                className="px-3 py-1 rounded-[6px] bg-white/15 hover:bg-white/25 text-white"
+              >
+                关闭
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
 }
