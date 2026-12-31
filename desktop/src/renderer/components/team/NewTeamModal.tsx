@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import { Bot, Folder, Gauge, Infinity as InfinityIcon, Plus, Sparkles, Trash2, Users, X, Zap } from 'lucide-react'
 import { SUPPORTED_AGENTS, machineLabel, sessionKey, type ModelChoice, type NativeInfo, type Session, type TeamCreateInput } from '@shared/types'
 import { effortLabel, shortTitle } from '@shared/format'
@@ -223,6 +224,12 @@ const InlineModelPickers: React.FC<{
 }
 
 export const NewTeamModal: React.FC<{ onSwitchSingle?: () => void }> = ({ onSwitchSingle }) => {
+  const newTeamOpen = useWorkspaceStore((s) => s.newTeamOpen)
+  if (!newTeamOpen) return null
+  return <NewTeamModalInner onSwitchSingle={onSwitchSingle} />
+}
+
+const NewTeamModalInner: React.FC<{ onSwitchSingle?: () => void }> = ({ onSwitchSingle }) => {
   const {
     newTeamOpen,
     newTeamPresetWorkerKey,
@@ -236,7 +243,22 @@ export const NewTeamModal: React.FC<{ onSwitchSingle?: () => void }> = ({ onSwit
     selectSessionByKey,
     setActiveWorkerKey,
     setTeamSplitEnabled
-  } = useWorkspaceStore()
+  } = useWorkspaceStore(
+    useShallow((s) => ({
+      newTeamOpen: s.newTeamOpen,
+      newTeamPresetWorkerKey: s.newTeamPresetWorkerKey,
+      closeNewTeamModal: s.closeNewTeamModal,
+      settings: s.settings,
+      sessions: s.sessions,
+      infoCache: s.infoCache,
+      storeInfo: s.storeInfo,
+      upsertTeam: s.upsertTeam,
+      refreshSessions: s.refreshSessions,
+      selectSessionByKey: s.selectSessionByKey,
+      setActiveWorkerKey: s.setActiveWorkerKey,
+      setTeamSplitEnabled: s.setTeamSplitEnabled
+    }))
+  )
 
   // Default to the first remote host (e.g. H20) + DeepSeek Harness as Lead
   const defaultHost = useMemo(

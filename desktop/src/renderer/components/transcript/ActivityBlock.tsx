@@ -75,7 +75,7 @@ interface ActivityBlockProps {
   callbacks?: MarkdownCallbacks
 }
 
-export const ActivityBlockView: React.FC<ActivityBlockProps> = ({ block, isActive, callbacks }) => {
+export const ActivityBlockView: React.FC<ActivityBlockProps> = React.memo(({ block, isActive, callbacks }) => {
   // Active running turn's process timeline is auto-expanded live; completed turns fold cleanly by default.
   const [manualToggle, setManualToggle] = useState<boolean | null>(null)
   const [openDetails, setOpenDetails] = useState<Set<number>>(new Set())
@@ -238,4 +238,4 @@ export const ActivityBlockView: React.FC<ActivityBlockProps> = ({ block, isActiv
       )}
     </div>
   )
-}
+})

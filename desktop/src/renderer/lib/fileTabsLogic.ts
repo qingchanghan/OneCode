@@ -832,3 +832,30 @@ export function deriveRightPaneFromScope(
   }
   return null
 }
+
+/**
+ * Non-reactive module-level scroll position cache for FilePreviewPane tabs.
+ * Keeping high-frequency `scrollTop` outside Zustand avoids triggering store
+ * subscriptions while scrolling large source files.
+ */
+const tabScrollTopCache = new Map<string, number>()
+
+export function getTabScrollTop(tabId: string | null | undefined): number {
+  if (!tabId) return 0
+  return tabScrollTopCache.get(tabId) ?? 0
+}
+
+export function setTabScrollTop(tabId: string | null | undefined, scrollTop: number): void {
+  if (!tabId) return
+  if (!Number.isFinite(scrollTop) || scrollTop <= 0) {
+    tabScrollTopCache.delete(tabId)
+  } else {
+    tabScrollTopCache.set(tabId, scrollTop)
+  }
+}
+
+export function deleteTabScrollTops(tabIds: readonly string[]): void {
+  for (const id of tabIds) {
+    tabScrollTopCache.delete(id)
+  }
+}

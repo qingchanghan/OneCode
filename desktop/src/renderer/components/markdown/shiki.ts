@@ -22,6 +22,41 @@ import langToml from 'shiki/langs/toml.mjs'
 
 let instancePromise: Promise<HighlighterCore> | null = null
 const htmlCache = new Map<string, string>()
+export type HighlightedTokenLine = Array<{ content: string; color?: string }>
+const LINE_TOKENS_CACHE_MAX = 24
+const lineTokensCache = new Map<string, HighlightedTokenLine[]>()
+
+export function buildLineTokensCacheKey(code: string, lang: string, dark: boolean): string {
+  const theme = dark ? 'github-dark-default' : 'github-light-default'
+  return `${theme}:${lang}:${code.length}:${code.slice(0, 64)}:${code.slice(-64)}`
+}
+
+export function getCachedLineTokens(key: string): HighlightedTokenLine[] | undefined {
+  const hit = lineTokensCache.get(key)
+  if (!hit) return undefined
+  // Refresh LRU recency
+  lineTokensCache.delete(key)
+  lineTokensCache.set(key, hit)
+  return hit
+}
+
+export function setCachedLineTokens(
+  key: string,
+  value: HighlightedTokenLine[],
+  maxEntries = LINE_TOKENS_CACHE_MAX
+): void {
+  if (lineTokensCache.has(key)) lineTokensCache.delete(key)
+  lineTokensCache.set(key, value)
+  while (lineTokensCache.size > maxEntries) {
+    const oldest = lineTokensCache.keys().next().value
+    if (oldest !== undefined) lineTokensCache.delete(oldest)
+    else break
+  }
+}
+
+export function clearLineTokensCache(): void {
+  lineTokensCache.clear()
+}
 
 const LANG_ALIASES: Record<string, string> = {
   py: 'python',
@@ -78,14 +113,21 @@ export async function highlightCodeLines(
   code: string,
   rawLang: string,
   dark: boolean
-): Promise<Array<Array<{ content: string; color?: string }>> | null> {
+): Promise<HighlightedTokenLine[] | null> {
   const lang = LANG_ALIASES[rawLang.toLowerCase()] || rawLang.toLowerCase()
   if (!lang || !SUPPORTED_LANGS.has(lang) || code.length > 180_000) return null
+  const cacheKey = buildLineTokensCacheKey(code, lang, dark)
+  const hit = getCachedLineTokens(cacheKey)
+  if (hit) return hit
   const theme = dark ? 'github-dark-default' : 'github-light-default'
   try {
     const hl = await getHighlighter()
     const { tokens } = hl.codeToTokens(code, { lang: lang as never, theme })
-    return tokens.map((line) => line.map((t) => ({ content: t.content, color: t.color })))
+    const result: HighlightedTokenLine[] = tokens.map((line) =>
+      line.map((t) => ({ content: t.content, color: t.color }))
+    )
+    setCachedLineTokens(cacheKey, result)
+    return result
   } catch {
     return null
   }

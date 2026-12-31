@@ -19,7 +19,7 @@ export interface TurnNavigatorRailProps {
 const SCROLL_MASK =
   'linear-gradient(to bottom, transparent 0%, black 14px, black calc(100% - 14px), transparent 100%)'
 
-export const TurnNavigatorRail: React.FC<TurnNavigatorRailProps> = ({
+export const TurnNavigatorRail: React.FC<TurnNavigatorRailProps> = React.memo(({
   turns,
   activeId,
   onJump,
@@ -255,4 +255,4 @@ export const TurnNavigatorRail: React.FC<TurnNavigatorRailProps> = ({
       </div>
     </nav>
   )
-}
+})

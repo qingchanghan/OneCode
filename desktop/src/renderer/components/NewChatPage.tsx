@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import {
   CheckCircle2,
   Clock,
@@ -74,7 +75,22 @@ export const NewChatPage: React.FC<{ mobile?: boolean }> = ({ mobile = false }) 
     setSidebarVisible,
     closeNewChat,
     openCreatedSession
-  } = useWorkspaceStore()
+  } = useWorkspaceStore(
+    useShallow((s) => ({
+      settings: s.settings,
+      sessions: s.sessions,
+      online: s.online,
+      selectedKey: s.selectedKey,
+      sidebarVisible: s.sidebarVisible,
+      inheritedNewFrom: s.inheritedNewFrom,
+      infoCache: s.infoCache,
+      storeInfo: s.storeInfo,
+      updateSettings: s.updateSettings,
+      setSidebarVisible: s.setSidebarVisible,
+      closeNewChat: s.closeNewChat,
+      openCreatedSession: s.openCreatedSession
+    }))
+  )
 
   const draft = settings.newDraft
   // Keep synchronous local state for inputs so Chinese IME composition is never interrupted by async settings IPC

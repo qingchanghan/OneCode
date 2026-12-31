@@ -265,11 +265,32 @@ function claudeLastMessageTime(file, fallbackMs) {
   }
   return fallbackMs
 }
+const SUMMARY_CACHE_MAX = 1000
+const claudeSummaryCache = new Map()
+const dshSummaryCache = new Map()
+function setBoundedCache(map, key, val, max = SUMMARY_CACHE_MAX) {
+  if (map.has(key)) map.delete(key)
+  while (map.size >= max) {
+    const oldest = map.keys().next().value
+    if (oldest === undefined) break
+    map.delete(oldest)
+  }
+  map.set(key, val)
+}
+
 async function scanClaude() {
   const base = path.join(claude,'projects')
   for (const dir of entries(base).filter(e => e.isDirectory())) {
     for (const f of entries(path.join(base,dir.name)).filter(e => e.isFile() && e.name.endsWith('.jsonl'))) {
       const file = path.join(base,dir.name,f.name)
+      let st
+      try { st = fs.statSync(file) } catch { continue }
+      const hit = claudeSummaryCache.get(file)
+      if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
+        setBoundedCache(claudeSummaryCache, file, hit)
+        add('Claude Code',f.name.slice(0,-6),hit.title,hit.project,hit.updated,file)
+        continue
+      }
       let project = '', title = '', custom = '', scanned = 0
       for await (const r of records(file)) {
         if (++scanned > 600) break
@@ -284,8 +305,10 @@ async function scanClaude() {
         }
         if (project && custom) break
       }
-      const mtime = fs.statSync(file).mtimeMs
-      add('Claude Code',f.name.slice(0,-6),custom || title,project,claudeLastMessageTime(file, mtime),file)
+      const finalTitle = custom || title
+      const updated = claudeLastMessageTime(file, st.mtimeMs)
+      setBoundedCache(claudeSummaryCache, file, { mtimeMs: st.mtimeMs, size: st.size, title: finalTitle, project, updated })
+      add('Claude Code',f.name.slice(0,-6),finalTitle,project,updated,file)
     }
   }
 }
@@ -303,7 +326,19 @@ async function scanDsh() {
       candidates.sort((a,b) => version(b)-version(a))
       if (!candidates.length) continue
       const file = path.join(dir,candidates[0])
-      const record = readJSON(path.join(dsh,'storages','session_projcache','sessions',s.name+'.json'))?.record
+      let st
+      try { st = fs.statSync(file) } catch { continue }
+      const projFile = path.join(dsh,'storages','session_projcache','sessions',s.name+'.json')
+      let projSig = ''
+      try { const pst = fs.statSync(projFile); projSig = `${pst.mtimeMs}:${pst.size}` } catch {}
+      const sig = `${st.mtimeMs}:${st.size}|${projSig}`
+      const hit = dshSummaryCache.get(file)
+      if (hit && hit.sig === sig) {
+        setBoundedCache(dshSummaryCache, file, hit)
+        add('DeepSeek Harness',s.name,hit.title,hit.cwd,hit.updated,file)
+        continue
+      }
+      const record = readJSON(projFile)?.record
       let cwd = record?.identity?.cwd
       if (!cwd) {
         for await (const r of records(file,file.endsWith('.zstd'))) { cwd = r.cwd; break }
@@ -312,7 +347,8 @@ async function scanDsh() {
       if (!title || title === s.name || isGenericTitle(title)) {
         title = await firstUserLine('DeepSeek Harness', file, file.endsWith('.zstd')) || title || '新会话（尚无消息）'
       }
-      add('DeepSeek Harness',s.name,title,cwd,fs.statSync(file).mtimeMs,file)
+      setBoundedCache(dshSummaryCache, file, { sig, title, cwd, updated: st.mtimeMs })
+      add('DeepSeek Harness',s.name,title,cwd,st.mtimeMs,file)
     }
   }
 }
@@ -1928,18 +1964,22 @@ async function searchAllSessions(query) {
   return {hits, scanned, truncated: hits.length >= 40 || Date.now() > deadline}
 }
 
-// In --daemon mode, cache per-agent location maps briefly so rapid history/image/search calls skip rescanning disk.
+// In --daemon mode, cache per-agent location maps briefly so rapid list/history/image/search calls skip rescanning disk.
 const daemonIndexCache = new Map()
-const INDEX_TTL_MS = 4500
+const INDEX_TTL_MS = 15_000
+const LIST_INDEX_TTL_MS = 1_500
+// Bounded LRU cache for non-checkpointable transcripts (.zstd DSH & Antigravity with live media) to avoid repeated full decompression/parsing.
+const parsedHistoryLru = new Map()
+const HISTORY_MEM_CACHE_MAX = 8
 
-async function scanAgents(agentList, forceRefresh = false) {
+async function scanAgents(agentList, forceRefresh = false, ttlMs = INDEX_TTL_MS) {
   warnings.length = 0; catalog.length = 0; locations.clear(); storedTokenTotals.clear()
   const now = Date.now()
   for (const agent of agentList) {
     const scan = scanners[agent]
     if (!scan) continue
     const hit = !forceRefresh && daemonIndexCache.get(agent)
-    if (hit && now - hit.at < INDEX_TTL_MS) {
+    if (hit && now - hit.at < ttlMs) {
       for (const s of hit.catalog) catalog.push(s)
       for (const [k, v] of hit.locations) locations.set(k, v)
       for (const [k, v] of hit.storedTokenTotals) storedTokenTotals.set(k, v)
@@ -2008,7 +2048,11 @@ async function handle(request) {
   if (request.op==='image' && (!Number.isSafeInteger(request.index) || request.index<0 || !Number.isSafeInteger(request.part) || request.part<0)) throw new Error('附件序号无效')
   if (!viewing && request.op!=='list') throw new Error('Unknown operation')
   if (viewing && !Object.hasOwn(scanners,request.agent)) throw new Error('Unknown agent')
-  await scanAgents(viewing ? [request.agent] : Object.keys(scanners), request.op==='list')
+  await scanAgents(
+    viewing ? [request.agent] : Object.keys(scanners),
+    request.op === 'list' && request.force === true,
+    request.op === 'list' ? LIST_INDEX_TTL_MS : INDEX_TTL_MS
+  )
   if (!viewing) return {sessions:catalog.sort((a,b)=>b.updated-a.updated),warnings:[...warnings]}
   let file = locations.get(request.agent+'/'+request.id)
   if (!locations.has(request.agent+'/'+request.id)) {
@@ -2087,6 +2131,31 @@ async function handle(request) {
   const agyMatchedSteps = new Set()
   let agyPendingCursor = 0
   const readPriceVersion = request.agent === 'DeepSeek Harness' ? ensureFreshPrices(true) : null
+  const useMemHistoryLru = request.op === 'history' && !process.env.ONECODE_NO_HISTORY_CACHE && (file.endsWith('.zstd') || (request.agent === 'Antigravity' && agyLiveMediaSteps.size > 0))
+  let memHistoryKey = null
+  let memHistorySig = null
+  if (useMemHistoryLru) {
+    let fileSig = ''
+    try { const st = fs.statSync(file, { bigint: true }); fileSig = `${st.ino}:${st.size}:${st.mtimeNs}` } catch {}
+    let projSig = ''
+    if (request.agent === 'DeepSeek Harness') {
+      try {
+        const ps = fs.statSync(path.join(dsh, 'storages', 'session_projcache', 'sessions', request.id + '.json'), { bigint: true })
+        projSig = `${ps.ino}:${ps.size}:${ps.mtimeNs}`
+      } catch {}
+    }
+    const agySig = agyLiveMediaSteps.size > 0
+      ? agyLivePendingSteps.map(s => `${s}:${agyLiveMediaSteps.get(s).mediaRefs.length}`).join(',')
+      : ''
+    memHistoryKey = `${request.agent}\u001f${request.id}\u001f${limit}\u001f${before}`
+    memHistorySig = `${fileSig}|${projSig}|${readPriceVersion || ''}|${agySig}`
+    const memHit = parsedHistoryLru.get(memHistoryKey)
+    if (memHit && memHit.sig === memHistorySig) {
+      parsedHistoryLru.delete(memHistoryKey)
+      parsedHistoryLru.set(memHistoryKey, memHit)
+      return memHit.result
+    }
+  }
   // Only the default newest page of an uncompressed file is checkpointed.
   // Skip checkpointing when live Antigravity media is merged so event indices stay 100% consistent with `op === 'image'`.
   const resumable=request.op==='history' && before===Infinity && !file.endsWith('.zstd') && !process.env.ONECODE_NO_HISTORY_CACHE && agyLiveMediaSteps.size===0
@@ -2454,28 +2523,64 @@ async function handle(request) {
   const finalRevision = (revision && agyLiveMediaSteps.size > 0)
     ? createHash('sha256').update(JSON.stringify([revision, agyLivePendingSteps.map(s => [s, agyLiveMediaSteps.get(s).mediaRefs.length])])).digest('hex')
     : revision
-  return {items,total,start:Math.max(0,Math.min(total,before)-items.length),usage,warnings:[...warnings],goal,quota,revision:finalRevision,
+  const historyResult = {items,total,start:Math.max(0,Math.min(total,before)-items.length),usage,warnings:[...warnings],goal,quota,revision:finalRevision,
     todos:latestTodos,
     pendingQuestions,
     metrics:{activity,tokens,context}}
+  if (useMemHistoryLru && memHistoryKey && memHistorySig) {
+    if (parsedHistoryLru.has(memHistoryKey)) parsedHistoryLru.delete(memHistoryKey)
+    while (parsedHistoryLru.size >= HISTORY_MEM_CACHE_MAX) {
+      const oldest = parsedHistoryLru.keys().next().value
+      if (oldest === undefined) break
+      parsedHistoryLru.delete(oldest)
+    }
+    parsedHistoryLru.set(memHistoryKey, { sig: memHistorySig, result: historyResult })
+  }
+  return historyResult
 }
 
 async function runDaemon() {
-  const send = obj => { try { process.stdout.write(JSON.stringify(obj) + '\n') } catch {} }
+  const subs = new Map() // key -> {close()}
+  const closeSub = key => { const s = subs.get(key); if (s) { s.close(); subs.delete(key) } }
+  let exiting = false
+  let heartbeatTimer = null
+  const exitCleanly = () => {
+    if (exiting) return
+    exiting = true
+    if (heartbeatTimer) clearInterval(heartbeatTimer)
+    for (const k of [...subs.keys()]) closeSub(k)
+    process.exit(0)
+  }
+  process.stdout.on('error', exitCleanly)
+  process.stdout.on('close', exitCleanly)
+  const send = obj => {
+    if (exiting || process.stdout.destroyed || !process.stdout.writable) {
+      exitCleanly()
+      return
+    }
+    try {
+      process.stdout.write(JSON.stringify(obj) + '\n', err => {
+        if (err && (err.code === 'EPIPE' || err.code === 'ERR_STREAM_DESTROYED' || err.code === 'ECONNRESET')) {
+          exitCleanly()
+        }
+      })
+    } catch {
+      exitCleanly()
+    }
+  }
   let chain = Promise.resolve()
   const serialized = fn => {
     const next = chain.then(fn, fn)
     chain = next.then(() => {}, () => {})
     return next
   }
-  const subs = new Map() // key -> {close()}
-  const closeSub = key => { const s = subs.get(key); if (s) { s.close(); subs.delete(key) } }
 
   async function subscribe(req) {
     const key = req.agent + '/' + req.id
     closeSub(key)
     const limit = Number.isInteger(req.limit) ? Math.max(1, Math.min(req.limit, 300)) : 300
     let lastRev = req.after || null
+    let lastBodyHash = null
     let closed = false, timer = null, pushing = false, pending = false
     const watchFiles = await serialized(async () => {
       await scanAgents([req.agent], false)
@@ -2493,10 +2598,24 @@ async function runDaemon() {
       if (pushing) { pending = true; return }
       pushing = true
       try {
+        // Short-circuit before running full history parse if file & price revision have not moved
+        if (req.agent !== 'Antigravity' && watchFiles.length > 0 && lastRev !== null) {
+          const quickRev = await sourceRevision(watchFiles[0], req.agent, lastRev, true)
+          if (quickRev === lastRev) {
+            pushing = false
+            if (pending && !closed) { pending = false; schedule() }
+            return
+          }
+        }
         const data = await serialized(() => handle({op:'history', agent:req.agent, id:req.id, limit}))
         if (!closed && data && data.revision !== lastRev) {
+          const { revision: _ignoredRev, ...payloadBody } = data
+          const bodyHash = createHash('sha1').update(JSON.stringify(payloadBody)).digest('hex')
           lastRev = data.revision
-          send({event:'history', agent:req.agent, id:req.id, data})
+          if (lastBodyHash === null || bodyHash !== lastBodyHash) {
+            lastBodyHash = bodyHash
+            send({event:'history', agent:req.agent, id:req.id, data})
+          }
         }
       } catch {}
       pushing = false
@@ -2504,7 +2623,7 @@ async function runDaemon() {
     }
     const schedule = () => {
       if (closed || timer) return
-      timer = setTimeout(() => { timer = null; void pushIfChanged() }, 120)
+      timer = setTimeout(() => { timer = null; void pushIfChanged() }, 280)
     }
     const watchers = []
     for (const wf of watchFiles) {
@@ -2534,15 +2653,28 @@ async function runDaemon() {
     return {subscribed: true}
   }
 
+  let lastActivityAt = Date.now()
+  const heartbeatTimeoutSec = Number(process.env.ONECODE_HEARTBEAT_TIMEOUT_SEC || 0)
+  if (Number.isFinite(heartbeatTimeoutSec) && heartbeatTimeoutSec > 0) {
+    const timeoutMs = heartbeatTimeoutSec * 1000
+    const checkMs = Math.min(5000, Math.max(100, Math.floor(timeoutMs / 4)))
+    heartbeatTimer = setInterval(() => {
+      if (Date.now() - lastActivityAt >= timeoutMs) {
+        exitCleanly()
+      }
+    }, checkMs)
+  }
+
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity })
   send({ready: true})
   rl.on('line', line => {
+    lastActivityAt = Date.now()
     const trimmed = line.trim()
     if (!trimmed) return
     let msg
     try { msg = JSON.parse(trimmed) } catch { return }
     const id = msg.id, req = msg.req || {}
-    if (req.op === 'ping') { send({id, ok:true, value:{pong:true}}); return }
+    if (req.op === 'ping') { send({id, ok:true, value:{ok:true, pong:true, ts:Date.now()}}); return }
     if (req.op === 'subscribe') {
       subscribe(req).then(v => send({id, ok:true, value:v}), e => send({id, ok:false, error:e?.message || String(e)}))
       return
@@ -2557,10 +2689,7 @@ async function runDaemon() {
       : serialized(() => handle(req))
     run.then(value => send({id, ok:true, value}), e => send({id, ok:false, error:e?.message || String(e)}))
   })
-  rl.on('close', () => {
-    for (const k of [...subs.keys()]) closeSub(k)
-    process.exit(0)
-  })
+  rl.on('close', exitCleanly)
 }
 
 if (process.argv.includes('--daemon') || process.env.ONECODE_DAEMON === '1') {

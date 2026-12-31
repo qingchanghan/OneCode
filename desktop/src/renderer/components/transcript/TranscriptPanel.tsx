@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ArrowDown, ArrowUp, Check, CheckCircle2, ChevronDown, ChevronRight, Copy, Layers, Paperclip, Search, X } from 'lucide-react'
-import type { Event, History, ImageReference, LiveDelta, Session } from '@shared/types'
+import { sessionKey, type Event, type History, type ImageReference, type LiveDelta, type Session } from '@shared/types'
 import { compactDuration, relativeStamp } from '@shared/format'
 import {
   activityLabel,
@@ -89,7 +89,7 @@ const UserBubble: React.FC<{
   block: Extract<TranscriptBlock, { kind: 'user' }>
   session: Session
   callbacks: MarkdownCallbacks
-}> = ({ block, session, callbacks }) => {
+}> = React.memo(({ block, session, callbacks }) => {
   const [expanded, setExpanded] = useState(false)
   const [ctxOpen, setCtxOpen] = useState(false)
   const [copied, setCopied] = useState(false)
@@ -258,9 +258,9 @@ const UserBubble: React.FC<{
       </div>
     </div>
   )
-}
+})
 
-const ReplyFooter: React.FC<{ text: string; at?: number | null; durationMs?: number | null }> = ({
+const ReplyFooter: React.FC<{ text: string; at?: number | null; durationMs?: number | null }> = React.memo(({
   text,
   at,
   durationMs
@@ -285,9 +285,9 @@ const ReplyFooter: React.FC<{ text: string; at?: number | null; durationMs?: num
       {durationMs && durationMs >= 1000 && <span>· 用时 {compactDuration(durationMs)}</span>}
     </div>
   )
-}
+})
 
-const LiveStatusBar: React.FC<{ events: Event[]; start: number }> = ({ events, start }) => {
+const LiveStatusBar: React.FC<{ events: Event[]; start: number }> = React.memo(({ events, start }) => {
   const [now, setNow] = useState(Date.now())
   useEffect(() => {
     const id = setInterval(() => setNow(Date.now()), 1000)
@@ -314,7 +314,147 @@ const LiveStatusBar: React.FC<{ events: Event[]; start: number }> = ({ events, s
       )}
     </div>
   )
-}
+})
+
+const STREAM_THROTTLE_MS = 60
+
+/**
+ * Isolated streaming preview component that subscribes directly to `liveDeltas[sKey]`
+ * and coalesces token deltas (~60ms / rAF) so rapid streaming never re-renders the
+ * parent TranscriptPanel or historical message blocks.
+ */
+const StreamingPreview: React.FC<{
+  sKey: string
+  agent: Session['agent']
+  isRunning: boolean
+  lastBlockWasUser: boolean
+  events: Event[]
+  start: number
+  callbacks: MarkdownCallbacks
+  onContentChange: () => void
+}> = React.memo(({ sKey, agent, isRunning, lastBlockWasUser, events, start, callbacks, onContentChange }) => {
+  const liveDelta = useWorkspaceStore((s) => s.liveDeltas[sKey] ?? null)
+  const [renderedDelta, setRenderedDelta] = useState<LiveDelta | null>(liveDelta)
+  const lastEmitRef = useRef(0)
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const rafRef = useRef<number | null>(null)
+  const latestDeltaRef = useRef<LiveDelta | null>(liveDelta)
+  latestDeltaRef.current = liveDelta
+
+  useEffect(() => {
+    const cancelPending = (): void => {
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current)
+        timerRef.current = null
+      }
+      if (rafRef.current !== null) {
+        cancelAnimationFrame(rafRef.current)
+        rafRef.current = null
+      }
+    }
+
+    // Immediately clear when inactive / finished, or immediately paint first active chunk
+    if (!liveDelta || !liveDelta.active || (!liveDelta.text && !liveDelta.reasoning)) {
+      cancelPending()
+      lastEmitRef.current = 0
+      setRenderedDelta(null)
+      return
+    }
+
+    const now = Date.now()
+    const elapsed = now - lastEmitRef.current
+    if (lastEmitRef.current === 0 || elapsed >= STREAM_THROTTLE_MS) {
+      cancelPending()
+      lastEmitRef.current = now
+      setRenderedDelta(liveDelta)
+      return
+    }
+
+    if (timerRef.current === null && rafRef.current === null) {
+      timerRef.current = setTimeout(() => {
+        timerRef.current = null
+        rafRef.current = requestAnimationFrame(() => {
+          rafRef.current = null
+          lastEmitRef.current = Date.now()
+          setRenderedDelta(latestDeltaRef.current)
+        })
+      }, Math.max(0, STREAM_THROTTLE_MS - elapsed))
+    }
+
+    return undefined
+  }, [liveDelta])
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) clearTimeout(timerRef.current)
+      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current)
+    }
+  }, [])
+
+  const streamingNow = Boolean(
+    isRunning && renderedDelta && renderedDelta.active && (renderedDelta.text || renderedDelta.reasoning)
+  )
+
+  useEffect(() => {
+    if (streamingNow) onContentChange()
+  }, [streamingNow, renderedDelta?.text.length, renderedDelta?.reasoning.length, onContentChange])
+
+  if (streamingNow && renderedDelta) {
+    return (
+      <div className="space-y-2 py-1">
+        {(lastBlockWasUser || (!renderedDelta.text && renderedDelta.reasoning)) && (
+          <div className="flex items-center gap-2 text-[13px] font-semibold">
+            {lastBlockWasUser && (
+              <>
+                <AgentMark agent={agent} size={16} />
+                <span>{agent}</span>
+              </>
+            )}
+            <AccentSpinner size={10.5} stroke={1.6} />
+            {!renderedDelta.text && renderedDelta.reasoning && (
+              <span className="text-[12px] font-normal" style={{ color: 'var(--text-3)' }}>
+                执行中…
+              </span>
+            )}
+          </div>
+        )}
+        {renderedDelta.reasoning && !renderedDelta.text && (
+          <div
+            className="pl-3 border-l-2 text-[12.5px] leading-relaxed"
+            style={{ borderColor: 'color-mix(in srgb, var(--accent) 45%, transparent)', color: 'var(--text-2)' }}
+          >
+            <MarkdownView
+              text={stabilizeStreamingMarkdown(renderedDelta.reasoning.slice(-420).trim())}
+              callbacks={callbacks}
+              isStreaming
+            />
+          </div>
+        )}
+        {renderedDelta.text && (
+          <>
+            <MarkdownView
+              text={stabilizeStreamingMarkdown(renderedDelta.text)}
+              callbacks={callbacks}
+              isStreaming
+            />
+            {!lastBlockWasUser && (
+              <div className="flex items-center gap-1.5 text-[11.5px]" style={{ color: 'var(--text-3)' }}>
+                <AccentSpinner size={9.5} stroke={1.5} />
+                <span>输出中…</span>
+              </div>
+            )}
+          </>
+        )}
+      </div>
+    )
+  }
+
+  if (isRunning) {
+    return <LiveStatusBar events={events} start={start} />
+  }
+
+  return null
+})
 
 export interface TranscriptPanelProps {
   session: Session
@@ -322,7 +462,7 @@ export interface TranscriptPanelProps {
   loading: boolean
   loadingOlder: boolean
   isRunning: boolean
-  liveDelta: LiveDelta | null
+  liveDelta?: LiveDelta | null
   pendingMessages: OptimisticMessage[]
   scrollToBottomToken?: number
   findOpen: boolean
@@ -333,7 +473,7 @@ export interface TranscriptPanelProps {
   mobile?: boolean
 }
 
-const CompactionDivider: React.FC<{ summary: string }> = ({ summary }) => {
+const CompactionDivider: React.FC<{ summary: string }> = React.memo(({ summary }) => {
   const [open, setOpen] = useState(false)
   return (
     <div className="my-4">
@@ -366,15 +506,14 @@ const CompactionDivider: React.FC<{ summary: string }> = ({ summary }) => {
       )}
     </div>
   )
-}
+})
 
-export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
+export const TranscriptPanel: React.FC<TranscriptPanelProps> = React.memo(({
   session,
   history,
   loading,
   loadingOlder,
   isRunning,
-  liveDelta,
   pendingMessages,
   scrollToBottomToken = 0,
   findOpen,
@@ -384,6 +523,7 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
   onLoadOlder,
   mobile = false
 }) => {
+  const sKey = sessionKey(session)
   const readingSize = useWorkspaceStore((s) => s.settings.readingSize)
   const wideReading = useWorkspaceStore((s) => s.settings.wideReading)
   const openFilePreview = useWorkspaceStore((s) => s.openFilePreview)
@@ -411,6 +551,8 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
   const jumpScrollEndCleanupRef = useRef<(() => void) | null>(null)
   const jumpHighlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const programmaticLockUntilRef = useRef(0)
+  const lastProgrammaticScrollAtRef = useRef(0)
+  const pendingScrollRafRef = useRef<number | null>(null)
   const bottomScrollCleanupRef = useRef<(() => void) | null>(null)
   const lastHandledScrollTokenRef = useRef(scrollToBottomToken)
 
@@ -443,6 +585,10 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
       if (bottomScrollCleanupRef.current) {
         bottomScrollCleanupRef.current()
         bottomScrollCleanupRef.current = null
+      }
+      if (pendingScrollRafRef.current !== null) {
+        cancelAnimationFrame(pendingScrollRafRef.current)
+        pendingScrollRafRef.current = null
       }
     }
   }, [])
@@ -533,8 +679,25 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
   const scrollToBottom = useCallback((smooth = false): void => {
     const el = scrollRef.current
     if (!el) return
+    lastProgrammaticScrollAtRef.current = Date.now()
     el.scrollTo({ top: el.scrollHeight, behavior: smooth ? 'smooth' : 'auto' })
   }, [])
+
+  // Coalesce ResizeObserver, streaming growth, and effect-driven bottom pins into a single rAF per frame
+  const scheduleScrollToBottom = useCallback((): void => {
+    if (pendingScrollRafRef.current !== null) return
+    pendingScrollRafRef.current = requestAnimationFrame(() => {
+      pendingScrollRafRef.current = null
+      if (
+        shouldPinOnContentResize({
+          following: followingRef.current,
+          hasPrependAnchor: Boolean(prependAnchorRef.current)
+        })
+      ) {
+        scrollToBottom(false)
+      }
+    })
+  }, [scrollToBottom])
 
   const forceScrollToBottom = useCallback((): void => {
     if (bottomScrollCleanupRef.current) {
@@ -614,7 +777,7 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
     }
   }, [scrollToBottomToken, forceScrollToBottom])
 
-  // Keep pinned to bottom when inner content grows (optimistic image decode, async thumbnails, Markdown, LiveStatusBar)
+  // Keep pinned to bottom when inner content grows (optimistic image decode, async thumbnails, Markdown, streaming)
   useEffect(() => {
     const content = contentRef.current
     if (!content || typeof ResizeObserver === 'undefined') return
@@ -625,12 +788,12 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
           hasPrependAnchor: Boolean(prependAnchorRef.current)
         })
       ) {
-        scrollToBottom(false)
+        scheduleScrollToBottom()
       }
     })
     ro.observe(content)
     return () => ro.disconnect()
-  }, [scrollToBottom])
+  }, [scheduleScrollToBottom])
 
   const triggerLoadOlder = (): void => {
     const el = scrollRef.current
@@ -656,18 +819,22 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
     prevStartRef.current = start
   }, [start, events.length])
 
-  // Stick to exact bottom when new content arrives and user is following
+  // Stick to exact bottom when new content arrives and user is following (coalesced on shared rAF)
   useEffect(() => {
     if (following) {
-      scrollToBottom(false)
+      scheduleScrollToBottom()
     }
-  }, [blocks.length, liveDelta?.text.length, liveDelta?.reasoning.length, pendingMessages.length, isRunning, following, scrollToBottom])
+  }, [blocks.length, pendingMessages.length, isRunning, following, scheduleScrollToBottom])
 
   // Initial scroll to bottom when switching sessions (arm upward auto-load only after landing at bottom)
   useEffect(() => {
     if (bottomScrollCleanupRef.current) {
       bottomScrollCleanupRef.current()
       bottomScrollCleanupRef.current = null
+    }
+    if (pendingScrollRafRef.current !== null) {
+      cancelAnimationFrame(pendingScrollRafRef.current)
+      pendingScrollRafRef.current = null
     }
     programmaticLockUntilRef.current = 0
     lastHandledScrollTokenRef.current = scrollToBottomToken
@@ -728,7 +895,6 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
     [session.host, session.project, openFilePreview]
   )
 
-  const streamingNow = Boolean(isRunning && liveDelta && liveDelta.active && (liveDelta.text || liveDelta.reasoning))
   const lastBlockWasUser = blocks.length === 0 || blocks[blocks.length - 1].kind === 'user'
   const activeHighlightId = matchBlockIds.length ? matchBlockIds[Math.min(hitIdx, matchBlockIds.length - 1)] : null
 
@@ -825,11 +991,22 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
             ) {
               triggerLoadOlder()
             }
-            if (showTurnRail && scrollRafRef.current === null) {
-              scrollRafRef.current = requestAnimationFrame(() => {
-                scrollRafRef.current = null
-                syncActiveTurn()
-              })
+            if (showTurnRail) {
+              // Skip expensive getBoundingClientRect() scan while programmatically pinning at bottom
+              const isProgrammaticFollow =
+                nextFollowing &&
+                (now < programmaticLockUntilRef.current || now - lastProgrammaticScrollAtRef.current < 160)
+              if (isProgrammaticFollow) {
+                if (userTurns.length > 0) {
+                  const lastId = userTurns[userTurns.length - 1].blockId
+                  setActiveTurnId((prev) => (prev === lastId ? prev : lastId))
+                }
+              } else if (scrollRafRef.current === null) {
+                scrollRafRef.current = requestAnimationFrame(() => {
+                  scrollRafRef.current = null
+                  syncActiveTurn()
+                })
+              }
             }
           }}
           className={`flex-1 overflow-y-auto pb-3 ${
@@ -886,6 +1063,11 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
                   key={`${block.kind}:${block.id}`}
                   data-block-id={block.id}
                   data-user-turn-id={block.kind === 'user' ? block.id : undefined}
+                  style={
+                    findHighlighted || jumpHighlighted
+                      ? undefined
+                      : { contentVisibility: 'auto', containIntrinsicSize: 'auto 120px' }
+                  }
                   className={
                     findHighlighted
                       ? 'rounded-[10px] ring-2 ring-amber-400/70 bg-amber-400/10 p-2 -mx-2'
@@ -1010,49 +1192,17 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
             )
           })}
 
-          {/* Real-time token-by-token streaming preview (full MarkdownView + auto-closed trailing syntax) */}
-          {streamingNow && liveDelta && (
-            <div className="space-y-2 py-1">
-              {(lastBlockWasUser || (!liveDelta.text && liveDelta.reasoning)) && (
-                <div className="flex items-center gap-2 text-[13px] font-semibold">
-                  {lastBlockWasUser && (
-                    <>
-                      <AgentMark agent={session.agent} size={16} />
-                      <span>{session.agent}</span>
-                    </>
-                  )}
-                  <AccentSpinner size={10.5} stroke={1.6} />
-                  {!liveDelta.text && liveDelta.reasoning && (
-                    <span className="text-[12px] font-normal" style={{ color: 'var(--text-3)' }}>
-                      执行中…
-                    </span>
-                  )}
-                </div>
-              )}
-              {liveDelta.reasoning && !liveDelta.text && (
-                <div
-                  className="pl-3 border-l-2 text-[12.5px] leading-relaxed"
-                  style={{ borderColor: 'color-mix(in srgb, var(--accent) 45%, transparent)', color: 'var(--text-2)' }}
-                >
-                  <MarkdownView text={stabilizeStreamingMarkdown(liveDelta.reasoning.slice(-420).trim())} callbacks={callbacks} />
-                </div>
-              )}
-              {liveDelta.text && (
-                <>
-                  <MarkdownView text={stabilizeStreamingMarkdown(liveDelta.text)} callbacks={callbacks} />
-                  {!lastBlockWasUser && (
-                    <div className="flex items-center gap-1.5 text-[11.5px]" style={{ color: 'var(--text-3)' }}>
-                      <AccentSpinner size={9.5} stroke={1.5} />
-                      <span>输出中…</span>
-                    </div>
-                  )}
-                </>
-              )}
-            </div>
-          )}
-
-          {/* Running status bar when active without live token delta */}
-          {isRunning && !streamingNow && <LiveStatusBar events={events} start={start} />}
+          {/* Isolated real-time streaming preview + running status bar */}
+          <StreamingPreview
+            sKey={sKey}
+            agent={session.agent}
+            isRunning={isRunning}
+            lastBlockWasUser={lastBlockWasUser}
+            events={events}
+            start={start}
+            callbacks={callbacks}
+            onContentChange={scheduleScrollToBottom}
+          />
         </div>
       </div>
 
@@ -1128,4 +1278,4 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
       )}
     </div>
   )
-}
+})

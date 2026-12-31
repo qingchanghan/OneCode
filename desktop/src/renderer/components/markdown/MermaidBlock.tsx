@@ -187,7 +187,7 @@ async function svgToPngDataUrl(svgMarkup: string, bg: string): Promise<string | 
   }
 }
 
-export const MermaidBlock: React.FC<{ code: string }> = ({ code }) => {
+export const MermaidBlock: React.FC<{ code: string; isStreaming?: boolean }> = React.memo(({ code, isStreaming = false }) => {
   const dark = useWorkspaceStore((s) => s.dark)
   const [svg, setSvg] = useState<string | null>(() => svgCache.get(`${dark ? 'd' : 'l'}:h\0${code}`) || null)
   const [error, setError] = useState('')
@@ -249,6 +249,7 @@ export const MermaidBlock: React.FC<{ code: string }> = ({ code }) => {
   }, [svg, naturalSize])
 
   useEffect(() => {
+    if (isStreaming) return
     let alive = true
     const trimmed = code.trim()
     if (!trimmed) return
@@ -275,7 +276,7 @@ export const MermaidBlock: React.FC<{ code: string }> = ({ code }) => {
       alive = false
       clearTimeout(timer)
     }
-  }, [code, dark])
+  }, [code, dark, isStreaming])
 
   const copySource = (): void => {
     void window.onecode.copyText(code)
@@ -298,7 +299,7 @@ export const MermaidBlock: React.FC<{ code: string }> = ({ code }) => {
     }
   }
 
-  if (showSource || (error && !svg)) {
+  if (isStreaming || showSource || (error && !svg)) {
     return (
       <div className="my-3">
         <div
@@ -312,13 +313,17 @@ export const MermaidBlock: React.FC<{ code: string }> = ({ code }) => {
             <span className="font-mono font-medium" style={{ color: 'var(--text-2)' }}>
               mermaid
             </span>
-            {error && !svg && (
+            {isStreaming ? (
+              <span className="truncate text-[11px]" style={{ color: 'var(--text-3)' }}>
+                （输出中，完成后自动渲染图表…）
+              </span>
+            ) : error && !svg ? (
               <span className="truncate text-[11px]" style={{ color: 'var(--text-3)' }}>
                 （暂无法解析，已显示源码）
               </span>
-            )}
+            ) : null}
             <div className="flex-1" />
-            {svg && (
+            {svg && !isStreaming && (
               <button
                 onClick={() => setShowSource(false)}
                 className="px-2 h-6 rounded-[5px] inline-flex items-center gap-1 hover:bg-[var(--hover)]"
@@ -337,7 +342,7 @@ export const MermaidBlock: React.FC<{ code: string }> = ({ code }) => {
             </button>
           </div>
           <div className="[&>div]:my-0 [&>div]:border-0 [&>div]:rounded-none">
-            <CodeBlock code={code} language="mermaid" />
+            <CodeBlock code={code} language="mermaid" isStreaming={isStreaming} />
           </div>
         </div>
       </div>
@@ -517,4 +522,4 @@ export const MermaidBlock: React.FC<{ code: string }> = ({ code }) => {
         )}
     </>
   )
-}
+})

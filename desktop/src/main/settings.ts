@@ -95,16 +95,29 @@ function importLegacyMacDefaults(): Partial<StoredState> {
   }
 }
 
+function computeSessionsFingerprint(sessions: Session[]): string {
+  const parts: string[] = [String(sessions.length)]
+  for (const s of sessions) {
+    parts.push(`${s.host}\u001f${s.agent}\u001f${s.id}\u001f${s.updated}\u001f${s.title}\u001f${s.archived === true ? 1 : 0}`)
+  }
+  return parts.join('\n')
+}
+
 export class SettingsStore {
   private filePath: string
   private state: StoredState
   private flushTimer: NodeJS.Timeout | null = null
+  private lastSessionsFingerprint = ''
+  private writeInFlight = false
+  private writePending = false
+  private writeSeq = 0
 
-  constructor() {
-    const dir = app.getPath('userData')
+  constructor(customDir?: string) {
+    const dir = customDir ?? app.getPath('userData')
     fs.mkdirSync(dir, { recursive: true })
     this.filePath = path.join(dir, 'onecode-state.json')
     this.state = this.load()
+    this.lastSessionsFingerprint = computeSessionsFingerprint(this.state.cachedSessions)
   }
 
   private load(): StoredState {
@@ -176,7 +189,11 @@ export class SettingsStore {
   }
 
   setCachedSessions(sessions: Session[]): void {
-    this.state.cachedSessions = sessions.slice(0, 600)
+    const next = sessions.slice(0, 600)
+    const fp = computeSessionsFingerprint(next)
+    if (fp === this.lastSessionsFingerprint) return
+    this.lastSessionsFingerprint = fp
+    this.state.cachedSessions = next
     this.scheduleFlush()
   }
 
@@ -194,8 +211,40 @@ export class SettingsStore {
     if (this.flushTimer) clearTimeout(this.flushTimer)
     this.flushTimer = setTimeout(() => {
       this.flushTimer = null
-      this.flushNow()
+      void this.flushAsync()
     }, 350)
+  }
+
+  private async flushAsync(): Promise<void> {
+    if (this.writeInFlight) {
+      this.writePending = true
+      return
+    }
+    this.writeInFlight = true
+    try {
+      do {
+        this.writePending = false
+        const seq = ++this.writeSeq
+        const payload = JSON.stringify(this.state, null, 2)
+        const tmp = `${this.filePath}.${process.pid}.${seq}.tmp`
+        try {
+          await fs.promises.writeFile(tmp, payload, { mode: 0o600 })
+          if (this.writeSeq !== seq) {
+            try {
+              await fs.promises.unlink(tmp)
+            } catch {}
+            continue
+          }
+          await fs.promises.rename(tmp, this.filePath)
+        } catch {
+          try {
+            await fs.promises.unlink(tmp)
+          } catch {}
+        }
+      } while (this.writePending)
+    } finally {
+      this.writeInFlight = false
+    }
   }
 
   flushNow(): void {
@@ -203,10 +252,16 @@ export class SettingsStore {
       clearTimeout(this.flushTimer)
       this.flushTimer = null
     }
+    this.writePending = false
+    const seq = ++this.writeSeq
+    const tmp = `${this.filePath}.${process.pid}.${seq}.tmp`
     try {
-      const tmp = `${this.filePath}.${process.pid}.tmp`
       fs.writeFileSync(tmp, JSON.stringify(this.state, null, 2), { mode: 0o600 })
       fs.renameSync(tmp, this.filePath)
-    } catch {}
+    } catch {
+      try {
+        fs.unlinkSync(tmp)
+      } catch {}
+    }
   }
 }

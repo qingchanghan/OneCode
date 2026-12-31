@@ -62,6 +62,8 @@ export class HostChannel extends EventEmitter {
   private stdoutDecoder = new StringDecoder('utf8')
   private stderrDecoder = new StringDecoder('utf8')
   private stderrTail = ''
+  private heartbeatTimer: NodeJS.Timeout | null = null
+  private heartbeatFailures = 0
   private activeHistorySubs = new Map<string, { agent: string; id: string; limit: number }>()
   private activeDeltaSubs = new Map<string, { agent: string; id: string }>()
 
@@ -191,12 +193,17 @@ export class HostChannel extends EventEmitter {
               ['--no-warnings', resolveEngineFile('host.mjs'), '--daemon'],
               {
                 stdio: ['pipe', 'pipe', 'pipe'],
-                env: useBundledNode ? { ...process.env, ELECTRON_RUN_AS_NODE: '1' } : process.env
+                env: {
+                  ...process.env,
+                  ONECODE_HEARTBEAT_TIMEOUT_SEC: '180',
+                  ...(useBundledNode ? { ELECTRON_RUN_AS_NODE: '1' } : {})
+                }
               }
             )
           } else {
             proc = spawn(resolveLocalPython(), ['-u', resolveEngineFile('live.py'), '--daemon'], {
-              stdio: ['pipe', 'pipe', 'pipe']
+              stdio: ['pipe', 'pipe', 'pipe'],
+              env: { ...process.env, ONECODE_HEARTBEAT_TIMEOUT_SEC: '180' }
             })
           }
         } else {
@@ -206,6 +213,7 @@ export class HostChannel extends EventEmitter {
           const sshArgs = [
             '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
             '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3',
+            '-o', 'TCPKeepAlive=yes',
             '--', this.host
           ]
           if (this.kind === 'query') {
@@ -221,7 +229,7 @@ export class HostChannel extends EventEmitter {
               "process.stdin.removeListener('data',onData);process.stdin.pause();" +
               'const src=buf.subarray(nl+1,nl+1+len),rest=buf.subarray(nl+1+len);' +
               "const f=p.join(os.tmpdir(),'onecode-host-'+process.pid+'.mjs');" +
-              "fs.writeFileSync(f,src,{mode:0o600});process.env.ONECODE_DAEMON='1';" +
+              "fs.writeFileSync(f,src,{mode:0o600});process.env.ONECODE_DAEMON='1';process.env.ONECODE_HEARTBEAT_TIMEOUT_SEC='180';" +
               'if(rest.length)process.stdin.unshift(rest);' +
               'import(u.pathToFileURL(f).href).finally(()=>{try{fs.unlinkSync(f)}catch{}});' +
               '});'
@@ -232,7 +240,7 @@ export class HostChannel extends EventEmitter {
           } else {
             const src = fs.readFileSync(resolveEngineFile('live.py'))
             const loader =
-              "import os,sys; os.environ['ONECODE_DAEMON']='1'; r=sys.stdin.buffer; " +
+              "import os,sys; os.environ['ONECODE_DAEMON']='1'; os.environ['ONECODE_HEARTBEAT_TIMEOUT_SEC']='180'; r=sys.stdin.buffer; " +
               "code=r.read(int(r.readline())); exec(compile(code,'live.py','exec'),{'__name__':'__main__'})"
             const remote = 'p=$(command -v python3.9 || command -v python3) && exec "$p" -u -c ' + shellQuote(loader)
             proc = spawn('/usr/bin/ssh', [...sshArgs, remote], {
@@ -273,11 +281,13 @@ export class HostChannel extends EventEmitter {
               const msg = JSON.parse(line) as Record<string, unknown>
               if (msg.ready === true) {
                 this.ready = true
+                this.heartbeatFailures = 0
                 if (!settled) {
                   settled = true
                   clearTimeout(handshakeTimer)
                   resolve()
                 }
+                this.startHeartbeat()
                 this.emit('ready')
                 this.resubscribeAll()
               } else {
@@ -330,6 +340,31 @@ export class HostChannel extends EventEmitter {
     })
   }
 
+  private startHeartbeat(): void {
+    this.stopHeartbeat()
+    this.heartbeatTimer = setInterval(() => {
+      if (!this.isReady()) return
+      void this.call({ op: 'ping' }, 10_000)
+        .then(() => {
+          this.heartbeatFailures = 0
+        })
+        .catch(() => {
+          this.heartbeatFailures += 1
+          if (this.heartbeatFailures >= 2 && this.isReady()) {
+            this.teardown('心跳超时，正在重建连接')
+          }
+        })
+    }, 30_000)
+  }
+
+  private stopHeartbeat(): void {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer)
+      this.heartbeatTimer = null
+    }
+    this.heartbeatFailures = 0
+  }
+
   private resubscribeAll(): void {
     for (const sub of this.activeHistorySubs.values()) {
       void this.call({ op: 'subscribe', agent: sub.agent, id: sub.id, limit: sub.limit }, 15_000).catch(() => {})
@@ -376,6 +411,7 @@ export class HostChannel extends EventEmitter {
   }
 
   private teardown(reason: string): void {
+    this.stopHeartbeat()
     this.ready = false
     const proc = this.proc
     this.proc = null
@@ -508,13 +544,15 @@ export class HostConnectionPool extends EventEmitter {
     return ch
   }
 
-  async listAll(hosts: string[]): Promise<SessionIndex> {
+  async listAll(hosts: string[], forceHosts?: ReadonlySet<string>): Promise<SessionIndex> {
     const unique = [...new Set(hosts.length ? hosts : ['local'])]
     const results = await Promise.all(
       unique.map(async (host) => {
         try {
+          const req: Record<string, unknown> = { op: 'list' }
+          if (forceHosts?.has(host)) req.force = true
           const reply = await this.queryChannel(host).call<{ sessions: Session[]; warnings: string[] }>(
-            { op: 'list' },
+            req,
             30_000
           )
           return {

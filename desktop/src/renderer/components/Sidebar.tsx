@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import {
   Archive,
   ArchiveRestore,
@@ -65,7 +66,7 @@ interface SidebarProps {
   onSelectMobile?: () => void
 }
 
-export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef, mobile = false, onSelectMobile }) => {
+export const Sidebar: React.FC<SidebarProps> = React.memo(({ searchInputRef, mobile = false, onSelectMobile }) => {
   const {
     settings,
     sessions,
@@ -123,7 +124,66 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef, mobile = false
     setSettingsOpen,
     setAddHostOpen,
     setPairingOpen
-  } = useWorkspaceStore()
+  } = useWorkspaceStore(
+    useShallow((s) => ({
+      settings: s.settings,
+      sessions: s.sessions,
+      online: s.online,
+      warnings: s.warnings,
+      loadingSessions: s.loadingSessions,
+      selectedKey: s.selectedKey,
+      creating: s.creating,
+      search: s.search,
+      hostFilter: s.hostFilter,
+      agentFilter: s.agentFilter,
+      runningOnly: s.runningOnly,
+      unreadOnly: s.unreadOnly,
+      showEmpty: s.showEmpty,
+      showHidden: s.showHidden,
+      archivedView: s.archivedView,
+      cursor: s.cursor,
+      trail: s.trail,
+      runningKeys: s.runningKeys,
+      pendingQuestionKeys: s.pendingQuestionKeys,
+      teams: s.teams,
+      expandedTeamNodes: s.expandedTeamNodes,
+      activeWorkerKey: s.activeWorkerKey,
+      drafts: s.drafts,
+      draftImages: s.draftImages,
+      refreshSessions: s.refreshSessions,
+      updateSettings: s.updateSettings,
+      selectSession: s.selectSession,
+      selectSessionByKey: s.selectSessionByKey,
+      navigate: s.navigate,
+      openGlobalNewChat: s.openGlobalNewChat,
+      openNewTeamModal: s.openNewTeamModal,
+      toggleTeamExpanded: s.toggleTeamExpanded,
+      setActiveWorkerKey: s.setActiveWorkerKey,
+      setTeamSplitEnabled: s.setTeamSplitEnabled,
+      setSidebarVisible: s.setSidebarVisible,
+      setSearch: s.setSearch,
+      setHostFilter: s.setHostFilter,
+      setAgentFilter: s.setAgentFilter,
+      setRunningOnly: s.setRunningOnly,
+      setUnreadOnly: s.setUnreadOnly,
+      setShowEmpty: s.setShowEmpty,
+      setShowHidden: s.setShowHidden,
+      setArchivedView: s.setArchivedView,
+      togglePin: s.togglePin,
+      toggleHidden: s.toggleHidden,
+      archiveSession: s.archiveSession,
+      unarchiveSession: s.unarchiveSession,
+      toggleArchive: s.toggleArchive,
+      markUnread: s.markUnread,
+      markRead: s.markRead,
+      markAllRead: s.markAllRead,
+      renameSession: s.renameSession,
+      removeHost: s.removeHost,
+      setSettingsOpen: s.setSettingsOpen,
+      setAddHostOpen: s.setAddHostOpen,
+      setPairingOpen: s.setPairingOpen
+    }))
+  )
 
   const [filterOpen, setFilterOpen] = useState(false)
   const [hostsOpen, setHostsOpen] = useState(false)
@@ -1890,4 +1950,4 @@ export const Sidebar: React.FC<SidebarProps> = ({ searchInputRef, mobile = false
       )}
     </aside>
   )
-}
+})

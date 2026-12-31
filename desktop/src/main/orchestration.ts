@@ -1,11 +1,93 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs'
+import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { app } from 'electron'
 import type { AgentTeam, TeamCreateInput, TeamUpdateConfigInput } from '@shared/types'
 import type { SettingsStore } from './settings'
+
+const REMOTE_RUNTIME_TTL_MS = 10 * 60 * 1000
+
+function shellQuote(value: string): string {
+  return "'" + value.replace(/'/g, "'\"'\"'") + "'"
+}
+
+function readLocalOrchDaemonInfo(): { port: number; adminToken: string } | null {
+  const orchDir = process.env.ONECODE_ORCH_DIR || path.join(os.homedir(), '.onecode', 'orch')
+  const daemonFile = path.join(orchDir, 'daemon.json')
+  try {
+    if (fs.existsSync(daemonFile)) {
+      const info = JSON.parse(fs.readFileSync(daemonFile, 'utf8')) as {
+        port?: number
+        adminToken?: string
+      }
+      if (typeof info.port === 'number' && info.port > 0 && typeof info.adminToken === 'string' && info.adminToken.trim()) {
+        return { port: info.port, adminToken: info.adminToken.trim() }
+      }
+    }
+  } catch {}
+  const tokenFile = path.join(orchDir, 'admin_token')
+  try {
+    if (fs.existsSync(tokenFile)) {
+      const token = fs.readFileSync(tokenFile, 'utf8').trim()
+      const port = Number(process.env.ONECODE_ORCH_PORT || 18477)
+      if (token && Number.isFinite(port) && port > 0) {
+        return { port, adminToken: token }
+      }
+    }
+  } catch {}
+  return null
+}
+
+function postLocalOrchAdmin<T>(
+  op: string,
+  payload: Record<string, unknown>,
+  timeoutMs: number
+): Promise<T | null> {
+  const info = readLocalOrchDaemonInfo()
+  if (!info) return Promise.resolve(null)
+  const body = Buffer.from(JSON.stringify(payload), 'utf8')
+  return new Promise((resolve) => {
+    const req = http.request(
+      {
+        hostname: '127.0.0.1',
+        port: info.port,
+        path: `/admin/${encodeURIComponent(op)}`,
+        method: 'POST',
+        timeout: Math.min(timeoutMs, 15_000),
+        headers: {
+          Authorization: `Bearer ${info.adminToken}`,
+          'Content-Type': 'application/json',
+          'Content-Length': String(body.length)
+        }
+      },
+      (res) => {
+        const chunks: Buffer[] = []
+        res.on('data', (c: Buffer) => chunks.push(c))
+        res.on('end', () => {
+          if (res.statusCode !== 200) {
+            resolve(null)
+            return
+          }
+          try {
+            const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as T
+            resolve(parsed)
+          } catch {
+            resolve(null)
+          }
+        })
+      }
+    )
+    req.on('timeout', () => {
+      req.destroy()
+      resolve(null)
+    })
+    req.on('error', () => resolve(null))
+    req.end(body)
+  })
+}
 
 function resolveEngineDir(): string {
   if (app.isPackaged) {
@@ -33,12 +115,57 @@ function sshBaseArgs(host: string): string[] {
     '-o', 'ConnectTimeout=8',
     '-o', 'ServerAliveInterval=15',
     '-o', 'ServerAliveCountMax=3',
+    '-o', 'TCPKeepAlive=yes',
     '-o', 'ControlMaster=auto',
     '-o', `ControlPath=${sockDir}/%C`,
     '-o', 'ControlPersist=300',
     '--',
     host
   ]
+}
+
+export interface ProcessRunError extends Error {
+  exitCode?: number | null
+  timedOut?: boolean
+  stdout?: string
+  stderr?: string
+}
+
+export function buildRemoteFastAdminCmd(
+  cached: { python: string; node: string; engine: string },
+  op: string,
+  host: string
+): string {
+  const nodeCheck = cached.node ? ` && [ -x ${shellQuote(cached.node)} ]` : ''
+  const nodeEnv = cached.node ? `ONECODE_NODE_BIN=${shellQuote(cached.node)} ` : ''
+  return (
+    `[ -x ${shellQuote(cached.python)} ] && [ -f ${shellQuote(cached.engine)} ]${nodeCheck} || exit 127; ` +
+    `${nodeEnv}exec ${shellQuote(cached.python)} ${shellQuote(cached.engine)} --admin ${op} --host-label ${JSON.stringify(host)}`
+  )
+}
+
+function hasBusinessJsonOutput(text: string | undefined): boolean {
+  if (!text) return false
+  for (const rawLine of text.split('\n')) {
+    const line = rawLine.trim()
+    if (!line.startsWith('{')) continue
+    try {
+      const parsed = JSON.parse(line)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return true
+    } catch {}
+  }
+  return false
+}
+
+export function isRemoteRuntimeLaunchError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false
+  const e = err as ProcessRunError
+  if (e.timedOut) return false
+  if (hasBusinessJsonOutput(e.stdout) || hasBusinessJsonOutput(e.message)) return false
+  if (e.exitCode === 126 || e.exitCode === 127) return true
+  const combined = [e.stderr || '', e.message || ''].join('\n')
+  if (/Traceback \(most recent call last\):/i.test(combined)) return false
+  return /(?:No such file or directory|cannot execute|not found)/i.test(combined)
 }
 
 function runProcess(cmd: string, args: string[], stdinText: string, timeoutMs = 60_000): Promise<string> {
@@ -51,7 +178,11 @@ function runProcess(cmd: string, args: string[], stdinText: string, timeoutMs = 
       if (done) return
       done = true
       try { proc.kill('SIGTERM') } catch {}
-      reject(new Error(`操作超时（${Math.round(timeoutMs / 1000)}s）`))
+      const timeoutErr: ProcessRunError = new Error(`操作超时（${Math.round(timeoutMs / 1000)}s）`)
+      timeoutErr.timedOut = true
+      timeoutErr.stdout = out
+      timeoutErr.stderr = err
+      reject(timeoutErr)
     }, timeoutMs)
 
     proc.stdout.on('data', (c: Buffer) => { out += c.toString('utf8') })
@@ -68,7 +199,12 @@ function runProcess(cmd: string, args: string[], stdinText: string, timeoutMs = 
       done = true
       clearTimeout(timer)
       if (code !== 0) {
-        reject(new Error(out.trim() || err.trim() || `退出码 ${code}`))
+        const exitErr: ProcessRunError = new Error(out.trim() || err.trim() || `退出码 ${code}`)
+        exitErr.exitCode = code
+        exitErr.timedOut = false
+        exitErr.stdout = out
+        exitErr.stderr = err
+        reject(exitErr)
       } else {
         resolve(out.trim())
       }
@@ -82,8 +218,12 @@ function runProcess(cmd: string, args: string[], stdinText: string, timeoutMs = 
 
 export class TeamManager {
   private syncedHostHashes = new Map<string, string>()
+  private remoteRuntimeCache = new Map<string, { python: string; node: string; engine: string; cachedAt: number }>()
+  private settings: SettingsStore
 
-  constructor(private settings: SettingsStore) {}
+  constructor(settings: SettingsStore) {
+    this.settings = settings
+  }
 
   private computeLocalEngineBundle(): { hash: string; bundle: Record<string, string> } {
     const engineDir = resolveEngineDir()
@@ -154,6 +294,16 @@ export class TeamManager {
     const body = JSON.stringify(payload)
     let raw: string
     if (host === 'local') {
+      // Fast path: talk directly to the local orch HTTP daemon without spawning python3 every 20 s
+      if (op === 'list' || op === 'webhooks') {
+        const direct = await postLocalOrchAdmin<T & { ok?: boolean; error?: string }>(op, payload, timeoutMs)
+        if (direct) {
+          if (direct.ok === false && direct.error && !allowSoftError) {
+            throw new Error(direct.error)
+          }
+          return direct
+        }
+      }
       const orchPath = path.join(resolveEngineDir(), 'orch.py')
       raw = await runProcess(
         findLocalPython(),
@@ -163,19 +313,50 @@ export class TeamManager {
       )
     } else {
       await this.ensureRemoteEngine(host)
-      const remoteCmd =
-        `p=""; ` +
-        `for cand in "$HOME/workspace/cc_workspace/harnessdesk-mobile/venv/bin/python" "/data/$(whoami)/workspace/cc_workspace/harnessdesk-mobile/venv/bin/python" "$(command -v python3.12 || true)" "$(command -v python3.11 || true)" "$(command -v python3.10 || true)" "$(command -v python3.9 || true)" "$(command -v python3 || true)"; do ` +
-        `if [ -n "$cand" ] && [ -x "$cand" ] && "$cand" -c "import aiohttp" 2>/dev/null; then p="$cand"; break; fi; done; ` +
-        `[ -n "$p" ] || p="$(command -v python3.12 || command -v python3.11 || command -v python3.10 || command -v python3.9 || command -v python3)"; ` +
-        `if [ -z "\${ONECODE_NODE_BIN:-}" ]; then ` +
-        `  for nc in "$(command -v node || true)" "$HOME"/.nvm/versions/node/v*/bin/node "$HOME/.local/bin/node" /opt/homebrew/bin/node /usr/local/bin/node /usr/bin/node; do ` +
-        `    if [ -n "$nc" ] && [ -x "$nc" ] && "$nc" --no-warnings -e "require('node:sqlite')" 2>/dev/null; then export ONECODE_NODE_BIN="$nc"; break; fi; ` +
-        `  done; ` +
-        `fi; ` +
-        `eng=""; for d in "$HOME/.onecode/engine" "$HOME/.local/share/onecode/engine" "/tmp/onecode-$(id -u)/engine"; do [ -f "$d/orch.py" ] && { eng="$d/orch.py"; break; }; done; ` +
-        `exec "$p" "$eng" --admin ${op} --host-label ${JSON.stringify(host)}`
-      raw = await runProcess('/usr/bin/ssh', [...sshBaseArgs(host), remoteCmd], body, timeoutMs)
+      const cached = this.remoteRuntimeCache.get(host)
+      let usedFastPath = false
+      raw = ''
+      if (cached && Date.now() - cached.cachedAt < REMOTE_RUNTIME_TTL_MS) {
+        const fastCmd = buildRemoteFastAdminCmd(cached, op, host)
+        try {
+          raw = await runProcess('/usr/bin/ssh', [...sshBaseArgs(host), fastCmd], body, timeoutMs)
+          usedFastPath = true
+        } catch (err) {
+          if (isRemoteRuntimeLaunchError(err)) {
+            this.remoteRuntimeCache.delete(host)
+          } else {
+            throw err
+          }
+        }
+      }
+      if (!usedFastPath) {
+        const remoteCmd =
+          `p=""; ` +
+          `for cand in "$HOME/workspace/cc_workspace/harnessdesk-mobile/venv/bin/python" "/data/$(whoami)/workspace/cc_workspace/harnessdesk-mobile/venv/bin/python" "$(command -v python3.12 || true)" "$(command -v python3.11 || true)" "$(command -v python3.10 || true)" "$(command -v python3.9 || true)" "$(command -v python3 || true)"; do ` +
+          `if [ -n "$cand" ] && [ -x "$cand" ] && "$cand" -c "import aiohttp" 2>/dev/null; then p="$cand"; break; fi; done; ` +
+          `[ -n "$p" ] || p="$(command -v python3.12 || command -v python3.11 || command -v python3.10 || command -v python3.9 || command -v python3)"; ` +
+          `if [ -z "\${ONECODE_NODE_BIN:-}" ]; then ` +
+          `  for nc in "$(command -v node || true)" "$HOME"/.nvm/versions/node/v*/bin/node "$HOME/.local/bin/node" /opt/homebrew/bin/node /usr/local/bin/node /usr/bin/node; do ` +
+          `    if [ -n "$nc" ] && [ -x "$nc" ] && "$nc" --no-warnings -e "require('node:sqlite')" 2>/dev/null; then export ONECODE_NODE_BIN="$nc"; break; fi; ` +
+          `  done; ` +
+          `fi; ` +
+          `eng=""; for d in "$HOME/.onecode/engine" "$HOME/.local/share/onecode/engine" "/tmp/onecode-$(id -u)/engine"; do [ -f "$d/orch.py" ] && { eng="$d/orch.py"; break; }; done; ` +
+          `printf '__OC_RT__\\t%s\\t%s\\t%s\\n' "$p" "\${ONECODE_NODE_BIN:-}" "$eng"; ` +
+          `exec "$p" "$eng" --admin ${op} --host-label ${JSON.stringify(host)}`
+        raw = await runProcess('/usr/bin/ssh', [...sshBaseArgs(host), remoteCmd], body, timeoutMs)
+        const rtLine = raw.split('\n').find((l) => l.startsWith('__OC_RT__\t'))
+        if (rtLine) {
+          const [, pyPath, nodePath, engPath] = rtLine.split('\t')
+          if (pyPath && engPath) {
+            this.remoteRuntimeCache.set(host, {
+              python: pyPath.trim(),
+              node: (nodePath || '').trim(),
+              engine: engPath.trim(),
+              cachedAt: Date.now()
+            })
+          }
+        }
+      }
     }
     const line = raw.split('\n').reverse().find((l) => l.trim().startsWith('{')) || raw
     const parsed = JSON.parse(line) as T & { ok?: boolean; error?: string }

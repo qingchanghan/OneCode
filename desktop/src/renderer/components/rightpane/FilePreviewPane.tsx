@@ -31,7 +31,12 @@ import type {
   RemoteFilePayload
 } from '@shared/types'
 import { formatReviewCommentsPrompt } from '@shared/diff'
-import type { FileTabViewState } from '../../lib/fileTabsLogic'
+import {
+  getTabScrollTop,
+  setTabScrollTop,
+  type FileTabViewState
+} from '../../lib/fileTabsLogic'
+import { computeCodeVirtualWindow } from '../../lib/perfLogic'
 import { isMobileShell, triggerHaptic } from '../../mobile-bridge'
 import { useWorkspaceStore } from '../../stores/workspace'
 import { AccentSpinner } from '../AgentMark'
@@ -85,6 +90,10 @@ interface FilePreviewPaneProps {
   onSendCodeComment: (prompt: string) => Promise<void>
   onClose: () => void
 }
+
+const CODE_VIRTUALIZE_THRESHOLD = 400
+const CODE_LINE_HEIGHT_PX = 19.2
+const CODE_VIRTUAL_OVERSCAN = 40
 
 function resolveInitialRenderMd(line: number | null | undefined, saved?: FileTabViewState): boolean {
   if (line != null) return false
@@ -161,13 +170,15 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
   const [lightboxCopied, setLightboxCopied] = useState(false)
   const codeBoxRef = useRef<HTMLDivElement>(null)
   const [codePaneWidth, setCodePaneWidth] = useState<number>(460)
+  const [codePaneHeight, setCodePaneHeight] = useState<number>(600)
+  const [virtualScrollTop, setVirtualScrollTop] = useState<number>(0)
   const htmlReqSeqRef = useRef(0)
   const fileReqSeqRef = useRef(0)
   const copyContentSeqRef = useRef(0)
   const copyContentTimerRef = useRef<number | null>(null)
   const copyPathTimerRef = useRef<number | null>(null)
-  const scrollSaveTimerRef = useRef<number | null>(null)
-  const latestScrollTopRef = useRef(0)
+  const virtualScrollRafRef = useRef<number | null>(null)
+  const latestScrollTopRef = useRef(getTabScrollTop(tabId))
   const activeTabIdRef = useRef<string | undefined>(tabId)
   const onSaveViewStateRef = useRef(onSaveViewState)
   const onDetectDirectoryRef = useRef(onDetectDirectory)
@@ -198,6 +209,7 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
     if (!el) return
     const update = (): void => {
       if (el.clientWidth > 0) setCodePaneWidth(el.clientWidth)
+      if (el.clientHeight > 0) setCodePaneHeight(el.clientHeight)
     }
     update()
     const ro = new ResizeObserver(update)
@@ -214,6 +226,15 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
   const ext = resolvedPath.split('.').pop()?.toLowerCase() || ''
   const showingRenderedPreview = (isMd && renderMd) || (isHtml && htmlViewMode === 'preview')
   const displaySize = htmlDocSize ?? payload?.size
+  const allCodeLines = useMemo(
+    () => (payload?.kind === 'text' && !showingRenderedPreview ? (payload.text || '').split('\n') : []),
+    [payload?.kind, payload?.text, showingRenderedPreview]
+  )
+  const shouldVirtualizeCode =
+    payload?.kind === 'text' &&
+    !showingRenderedPreview &&
+    !wrap &&
+    allCodeLines.length > CODE_VIRTUALIZE_THRESHOLD
 
   useEffect(() => {
     let alive = true
@@ -229,18 +250,16 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
     }
   }, [payload?.text, payload?.kind, ext, dark, showingRenderedPreview])
 
-  // Flush scrollTop of previous tab when switching tabs, and restore per-tab view state
+  // Flush scrollTop of previous tab to non-reactive module cache when switching tabs, and restore view state
   useEffect(() => {
     const prevTabId = activeTabIdRef.current
     if (prevTabId && prevTabId !== tabId) {
-      if (scrollSaveTimerRef.current !== null) {
-        window.clearTimeout(scrollSaveTimerRef.current)
-        scrollSaveTimerRef.current = null
-      }
-      onSaveViewStateRef.current?.(prevTabId, { scrollTop: latestScrollTopRef.current })
+      setTabScrollTop(prevTabId, latestScrollTopRef.current)
     }
     activeTabIdRef.current = tabId
-    latestScrollTopRef.current = savedViewStateRef.current?.scrollTop ?? 0
+    const nextSavedTop = getTabScrollTop(tabId)
+    latestScrollTopRef.current = nextSavedTop
+    setVirtualScrollTop(nextSavedTop)
     restoredScrollKeyRef.current = null
 
     setRenderMd(resolveInitialRenderMd(target.line, savedViewStateRef.current))
@@ -260,12 +279,12 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
 
   useEffect(() => {
     return () => {
-      if (scrollSaveTimerRef.current !== null) {
-        window.clearTimeout(scrollSaveTimerRef.current)
-        scrollSaveTimerRef.current = null
+      if (virtualScrollRafRef.current !== null) {
+        cancelAnimationFrame(virtualScrollRafRef.current)
+        virtualScrollRafRef.current = null
       }
       if (activeTabIdRef.current) {
-        onSaveViewStateRef.current?.(activeTabIdRef.current, { scrollTop: latestScrollTopRef.current })
+        setTabScrollTop(activeTabIdRef.current, latestScrollTopRef.current)
       }
       copyContentSeqRef.current += 1
       if (copyContentTimerRef.current !== null) {
@@ -392,25 +411,41 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
   // Jump to requested line when opening with target.line or re-clicking link (jumpSeq)
   useEffect(() => {
     if (!target.line || loading || showingRenderedPreview) return
-    const el = codeBoxRef.current?.querySelector(`[data-line="${target.line}"]`)
+    const container = codeBoxRef.current
+    if (!container) return
+    if (shouldVirtualizeCode) {
+      const approxTop = Math.max(0, (target.line - 1) * CODE_LINE_HEIGHT_PX - container.clientHeight / 2 + 8)
+      container.scrollTop = approxTop
+      latestScrollTopRef.current = approxTop
+      setVirtualScrollTop(approxTop)
+      if (tabId) setTabScrollTop(tabId, approxTop)
+      const raf = requestAnimationFrame(() => {
+        const el = codeBoxRef.current?.querySelector(`[data-line="${target.line}"]`)
+        if (el) el.scrollIntoView({ block: 'center' })
+      })
+      return () => cancelAnimationFrame(raf)
+    }
+    const el = container.querySelector(`[data-line="${target.line}"]`)
     if (el) el.scrollIntoView({ block: 'center' })
-  }, [target.line, jumpSeq, loading, showingRenderedPreview, payload?.path])
+    return undefined
+  }, [target.line, jumpSeq, loading, showingRenderedPreview, payload?.path, shouldVirtualizeCode, tabId])
 
-  // Restore saved scrollTop when returning to a tab without target.line
+  // Restore saved scrollTop from non-reactive cache when returning to a tab without target.line
   useEffect(() => {
     if (target.line != null || loading || !payload) return
     const restoreKey = `${tabId || ''}:${target.host}:${target.path}:${target.root || ''}`
     if (restoredScrollKeyRef.current === restoreKey) return
     restoredScrollKeyRef.current = restoreKey
-    const savedTop = savedViewStateRef.current?.scrollTop ?? 0
+    const savedTop = getTabScrollTop(tabId)
     const raf = requestAnimationFrame(() => {
       if (codeBoxRef.current) {
         codeBoxRef.current.scrollTop = savedTop > 0 ? savedTop : 0
         latestScrollTopRef.current = codeBoxRef.current.scrollTop
+        if (shouldVirtualizeCode) setVirtualScrollTop(codeBoxRef.current.scrollTop)
       }
     })
     return () => cancelAnimationFrame(raf)
-  }, [tabId, target.host, target.path, target.root, target.line, loading, payload])
+  }, [tabId, target.host, target.path, target.root, target.line, loading, payload, shouldVirtualizeCode])
 
   useEffect(() => {
     if (!lightbox) return
@@ -923,13 +958,12 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
         onScroll={(e) => {
           const top = e.currentTarget.scrollTop
           latestScrollTopRef.current = top
-          if (tabId && onSaveViewState) {
-            if (scrollSaveTimerRef.current !== null) window.clearTimeout(scrollSaveTimerRef.current)
-            const curId = tabId
-            scrollSaveTimerRef.current = window.setTimeout(() => {
-              scrollSaveTimerRef.current = null
-              onSaveViewStateRef.current?.(curId, { scrollTop: latestScrollTopRef.current })
-            }, 120)
+          if (tabId) setTabScrollTop(tabId, top)
+          if (shouldVirtualizeCode && virtualScrollRafRef.current === null) {
+            virtualScrollRafRef.current = requestAnimationFrame(() => {
+              virtualScrollRafRef.current = null
+              setVirtualScrollTop(latestScrollTopRef.current)
+            })
           }
         }}
         className="flex-1 min-h-0 overflow-auto"
@@ -1080,118 +1114,136 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
                 </div>
               )}
               {(() => {
-                const allLines = (payload.text || '').split('\n')
+                const allLines = allCodeLines
                 const relPath =
                   target.root && resolvedPath.startsWith(target.root.replace(/\/+$/, '') + '/')
                     ? resolvedPath.slice(target.root.replace(/\/+$/, '').length + 1)
                     : resolvedPath
-                return allLines.map((line, i) => {
-                  const lineNo = i + 1
-                  const startL = target.line ?? -1
-                  const endL = target.endLine ?? startL
-                  const isHighlighted = startL > 0 && lineNo >= startL && lineNo <= endL
-                  const inCommentSel = commentRange !== null && lineNo >= commentRange.start && lineNo <= commentRange.end
-                  const showBoxHere = commentRange !== null && lineNo === commentRange.end
+                const win = shouldVirtualizeCode
+                  ? computeCodeVirtualWindow({
+                      totalLines: allLines.length,
+                      scrollTop: virtualScrollTop,
+                      viewportHeight: codePaneHeight,
+                      lineHeightPx: CODE_LINE_HEIGHT_PX,
+                      overscan: CODE_VIRTUAL_OVERSCAN
+                    })
+                  : { startIdx: 0, endIdx: allLines.length, topSpacerPx: 0, bottomSpacerPx: 0 }
+                const slice = allLines.slice(win.startIdx, win.endIdx)
+                return (
+                  <>
+                    {win.topSpacerPx > 0 && <div style={{ height: win.topSpacerPx }} aria-hidden="true" />}
+                    {slice.map((line, offset) => {
+                      const i = win.startIdx + offset
+                      const lineNo = i + 1
+                      const startL = target.line ?? -1
+                      const endL = target.endLine ?? startL
+                      const isHighlighted = startL > 0 && lineNo >= startL && lineNo <= endL
+                      const inCommentSel = commentRange !== null && lineNo >= commentRange.start && lineNo <= commentRange.end
+                      const showBoxHere = commentRange !== null && lineNo === commentRange.end
 
-                  const snippet = showBoxHere
-                    ? allLines
-                        .slice(
-                          Math.max(0, commentRange.start - (commentRange.start === commentRange.end ? 2 : 1)),
-                          Math.min(allLines.length, commentRange.end + (commentRange.start === commentRange.end ? 2 : 0))
-                        )
-                        .map((l, idx) => {
-                          const num = Math.max(1, commentRange.start - (commentRange.start === commentRange.end ? 1 : 0)) + idx
-                          return `${String(num).padStart(4)} | ${l}`
-                        })
-                        .join('\n')
-                    : ''
-
-                  return (
-                    <React.Fragment key={lineNo}>
-                      <div
-                        data-line={lineNo}
-                        onClick={(e) => {
-                          triggerHaptic('light')
-                          setCommentRange((prev) =>
-                            e.shiftKey && prev
-                              ? { start: Math.min(prev.start, lineNo), end: Math.max(prev.end, lineNo) }
-                              : { start: lineNo, end: lineNo }
-                          )
-                        }}
-                        className={`flex px-2 group/line cursor-pointer hover:bg-[var(--hover)]/60 ${wrap ? 'whitespace-pre-wrap break-all' : 'whitespace-pre'}`}
-                        style={{
-                          background: inCommentSel || isHighlighted ? 'var(--accent-soft)' : undefined,
-                          borderLeft: inCommentSel || isHighlighted ? '3px solid var(--accent)' : '3px solid transparent'
-                        }}
-                      >
-                        <span className="w-[20px] shrink-0 flex items-center justify-center select-none">
-                          <span
-                            className={`w-[15px] h-[15px] rounded-[4px] flex items-center justify-center transition-opacity ${
-                              inCommentSel ? 'opacity-100' : 'opacity-0 group-hover/line:opacity-100'
-                            }`}
-                            style={{ background: 'var(--accent)', color: 'var(--accent-fg)' }}
-                          >
-                            <Plus size={10.5} strokeWidth={2.5} />
-                          </span>
-                        </span>
-                        <span className="w-9 pr-3 text-right select-none shrink-0 tabular-nums" style={{ color: 'var(--text-3)' }}>
-                          {lineNo}
-                        </span>
-                        <span className="flex-1">
-                          {tokenLines?.[i] ? (
-                            tokenLines[i].length > 0 ? (
-                              tokenLines[i].map((tok, ti) => (
-                                <span key={ti} style={{ color: tok.color }}>
-                                  {tok.content}
-                                </span>
-                              ))
-                            ) : (
-                              ' '
+                      const snippet = showBoxHere
+                        ? allLines
+                            .slice(
+                              Math.max(0, commentRange.start - (commentRange.start === commentRange.end ? 2 : 1)),
+                              Math.min(allLines.length, commentRange.end + (commentRange.start === commentRange.end ? 2 : 0))
                             )
-                          ) : (
-                            line || ' '
+                            .map((l, idx) => {
+                              const num = Math.max(1, commentRange.start - (commentRange.start === commentRange.end ? 1 : 0)) + idx
+                              return `${String(num).padStart(4)} | ${l}`
+                            })
+                            .join('\n')
+                        : ''
+
+                      return (
+                        <React.Fragment key={lineNo}>
+                          <div
+                            data-line={lineNo}
+                            onClick={(e) => {
+                              triggerHaptic('light')
+                              setCommentRange((prev) =>
+                                e.shiftKey && prev
+                                  ? { start: Math.min(prev.start, lineNo), end: Math.max(prev.end, lineNo) }
+                                  : { start: lineNo, end: lineNo }
+                              )
+                            }}
+                            className={`flex px-2 group/line cursor-pointer hover:bg-[var(--hover)]/60 ${wrap ? 'whitespace-pre-wrap break-all' : 'whitespace-pre'}`}
+                            style={{
+                              height: shouldVirtualizeCode ? CODE_LINE_HEIGHT_PX : undefined,
+                              background: inCommentSel || isHighlighted ? 'var(--accent-soft)' : undefined,
+                              borderLeft: inCommentSel || isHighlighted ? '3px solid var(--accent)' : '3px solid transparent'
+                            }}
+                          >
+                            <span className="w-[20px] shrink-0 flex items-center justify-center select-none">
+                              <span
+                                className={`w-[15px] h-[15px] rounded-[4px] flex items-center justify-center transition-opacity ${
+                                  inCommentSel ? 'opacity-100' : 'opacity-0 group-hover/line:opacity-100'
+                                }`}
+                                style={{ background: 'var(--accent)', color: 'var(--accent-fg)' }}
+                              >
+                                <Plus size={10.5} strokeWidth={2.5} />
+                              </span>
+                            </span>
+                            <span className="w-9 pr-3 text-right select-none shrink-0 tabular-nums" style={{ color: 'var(--text-3)' }}>
+                              {lineNo}
+                            </span>
+                            <span className="flex-1">
+                              {tokenLines?.[i] ? (
+                                tokenLines[i].length > 0 ? (
+                                  tokenLines[i].map((tok, ti) => (
+                                    <span key={ti} style={{ color: tok.color }}>
+                                      {tok.content}
+                                    </span>
+                                  ))
+                                ) : (
+                                  ' '
+                                )
+                              ) : (
+                                line || ' '
+                              )}
+                            </span>
+                          </div>
+                          {showBoxHere && commentRange && (
+                            <InlineCommentBox
+                              file={relPath}
+                              startLine={commentRange.start}
+                              endLine={commentRange.end}
+                              snippetPreview={snippet}
+                              sending={sendingComment}
+                              containerWidth={codePaneWidth}
+                              onSendNow={(txt) => {
+                                setSendingComment(true)
+                                const prompt = formatReviewCommentsPrompt([
+                                  {
+                                    id: String(Date.now()),
+                                    file: relPath,
+                                    startLine: commentRange.start,
+                                    endLine: commentRange.end,
+                                    snippet,
+                                    lang: ext || '',
+                                    comment: txt
+                                  }
+                                ])
+                                void onSendCodeComment(prompt)
+                                  .then(() => {
+                                    triggerHaptic('success')
+                                    setCommentRange(null)
+                                    setSentNote('已将代码行与评论发给 Agent')
+                                    setTimeout(() => setSentNote(''), 2600)
+                                  })
+                                  .catch((err) => {
+                                    setSentNote(err instanceof Error ? err.message : String(err))
+                                  })
+                                  .finally(() => setSendingComment(false))
+                              }}
+                              onCancel={() => setCommentRange(null)}
+                            />
                           )}
-                        </span>
-                      </div>
-                      {showBoxHere && commentRange && (
-                        <InlineCommentBox
-                          file={relPath}
-                          startLine={commentRange.start}
-                          endLine={commentRange.end}
-                          snippetPreview={snippet}
-                          sending={sendingComment}
-                          containerWidth={codePaneWidth}
-                          onSendNow={(txt) => {
-                            setSendingComment(true)
-                            const prompt = formatReviewCommentsPrompt([
-                              {
-                                id: String(Date.now()),
-                                file: relPath,
-                                startLine: commentRange.start,
-                                endLine: commentRange.end,
-                                snippet,
-                                lang: ext || '',
-                                comment: txt
-                              }
-                            ])
-                            void onSendCodeComment(prompt)
-                              .then(() => {
-                                triggerHaptic('success')
-                                setCommentRange(null)
-                                setSentNote('已将代码行与评论发给 Agent')
-                                setTimeout(() => setSentNote(''), 2600)
-                              })
-                              .catch((err) => {
-                                setSentNote(err instanceof Error ? err.message : String(err))
-                              })
-                              .finally(() => setSendingComment(false))
-                          }}
-                          onCancel={() => setCommentRange(null)}
-                        />
-                      )}
-                    </React.Fragment>
-                  )
-                })
+                        </React.Fragment>
+                      )
+                    })}
+                    {win.bottomSpacerPx > 0 && <div style={{ height: win.bottomSpacerPx }} aria-hidden="true" />}
+                  </>
+                )
               })()}
             </div>
           )

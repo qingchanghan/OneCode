@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import { createPortal } from 'react-dom'
 import {
   ChevronDown,
@@ -1163,7 +1164,14 @@ export const TeamTopologyHeader: React.FC<TeamTopologyHeaderProps> = ({
   containerHeight = 0,
   mobile = false
 }) => {
-  const { runningKeys, pendingQuestionKeys, sessions, upsertTeam } = useWorkspaceStore()
+  const { runningKeys, pendingQuestionKeys, sessions, upsertTeam } = useWorkspaceStore(
+    useShallow((s) => ({
+      runningKeys: s.runningKeys,
+      pendingQuestionKeys: s.pendingQuestionKeys,
+      sessions: s.sessions,
+      upsertTeam: s.upsertTeam
+    }))
+  )
   const sessionUpdatedAtByKey = useTeamActivityTimestamps(team, sessions, runningKeys, pendingQuestionKeys)
   const sessionTitleByKey = useTeamSessionTitles(team, sessions)
 
@@ -1774,7 +1782,13 @@ export const MobileTeamTopologyBar: React.FC<MobileTeamTopologyBarProps> = ({
   currentKey,
   onSelectKey
 }) => {
-  const { runningKeys, pendingQuestionKeys, sessions } = useWorkspaceStore()
+  const { runningKeys, pendingQuestionKeys, sessions } = useWorkspaceStore(
+    useShallow((s) => ({
+      runningKeys: s.runningKeys,
+      pendingQuestionKeys: s.pendingQuestionKeys,
+      sessions: s.sessions
+    }))
+  )
   const sessionUpdatedAtByKey = useTeamActivityTimestamps(team, sessions, runningKeys, pendingQuestionKeys)
   const sessionTitleByKey = useTeamSessionTitles(team, sessions)
   const [sheetOpen, setSheetOpen] = useState(false)

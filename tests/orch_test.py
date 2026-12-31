@@ -3687,6 +3687,335 @@ class AgentTeamEngineTest(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_runtime_session_cleanup_coalescing_and_app_on_cleanup(self):
+        """LocalRuntimeAdapter coalesces overlapping status RPCs, kills cancelled host.mjs subprocesses, and closes live aiohttp ClientSessions on app cleanup."""
+        import types
+        from unittest.mock import patch
+        import aiohttp
+        from aiohttp.test_utils import TestServer
+
+        async def run():
+            dispatch_calls = []
+            gate = asyncio.Event()
+            cancel_seen = asyncio.Event()
+            fake_live = types.SimpleNamespace(_AGY_HTTP_SESSION=None, _DSH_SESSION=None)
+
+            async def fake_dispatch(req, reuse_http=False):
+                dispatch_calls.append((dict(req), reuse_http))
+                if fake_live._AGY_HTTP_SESSION is None:
+                    fake_live._AGY_HTTP_SESSION = aiohttp.ClientSession()
+                if fake_live._DSH_SESSION is None:
+                    fake_live._DSH_SESSION = aiohttp.ClientSession()
+                if req.get("id") == "antigravity:coalesce":
+                    await gate.wait()
+                    return {"connected": True, "running": True, "id": req["id"]}
+                if req.get("id") == "antigravity:cancel-me":
+                    try:
+                        await asyncio.sleep(10)
+                    except asyncio.CancelledError:
+                        cancel_seen.set()
+                        raise
+                return {"connected": True, "running": False}
+
+            fake_live.dispatch = fake_dispatch
+
+            adapter = self.orch.LocalRuntimeAdapter("test-host")
+            adapter._live = fake_live
+
+            # 1. Four overlapping status calls coalesce to ONE live.dispatch call; one cancelling does not break peers
+            t1 = asyncio.create_task(adapter.live_call({"op": "status", "agent": "Antigravity", "id": "antigravity:coalesce"}))
+            t2 = asyncio.create_task(adapter.live_call({"op": "status", "agent": "Antigravity", "id": "antigravity:coalesce"}))
+            t3 = asyncio.create_task(adapter.live_call({"op": "status", "agent": "Antigravity", "id": "antigravity:coalesce"}))
+            t4 = asyncio.create_task(adapter.live_call({"op": "status", "agent": "Antigravity", "id": "antigravity:coalesce"}))
+            await asyncio.sleep(0.02)
+            self.assertEqual(len(dispatch_calls), 1)
+            self.assertTrue(dispatch_calls[0][1])
+
+            t4.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await t4
+            gate.set()
+            r1, r2, r3 = await asyncio.gather(t1, t2, t3)
+            self.assertTrue(r1["running"] and r2["running"] and r3["running"])
+            self.assertIsNot(r1, r2)  # Independent dict copies
+            self.assertEqual(len(dispatch_calls), 1)
+            self.assertEqual(len(adapter._inflight_status), 0)
+
+            # 2. Last waiter cancelling cancels the underlying RPC cleanly
+            tc = asyncio.create_task(adapter.live_call({"op": "status", "agent": "Antigravity", "id": "antigravity:cancel-me"}))
+            await asyncio.sleep(0.02)
+            tc.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await tc
+            self.assertTrue(cancel_seen.is_set())
+            self.assertEqual(len(adapter._inflight_status), 0)
+
+            # 3. Cancelled host_query kills and reaps child subprocess (no orphan/FD leak)
+            class FakeHangingProc:
+                def __init__(self):
+                    self.returncode = None
+                    self.killed = False
+                    self.waited = False
+
+                async def communicate(self):
+                    await asyncio.sleep(10)
+                    return b"{}", b""
+
+                def kill(self):
+                    self.killed = True
+                    self.returncode = -9
+
+                async def wait(self):
+                    self.waited = True
+                    return self.returncode
+
+            fake_proc = FakeHangingProc()
+
+            async def fake_exec(*_args, **_kwargs):
+                return fake_proc
+
+            with patch.object(self.orch.asyncio, "create_subprocess_exec", side_effect=fake_exec), \
+                 patch.object(adapter, "_get_node_bin", return_value="/usr/bin/node"):
+                hq = asyncio.create_task(adapter.host_query({"op": "history", "agent": "Codex", "id": "s1"}))
+                await asyncio.sleep(0.02)
+                hq.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await hq
+            self.assertTrue(fake_proc.killed)
+            self.assertTrue(fake_proc.waited)
+            self.assertEqual(len(adapter._active_procs), 0)
+
+            # 4. Web app cleanup hook closes BOTH live ClientSessions cleanly and resets globals to None
+            agy_sess = fake_live._AGY_HTTP_SESSION
+            dsh_sess = fake_live._DSH_SESSION
+            self.assertIsNotNone(agy_sess)
+            self.assertIsNotNone(dsh_sess)
+            self.assertFalse(agy_sess.closed)
+            self.assertFalse(dsh_sess.closed)
+
+            eng = self.orch.TeamEngine(
+                adapter,
+                "http://127.0.0.1:18477",
+                host_label="test-host",
+                state={"version": 1, "webhooks": [], "teams": {}},
+            )
+            app = self.orch.build_web_app(eng, "adm")
+            async with TestServer(app):
+                pass
+            self.assertTrue(agy_sess.closed)
+            self.assertTrue(dsh_sess.closed)
+            self.assertIsNone(fake_live._AGY_HTTP_SESSION)
+            self.assertIsNone(fake_live._DSH_SESSION)
+
+        asyncio.run(run())
+
+    def test_wait_adaptive_polling_backoff_state_change_reset_and_immediate_completion(self):
+        """--wait smoothly ramps poll interval from 1.5s to 3.0s across slices while stably running, resets on state change, and returns immediately on completion/question."""
+        # 1. Pure formula checks
+        self.assertEqual(self.orch._compute_wait_poll_interval(0), 1.5)
+        self.assertEqual(self.orch._compute_wait_poll_interval(1), 1.75)
+        self.assertEqual(self.orch._compute_wait_poll_interval(2), 2.0)
+        self.assertEqual(self.orch._compute_wait_poll_interval(4), 2.5)
+        self.assertEqual(self.orch._compute_wait_poll_interval(6), 3.0)
+        self.assertEqual(self.orch._compute_wait_poll_interval(50), 3.0)
+        self.assertEqual(self.orch._compute_wait_poll_interval(0, had_error=True, err_streak=1), 2.0)
+        self.assertEqual(self.orch._compute_wait_poll_interval(0, had_error=True, err_streak=2), 2.5)
+        self.assertEqual(self.orch._compute_wait_poll_interval(0, had_error=True, err_streak=10), 4.0)
+
+        async def run():
+            # Sequence of status responses across 2 consecutive /node/wait slices:
+            # Slice 1: 7 stable running polls (turn=t1) -> 1.5, 1.75, 2.0, 2.25, 2.5, 2.75, 3.0
+            # Slice 2: 1 unchanged poll (turn=t1 -> stays 3.0!), 1 state-changed poll (turn=t2 -> resets 1.5!), then completed -> immediate return!
+            script = [
+                # Slice 1: 7 sleeps (1.5 -> 3.0) + 1 final boundary poll at rem_s == 0
+                {"connected": True, "running": True, "turn": "t1"},
+                {"connected": True, "running": True, "turn": "t1"},
+                {"connected": True, "running": True, "turn": "t1"},
+                {"connected": True, "running": True, "turn": "t1"},
+                {"connected": True, "running": True, "turn": "t1"},
+                {"connected": True, "running": True, "turn": "t1"},
+                {"connected": True, "running": True, "turn": "t1"},
+                {"connected": True, "running": True, "turn": "t1"},
+                # Slice 2: continues at 3.0s across slice boundary, resets to 1.5s when turn changes, then finishes immediately
+                {"connected": True, "running": True, "turn": "t1"},
+                {"connected": True, "running": True, "turn": "t2"},
+                {"connected": True, "running": False, "turn": "t2"},
+            ]
+            poll_idx = {"i": 0}
+            rt = MockRuntime()
+            orig_live_call = rt.live_call
+
+            async def scripted_live_call(req):
+                if req.get("op") == "status":
+                    idx = poll_idx["i"]
+                    poll_idx["i"] += 1
+                    return dict(script[min(idx, len(script) - 1)])
+                return await orig_live_call(req)
+
+            rt.live_call = scripted_live_call
+            eng = self.orch.TeamEngine(
+                rt,
+                "http://127.0.0.1:18477",
+                host_label="test-host",
+                state={"version": 1, "webhooks": [], "teams": {}},
+            )
+            team = await eng.create_team({
+                "title": "Adaptive Wait Team",
+                "host": "test-host",
+                "workerMode": "manual",
+                "lead": {"agent": "Codex", "project": "/tmp/repo"},
+                "workers": [{"alias": "w-adapt", "agent": "Codex", "project": "/tmp/repo"}],
+            })
+            raw = eng.state["teams"][team["id"]]
+            lead_tok = raw["nodes"][0]["token"]
+            w_node = raw["nodes"][1]
+            rt.reply_map[w_node["sessionId"]] = "ADAPTIVE_DONE_REPLY"
+
+            send_res = await eng.node_send(lead_tok, {"alias": "w-adapt", "text": "long task", "wait": False})
+            poll_idx["i"] = 0  # Reset after _node_send_submit's pre-send status probe
+            did = send_res["dispatchId"]
+            d_rec = next(d for d in raw["dispatches"] if d["id"] == did)
+            # Bypass initial 1.2s startup wait by aging startedAt slightly
+            d_rec["startedAt"] = self.orch.now_ms() - 2000
+
+            # Virtual monotonic clock so we test exact sleep durations instantaneously (zero wall-clock delay!)
+            fake_clock = {"t": 1000.0}
+            recorded_sleeps = []
+
+            async def fake_sleep_or_drain(seconds):
+                recorded_sleeps.append(round(float(seconds), 4))
+                fake_clock["t"] += float(seconds)
+                return False
+
+            from unittest.mock import patch
+            with patch.object(eng, "_sleep_or_drain", side_effect=fake_sleep_or_drain), \
+                 patch.object(self.orch.time, "monotonic", side_effect=lambda: fake_clock["t"]):
+                # Slice 1: budget = 15.75s = 1.5 + 1.75 + 2.0 + 2.25 + 2.5 + 2.75 + 3.0 -> 7 polls!
+                res1 = await eng.node_wait(lead_tok, {"dispatchId": did, "sliceTimeout": 15.75})
+                self.assertEqual(res1["status"], "running")
+                self.assertEqual(recorded_sleeps, [1.5, 1.75, 2.0, 2.25, 2.5, 2.75, 3.0])
+                self.assertIn(did, eng._wait_poll_state)
+
+                # Slice 2: continues at 3.0s across slice boundary, resets to 1.5s when turn changes to t2, then finishes immediately!
+                recorded_sleeps.clear()
+                res2 = await eng.node_wait(lead_tok, {"dispatchId": did, "sliceTimeout": 20.0})
+                self.assertEqual(res2["status"], "completed")
+                self.assertEqual(res2["replyText"], "ADAPTIVE_DONE_REPLY")
+                self.assertEqual(recorded_sleeps, [3.0, 1.5])
+                self.assertNotIn(did, eng._wait_poll_state)
+                self.assertNotIn(did, eng._active_wait_counts)
+
+        asyncio.run(run())
+
+    def test_persist_dedup_and_stale_dispatch_reconciliation_on_completed_paused_and_old_teams(self):
+        """_persist skips identical writes; node_done/pause/reconcile_stale_state clean residual active dispatches and expired dedup without touching fresh or actively awaited ones."""
+        async def run():
+            rt = MockRuntime()
+            eng = self.orch.TeamEngine(
+                rt,
+                "http://127.0.0.1:18477",
+                host_label="test-host",
+                state={"version": 1, "webhooks": [], "teams": {}},
+            )
+            team = await eng.create_team({
+                "title": "Persist & Cleanup Team",
+                "host": "test-host",
+                "workerMode": "manual",
+                "lead": {"agent": "Codex", "project": "/tmp/repo"},
+                "workers": [{"alias": "w-clean", "agent": "Codex", "project": "/tmp/repo"}],
+            })
+            raw = eng.state["teams"][team["id"]]
+            lead_tok = raw["nodes"][0]["token"]
+            w_tok = raw["nodes"][1]["token"]
+
+            # 1. Identical _persist() call is a zero-write no-op; state.json is compact valid JSON
+            writes_after_create = eng._persist_writes
+            self.assertGreater(writes_after_create, 0)
+            self.assertFalse(eng._persist())
+            self.assertEqual(eng._persist_writes, writes_after_create)
+            raw_disk = self.orch.STATE_FILE.read_text(encoding="utf-8")
+            self.assertNotIn("\n  ", raw_disk)
+
+            # 2. Fire-and-forget running dispatch settled on node_done()
+            s1 = await eng.node_send(lead_tok, {"alias": "w-clean", "text": "bg task", "wait": False})
+            self.assertTrue(s1["ok"])
+            d1 = next(d for d in raw["dispatches"] if d["id"] == s1["dispatchId"])
+            self.assertEqual(d1["status"], "running")
+            await eng.node_done(lead_tok, {"summary": "All done"})
+            self.assertEqual(raw["status"], "completed")
+            self.assertEqual(d1["status"], "completed")
+            self.assertTrue(d1.get("finishedAt"))
+            self.assertFalse(self.orch._has_active_dispatches(eng.state))
+
+            # 3. pause_team settles running downward dispatch to 'paused' while preserving queued upward dispatch
+            await eng.resume_team(team["id"])
+            s2 = await eng.node_send(lead_tok, {"alias": "w-clean", "text": "paused task", "wait": False})
+            d2 = next(d for d in raw["dispatches"] if d["id"] == s2["dispatchId"])
+            rt.running_map[raw["nodes"][0]["sessionId"]] = True
+            up_q = await eng.node_send(w_tok, {"alias": "Lead", "text": "queued report before pause"})
+            self.assertEqual(up_q["status"], "queued")
+            await eng.pause_team(team["id"])
+            self.assertEqual(d2["status"], "paused")
+            dq = next(d for d in raw["dispatches"] if d["id"] == up_q["dispatchId"])
+            self.assertEqual(dq["status"], "queued")
+            self.assertEqual(len(raw["upwardQueue"]), 1)
+
+            # 4. reconcile_stale_state cleans legacy completed residual running dispatches, expired dedup, and >24h orphan dispatches
+            now_t = self.orch.now_ms()
+            old_ts = now_t - (self.orch.STALE_ACTIVE_DISPATCH_MS + 60_000)
+            legacy_state = {
+                "version": 1,
+                "webhooks": [],
+                "teams": {
+                    "t-done": {
+                        "id": "t-done",
+                        "title": "Done Team",
+                        "status": "completed",
+                        "nodes": [],
+                        "dispatches": [
+                            {"id": "d-done-linger", "status": "running", "startedAt": now_t - 5000},
+                        ],
+                        "requestDedup": {
+                            "expired-req": {"status": "committed", "createdAt": old_ts},
+                        },
+                    },
+                    "t-active": {
+                        "id": "t-active",
+                        "title": "Active Team",
+                        "status": "active",
+                        "nodes": [],
+                        "dispatches": [
+                            {"id": "d-orphan-old", "status": "running", "startedAt": old_ts},
+                            {"id": "d-awaited-old", "status": "running", "startedAt": old_ts},
+                            {"id": "d-fresh", "status": "running", "startedAt": now_t - 60_000},
+                        ],
+                        "requestDedup": {},
+                    },
+                },
+            }
+            eng2 = self.orch.TeamEngine(rt, "http://127.0.0.1:18477", host_label="test-host", state=legacy_state)
+            eng2._active_wait_counts["d-awaited-old"] = 1
+            changed = eng2.reconcile_stale_state(now_ts=now_t)
+            self.assertTrue(changed)
+            self.assertEqual(legacy_state["teams"]["t-done"]["dispatches"][0]["status"], "completed")
+            self.assertEqual(legacy_state["teams"]["t-done"]["requestDedup"], {})
+            by_id = {d["id"]: d for d in legacy_state["teams"]["t-active"]["dispatches"]}
+            self.assertEqual(by_id["d-orphan-old"]["status"], "timeout")
+            self.assertEqual(by_id["d-awaited-old"]["status"], "running")  # Actively awaited -> protected!
+            self.assertEqual(by_id["d-fresh"]["status"], "running")        # Fresh <24h -> protected!
+            self.assertTrue(self.orch._has_active_dispatches(legacy_state, now_ts=now_t))
+
+            # Completed team residual running dispatch alone does NOT trigger _has_active_dispatches
+            only_done_state = {
+                "teams": {
+                    "t-done": {"id": "t-done", "status": "completed", "dispatches": [{"id": "x", "status": "running"}]},
+                    "t-stale": {"id": "t-stale", "status": "active", "dispatches": [{"id": "y", "status": "running", "startedAt": old_ts}]},
+                }
+            }
+            self.assertFalse(self.orch._has_active_dispatches(only_done_state, now_ts=now_t))
+
+        asyncio.run(run())
+
 
 if __name__ == "__main__":
     unittest.main()

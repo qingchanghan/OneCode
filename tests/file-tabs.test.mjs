@@ -417,8 +417,8 @@ test('RightWorkspaceTabBar, FilePreviewPane, and App wire hybrid tab bar, 3-col/
 
   // FilePreviewPane: tabId/jumpSeq/savedViewState/onSaveViewState/onDetectDirectory/onOpenFileInNewTab/embeddedInDock + universal refresh
   assert.match(previewSrc, /onDetectDirectoryRef\.current\(currentTabId, res\.kind === 'dir' \|\| res\.kind === 'directory'\)/)
-  assert.match(previewSrc, /\[target\.line, jumpSeq, loading, showingRenderedPreview, payload\?\.path\]/)
-  assert.match(previewSrc, /onSaveViewStateRef\.current\?\.\(prevTabId, \{ scrollTop: latestScrollTopRef\.current \}\)/)
+  assert.match(previewSrc, /\[target\.line, jumpSeq, loading, showingRenderedPreview, payload\?\.path, shouldVirtualizeCode, tabId\]/)
+  assert.match(previewSrc, /setTabScrollTop\(prevTabId, latestScrollTopRef\.current\)/)
   assert.match(previewSrc, /onOpenFileInNewTab\(\{/)
   assert.match(previewSrc, /\{!embeddedInDock && \(/)
   assert.match(previewSrc, /aria-label="刷新"/)

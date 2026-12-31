@@ -78,6 +78,16 @@ UPWARD_UNLIMITED_WINDOW_MS = 5 * 60 * 1000
 UPWARD_UNLIMITED_WINDOW_MAX = 30
 UPWARD_MAX_RETRIES = 5
 UPWARD_DRAIN_POLL_SECONDS = 2.0
+WAIT_POLL_MIN_SECONDS = 1.5
+WAIT_POLL_STEP_SECONDS = 0.25
+WAIT_POLL_MAX_SECONDS = 3.0
+WAIT_POLL_ERROR_BASE_SECONDS = 2.0
+WAIT_POLL_ERROR_MAX_SECONDS = 4.0
+WAIT_POLL_STATE_TTL_SECONDS = 1800.0
+WAIT_POLL_STATE_MAX_ENTRIES = 256
+STALE_ACTIVE_DISPATCH_MS = 24 * 3600 * 1000
+DSH_SYNC_MIN_INTERVAL_S = 5.0
+RECONCILE_MIN_INTERVAL_S = 60.0
 
 
 class DaemonReloadingError(RuntimeError):
@@ -753,11 +763,24 @@ def token_file_for(team_id, node_key):
 def write_node_token_file(team_id, node_key, url, token, alias, target_path=None):
     ensure_dirs()
     tf = Path(target_path) if target_path else token_file_for(team_id, node_key)
+    payload = json.dumps({"url": url, "token": token, "teamId": team_id, "alias": alias}, ensure_ascii=False)
+    try:
+        if tf.is_file() and tf.read_text(encoding="utf-8") == payload:
+            return str(tf)
+    except OSError:
+        pass
     tmp = tf.with_suffix(".tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump({"url": url, "token": token, "teamId": team_id, "alias": alias}, f, ensure_ascii=False)
-    os.replace(tmp, tf)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(payload)
+        os.replace(tmp, tf)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     return str(tf)
 
 
@@ -779,13 +802,21 @@ def load_state():
         return {"version": 1, "webhooks": [], "teams": {}}
 
 
-def save_state(state):
+def save_state(state, *, serialized=None):
     ensure_dirs()
+    payload = serialized if serialized is not None else json.dumps(state, ensure_ascii=False, separators=(",", ":"))
     tmp = STATE_FILE.with_suffix(".tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(state, f, indent=2, ensure_ascii=False)
-    os.replace(tmp, STATE_FILE)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(payload)
+        os.replace(tmp, STATE_FILE)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def send_webhook_sync(urls, title, subtitle, body, urgent=False):
@@ -834,7 +865,8 @@ def send_webhook_sync(urls, title, subtitle, body, urgent=False):
                 method="POST",
                 headers={"Content-Type": "application/json; charset=utf-8"},
             )
-            urllib.request.urlopen(req, timeout=8).read()
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                resp.read()
         except Exception:
             pass
 
@@ -844,6 +876,27 @@ def _max_subagent_turns(team):
     if max_turns is None:
         return None
     return max(20, int(max_turns) * 2)
+
+
+def _compute_wait_poll_interval(
+    stable_polls,
+    *,
+    had_error=False,
+    err_streak=0,
+    min_s=WAIT_POLL_MIN_SECONDS,
+    step_s=WAIT_POLL_STEP_SECONDS,
+    max_s=WAIT_POLL_MAX_SECONDS,
+):
+    """Smooth adaptive poll interval for --wait status checks:
+    - Starts snappy at min_s (1.5s) on turn start or any state change.
+    - Gradually ramps up by step_s (0.25s) per stable unchanged poll up to max_s (3.0s).
+    - On transient backend errors, backs off smoothly from 2.0s up to 4.0s.
+    """
+    if had_error:
+        streak = max(1, int(err_streak or 1))
+        return min(WAIT_POLL_ERROR_MAX_SECONDS, WAIT_POLL_ERROR_BASE_SECONDS + 0.5 * (streak - 1))
+    stable = max(0, int(stable_polls or 0))
+    return min(float(max_s), float(min_s) + float(step_s) * stable)
 
 
 def _remaining_nodes(team):
@@ -1336,6 +1389,8 @@ class LocalRuntimeAdapter:
         self.host_label = host_label
         self._live = None
         self._node_bin = None
+        self._active_procs = set()
+        self._inflight_status = {}
 
     def _get_live(self):
         if self._live is None:
@@ -1352,8 +1407,79 @@ class LocalRuntimeAdapter:
         self._node_bin = resolve_node_bin()
         return self._node_bin
 
+    @staticmethod
+    def _iter_live_session_attrs(live_mod):
+        if live_mod is None:
+            return
+        seen = set()
+        candidates = ("_AGY_HTTP_SESSION", "_DSH_SESSION") + tuple(
+            name for name in dir(live_mod) if name.endswith("_SESSION") and name.startswith("_")
+        )
+        for name in candidates:
+            if name in seen:
+                continue
+            seen.add(name)
+            sess = getattr(live_mod, name, None)
+            if sess is not None and callable(getattr(sess, "close", None)):
+                yield name, sess
+
+    def _drop_stale_closed_loop_sessions(self, live_mod):
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        for name, sess in list(self._iter_live_session_attrs(live_mod)):
+            if getattr(sess, "closed", False):
+                try:
+                    setattr(live_mod, name, None)
+                except Exception:
+                    pass
+                continue
+            sess_loop = getattr(sess, "_loop", None)
+            if sess_loop is not None and sess_loop is not running_loop and sess_loop.is_closed():
+                try:
+                    setattr(live_mod, name, None)
+                except Exception:
+                    pass
+
     async def live_call(self, req):
         live = self._get_live()
+        self._drop_stale_closed_loop_sessions(live)
+        if isinstance(req, dict) and req.get("op") == "status":
+            ag = req.get("agent")
+            sid = req.get("id")
+            if ag and sid:
+                key = (str(ag), str(sid))
+                entry = self._inflight_status.get(key)
+                if entry is None or entry["task"].done():
+                    task = asyncio.create_task(live.dispatch(req, reuse_http=True))
+                    entry = {"task": task, "waiters": 0}
+                    self._inflight_status[key] = entry
+
+                    def _clear_entry(_t, k=key, e=entry):
+                        if self._inflight_status.get(k) is e:
+                            self._inflight_status.pop(k, None)
+                        if not _t.cancelled():
+                            try:
+                                _t.exception()
+                            except Exception:
+                                pass
+
+                    task.add_done_callback(_clear_entry)
+                entry["waiters"] += 1
+                try:
+                    res = await asyncio.shield(entry["task"])
+                    return dict(res) if isinstance(res, dict) else res
+                except BaseException:
+                    if entry["waiters"] <= 1 and not entry["task"].done():
+                        entry["task"].cancel()
+                        try:
+                            await entry["task"]
+                        except BaseException:
+                            pass
+                    raise
+                finally:
+                    entry["waiters"] = max(0, entry["waiters"] - 1)
         return await live.dispatch(req, reuse_http=True)
 
     async def host_query(self, req):
@@ -1365,10 +1491,67 @@ class LocalRuntimeAdapter:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        out, err = await asyncio.wait_for(proc.communicate(), timeout=25)
+        self._active_procs.add(proc)
+        try:
+            out, err = await asyncio.wait_for(proc.communicate(), timeout=25)
+        except BaseException:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=3)
+                except Exception:
+                    pass
+            raise
+        finally:
+            self._active_procs.discard(proc)
         if proc.returncode != 0:
             raise RuntimeError((err or out).decode("utf-8", errors="replace").strip() or "host.mjs failed")
         return json.loads(out.decode("utf-8", errors="replace"))
+
+    async def close(self):
+        """Close all reused aiohttp.ClientSession instances, in-flight status tasks, and child processes."""
+        for entry in list(self._inflight_status.values()):
+            task = entry.get("task")
+            if task and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except BaseException:
+                    pass
+        self._inflight_status.clear()
+
+        for proc in list(self._active_procs):
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=3)
+                except Exception:
+                    pass
+            self._active_procs.discard(proc)
+
+        live_mod = self._live or sys.modules.get("live")
+        closed_any = False
+        for name, sess in list(self._iter_live_session_attrs(live_mod)):
+            try:
+                if not getattr(sess, "closed", False):
+                    res = sess.close()
+                    if asyncio.iscoroutine(res):
+                        await res
+                    closed_any = True
+            except Exception:
+                pass
+            try:
+                setattr(live_mod, name, None)
+            except Exception:
+                pass
+        if closed_any:
+            await asyncio.sleep(0)
 
 
 class TeamEngine:
@@ -1389,10 +1572,129 @@ class TeamEngine:
         self._writes_idle = asyncio.Event()
         self._writes_idle.set()
         self._active_waits = 0
+        self._active_wait_counts = {}
+        self._wait_poll_state = {}
+        self._wait_poll_min = WAIT_POLL_MIN_SECONDS
+        self._wait_poll_step = WAIT_POLL_STEP_SECONDS
+        self._wait_poll_max = WAIT_POLL_MAX_SECONDS
+        self._last_persisted_digest = None
+        self._persist_writes = 0
+        self._last_dsh_sync_at = {}
+        self._last_reconcile_at = 0.0
         self._upward_drain_event = asyncio.Event()
         self._upward_poll_interval = UPWARD_DRAIN_POLL_SECONDS
         if self._has_pending_upward_queue():
             self._upward_drain_event.set()
+
+    async def close(self):
+        """Release all runtime HTTP sessions / child handles cleanly (idempotent)."""
+        self._wait_poll_state.clear()
+        self._active_wait_counts.clear()
+        close_fn = getattr(self.runtime, "close", None)
+        if callable(close_fn):
+            res = close_fn()
+            if asyncio.iscoroutine(res):
+                await res
+
+    def _prune_wait_poll_state(self):
+        if not self._wait_poll_state:
+            return
+        now_m = time.monotonic()
+        expired = [
+            did for did, st in self._wait_poll_state.items()
+            if (now_m - float(st.get("ts") or 0.0)) > WAIT_POLL_STATE_TTL_SECONDS
+            and not self._active_wait_counts.get(did)
+        ]
+        for did in expired:
+            self._wait_poll_state.pop(did, None)
+        if len(self._wait_poll_state) > WAIT_POLL_STATE_MAX_ENTRIES:
+            ordered = sorted(self._wait_poll_state.items(), key=lambda kv: float(kv[1].get("ts") or 0.0))
+            for did, _ in ordered[:-WAIT_POLL_STATE_MAX_ENTRIES]:
+                if not self._active_wait_counts.get(did):
+                    self._wait_poll_state.pop(did, None)
+
+    def _settle_team_dispatches(self, team, *, target_status, settle_statuses, cur_ts=None):
+        """Transition residual active dispatches on a completed/paused team so they never linger or spin."""
+        ts = cur_ts if cur_ts is not None else now_ms()
+        changed = False
+        for d in (team.get("dispatches") or []):
+            if not isinstance(d, dict):
+                continue
+            if d.get("status") in settle_statuses:
+                d["status"] = target_status
+                if not d.get("finishedAt"):
+                    d["finishedAt"] = ts
+                self._wait_poll_state.pop(d.get("id") or "", None)
+                changed = True
+        if changed:
+            self._trim_dispatches(team)
+        return changed
+
+    def reconcile_stale_state(self, *, now_ts=None):
+        """Clean residual active dispatches on completed/paused/archived teams, expire >24h orphan active dispatches, and prune old dedup/timestamp tables."""
+        cur_ts = now_ts if now_ts is not None else now_ms()
+        changed = False
+        teams = self.state.get("teams") or {}
+        for team in teams.values():
+            if not isinstance(team, dict):
+                continue
+            team_changed = False
+            # 1. Prune expired requestDedup across ALL teams (including completed old teams)
+            dedup = team.get("requestDedup")
+            if isinstance(dedup, dict) and dedup:
+                before_len = len(dedup)
+                self._prune_dedup(team)
+                if len(team.get("requestDedup") or {}) != before_len:
+                    team_changed = True
+            # 2. Prune expired upwardTimestamps window
+            u_ts = team.get("upwardTimestamps")
+            if isinstance(u_ts, list) and u_ts:
+                fresh = [int(t) for t in u_ts if (cur_ts - int(t)) < UPWARD_UNLIMITED_WINDOW_MS]
+                if len(fresh) != len(u_ts):
+                    team["upwardTimestamps"] = fresh
+                    team_changed = True
+            # 3. Settle stale residual active dispatches
+            t_status = team.get("status")
+            if t_status == "completed" or team.get("archived"):
+                if self._settle_team_dispatches(
+                    team,
+                    target_status="completed",
+                    settle_statuses=("submitting", "running", "question"),
+                    cur_ts=cur_ts,
+                ):
+                    team_changed = True
+            elif t_status == "paused":
+                if self._settle_team_dispatches(
+                    team,
+                    target_status="paused",
+                    settle_statuses=("submitting", "running"),
+                    cur_ts=cur_ts,
+                ):
+                    team_changed = True
+            else:
+                stale_settled = False
+                for d in (team.get("dispatches") or []):
+                    if not isinstance(d, dict):
+                        continue
+                    if d.get("status") not in ("submitting", "running", "question"):
+                        continue
+                    did = d.get("id") or ""
+                    if self._active_wait_counts.get(did):
+                        continue
+                    started_at = int(d.get("startedAt") or 0)
+                    if started_at > 0 and (cur_ts - started_at) >= STALE_ACTIVE_DISPATCH_MS:
+                        d["status"] = "timeout"
+                        d["finishedAt"] = cur_ts
+                        self._wait_poll_state.pop(did, None)
+                        stale_settled = True
+                if stale_settled:
+                    self._trim_dispatches(team)
+                    team_changed = True
+            if team_changed:
+                changed = True
+        self._prune_wait_poll_state()
+        self._last_reconcile_at = time.monotonic()
+        return changed
 
     @asynccontextmanager
     async def _write_guard(self, allow_nested=False):
@@ -1435,8 +1737,15 @@ class TeamEngine:
         except asyncio.TimeoutError:
             return False
 
-    def _persist(self):
-        save_state(self.state)
+    def _persist(self, *, force=False):
+        payload = json.dumps(self.state, ensure_ascii=False, separators=(",", ":"))
+        digest = hashlib.sha256(payload.encode("utf-8")).digest()
+        if not force and self._last_persisted_digest == digest and STATE_FILE.exists():
+            return False
+        save_state(self.state, serialized=payload)
+        self._last_persisted_digest = digest
+        self._persist_writes += 1
+        return True
 
     def _public_node(self, team, node):
         pub = {k: v for k, v in node.items() if k != "token"}
@@ -1529,9 +1838,18 @@ class TeamEngine:
 
     def list_teams(self):
         dirty = False
-        for t in self.state.get("teams", {}).values():
-            if t.get("status") == "active" and self._sync_dsh_subagents(t):
+        now_m = time.monotonic()
+        if (now_m - self._last_reconcile_at) >= RECONCILE_MIN_INTERVAL_S:
+            if self.reconcile_stale_state():
                 dirty = True
+        for tid, t in (self.state.get("teams") or {}).items():
+            if not isinstance(t, dict) or t.get("status") != "active":
+                continue
+            last_sync = self._last_dsh_sync_at.get(tid, 0.0)
+            if (now_m - last_sync) >= DSH_SYNC_MIN_INTERVAL_S:
+                self._last_dsh_sync_at[tid] = now_m
+                if self._sync_dsh_subagents(t):
+                    dirty = True
         if dirty:
             self._persist()
         teams = list(self.state.get("teams", {}).values())
@@ -2053,8 +2371,15 @@ class TeamEngine:
             team = self.state["teams"].get(team_id)
             if not team:
                 raise ValueError("协作树不存在")
+            ts = now_ms()
             team["status"] = "paused"
-            team["updatedAt"] = now_ms()
+            team["updatedAt"] = ts
+            self._settle_team_dispatches(
+                team,
+                target_status="paused",
+                settle_statuses=("submitting", "running"),
+                cur_ts=ts,
+            )
             nodes = list(team["nodes"])
             self._persist()
 
@@ -2998,9 +3323,16 @@ class TeamEngine:
                 self._persist()
             return self._format_terminal_dispatch(team, dispatch_rec)
 
+        dispatch_id = dispatch_rec["id"]
         self._active_waits += 1
+        self._active_wait_counts[dispatch_id] = self._active_wait_counts.get(dispatch_id, 0) + 1
         try:
             slice_deadline = time.monotonic() + max(0.5, float(slice_timeout))
+            pstate = self._wait_poll_state.get(dispatch_id) or {}
+            stable_polls = int(pstate.get("stable") or 0)
+            err_streak = int(pstate.get("err") or 0)
+            prev_sig = pstate.get("sig")
+
             elapsed_ms = now_ms() - int(dispatch_rec.get("startedAt") or 0)
             if elapsed_ms < 1200 and not dispatch_rec.get("sawRunning"):
                 init_sleep = min((1200 - elapsed_ms) / 1000.0, max(0.0, slice_deadline - time.monotonic()))
@@ -3009,7 +3341,7 @@ class TeamEngine:
                         "ok": True,
                         "status": "retry_wait",
                         "reason": "daemon_reloading",
-                        "dispatchId": dispatch_rec["id"],
+                        "dispatchId": dispatch_id,
                         "retryAfterMs": 800,
                     }
 
@@ -3019,11 +3351,12 @@ class TeamEngine:
                         "ok": True,
                         "status": "retry_wait",
                         "reason": "daemon_reloading",
-                        "dispatchId": dispatch_rec["id"],
+                        "dispatchId": dispatch_id,
                         "retryAfterMs": 800,
                     }
                 terminal = self._format_terminal_dispatch(team, dispatch_rec)
                 if terminal is not None:
+                    self._wait_poll_state.pop(dispatch_id, None)
                     return terminal
 
                 cur_team = self.state["teams"].get(team["id"])
@@ -3033,6 +3366,7 @@ class TeamEngine:
                         dispatch_rec["finishedAt"] = now_ms()
                         self._trim_dispatches(team)
                         self._persist()
+                    self._wait_poll_state.pop(dispatch_id, None)
                     return self._format_terminal_dispatch(team, dispatch_rec)
 
                 try:
@@ -3040,19 +3374,30 @@ class TeamEngine:
                         self.runtime.live_call({"op": "status", "agent": child["agent"], "id": child["sessionId"]}), 10
                     )
                 except Exception:
+                    err_streak += 1
+                    self._wait_poll_state[dispatch_id] = {
+                        "stable": stable_polls,
+                        "err": err_streak,
+                        "sig": prev_sig,
+                        "ts": time.monotonic(),
+                    }
                     rem_s = slice_deadline - time.monotonic()
                     if rem_s <= 0:
                         break
-                    if await self._sleep_or_drain(min(2.0, rem_s)):
+                    err_sleep = _compute_wait_poll_interval(
+                        stable_polls, had_error=True, err_streak=err_streak
+                    )
+                    if await self._sleep_or_drain(min(err_sleep, rem_s)):
                         return {
                             "ok": True,
                             "status": "retry_wait",
                             "reason": "daemon_reloading",
-                            "dispatchId": dispatch_rec["id"],
+                            "dispatchId": dispatch_id,
                             "retryAfterMs": 800,
                         }
                     continue
 
+                err_streak = 0
                 pqs = st.get("pendingQuestions") or []
                 if pqs:
                     q0 = pqs[0]
@@ -3070,15 +3415,29 @@ class TeamEngine:
                         dispatch_rec["pendingQuestion"] = q0
                         team["updatedAt"] = now_ms()
                         self._persist()
+                    self._wait_poll_state.pop(dispatch_id, None)
                     return self._format_terminal_dispatch(team, dispatch_rec)
 
                 if st.get("running"):
+                    state_sig = (
+                        True,
+                        bool(st.get("connected")),
+                        str(st.get("turn") or ""),
+                        len(st.get("queued") or []),
+                        len(pqs),
+                    )
                     if not dispatch_rec.get("sawRunning") or dispatch_rec.get("status") == "submitting":
                         async with self._lock:
                             dispatch_rec["sawRunning"] = True
                             if dispatch_rec.get("status") == "submitting":
                                 dispatch_rec["status"] = "running"
                             self._persist()
+                        stable_polls = 0
+                    elif prev_sig is not None and state_sig == prev_sig:
+                        stable_polls += 1
+                    else:
+                        stable_polls = 0
+                    prev_sig = state_sig
                 else:
                     elapsed_ms = now_ms() - int(dispatch_rec.get("startedAt") or 0)
                     is_submitting = dispatch_rec.get("status") == "submitting"
@@ -3102,29 +3461,53 @@ class TeamEngine:
                             team["updatedAt"] = now_ms()
                             self._trim_dispatches(team)
                             self._persist()
+                        self._wait_poll_state.pop(dispatch_id, None)
                         return self._format_terminal_dispatch(team, dispatch_rec)
+                    # Still in initial startup grace window before running flips True -> stay snappy
+                    stable_polls = 0
+                    prev_sig = None
+
+                self._wait_poll_state[dispatch_id] = {
+                    "stable": stable_polls,
+                    "err": err_streak,
+                    "sig": prev_sig,
+                    "ts": time.monotonic(),
+                }
+                if len(self._wait_poll_state) > WAIT_POLL_STATE_MAX_ENTRIES:
+                    self._prune_wait_poll_state()
 
                 rem_s = slice_deadline - time.monotonic()
                 if rem_s <= 0:
                     break
-                if await self._sleep_or_drain(min(1.5, rem_s)):
+                poll_sleep = _compute_wait_poll_interval(
+                    stable_polls,
+                    min_s=self._wait_poll_min,
+                    step_s=self._wait_poll_step,
+                    max_s=self._wait_poll_max,
+                )
+                if await self._sleep_or_drain(min(poll_sleep, rem_s)):
                     return {
                         "ok": True,
                         "status": "retry_wait",
                         "reason": "daemon_reloading",
-                        "dispatchId": dispatch_rec["id"],
+                        "dispatchId": dispatch_id,
                         "retryAfterMs": 800,
                     }
 
             return {
                 "ok": True,
                 "status": "running",
-                "dispatchId": dispatch_rec["id"],
+                "dispatchId": dispatch_id,
                 "alias": child["alias"],
                 "retryAfterMs": 200,
             }
         finally:
             self._active_waits = max(0, self._active_waits - 1)
+            rem_c = self._active_wait_counts.get(dispatch_id, 1) - 1
+            if rem_c <= 0:
+                self._active_wait_counts.pop(dispatch_id, None)
+            else:
+                self._active_wait_counts[dispatch_id] = rem_c
 
     async def _wait_dispatch_until_done(self, team, node, dispatch_rec, total_timeout=1800):
         timeout_s = max(10, min(7200, int(total_timeout or 1800)))
@@ -3598,8 +3981,10 @@ class TeamEngine:
 
     async def run_upward_drainer(self):
         """Event-driven background drainer: sleeps with zero polling when queues are empty/paused."""
+        idle_cycles = 0
         while not self._drain_event.is_set():
             if not self._has_pending_upward_queue():
+                idle_cycles = 0
                 self._upward_drain_event.clear()
                 if not self._has_pending_upward_queue():
                     drain_wait = asyncio.create_task(self._drain_event.wait())
@@ -3619,8 +4004,9 @@ class TeamEngine:
                     if self._drain_event.is_set():
                         break
                     continue
+            delivered = 0
             try:
-                await self.drain_upward_once()
+                delivered = await self.drain_upward_once()
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -3628,7 +4014,13 @@ class TeamEngine:
             if self._drain_event.is_set():
                 break
             if self._has_pending_upward_queue():
-                await self._sleep_or_drain(self._upward_poll_interval)
+                if delivered > 0:
+                    idle_cycles = 0
+                else:
+                    idle_cycles = min(4, idle_cycles + 1)
+                base_s = float(self._upward_poll_interval)
+                sleep_s = min(max(base_s, 5.0), base_s * (1.0 + 0.35 * idle_cycles))
+                await self._sleep_or_drain(sleep_s)
 
     async def _node_send_submit(self, token, body, *, _nested=False, _reuse_dispatch=None):
         async with self._write_guard(allow_nested=_nested):
@@ -3941,9 +4333,16 @@ class TeamEngine:
                 return {"ok": False, "error": "lead_only", "message": "仅 Lead 可标记整个 Agent Team 完成"}
             summary = (body.get("summary") or "任务已完成").strip()
             async with self._lock:
+                ts = now_ms()
                 team["status"] = "completed"
                 team["completionSummary"] = summary[:400]
-                team["updatedAt"] = now_ms()
+                team["updatedAt"] = ts
+                self._settle_team_dispatches(
+                    team,
+                    target_status="completed",
+                    settle_statuses=("submitting", "running", "question"),
+                    cur_ts=ts,
+                )
                 self._persist()
             send_webhook_sync(
                 self.state.get("webhooks"),
@@ -4099,6 +4498,14 @@ def build_web_app(engine, admin_token, on_reload=None, port=None):
     app.router.add_post("/node/interrupt", make_node_handler(engine.node_interrupt))
     app.router.add_post("/node/role", make_node_handler(engine.node_role))
     app.router.add_post("/node/done", make_node_handler(engine.node_done))
+
+    async def _on_app_cleanup(_app):
+        try:
+            await engine.close()
+        except Exception:
+            pass
+
+    app.on_cleanup.append(_on_app_cleanup)
     return app
 
 
@@ -4166,89 +4573,125 @@ async def run_daemon(host_label, port):
     try:
         fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
+        try:
+            lock_fd.close()
+        except OSError:
+            pass
         existing = read_running_daemon()
         if existing:
             print(json.dumps(existing))
             return
         raise
 
-    sock, actual_port = bind_localhost_socket(port)
-    admin_token = secrets.token_urlsafe(32)
-    base_url = f"http://127.0.0.1:{actual_port}"
-    engine = TeamEngine(LocalRuntimeAdapter(host_label), base_url, host_label=host_label)
-    # Refresh token files for all non-archived teams with current daemon URL on startup
-    for team in engine.state.get("teams", {}).values():
-        if team.get("archived"):
-            continue
-        for node in team.get("nodes", []):
-            if node.get("token"):
-                existing_tf = node.get("tokenFile")
-                target_tf = existing_tf if (existing_tf and Path(existing_tf).parent == TOKENS_DIR) else None
-                node["tokenFile"] = write_node_token_file(
-                    team["id"], node["sessionKey"], base_url, node["token"], node["alias"], target_path=target_tf
-                )
-    save_state(engine.state)
-
-    stop_event = asyncio.Event()
+    sock = None
+    runner = None
+    site = None
+    engine = None
+    drainer_task = None
     reload_event = asyncio.Event()
+    actual_port = port
+    try:
+        sock, actual_port = bind_localhost_socket(port)
+        admin_token = secrets.token_urlsafe(32)
+        base_url = f"http://127.0.0.1:{actual_port}"
+        engine = TeamEngine(LocalRuntimeAdapter(host_label), base_url, host_label=host_label)
+        startup_dirty = engine.reconcile_stale_state()
+        # Refresh token files for all non-archived teams with current daemon URL on startup
+        for team in engine.state.get("teams", {}).values():
+            if team.get("archived"):
+                continue
+            for node in team.get("nodes", []):
+                if node.get("token"):
+                    existing_tf = node.get("tokenFile")
+                    target_tf = existing_tf if (existing_tf and Path(existing_tf).parent == TOKENS_DIR) else None
+                    new_tf = write_node_token_file(
+                        team["id"], node["sessionKey"], base_url, node["token"], node["alias"], target_path=target_tf
+                    )
+                    if new_tf != existing_tf:
+                        node["tokenFile"] = new_tf
+                        startup_dirty = True
+        if startup_dirty or not STATE_FILE.exists():
+            engine._persist()
 
-    def _trigger_reload():
-        reload_event.set()
-        stop_event.set()
+        stop_event = asyncio.Event()
 
-    app = build_web_app(engine, admin_token, on_reload=_trigger_reload, port=actual_port)
-    runner = web.AppRunner(app, access_log=None)
-    await runner.setup()
-    site = web.SockSite(runner, sock)
-    await site.start()
+        def _trigger_reload():
+            reload_event.set()
+            stop_event.set()
 
-    info = {
-        "pid": os.getpid(),
-        "port": actual_port,
-        "url": base_url,
-        "adminToken": admin_token,
-        "host": host_label,
-        "codeHash": engine.code_hash,
-        "bootId": engine.boot_id,
-        "protocolVersion": PROTOCOL_VERSION,
-        "scriptPath": str(Path(__file__).resolve()),
-        "pythonExe": sys.executable,
-    }
-    tmp = DAEMON_FILE.with_suffix(".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(info, f)
-    os.replace(tmp, DAEMON_FILE)
+        app = build_web_app(engine, admin_token, on_reload=_trigger_reload, port=actual_port)
+        runner = web.AppRunner(app, access_log=None)
+        await runner.setup()
+        site = web.SockSite(runner, sock)
+        sock = None  # owned by SockSite now
+        await site.start()
 
-    loop = asyncio.get_running_loop()
-    for sig in (signal.SIGTERM, signal.SIGINT):
+        info = {
+            "pid": os.getpid(),
+            "port": actual_port,
+            "url": base_url,
+            "adminToken": admin_token,
+            "host": host_label,
+            "codeHash": engine.code_hash,
+            "bootId": engine.boot_id,
+            "protocolVersion": PROTOCOL_VERSION,
+            "scriptPath": str(Path(__file__).resolve()),
+            "pythonExe": sys.executable,
+        }
+        tmp = DAEMON_FILE.with_suffix(".tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(info, f)
+        os.replace(tmp, DAEMON_FILE)
+
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                loop.add_signal_handler(sig, stop_event.set)
+            except NotImplementedError:
+                pass
+        drainer_task = asyncio.create_task(engine.run_upward_drainer())
+        await stop_event.wait()
+
+        if not reload_event.is_set():
+            # Graceful SIGTERM drain: wake /node/wait slices and wait for inflight writes
+            await engine.begin_drain(timeout=10.0)
+    finally:
+        if drainer_task is not None:
+            drainer_task.cancel()
+            try:
+                await drainer_task
+            except asyncio.CancelledError:
+                pass
+        if site is not None:
+            try:
+                await site.stop()
+            except Exception:
+                pass
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+        if runner is not None:
+            try:
+                await runner.cleanup()
+            except Exception:
+                pass
+        if engine is not None:
+            try:
+                await engine.close()
+            except Exception:
+                pass
+            await asyncio.sleep(0.05)
         try:
-            loop.add_signal_handler(sig, stop_event.set)
-        except NotImplementedError:
+            fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
+        except OSError:
             pass
-    drainer_task = asyncio.create_task(engine.run_upward_drainer())
-    await stop_event.wait()
-
-    if not reload_event.is_set():
-        # Graceful SIGTERM drain: wake /node/wait slices and wait for inflight writes
-        await engine.begin_drain(timeout=10.0)
-
-    drainer_task.cancel()
-    try:
-        await drainer_task
-    except asyncio.CancelledError:
-        pass
-
-    await site.stop()
-    await runner.cleanup()
-    try:
-        fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
-    except OSError:
-        pass
-    try:
-        lock_fd.close()
-    except OSError:
-        pass
+        try:
+            lock_fd.close()
+        except OSError:
+            pass
 
     if reload_event.is_set():
         os.execv(
@@ -4257,13 +4700,20 @@ async def run_daemon(host_label, port):
         )
 
 
-def _has_active_dispatches(state):
+def _has_active_dispatches(state, *, now_ts=None):
+    cur_ts = now_ts if now_ts is not None else now_ms()
     for team in (state or {}).get("teams", {}).values():
         if not isinstance(team, dict):
             continue
+        if team.get("archived") or team.get("status") in ("completed", "paused"):
+            continue
         for d in (team.get("dispatches") or []):
-            if isinstance(d, dict) and d.get("status") in ACTIVE_DISPATCH_STATUSES:
-                return True
+            if not isinstance(d, dict) or d.get("status") not in ACTIVE_DISPATCH_STATUSES:
+                continue
+            started_at = int(d.get("startedAt") or 0)
+            if started_at > 0 and (cur_ts - started_at) >= STALE_ACTIVE_DISPATCH_MS:
+                continue
+            return True
     return False
 
 

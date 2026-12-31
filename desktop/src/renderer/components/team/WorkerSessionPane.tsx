@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import { Bot } from 'lucide-react'
 import { canControlSession, sessionKey, type AgentTeam, type Session } from '@shared/types'
 import {
@@ -22,17 +23,15 @@ export const WorkerSessionPane: React.FC<{
   selectedWorkerKey: string | null
   onSelectWorker: (key: string) => void
   onSelectLead?: () => void
-}> = ({ team, selectedWorkerKey, onSelectWorker, onSelectLead }) => {
-  const {
-    sessions,
-    historyCache,
-    ownerCache,
-    infoCache,
-    liveDeltas,
-    storeHistory,
-    storeOwner,
-    storeInfo
-  } = useWorkspaceStore()
+}> = React.memo(({ team, selectedWorkerKey, onSelectWorker, onSelectLead }) => {
+  const { sessions, storeHistory, storeOwner, storeInfo } = useWorkspaceStore(
+    useShallow((s) => ({
+      sessions: s.sessions,
+      storeHistory: s.storeHistory,
+      storeOwner: s.storeOwner,
+      storeInfo: s.storeInfo
+    }))
+  )
 
   const activeNode =
     team.nodes.find((n) => n.sessionKey === selectedWorkerKey && n.depth >= 1) ||
@@ -51,10 +50,9 @@ export const WorkerSessionPane: React.FC<{
     : null
 
   const key = workerSession ? sessionKey(workerSession) : ''
-  const cachedHistory = key ? historyCache[key]?.data || null : null
-  const owner = key ? ownerCache[key] || null : null
-  const info = key ? infoCache[key] || null : null
-  const delta = key ? liveDeltas[key] || null : null
+  const cachedHistory = useWorkspaceStore((s) => (key ? s.historyCache[key]?.data ?? null : null))
+  const owner = useWorkspaceStore((s) => (key ? s.ownerCache[key] ?? null : null))
+  const info = useWorkspaceStore((s) => (key ? s.infoCache[key] ?? null : null))
 
   const [loading, setLoading] = useState(false)
   const [ownerError, setOwnerError] = useState('')
@@ -235,7 +233,6 @@ export const WorkerSessionPane: React.FC<{
             history={cachedHistory}
             loading={loading}
             loadingOlder={false}
-            liveDelta={delta}
             pendingMessages={pendingMsgs}
             scrollToBottomToken={scrollToBottomToken}
             isRunning={Boolean(owner?.running)}
@@ -274,4 +271,4 @@ export const WorkerSessionPane: React.FC<{
       )}
     </div>
   )
-}
+})

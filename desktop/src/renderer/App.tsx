@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import {
   Archive,
   ArchiveRestore,
@@ -104,18 +105,11 @@ const ConversationWorkspace: React.FC<{ session: Session; mobile?: boolean; onBa
     setActiveWorkerKey,
     refreshTeams,
     selectSessionByKey,
-    rightPane,
     rightPaneExpanded,
     rightPaneWidth,
     inspectorWidth,
-    scopeDocks,
-    fileTabViewStates,
-    historyCache,
-    ownerCache,
-    infoCache,
     runningKeys,
     pendingQuestionKeys,
-    liveDeltas,
     setSidebarVisible,
     openNewInProject,
     toggleRightPane,
@@ -143,12 +137,56 @@ const ConversationWorkspace: React.FC<{ session: Session; mobile?: boolean; onBa
     storeOwner,
     storeInfo,
     consumePendingFind
-  } = useWorkspaceStore()
+  } = useWorkspaceStore(
+    useShallow((s) => ({
+      settings: s.settings,
+      sidebarVisible: s.sidebarVisible,
+      teams: s.teams,
+      teamSplitEnabled: s.teamSplitEnabled,
+      activeWorkerKey: s.activeWorkerKey,
+      setActiveWorkerKey: s.setActiveWorkerKey,
+      refreshTeams: s.refreshTeams,
+      selectSessionByKey: s.selectSessionByKey,
+      rightPaneExpanded: s.rightPaneExpanded,
+      rightPaneWidth: s.rightPaneWidth,
+      inspectorWidth: s.inspectorWidth,
+      runningKeys: s.runningKeys,
+      pendingQuestionKeys: s.pendingQuestionKeys,
+      setSidebarVisible: s.setSidebarVisible,
+      openNewInProject: s.openNewInProject,
+      toggleRightPane: s.toggleRightPane,
+      setRightPane: s.setRightPane,
+      setRightPaneExpanded: s.setRightPaneExpanded,
+      setRightPaneWidth: s.setRightPaneWidth,
+      setInspectorWidth: s.setInspectorWidth,
+      openFilePreview: s.openFilePreview,
+      selectFileTab: s.selectFileTab,
+      closeFileTab: s.closeFileTab,
+      closeOtherFileTabs: s.closeOtherFileTabs,
+      closeRightFileTabs: s.closeRightFileTabs,
+      closeAllFileTabs: s.closeAllFileTabs,
+      setFileTabDirectoryFlag: s.setFileTabDirectoryFlag,
+      updateFileTabViewState: s.updateFileTabViewState,
+      setScopeDockView: s.setScopeDockView,
+      toggleFilePane: s.toggleFilePane,
+      toggleTeamSideBySide: s.toggleTeamSideBySide,
+      togglePin: s.togglePin,
+      toggleArchive: s.toggleArchive,
+      unarchiveSession: s.unarchiveSession,
+      updateSettings: s.updateSettings,
+      storeHistory: s.storeHistory,
+      prependHistory: s.prependHistory,
+      storeOwner: s.storeOwner,
+      storeInfo: s.storeInfo,
+      consumePendingFind: s.consumePendingFind
+    }))
+  )
 
   const activeTeam = findTeamForSession(teams, key)
   const scopeKey = resolveDockScopeKey(key, teams)
   const isTeamScope = isTeamScopeKey(scopeKey)
-  const scopeDock = scopeDocks[scopeKey] || createDefaultScopeDock(isTeamScope)
+  const rawScopeDock = useWorkspaceStore((s) => s.scopeDocks[scopeKey])
+  const scopeDock = rawScopeDock || createDefaultScopeDock(isTeamScope)
   const isDesktopTeamSplit = Boolean(activeTeam && !mobile && teamSplitEnabled)
   const isTeamMergedMode = isDesktopTeamSplit && !scopeDock.sideBySide
   const isTeamSideBySideMode = isDesktopTeamSplit && scopeDock.sideBySide
@@ -158,6 +196,10 @@ const ConversationWorkspace: React.FC<{ session: Session; mobile?: boolean; onBa
     scopeDock.tabs.find((t) => t.id === scopeDock.lastActiveTabId) ||
     scopeDock.tabs[0] ||
     null
+  const activeFileTabId = activeFileTab?.id ?? null
+  const activeFileTabViewState = useWorkspaceStore((s) =>
+    activeFileTabId ? s.fileTabViewStates[activeFileTabId] : undefined
+  )
   const splitOrStandaloneRightView: 'none' | 'file' | 'changes' | 'inspector' = isTeamMergedMode
     ? 'none'
     : isTeamSideBySideMode
@@ -185,10 +227,9 @@ const ConversationWorkspace: React.FC<{ session: Session; mobile?: boolean; onBa
     new Set(settings.unarchived || [])
   )
 
-  const cachedHistory = historyCache[key]?.data || null
-  const owner = ownerCache[key] || null
-  const info = infoCache[key] || null
-  const liveDelta = liveDeltas[key] || null
+  const cachedHistory = useWorkspaceStore((s) => s.historyCache[key]?.data ?? null)
+  const owner = useWorkspaceStore((s) => s.ownerCache[key] ?? null)
+  const info = useWorkspaceStore((s) => s.infoCache[key] ?? null)
 
   const [loading, setLoading] = useState(!cachedHistory)
   const [loadingOlder, setLoadingOlder] = useState(false)
@@ -973,7 +1014,6 @@ const ConversationWorkspace: React.FC<{ session: Session; mobile?: boolean; onBa
                   loading={loading}
                   loadingOlder={loadingOlder}
                   isRunning={Boolean(owner?.running)}
-                  liveDelta={liveDelta}
                   pendingMessages={pendingMsgs}
                   scrollToBottomToken={scrollToBottomToken}
                   findOpen={findOpen}
@@ -1094,7 +1134,7 @@ const ConversationWorkspace: React.FC<{ session: Session; mobile?: boolean; onBa
                           target={activeFileTab.target}
                           tabId={activeFileTab.id}
                           jumpSeq={activeFileTab.jumpSeq}
-                          savedViewState={fileTabViewStates[activeFileTab.id]}
+                          savedViewState={activeFileTabViewState}
                           onSaveViewState={updateFileTabViewState}
                           onDetectDirectory={setFileTabDirectoryFlag}
                           onOpenFileInNewTab={(nextTarget) => openFilePreview(nextTarget)}
@@ -1217,7 +1257,7 @@ const ConversationWorkspace: React.FC<{ session: Session; mobile?: boolean; onBa
                     target={activeFileTab.target}
                     tabId={activeFileTab.id}
                     jumpSeq={activeFileTab.jumpSeq}
-                    savedViewState={fileTabViewStates[activeFileTab.id]}
+                    savedViewState={activeFileTabViewState}
                     onSaveViewState={updateFileTabViewState}
                     onDetectDirectory={setFileTabDirectoryFlag}
                     onOpenFileInNewTab={(nextTarget) => openFilePreview(nextTarget)}
@@ -1320,7 +1360,40 @@ export const App: React.FC = () => {
     setQuickSwitcherOpen,
     setSettingsOpen,
     setSearch
-  } = useWorkspaceStore()
+  } = useWorkspaceStore(
+    useShallow((s) => ({
+      bootstrapped: s.bootstrapped,
+      sessions: s.sessions,
+      selectedKey: s.selectedKey,
+      sidebarVisible: s.sidebarVisible,
+      sidebarWidth: s.sidebarWidth,
+      creating: s.creating,
+      init: s.init,
+      refreshSessions: s.refreshSessions,
+      refreshTeams: s.refreshTeams,
+      openNewTeamModal: s.openNewTeamModal,
+      upsertTeam: s.upsertTeam,
+      setActiveWorkerKey: s.setActiveWorkerKey,
+      setTeamSplitEnabled: s.setTeamSplitEnabled,
+      setDark: s.setDark,
+      selectSession: s.selectSession,
+      selectSessionByKey: s.selectSessionByKey,
+      navigate: s.navigate,
+      openGlobalNewChat: s.openGlobalNewChat,
+      openNewInProject: s.openNewInProject,
+      setSidebarVisible: s.setSidebarVisible,
+      setSidebarWidth: s.setSidebarWidth,
+      toggleRightPane: s.toggleRightPane,
+      storeHistory: s.storeHistory,
+      applyDelta: s.applyDelta,
+      setRunningKeys: s.setRunningKeys,
+      setPendingQuestionKeys: s.setPendingQuestionKeys,
+      markUnread: s.markUnread,
+      setQuickSwitcherOpen: s.setQuickSwitcherOpen,
+      setSettingsOpen: s.setSettingsOpen,
+      setSearch: s.setSearch
+    }))
+  )
 
   const searchInputRef = useRef<HTMLInputElement | null>(null)
   const sidebarDragCleanupRef = useRef<(() => void) | null>(null)

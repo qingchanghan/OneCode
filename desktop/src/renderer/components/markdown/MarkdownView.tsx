@@ -374,13 +374,14 @@ const VisualizeCard: React.FC<{
   )
 }
 
-const StickyTable: React.FC<{ children?: React.ReactNode }> = ({ children }) => {
+const StickyTable: React.FC<{ children?: React.ReactNode; isStreaming?: boolean }> = React.memo(({ children, isStreaming = false }) => {
   const [wide, setWide] = useState(false)
   const [overflows, setOverflows] = useState(false)
   const scrollRef = useRef<HTMLDivElement>(null)
   const tableRef = useRef<HTMLTableElement>(null)
 
   useLayoutEffect(() => {
+    if (isStreaming) return
     const table = tableRef.current
     const scroller = scrollRef.current
     if (!table || !scroller) return
@@ -427,7 +428,7 @@ const StickyTable: React.FC<{ children?: React.ReactNode }> = ({ children }) => 
     const ro = new ResizeObserver(checkOverflow)
     ro.observe(scroller)
     return () => ro.disconnect()
-  }, [children, wide])
+  }, [children, wide, isStreaming])
 
   return (
     <div
@@ -456,7 +457,7 @@ const StickyTable: React.FC<{ children?: React.ReactNode }> = ({ children }) => 
       </div>
     </div>
   )
-}
+})
 
 /** Converts inline `<br>` / `<br/>` HTML nodes into MDAST `break` nodes AFTER GFM parses table rows cleanly. */
 function remarkBrTag() {
@@ -481,9 +482,16 @@ export const MarkdownView: React.FC<{
   text: string
   callbacks?: MarkdownCallbacks
   className?: string
-}> = React.memo(({ text, callbacks, className = '' }) => {
+  isStreaming?: boolean
+}> = React.memo(({ text, callbacks, className = '', isStreaming = false }) => {
   const containerRef = useRef<HTMLDivElement>(null)
-  const segments = useMemo(() => splitRichSegments(text), [text])
+  const segments = useMemo(
+    () =>
+      splitRichSegments(text).map((seg) =>
+        seg.kind === 'markdown' ? { ...seg, safeMd: escapeSnakeCase(seg.text) } : seg
+      ),
+    [text]
+  )
   const headingSlugCounts = new Map<string, number>()
 
   const getHeadingDataAttrs = (children: React.ReactNode): { 'data-heading-slug'?: string; 'data-heading-base-slug'?: string } => {
@@ -539,7 +547,6 @@ export const MarkdownView: React.FC<{
             />
           )
         }
-        const safeMd = escapeSnakeCase(seg.text)
         return (
           <ReactMarkdown
             key={idx}
@@ -653,9 +660,9 @@ export const MarkdownView: React.FC<{
                 if (isBlock) {
                   const lang = match?.[1] || ''
                   if (lang.toLowerCase() === 'mermaid') {
-                    return <MermaidBlock code={raw} />
+                    return <MermaidBlock code={raw} isStreaming={isStreaming} />
                   }
-                  return <CodeBlock language={lang} code={raw} />
+                  return <CodeBlock language={lang} code={raw} isStreaming={isStreaming} />
                 }
                 // Clickable inline URL inside code
                 if (/^https?:\/\/\S+$/.test(raw)) {
@@ -682,7 +689,7 @@ export const MarkdownView: React.FC<{
                   </code>
                 )
               },
-              table: ({ children }) => <StickyTable>{children}</StickyTable>,
+              table: ({ children }) => <StickyTable isStreaming={isStreaming}>{children}</StickyTable>,
               thead: ({ children }) => (
                 <thead style={{ background: 'var(--subtle)', color: 'var(--text-2)' }}>{children}</thead>
               ),
@@ -729,7 +736,7 @@ export const MarkdownView: React.FC<{
               }
             }}
           >
-            {safeMd}
+            {seg.safeMd}
           </ReactMarkdown>
         )
       })}

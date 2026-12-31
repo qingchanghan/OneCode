@@ -6,9 +6,10 @@ import { highlightCode } from './shiki'
 interface CodeBlockProps {
   language: string
   code: string
+  isStreaming?: boolean
 }
 
-export const CodeBlock: React.FC<CodeBlockProps> = ({ language, code }) => {
+export const CodeBlock: React.FC<CodeBlockProps> = React.memo(({ language, code, isStreaming = false }) => {
   const dark = useWorkspaceStore((s) => s.dark)
   const readingSize = useWorkspaceStore((s) => s.settings.readingSize)
   const [highlighted, setHighlighted] = useState<string | null>(null)
@@ -20,11 +21,11 @@ export const CodeBlock: React.FC<CodeBlockProps> = ({ language, code }) => {
   const lang = (language || '').trim().toLowerCase()
   const isHtml = lang === 'html' || lang === 'htm'
   const isDiff = lang === 'diff' || lang === 'patch'
-  const hasLongLine = code.split('\n').some((l) => l.length > 88)
+  const hasLongLine = React.useMemo(() => code.split('\n').some((l) => l.length > 88), [code])
 
   useEffect(() => {
     let alive = true
-    if (isDiff || !lang) {
+    if (isStreaming || isDiff || !lang) {
       setHighlighted(null)
       return
     }
@@ -34,7 +35,7 @@ export const CodeBlock: React.FC<CodeBlockProps> = ({ language, code }) => {
     return () => {
       alive = false
     }
-  }, [code, lang, dark, isDiff])
+  }, [code, lang, dark, isDiff, isStreaming])
 
   const copy = (): void => {
     void window.onecode.copyText(code)
@@ -154,4 +155,4 @@ export const CodeBlock: React.FC<CodeBlockProps> = ({ language, code }) => {
       )}
     </div>
   )
-}
+})

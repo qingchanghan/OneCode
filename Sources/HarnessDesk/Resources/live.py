@@ -1590,6 +1590,68 @@ async def _agy_rpc_client(reuse_http=False):
 
     return rpc, session, close_after
 
+_AGY_TRAJ_CACHE = {}      # raw_sid -> (monotonic_ts, trajectory_dict)
+_AGY_TRAJ_INFLIGHT = {}   # raw_sid -> asyncio.Task
+_AGY_TRAJ_GEN = {}        # raw_sid -> monotonic invalidation generation
+_AGY_TRAJ_CACHE_TTL = 2.8
+_AGY_TRAJ_CACHE_MAX = 32
+
+
+def _agy_invalidate_traj_cache(sid):
+    raw = _agy_raw_id(sid)
+    _AGY_TRAJ_GEN[raw] = _AGY_TRAJ_GEN.get(raw, 0) + 1
+    _AGY_TRAJ_CACHE.pop(raw, None)
+    _AGY_TRAJ_INFLIGHT.pop(raw, None)
+    if len(_AGY_TRAJ_GEN) > _AGY_TRAJ_CACHE_MAX * 4:
+        for old_key in list(_AGY_TRAJ_GEN.keys())[:_AGY_TRAJ_CACHE_MAX]:
+            if old_key != raw and old_key not in _AGY_TRAJ_CACHE and old_key not in _AGY_TRAJ_INFLIGHT:
+                _AGY_TRAJ_GEN.pop(old_key, None)
+
+
+async def _agy_get_trajectory_cached(rpc, sid, timeout=6, bypass_cache=False):
+    raw = _agy_raw_id(sid)
+    now = time.monotonic()
+    if not bypass_cache:
+        hit = _AGY_TRAJ_CACHE.get(raw)
+        if hit and now - hit[0] < _AGY_TRAJ_CACHE_TTL:
+            return hit[1]
+        inflight = _AGY_TRAJ_INFLIGHT.get(raw)
+        if inflight is not None and not inflight.done():
+            try:
+                return await asyncio.shield(inflight)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+
+    gen = _AGY_TRAJ_GEN.get(raw, 0)
+
+    async def _fetch():
+        res = await rpc("GetCascadeTrajectory", {"cascadeId": raw}, timeout=timeout)
+        tr = (res.get("trajectory") or {}) if isinstance(res, dict) else {}
+        if _AGY_TRAJ_GEN.get(raw, 0) == gen:
+            if len(_AGY_TRAJ_CACHE) >= _AGY_TRAJ_CACHE_MAX:
+                oldest = min(_AGY_TRAJ_CACHE.items(), key=lambda kv: kv[1][0])[0]
+                _AGY_TRAJ_CACHE.pop(oldest, None)
+            _AGY_TRAJ_CACHE[raw] = (time.monotonic(), tr)
+        return tr
+
+    task = asyncio.create_task(_fetch())
+    _AGY_TRAJ_INFLIGHT[raw] = task
+
+    def _cleanup(done_task):
+        if _AGY_TRAJ_INFLIGHT.get(raw) is done_task:
+            _AGY_TRAJ_INFLIGHT.pop(raw, None)
+        if not done_task.cancelled():
+            try:
+                done_task.exception()
+            except Exception:
+                pass
+
+    task.add_done_callback(_cleanup)
+    return await asyncio.shield(task)
+
+
 async def antigravity_batch_status(items, reuse_http=False):
     """Single-RPC batch status + waiting-question check for all Antigravity sessions on this host."""
     rpc, session, close_after = await _agy_rpc_client(reuse_http=reuse_http)
@@ -1611,7 +1673,7 @@ async def antigravity_batch_status(items, reuse_http=False):
         # Inspect active cascades for any WAITING permission/question step so notifications fire immediately
         for full_id, raw in running_raw[:8]:
             try:
-                tr = (await rpc("GetCascadeTrajectory", {"cascadeId": raw}, timeout=5)).get("trajectory") or {}
+                tr = await _agy_get_trajectory_cached(rpc, raw, timeout=5)
                 pqs = _agy_extract_pending_questions(tr)
                 if pqs:
                     first = pqs[0]
@@ -1764,6 +1826,7 @@ async def antigravity(req, reuse_http=False):
                 if cc:
                     send_body["cascadeConfig"] = cc
                 await rpc("SendUserCascadeMessage", send_body, timeout=30 if media_payload else 20)
+                _agy_invalidate_traj_cache(cid)
                 if placeholder:
                     _agy_recent_sent_model_set(cid, placeholder, 0)
             else:
@@ -1906,7 +1969,7 @@ async def antigravity(req, reuse_http=False):
             pending_qs = []
             if running:
                 try:
-                    tr = (await rpc("GetCascadeTrajectory", {"cascadeId": sid}, timeout=6)).get("trajectory") or {}
+                    tr = await _agy_get_trajectory_cached(rpc, sid, timeout=6)
                     pending_qs = _agy_extract_pending_questions(tr)
                     for idx, step in enumerate(tr.get("steps") or []):
                         if step.get("status") == "CORTEX_STEP_STATUS_QUEUED" and step.get("type") == "CORTEX_STEP_TYPE_USER_INPUT":
@@ -1992,15 +2055,18 @@ async def antigravity(req, reuse_http=False):
                 raise NativeError("暂不支持的 Antigravity 交互类型：" + kind)
 
             await rpc("HandleCascadeUserInteraction", {"cascadeId": sid, "interaction": interaction}, timeout=12)
+            _agy_invalidate_traj_cache(sid)
             return {"accepted": True, "mode": "antigravity"}
 
         if op == "interrupt":
             await rpc("CancelCascadeInvocation", {"cascadeId": sid, "killBackgroundTasks": True}, timeout=10)
+            _agy_invalidate_traj_cache(sid)
             return {"accepted": True}
 
         if op == "updateQueue":
             if req.get("queueAction") == "remove":
                 await rpc("DeleteQueuedUserInputStep", {"cascadeId": sid, "stepIndex": int(req.get("itemId") or 0)})
+                _agy_invalidate_traj_cache(sid)
                 return {"accepted": True}
             raise NativeError("Antigravity 暂仅支持撤回排队消息")
 
@@ -2072,6 +2138,7 @@ async def antigravity(req, reuse_http=False):
             if cc:
                 send_body["cascadeConfig"] = cc
             await rpc("SendUserCascadeMessage", send_body, timeout=30 if media_payload else 20)
+            _agy_invalidate_traj_cache(sid)
             if placeholder:
                 _agy_recent_sent_model_set(sid, placeholder, pre_send_steps if traj_loaded else 0)
             if pending_p:
@@ -2836,7 +2903,7 @@ async def collect_quotas(reuse_http=False, force_refresh=False):
 
 async def dispatch(req, reuse_http=False):
     if req.get("op") == "ping":
-        return {"pong": True}
+        return {"ok": True, "pong": True, "ts": int(time.time() * 1000)}
     if req.get("op") == "quotas":
         return await collect_quotas(reuse_http=reuse_http, force_refresh=bool(req.get("forceRefresh")))
     if req.get("op") == "batchStatus":
@@ -2951,13 +3018,18 @@ async def follow_dsh_stream(sid, emit):
                 text, reasoning, active = "", "", False
                 last_sent = 0.0
                 dirty = False
+                last_emitted = None
 
                 def flush(force=False):
-                    nonlocal last_sent, dirty
+                    nonlocal last_sent, dirty, last_emitted
                     now = time.monotonic()
-                    if not force and (not dirty or now - last_sent < 0.065):
+                    if not force and (not dirty or now - last_sent < 0.080):
                         return
                     dirty = False
+                    snap = (text, reasoning, active)
+                    if snap == last_emitted:
+                        return
+                    last_emitted = snap
                     last_sent = now
                     emit({"event": "delta", "agent": "DeepSeek Harness", "id": sid,
                           "text": text, "reasoning": reasoning, "active": active})
@@ -3046,13 +3118,18 @@ async def follow_codex_stream(sid, emit):
                 text, reasoning, active = "", "", False
                 last_sent = 0.0
                 dirty = False
+                last_emitted = None
 
                 def flush(force=False):
-                    nonlocal last_sent, dirty
+                    nonlocal last_sent, dirty, last_emitted
                     now = time.monotonic()
-                    if not force and (not dirty or now - last_sent < 0.065):
+                    if not force and (not dirty or now - last_sent < 0.080):
                         return
                     dirty = False
+                    snap = (text, reasoning, active)
+                    if snap == last_emitted:
+                        return
+                    last_emitted = snap
                     last_sent = now
                     emit({"event": "delta", "agent": "Codex", "id": sid,
                           "text": text, "reasoning": reasoning, "active": active})
@@ -3090,20 +3167,35 @@ async def daemon_loop():
     """Persistent NDJSON multiplexer: keeps aiohttp & DSH cookies warm, runs RPCs concurrently, exits cleanly on stdin EOF."""
     import sys
     loop = asyncio.get_running_loop()
-    def send(obj):
-        sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
-        sys.stdout.flush()
-
     stream_tasks = {} # "agent/id" -> Task
+    tasks = set()
+    fatal_pipe = False
+    last_activity = time.monotonic()
 
     def stop_stream(key):
         t = stream_tasks.pop(key, None)
         if t and not t.done(): t.cancel()
 
+    def send(obj):
+        nonlocal fatal_pipe
+        if fatal_pipe:
+            return
+        try:
+            sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+        except (BrokenPipeError, OSError):
+            fatal_pipe = True
+            for k in list(stream_tasks): stop_stream(k)
+            for t in list(tasks): t.cancel()
+            os._exit(0)
+
     async def handle_msg(msg):
         rid = msg.get("id")
         req = msg.get("req") or {}
         op = req.get("op")
+        if op == "ping":
+            send({"id": rid, "ok": True, "value": {"ok": True, "pong": True, "ts": int(time.time() * 1000)}})
+            return
         if op == "subscribeStream":
             agent, sid = req.get("agent", ""), req.get("id", "")
             key = agent + "/" + sid
@@ -3144,12 +3236,33 @@ async def daemon_loop():
         except Exception as exc:
             send({"id": rid, "ok": False, "error": str(exc)[:240]})
 
-    tasks = set()
+    watchdog_task = None
+    try:
+        hb_sec = float(os.environ.get("ONECODE_HEARTBEAT_TIMEOUT_SEC", "0") or 0)
+    except ValueError:
+        hb_sec = 0.0
+    if hb_sec > 0:
+        async def _heartbeat_watchdog():
+            check_interval = min(5.0, max(0.1, hb_sec / 4.0))
+            while True:
+                await asyncio.sleep(check_interval)
+                if time.monotonic() - last_activity >= hb_sec:
+                    for k in list(stream_tasks): stop_stream(k)
+                    for t in list(tasks): t.cancel()
+                    try:
+                        if _DSH_SESSION is not None and not _DSH_SESSION.closed:
+                            await asyncio.wait_for(_DSH_SESSION.close(), timeout=1.0)
+                    except Exception:
+                        pass
+                    os._exit(0)
+        watchdog_task = asyncio.create_task(_heartbeat_watchdog())
+
     send({"ready": True})
     try:
         while True:
             raw = await loop.run_in_executor(None, sys.stdin.buffer.readline)
             if not raw: break
+            last_activity = time.monotonic()
             line = raw.decode("utf-8", errors="replace").strip()
             if not line: continue
             try: msg = json.loads(line)
@@ -3158,6 +3271,8 @@ async def daemon_loop():
             tasks.add(t)
             t.add_done_callback(tasks.discard)
     finally:
+        if watchdog_task is not None and not watchdog_task.done():
+            watchdog_task.cancel()
         for k in list(stream_tasks): stop_stream(k)
         for t in list(tasks): t.cancel()
         if _DSH_SESSION is not None and not _DSH_SESSION.closed:

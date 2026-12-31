@@ -6,6 +6,7 @@ import { app, BrowserWindow, clipboard, ipcMain, nativeImage, nativeTheme } from
 import type {
   AppSettings,
   HtmlFileContentResult,
+  LiveDelta,
   PriceSpec,
   Session,
   TeamCreateInput,
@@ -75,7 +76,46 @@ export function registerIpcHandlers(
   }
 
   pool.on('history', (ev) => sendToRenderer('stream:history', ev))
-  pool.on('delta', (ev) => sendToRenderer('stream:delta', ev))
+
+  // Coalesce high-frequency streaming deltas per session (~65 ms) while forwarding terminal frames immediately
+  const DELTA_COALESCE_MS = 65
+  const deltaPending = new Map<string, { latest: LiveDelta; timer: NodeJS.Timeout | null; lastSentAt: number }>()
+  pool.on('delta', (ev: LiveDelta) => {
+    const k = `${ev.host}\u001f${ev.agent}\u001f${ev.id}`
+    const entry = deltaPending.get(k)
+    if (!ev.active) {
+      if (entry?.timer) clearTimeout(entry.timer)
+      deltaPending.delete(k)
+      sendToRenderer('stream:delta', ev)
+      return
+    }
+    const now = Date.now()
+    if (!entry) {
+      deltaPending.set(k, { latest: ev, timer: null, lastSentAt: now })
+      sendToRenderer('stream:delta', ev)
+      return
+    }
+    entry.latest = ev
+    const elapsed = now - entry.lastSentAt
+    if (elapsed >= DELTA_COALESCE_MS) {
+      if (entry.timer) {
+        clearTimeout(entry.timer)
+        entry.timer = null
+      }
+      entry.lastSentAt = now
+      sendToRenderer('stream:delta', ev)
+      return
+    }
+    if (!entry.timer) {
+      entry.timer = setTimeout(() => {
+        const cur = deltaPending.get(k)
+        if (!cur) return
+        cur.timer = null
+        cur.lastSentAt = Date.now()
+        sendToRenderer('stream:delta', cur.latest)
+      }, DELTA_COALESCE_MS - elapsed)
+    }
+  })
   watcher.on('change', (keys) => sendToRenderer('stream:running', keys))
   watcher.on('questions', (keys) => sendToRenderer('stream:questions', keys))
   watcher.on('finished', (key) => sendToRenderer('stream:finished', key))
@@ -177,10 +217,17 @@ export function registerIpcHandlers(
     return true
   })
 
+  // Track hosts that recently created/renamed a session so the next host:list forces a fresh disk scan
+  const forceNextListHosts = new Set<string>()
+
   // Host query operations (over persistent host.mjs --daemon)
   ipcMain.handle('host:list', async (_e, hosts?: string[]) => {
     const targetHosts = hosts?.length ? hosts : store.getSettings().hosts
-    const index = await pool.listAll(targetHosts)
+    const forced = new Set<string>()
+    for (const h of targetHosts) {
+      if (forceNextListHosts.delete(h)) forced.add(h)
+    }
+    const index = await pool.listAll(targetHosts, forced.size ? forced : undefined)
     if (index.sessions.length) store.setCachedSessions(index.sessions)
     void watcher.probeRecent(index.sessions)
     return index
@@ -446,7 +493,11 @@ export function registerIpcHandlers(
   })
 
   ipcMain.handle('live:rename', async (_e, params: { host: string; agent: string; id: string; title: string }) => {
-    return pool.liveChannel(params.host).call({ op: 'rename', agent: params.agent, id: params.id, title: params.title }, 25_000)
+    const res = await pool
+      .liveChannel(params.host)
+      .call({ op: 'rename', agent: params.agent, id: params.id, title: params.title }, 25_000)
+    forceNextListHosts.add(params.host)
+    return res
   })
 
   ipcMain.handle(
@@ -473,7 +524,9 @@ export function registerIpcHandlers(
       if (params.images && params.images.length > 0) req.images = params.images
       if (params.files && params.files.length > 0) req.files = params.files
       if (params.options && Object.keys(params.options).length) req.options = params.options
-      return pool.liveChannel(params.host).call(req, 200_000)
+      const res = await pool.liveChannel(params.host).call(req, 200_000)
+      forceNextListHosts.add(params.host)
+      return res
     }
   )
 

@@ -30,6 +30,7 @@ import {
   closeOtherFileTabs as closeOtherFileTabsInScope,
   closeRightFileTabs as closeRightFileTabsInScope,
   createDefaultScopeDock,
+  deleteTabScrollTops,
   deriveRightPaneFromScope,
   isTeamScopeKey,
   markTabIsDirectory,
@@ -42,6 +43,7 @@ import {
   toggleScopeSideBySide,
   touchAndPruneScopeDocks
 } from '../lib/fileTabsLogic'
+import { setsHaveSameElements } from '../lib/perfLogic'
 
 export type RightPaneState =
   | null
@@ -239,6 +241,7 @@ function commitScopeDockUpdate(
   const pruned = touchAndPruneScopeDocks(updatedDocks, st.scopeDockOrder, scopeKey)
   const allRemoved =
     pruned.evictedTabIds.length > 0 ? [...removedTabIds, ...pruned.evictedTabIds] : removedTabIds
+  if (allRemoved.length > 0) deleteTabScrollTops(allRemoved)
   const nextViewStates = omitTabViewStates(st.fileTabViewStates, allRemoved)
   return {
     scopeDocks: pruned.scopeDocks,
@@ -639,12 +642,23 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       return commitScopeDockUpdate(st, scopeKey, nextScope, [], false)
     }),
   updateFileTabViewState: (tabId, patch) =>
-    set((st) => ({
-      fileTabViewStates: {
-        ...st.fileTabViewStates,
-        [tabId]: { ...(st.fileTabViewStates[tabId] || {}), ...patch }
+    set((st) => {
+      const prev = st.fileTabViewStates[tabId] || {}
+      let changed = false
+      for (const k of Object.keys(patch) as Array<keyof FileTabViewState>) {
+        if (prev[k] !== patch[k]) {
+          changed = true
+          break
+        }
       }
-    })),
+      if (!changed) return st
+      return {
+        fileTabViewStates: {
+          ...st.fileTabViewStates,
+          [tabId]: { ...prev, ...patch }
+        }
+      }
+    }),
   setScopeDockView: (view) =>
     set((st) => {
       const { scopeKey, isTeam, scope } = getActiveScopeContext(st)
@@ -890,8 +904,12 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     })
   },
 
-  setRunningKeys: (keys) => set({ runningKeys: new Set(keys) }),
-  setPendingQuestionKeys: (keys) => set({ pendingQuestionKeys: new Set(keys) }),
+  setRunningKeys: (keys) =>
+    set((st) => (setsHaveSameElements(st.runningKeys, keys) ? st : { runningKeys: new Set(keys) })),
+  setPendingQuestionKeys: (keys) =>
+    set((st) =>
+      setsHaveSameElements(st.pendingQuestionKeys, keys) ? st : { pendingQuestionKeys: new Set(keys) }
+    ),
   refreshTeams: async () => {
     try {
       const hosts = get().settings.hosts
@@ -899,6 +917,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       const nextTeams = Array.isArray(list) ? list : []
       set((st) => {
         const migrated = migrateSessionScopeToTeam(st.scopeDocks, nextTeams, st.scopeDockOrder)
+        if (migrated.removedTabIds.length > 0) deleteTabScrollTops(migrated.removedTabIds)
         const nextViewStates = omitTabViewStates(st.fileTabViewStates, migrated.removedTabIds)
         const activeScopeKey = resolveDockScopeKey(st.selectedKey, nextTeams)
         return {
@@ -916,6 +935,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       const exists = st.teams.some((t) => t.id === team.id)
       const nextTeams = exists ? st.teams.map((t) => (t.id === team.id ? team : t)) : [team, ...st.teams]
       const migrated = migrateSessionScopeToTeam(st.scopeDocks, nextTeams, st.scopeDockOrder)
+      if (migrated.removedTabIds.length > 0) deleteTabScrollTops(migrated.removedTabIds)
       const nextViewStates = omitTabViewStates(st.fileTabViewStates, migrated.removedTabIds)
       const activeScopeKey = resolveDockScopeKey(st.selectedKey, nextTeams)
       return {

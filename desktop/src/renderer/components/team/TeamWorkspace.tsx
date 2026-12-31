@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import { AlertTriangle, Columns2, Infinity as InfinityIcon, Play, Plus, RefreshCw, Settings, Square, X } from 'lucide-react'
 import { machineLabel, sessionKey, type AgentTeam, type TeamNode } from '@shared/types'
 import { shortTitle } from '@shared/format'
@@ -60,7 +61,16 @@ export const TeamControlBar: React.FC<{
     runningKeys,
     sessions,
     setActiveWorkerKey
-  } = useWorkspaceStore()
+  } = useWorkspaceStore(
+    useShallow((s) => ({
+      teamSplitEnabled: s.teamSplitEnabled,
+      setTeamSplitEnabled: s.setTeamSplitEnabled,
+      upsertTeam: s.upsertTeam,
+      runningKeys: s.runningKeys,
+      sessions: s.sessions,
+      setActiveWorkerKey: s.setActiveWorkerKey
+    }))
+  )
   const [busyAction, setBusyAction] = useState<ControlBarAction | null>(null)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [addOpen, setAddOpen] = useState(false)

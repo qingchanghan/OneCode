@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import QRCode from 'qrcode'
 import { Bell, Check, Copy, Pin, Plus, RefreshCw, Search, Server, Trash2, X } from 'lucide-react'
 import {
@@ -26,19 +27,29 @@ function detectProviderLabel(raw: string): string {
 }
 
 export const QuickSwitcherModal: React.FC = () => {
-  const { quickSwitcherOpen, setQuickSwitcherOpen, sessions, settings, teams, runningKeys, selectSession } =
-    useWorkspaceStore()
+  const quickSwitcherOpen = useWorkspaceStore((s) => s.quickSwitcherOpen)
+  if (!quickSwitcherOpen) return null
+  return <QuickSwitcherModalInner />
+}
+
+const QuickSwitcherModalInner: React.FC = () => {
+  const { setQuickSwitcherOpen, sessions, settings, teams, runningKeys, selectSession } = useWorkspaceStore(
+    useShallow((s) => ({
+      setQuickSwitcherOpen: s.setQuickSwitcherOpen,
+      sessions: s.sessions,
+      settings: s.settings,
+      teams: s.teams,
+      runningKeys: s.runningKeys,
+      selectSession: s.selectSession
+    }))
+  )
   const [q, setQ] = useState('')
   const [idx, setIdx] = useState(0)
   const inputRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
-    if (quickSwitcherOpen) {
-      setQ('')
-      setIdx(0)
-      setTimeout(() => inputRef.current?.focus(), 20)
-    }
-  }, [quickSwitcherOpen])
+    setTimeout(() => inputRef.current?.focus(), 20)
+  }, [])
 
   const pinnedOrder = useMemo(
     () => new Map((settings.pins || []).map((k, i) => [k, i])),
@@ -80,8 +91,6 @@ export const QuickSwitcherModal: React.FC = () => {
     activePinned.sort((a, b) => (pinnedOrder.get(sessionKey(a)) ?? 0) - (pinnedOrder.get(sessionKey(b)) ?? 0))
     return [...activePinned, ...activeRest, ...archivedHits].slice(0, 18)
   }, [sessions, q, pinnedOrder, archivedSet, unarchivedSet, workerMatcher])
-
-  if (!quickSwitcherOpen) return null
 
   return (
     <div className="fixed inset-0 z-50 bg-black/50 flex items-start justify-center pt-[13vh]" onClick={() => setQuickSwitcherOpen(false)}>
@@ -183,22 +192,28 @@ export const QuickSwitcherModal: React.FC = () => {
 }
 
 export const SettingsModal: React.FC = () => {
-  const { settingsOpen, setSettingsOpen, settings, online, updateSettings, removeHost, setAddHostOpen } = useWorkspaceStore()
+  const settingsOpen = useWorkspaceStore((s) => s.settingsOpen)
+  if (!settingsOpen) return null
+  return <SettingsModalInner />
+}
+
+const SettingsModalInner: React.FC = () => {
+  const { setSettingsOpen, settings, online, updateSettings, removeHost, setAddHostOpen } = useWorkspaceStore(
+    useShallow((s) => ({
+      setSettingsOpen: s.setSettingsOpen,
+      settings: s.settings,
+      online: s.online,
+      updateSettings: s.updateSettings,
+      removeHost: s.removeHost,
+      setAddHostOpen: s.setAddHostOpen
+    }))
+  )
   const [syncMsg, setSyncMsg] = useState('')
   const [syncingHost, setSyncingHost] = useState<string | null>(null)
-  const [webhookText, setWebhookText] = useState('')
+  const [webhookText, setWebhookText] = useState(() => (settings.notifyWebhooks || []).join('\n'))
   const [testingNotify, setTestingNotify] = useState(false)
   const [testResult, setTestResult] = useState('')
   const mobile = isMobileShell()
-
-  useEffect(() => {
-    if (settingsOpen) {
-      setWebhookText((settings.notifyWebhooks || []).join('\n'))
-      setTestResult('')
-    }
-  }, [settingsOpen])
-
-  if (!settingsOpen) return null
 
   const saveWebhooks = (raw: string): string[] => {
     const urls = raw
@@ -452,12 +467,21 @@ export const SettingsModal: React.FC = () => {
 }
 
 export const AddHostModal: React.FC = () => {
-  const { addHostOpen, setAddHostOpen, addHost } = useWorkspaceStore()
+  const addHostOpen = useWorkspaceStore((s) => s.addHostOpen)
+  if (!addHostOpen) return null
+  return <AddHostModalInner />
+}
+
+const AddHostModalInner: React.FC = () => {
+  const { setAddHostOpen, addHost } = useWorkspaceStore(
+    useShallow((s) => ({
+      setAddHostOpen: s.setAddHostOpen,
+      addHost: s.addHost
+    }))
+  )
   const [name, setName] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-
-  if (!addHostOpen) return null
 
   const submit = async (): Promise<void> => {
     setBusy(true)
@@ -516,13 +540,18 @@ export const AddHostModal: React.FC = () => {
 }
 
 export const PairingModal: React.FC = () => {
-  const { pairingOpen, setPairingOpen } = useWorkspaceStore()
+  const pairingOpen = useWorkspaceStore((s) => s.pairingOpen)
+  if (!pairingOpen) return null
+  return <PairingModalInner />
+}
+
+const PairingModalInner: React.FC = () => {
+  const setPairingOpen = useWorkspaceStore((s) => s.setPairingOpen)
   const [pairUrl, setPairUrl] = useState<string | null>(null)
   const [qrDataUrl, setQrDataUrl] = useState<string | null>(null)
   const [copied, setCopied] = useState(false)
 
   useEffect(() => {
-    if (!pairingOpen) return
     setCopied(false)
     void window.onecode
       .getPairUrl()
@@ -539,9 +568,8 @@ export const PairingModal: React.FC = () => {
         setPairUrl(null)
         setQrDataUrl(null)
       })
-  }, [pairingOpen])
+  }, [])
 
-  if (!pairingOpen) return null
   return (
     <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-6" onClick={() => setPairingOpen(false)}>
       <div

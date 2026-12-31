@@ -126,6 +126,36 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
   const setDraftFiles = useWorkspaceStore((s) => s.setDraftFiles)
 
   const editorRef = useRef<MarkdownInputHandle>(null)
+  const draftSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const pendingDraftRef = useRef<{ key: string; text: string } | null>(null)
+  const flushDraft = React.useCallback((): void => {
+    if (draftSaveTimerRef.current !== null) {
+      clearTimeout(draftSaveTimerRef.current)
+      draftSaveTimerRef.current = null
+    }
+    const pending = pendingDraftRef.current
+    if (pending) {
+      pendingDraftRef.current = null
+      setDraftText(pending.key, pending.text)
+    }
+  }, [setDraftText])
+  const scheduleDraftSave = React.useCallback(
+    (targetKey: string, text: string): void => {
+      pendingDraftRef.current = { key: targetKey, text }
+      if (draftSaveTimerRef.current !== null) {
+        clearTimeout(draftSaveTimerRef.current)
+      }
+      draftSaveTimerRef.current = setTimeout(() => {
+        draftSaveTimerRef.current = null
+        const pending = pendingDraftRef.current
+        if (pending) {
+          pendingDraftRef.current = null
+          setDraftText(pending.key, pending.text)
+        }
+      }, 250)
+    },
+    [setDraftText]
+  )
   const [hasText, setHasText] = useState(Boolean(initialDraft.trim()))
   const [focused, setFocused] = useState(false)
   const [previewing, setPreviewing] = useState(false)
@@ -212,8 +242,9 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
     })
   }, [key, setDraftText])
 
-  // Reset local editor when switching sessions
+  // Flush pending debounced draft before switching sessions or unmounting
   useEffect(() => {
+    flushDraft()
     const saved = useWorkspaceStore.getState().drafts[key] || ''
     editorRef.current?.setText(saved)
     setHasText(Boolean(saved.trim()))
@@ -222,7 +253,10 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
     setOptions({})
     setDismissedQIds(new Set())
     setTourQuestion(null)
-  }, [key])
+    return () => {
+      flushDraft()
+    }
+  }, [key, flushDraft])
 
   const canWrite = Boolean(owner && (owner.connected || (owner.canQueue && !session.archived && !session.subagent)))
   const operation: 'send' | 'steer' | 'queue' = !owner?.connected ? 'queue' : owner.running ? 'steer' : 'send'
@@ -376,6 +410,11 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
         setDraftImages(key, [])
         setDraftFiles(key, [])
         editorRef.current?.setText('')
+        if (draftSaveTimerRef.current !== null) {
+          clearTimeout(draftSaveTimerRef.current)
+          draftSaveTimerRef.current = null
+        }
+        pendingDraftRef.current = null
         setDraftText(key, '')
         setHasText(false)
         setPreviewing(false)
@@ -708,7 +747,13 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
             {previewing ? (
               <div className="max-h-[240px] overflow-y-auto py-1 text-[13.5px]">
                 {hasText ? (
-                  <MarkdownView text={useWorkspaceStore.getState().drafts[key] || ''} />
+                  <MarkdownView
+                    text={
+                      pendingDraftRef.current?.key === key
+                        ? pendingDraftRef.current.text
+                        : useWorkspaceStore.getState().drafts[key] || ''
+                    }
+                  />
                 ) : (
                   <div className="text-[12.5px]" style={{ color: 'var(--text-3)' }}>
                     暂无内容可预览
@@ -725,15 +770,21 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
                 onChange={(txt) => {
                   const nonEmpty = Boolean(txt.trim())
                   if (nonEmpty !== hasText) setHasText(nonEmpty)
-                  setDraftText(key, txt)
+                  scheduleDraftSave(key, txt)
                 }}
                 onSubmit={() => {
                   if (canSend) void sendMessage(operation)
                 }}
-                onTogglePreview={() => setPreviewing((v) => !v)}
+                onTogglePreview={() => {
+                  flushDraft()
+                  setPreviewing((v) => !v)
+                }}
                 onPasteFiles={(files) => void handlePasteFiles(files)}
                 onPasteClipboardFiles={() => void handlePasteClipboardFiles()}
-                onFocusChange={setFocused}
+                onFocusChange={(isFocused) => {
+                  setFocused(isFocused)
+                  if (!isFocused) flushDraft()
+                }}
               />
             )}
 
