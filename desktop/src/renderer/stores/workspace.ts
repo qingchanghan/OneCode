@@ -19,6 +19,29 @@ import {
   createInitialExpandedTeams,
   toggleTeamExpanded as toggleTeamExpandedSet
 } from '../components/sidebarLogic'
+import {
+  type DockActiveView,
+  type FileTabViewState,
+  type OpenFileTabOptions,
+  type ScopeDockState,
+  activateFileTab as activateFileTabInScope,
+  closeAllFileTabs as closeAllFileTabsInScope,
+  closeFileTab as closeFileTabInScope,
+  closeOtherFileTabs as closeOtherFileTabsInScope,
+  closeRightFileTabs as closeRightFileTabsInScope,
+  createDefaultScopeDock,
+  deriveRightPaneFromScope,
+  isTeamScopeKey,
+  markTabIsDirectory,
+  migrateSessionScopeToTeam,
+  openFileTabInScope,
+  resolveDockScopeKey,
+  setScopeActiveView,
+  toggleScopeFileView,
+  toggleScopeRightView,
+  toggleScopeSideBySide,
+  touchAndPruneScopeDocks
+} from '../lib/fileTabsLogic'
 
 export type RightPaneState =
   | null
@@ -62,6 +85,9 @@ interface WorkspaceState {
   rightPaneExpanded: boolean
   rightPaneWidth: number
   inspectorWidth: number
+  scopeDocks: Record<string, ScopeDockState>
+  scopeDockOrder: string[]
+  fileTabViewStates: Record<string, FileTabViewState>
 
   runningKeys: Set<string>
   pendingQuestionKeys: Set<string>
@@ -105,7 +131,17 @@ interface WorkspaceState {
   setRightPaneExpanded: (v: boolean) => void
   setRightPaneWidth: (w: number, commit?: boolean) => void
   setInspectorWidth: (w: number) => void
-  openFilePreview: (target: FilePreviewTarget) => void
+  openFilePreview: (target: FilePreviewTarget, opts?: OpenFileTabOptions) => void
+  selectFileTab: (tabId: string) => void
+  closeFileTab: (tabId: string) => void
+  closeOtherFileTabs: (tabId: string) => void
+  closeRightFileTabs: (tabId: string) => void
+  closeAllFileTabs: () => void
+  setFileTabDirectoryFlag: (tabId: string, isDirectory: boolean) => void
+  updateFileTabViewState: (tabId: string, patch: Partial<FileTabViewState>) => void
+  setScopeDockView: (view: DockActiveView) => void
+  toggleFilePane: (fallbackDirTarget?: FilePreviewTarget | null) => void
+  toggleTeamSideBySide: (fallbackDirTarget?: FilePreviewTarget | null) => void
   togglePin: (key: string) => void
   toggleHidden: (key: string) => void
   archiveSession: (session: Session) => void
@@ -162,6 +198,57 @@ const DEFAULT_SETTINGS: AppSettings = {
 
 const recentCreated = new Map<string, { session: Session; at: number }>()
 
+function omitTabViewStates(
+  prev: Record<string, FileTabViewState>,
+  tabIds: string[]
+): Record<string, FileTabViewState> {
+  if (!tabIds.length) return prev
+  let changed = false
+  const next = { ...prev }
+  for (const id of tabIds) {
+    if (Object.prototype.hasOwnProperty.call(next, id)) {
+      delete next[id]
+      changed = true
+    }
+  }
+  return changed ? next : prev
+}
+
+function getActiveScopeContext(st: Pick<WorkspaceState, 'selectedKey' | 'teams' | 'scopeDocks'>): {
+  scopeKey: string
+  isTeam: boolean
+  scope: ScopeDockState
+} {
+  const scopeKey = resolveDockScopeKey(st.selectedKey, st.teams)
+  const isTeam = isTeamScopeKey(scopeKey)
+  const scope = st.scopeDocks[scopeKey] || createDefaultScopeDock(isTeam)
+  return { scopeKey, isTeam, scope }
+}
+
+function commitScopeDockUpdate(
+  st: Pick<WorkspaceState, 'scopeDocks' | 'scopeDockOrder' | 'fileTabViewStates'>,
+  scopeKey: string,
+  nextScope: ScopeDockState,
+  removedTabIds: string[] = [],
+  resetExpanded = false
+): Partial<WorkspaceState> {
+  const updatedDocks: Record<string, ScopeDockState> = {
+    ...st.scopeDocks,
+    [scopeKey]: nextScope
+  }
+  const pruned = touchAndPruneScopeDocks(updatedDocks, st.scopeDockOrder, scopeKey)
+  const allRemoved =
+    pruned.evictedTabIds.length > 0 ? [...removedTabIds, ...pruned.evictedTabIds] : removedTabIds
+  const nextViewStates = omitTabViewStates(st.fileTabViewStates, allRemoved)
+  return {
+    scopeDocks: pruned.scopeDocks,
+    scopeDockOrder: pruned.scopeDockOrder,
+    fileTabViewStates: nextViewStates,
+    rightPane: deriveRightPaneFromScope(pruned.scopeDocks[scopeKey]),
+    ...(resetExpanded ? { rightPaneExpanded: false } : {})
+  }
+}
+
 function pickInitialSessionKey(
   sessions: Session[],
   settings: Pick<AppSettings, 'archived' | 'unarchived' | 'hidden'>,
@@ -217,6 +304,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   rightPaneExpanded: false,
   rightPaneWidth: 500,
   inspectorWidth: 320,
+  scopeDocks: {},
+  scopeDockOrder: [],
+  fileTabViewStates: {},
 
   runningKeys: new Set<string>(),
   pendingQuestionKeys: new Set<string>(),
@@ -377,6 +467,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     if ((st.settings.unread || []).includes(key)) {
       get().markRead(key)
     }
+    const nextScopeKey = resolveDockScopeKey(key, st.teams)
+    const touchedOrder = Object.prototype.hasOwnProperty.call(st.scopeDocks, nextScopeKey)
+      ? [...st.scopeDockOrder.filter((k) => k !== nextScopeKey), nextScopeKey]
+      : st.scopeDockOrder
     set({
       selectedKey: key,
       creating: false,
@@ -384,7 +478,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       trail,
       cursor,
       pendingFindQuery: findQuery || null,
-      rightPane: st.rightPane?.kind === 'file' ? null : st.rightPane
+      scopeDockOrder: touchedOrder,
+      rightPane: deriveRightPaneFromScope(st.scopeDocks[nextScopeKey]),
+      rightPaneExpanded: false
     })
   },
 
@@ -399,7 +495,19 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     if (nextIdx < 0 || nextIdx >= st.trail.length) return
     const key = st.trail[nextIdx]
     if (!st.sessions.some((s) => sessionKey(s) === key)) return
-    set({ selectedKey: key, creating: false, inheritedNewFrom: null, cursor: nextIdx })
+    const nextScopeKey = resolveDockScopeKey(key, st.teams)
+    const touchedOrder = Object.prototype.hasOwnProperty.call(st.scopeDocks, nextScopeKey)
+      ? [...st.scopeDockOrder.filter((k) => k !== nextScopeKey), nextScopeKey]
+      : st.scopeDockOrder
+    set({
+      selectedKey: key,
+      creating: false,
+      inheritedNewFrom: null,
+      cursor: nextIdx,
+      scopeDockOrder: touchedOrder,
+      rightPane: deriveRightPaneFromScope(st.scopeDocks[nextScopeKey]),
+      rightPaneExpanded: false
+    })
   },
 
   openGlobalNewChat: () => {
@@ -453,12 +561,27 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   setShowHidden: (v) => set({ showHidden: v }),
   setArchivedView: (v) => set({ archivedView: v }),
 
-  setRightPane: (pane) => set({ rightPane: pane, rightPaneExpanded: false }),
+  setRightPane: (pane) =>
+    set((st) => {
+      const { scopeKey, isTeam, scope } = getActiveScopeContext(st)
+      if (pane === null) {
+        const nextView: DockActiveView = isTeam && !scope.sideBySide ? 'workers' : 'none'
+        const nextScope = setScopeActiveView(scope, nextView, isTeam)
+        return commitScopeDockUpdate(st, scopeKey, nextScope, [], true)
+      }
+      if (pane.kind === 'file') {
+        const res = openFileTabInScope(scope, pane.target)
+        return commitScopeDockUpdate(st, scopeKey, res.scope, res.evictedTabIds, true)
+      }
+      const nextScope = setScopeActiveView(scope, pane.kind, isTeam)
+      return commitScopeDockUpdate(st, scopeKey, nextScope, [], true)
+    }),
   toggleRightPane: (kind) =>
-    set((st) => ({
-      rightPane: st.rightPane?.kind === kind ? null : { kind },
-      rightPaneExpanded: false
-    })),
+    set((st) => {
+      const { scopeKey, isTeam, scope } = getActiveScopeContext(st)
+      const nextScope = toggleScopeRightView(scope, kind, isTeam)
+      return commitScopeDockUpdate(st, scopeKey, nextScope, [], true)
+    }),
   setRightPaneExpanded: (v) => set({ rightPaneExpanded: v }),
   setRightPaneWidth: (w, commit) => {
     const maxW = Math.max(420, window.innerWidth - 400)
@@ -467,7 +590,79 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     if (commit) void get().updateSettings({ rightPaneWidth: clamped })
   },
   setInspectorWidth: (w) => set({ inspectorWidth: Math.round(Math.max(260, Math.min(520, w))) }),
-  openFilePreview: (target) => set({ rightPane: { kind: 'file', target }, rightPaneExpanded: false }),
+  openFilePreview: (target, opts) =>
+    set((st) => {
+      const { scopeKey, scope } = getActiveScopeContext(st)
+      const res = openFileTabInScope(scope, target, opts)
+      return commitScopeDockUpdate(st, scopeKey, res.scope, res.evictedTabIds, true)
+    }),
+  selectFileTab: (tabId) =>
+    set((st) => {
+      const { scopeKey, scope } = getActiveScopeContext(st)
+      const nextScope = activateFileTabInScope(scope, tabId)
+      if (nextScope === scope) return st
+      return commitScopeDockUpdate(st, scopeKey, nextScope, [], false)
+    }),
+  closeFileTab: (tabId) =>
+    set((st) => {
+      const { scopeKey, isTeam, scope } = getActiveScopeContext(st)
+      const res = closeFileTabInScope(scope, tabId, isTeam)
+      if (!res.removedTabIds.length) return st
+      return commitScopeDockUpdate(st, scopeKey, res.scope, res.removedTabIds, res.scope.tabs.length === 0)
+    }),
+  closeOtherFileTabs: (tabId) =>
+    set((st) => {
+      const { scopeKey, scope } = getActiveScopeContext(st)
+      const res = closeOtherFileTabsInScope(scope, tabId)
+      if (!res.removedTabIds.length) return st
+      return commitScopeDockUpdate(st, scopeKey, res.scope, res.removedTabIds, false)
+    }),
+  closeRightFileTabs: (tabId) =>
+    set((st) => {
+      const { scopeKey, scope } = getActiveScopeContext(st)
+      const res = closeRightFileTabsInScope(scope, tabId)
+      if (!res.removedTabIds.length) return st
+      return commitScopeDockUpdate(st, scopeKey, res.scope, res.removedTabIds, false)
+    }),
+  closeAllFileTabs: () =>
+    set((st) => {
+      const { scopeKey, isTeam, scope } = getActiveScopeContext(st)
+      const res = closeAllFileTabsInScope(scope, isTeam)
+      if (!res.removedTabIds.length) return st
+      return commitScopeDockUpdate(st, scopeKey, res.scope, res.removedTabIds, true)
+    }),
+  setFileTabDirectoryFlag: (tabId, isDirectory) =>
+    set((st) => {
+      const { scopeKey, scope } = getActiveScopeContext(st)
+      const nextScope = markTabIsDirectory(scope, tabId, isDirectory)
+      if (nextScope === scope) return st
+      return commitScopeDockUpdate(st, scopeKey, nextScope, [], false)
+    }),
+  updateFileTabViewState: (tabId, patch) =>
+    set((st) => ({
+      fileTabViewStates: {
+        ...st.fileTabViewStates,
+        [tabId]: { ...(st.fileTabViewStates[tabId] || {}), ...patch }
+      }
+    })),
+  setScopeDockView: (view) =>
+    set((st) => {
+      const { scopeKey, isTeam, scope } = getActiveScopeContext(st)
+      const nextScope = setScopeActiveView(scope, view, isTeam)
+      return commitScopeDockUpdate(st, scopeKey, nextScope, [], true)
+    }),
+  toggleFilePane: (fallbackDirTarget = null) =>
+    set((st) => {
+      const { scopeKey, isTeam, scope } = getActiveScopeContext(st)
+      const res = toggleScopeFileView(scope, fallbackDirTarget, isTeam)
+      return commitScopeDockUpdate(st, scopeKey, res.scope, res.evictedTabIds, true)
+    }),
+  toggleTeamSideBySide: (fallbackDirTarget = null) =>
+    set((st) => {
+      const { scopeKey, scope } = getActiveScopeContext(st)
+      const res = toggleScopeSideBySide(scope, fallbackDirTarget)
+      return commitScopeDockUpdate(st, scopeKey, res.scope, res.evictedTabIds, true)
+    }),
 
   togglePin: (key) => {
     const pins = get().settings.pins || []
@@ -586,12 +781,17 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   openCreatedSession: (session) => {
     const key = sessionKey(session)
     recentCreated.set(key, { session, at: Date.now() })
-    set((st) => ({
-      sessions: [session, ...st.sessions.filter((s) => sessionKey(s) !== key)],
-      selectedKey: key,
-      creating: false,
-      inheritedNewFrom: null
-    }))
+    set((st) => {
+      const nextScopeKey = resolveDockScopeKey(key, st.teams)
+      return {
+        sessions: [session, ...st.sessions.filter((s) => sessionKey(s) !== key)],
+        selectedKey: key,
+        creating: false,
+        inheritedNewFrom: null,
+        rightPane: deriveRightPaneFromScope(st.scopeDocks[nextScopeKey]),
+        rightPaneExpanded: false
+      }
+    })
     void get().refreshSessions()
   },
 
@@ -696,14 +896,35 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     try {
       const hosts = get().settings.hosts
       const list = await window.onecode.listTeams(hosts)
-      set({ teams: Array.isArray(list) ? list : [] })
+      const nextTeams = Array.isArray(list) ? list : []
+      set((st) => {
+        const migrated = migrateSessionScopeToTeam(st.scopeDocks, nextTeams, st.scopeDockOrder)
+        const nextViewStates = omitTabViewStates(st.fileTabViewStates, migrated.removedTabIds)
+        const activeScopeKey = resolveDockScopeKey(st.selectedKey, nextTeams)
+        return {
+          teams: nextTeams,
+          scopeDocks: migrated.scopeDocks,
+          scopeDockOrder: migrated.scopeDockOrder,
+          fileTabViewStates: nextViewStates,
+          rightPane: migrated.changed ? deriveRightPaneFromScope(migrated.scopeDocks[activeScopeKey]) : st.rightPane
+        }
+      })
     } catch {}
   },
   upsertTeam: (team) =>
     set((st) => {
       const exists = st.teams.some((t) => t.id === team.id)
-      const next = exists ? st.teams.map((t) => (t.id === team.id ? team : t)) : [team, ...st.teams]
-      return { teams: next }
+      const nextTeams = exists ? st.teams.map((t) => (t.id === team.id ? team : t)) : [team, ...st.teams]
+      const migrated = migrateSessionScopeToTeam(st.scopeDocks, nextTeams, st.scopeDockOrder)
+      const nextViewStates = omitTabViewStates(st.fileTabViewStates, migrated.removedTabIds)
+      const activeScopeKey = resolveDockScopeKey(st.selectedKey, nextTeams)
+      return {
+        teams: nextTeams,
+        scopeDocks: migrated.scopeDocks,
+        scopeDockOrder: migrated.scopeDockOrder,
+        fileTabViewStates: nextViewStates,
+        rightPane: migrated.changed ? deriveRightPaneFromScope(migrated.scopeDocks[activeScopeKey]) : st.rightPane
+      }
     }),
   removeTeamLocal: (teamId) => set((st) => ({ teams: st.teams.filter((t) => t.id !== teamId) })),
   toggleTeamExpanded: (expandKey) =>
@@ -711,7 +932,19 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       expandedTeamNodes: toggleTeamExpandedSet(st.expandedTeamNodes, expandKey)
     })),
   setTeamSplitEnabled: (v) => set({ teamSplitEnabled: v }),
-  setActiveWorkerKey: (key) => set({ activeWorkerKey: key }),
+  setActiveWorkerKey: (key) =>
+    set((st) => {
+      if (!key) return { activeWorkerKey: key }
+      const { scopeKey, isTeam, scope } = getActiveScopeContext(st)
+      if (isTeam && !scope.sideBySide && scope.activeView !== 'workers') {
+        const nextScope = setScopeActiveView(scope, 'workers', true)
+        return {
+          activeWorkerKey: key,
+          ...commitScopeDockUpdate(st, scopeKey, nextScope, [], true)
+        }
+      }
+      return { activeWorkerKey: key }
+    }),
   openNewTeamModal: (presetWorkerKey = null) =>
     set({ newTeamOpen: true, newTeamPresetWorkerKey: presetWorkerKey, creating: false }),
   closeNewTeamModal: () => set({ newTeamOpen: false, newTeamPresetWorkerKey: null }),

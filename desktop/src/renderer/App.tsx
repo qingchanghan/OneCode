@@ -28,6 +28,7 @@ import {
   isTeamWorkerSession,
   machineLabel,
   sessionKey,
+  type FilePreviewTarget,
   type Session
 } from '@shared/types'
 import { shortTitle } from '@shared/format'
@@ -45,6 +46,7 @@ import { ComposerPanel } from './components/composer/ComposerPanel'
 import { ChangesPane } from './components/rightpane/ChangesPane'
 import { FilePreviewPane } from './components/rightpane/FilePreviewPane'
 import { InspectorPane } from './components/rightpane/InspectorPane'
+import { RightWorkspaceTabBar } from './components/rightpane/RightWorkspaceTabBar'
 import { NewChatPage } from './components/NewChatPage'
 import { MobileNavStack, MobileSwipeBackSheet } from './components/MobileNavStack'
 import { AddHostModal, PairingModal, QuickSwitcherModal, SettingsModal } from './components/Modals'
@@ -63,6 +65,12 @@ import {
   TEAM_WORKER_SPLIT_STORAGE_KEY,
   clampTeamWorkerSplitRatio
 } from './lib/teamTreeLayout'
+import {
+  createDefaultScopeDock,
+  isTeamScopeKey,
+  resolveDockScopeKey,
+  type DockActiveView
+} from './lib/fileTabsLogic'
 
 function readSavedWorkerSplitRatio(): number {
   try {
@@ -100,9 +108,12 @@ const ConversationWorkspace: React.FC<{ session: Session; mobile?: boolean; onBa
     rightPaneExpanded,
     rightPaneWidth,
     inspectorWidth,
+    scopeDocks,
+    fileTabViewStates,
     historyCache,
     ownerCache,
     infoCache,
+    runningKeys,
     pendingQuestionKeys,
     liveDeltas,
     setSidebarVisible,
@@ -113,6 +124,16 @@ const ConversationWorkspace: React.FC<{ session: Session; mobile?: boolean; onBa
     setRightPaneWidth,
     setInspectorWidth,
     openFilePreview,
+    selectFileTab,
+    closeFileTab,
+    closeOtherFileTabs,
+    closeRightFileTabs,
+    closeAllFileTabs,
+    setFileTabDirectoryFlag,
+    updateFileTabViewState,
+    setScopeDockView,
+    toggleFilePane,
+    toggleTeamSideBySide,
     togglePin,
     toggleArchive,
     unarchiveSession,
@@ -125,7 +146,38 @@ const ConversationWorkspace: React.FC<{ session: Session; mobile?: boolean; onBa
   } = useWorkspaceStore()
 
   const activeTeam = findTeamForSession(teams, key)
-  const showTeamSplit = Boolean(activeTeam && !mobile && teamSplitEnabled && !rightPane)
+  const scopeKey = resolveDockScopeKey(key, teams)
+  const isTeamScope = isTeamScopeKey(scopeKey)
+  const scopeDock = scopeDocks[scopeKey] || createDefaultScopeDock(isTeamScope)
+  const isDesktopTeamSplit = Boolean(activeTeam && !mobile && teamSplitEnabled)
+  const isTeamMergedMode = isDesktopTeamSplit && !scopeDock.sideBySide
+  const isTeamSideBySideMode = isDesktopTeamSplit && scopeDock.sideBySide
+  const mergedDockView: DockActiveView = scopeDock.activeView === 'none' ? 'workers' : scopeDock.activeView
+  const activeFileTab =
+    scopeDock.tabs.find((t) => t.id === scopeDock.activeTabId) ||
+    scopeDock.tabs.find((t) => t.id === scopeDock.lastActiveTabId) ||
+    scopeDock.tabs[0] ||
+    null
+  const splitOrStandaloneRightView: 'none' | 'file' | 'changes' | 'inspector' = isTeamMergedMode
+    ? 'none'
+    : isTeamSideBySideMode
+      ? scopeDock.splitRightView
+      : scopeDock.activeView === 'file' || scopeDock.activeView === 'changes' || scopeDock.activeView === 'inspector'
+        ? scopeDock.activeView
+        : 'none'
+  const showRight = splitOrStandaloneRightView !== 'none'
+  const effectiveHeaderView: DockActiveView = isTeamSideBySideMode
+    ? scopeDock.splitRightView
+    : isTeamMergedMode
+      ? mergedDockView
+      : splitOrStandaloneRightView
+  const teamWorkers = activeTeam ? activeTeam.nodes.filter((n) => n.depth >= 1) : []
+  const activeWorkerRunningCount = teamWorkers.filter((n) => runningKeys.has(n.sessionKey)).length
+  const projectDirTarget: FilePreviewTarget = {
+    host: session.host,
+    path: session.project || '~',
+    root: session.project || ''
+  }
   const isPinned = (settings.pins || []).includes(key)
   const isArchived = isSessionArchived(
     session,
@@ -408,8 +460,7 @@ const ConversationWorkspace: React.FC<{ session: Session; mobile?: boolean; onBa
     await window.onecode.exportMarkdown(shortTitle(session).slice(0, 48), md)
   }
 
-  const showRight = rightPane !== null
-  const isInspector = rightPane?.kind === 'inspector'
+  const isInspector = splitOrStandaloneRightView === 'inspector'
   const rightWidth = mobile || rightPaneExpanded ? '100%' : isInspector ? inspectorWidth : rightPaneWidth
   const [resizingRight, setResizingRight] = useState(false)
   const [resizingWorkerSplit, setResizingWorkerSplit] = useState(false)
@@ -427,7 +478,7 @@ const ConversationWorkspace: React.FC<{ session: Session; mobile?: boolean; onBa
 
   useEffect(() => {
     const el = splitContainerRef.current
-    if (!showTeamSplit || !el || typeof ResizeObserver === 'undefined') return
+    if (!isDesktopTeamSplit || !el || typeof ResizeObserver === 'undefined') return
     const update = (): void => {
       const w = el.clientWidth
       if (w > 0) setSplitContainerWidth(w)
@@ -436,7 +487,7 @@ const ConversationWorkspace: React.FC<{ session: Session; mobile?: boolean; onBa
     const obs = new ResizeObserver(update)
     obs.observe(el)
     return () => obs.disconnect()
-  }, [showTeamSplit])
+  }, [isDesktopTeamSplit, rightPaneExpanded, showRight])
 
   const effectiveWorkerRatio = clampTeamWorkerSplitRatio(workerSplitRatio, splitContainerWidth)
   const workerPaneWidth: number | string =
@@ -655,33 +706,40 @@ const ConversationWorkspace: React.FC<{ session: Session; mobile?: boolean; onBa
                 </>
               )}
               <button
-                onClick={() => {
-                  if (rightPane?.kind === 'file') {
-                    setRightPane(null)
-                  } else {
-                    openFilePreview({
-                      host: session.host,
-                      path: session.project || '~',
-                      root: session.project || ''
-                    })
-                  }
-                }}
-                title={session.host === 'local' ? '浏览项目文件' : `浏览 / 下载 ${machineLabel(session.host)} 远程文件`}
-                className="w-8 h-8 rounded-[8px] flex items-center justify-center hover:bg-[var(--hover)]"
+                onClick={() => toggleFilePane(projectDirTarget)}
+                title={
+                  scopeDock.tabs.length > 0
+                    ? `${effectiveHeaderView === 'file' ? '收起' : '展开'}已打开的文件标签（${scopeDock.tabs.length} 个）`
+                    : session.host === 'local'
+                      ? '浏览项目文件'
+                      : `浏览 / 下载 ${machineLabel(session.host)} 远程文件`
+                }
+                className="relative w-8 h-8 rounded-[8px] flex items-center justify-center hover:bg-[var(--hover)]"
                 style={{
-                  color: rightPane?.kind === 'file' ? 'var(--accent)' : 'var(--text-2)',
-                  background: rightPane?.kind === 'file' ? 'var(--accent-soft)' : undefined
+                  color: effectiveHeaderView === 'file' ? 'var(--accent)' : 'var(--text-2)',
+                  background: effectiveHeaderView === 'file' ? 'var(--accent-soft)' : undefined
                 }}
               >
                 <FolderOpen size={15} />
+                {scopeDock.tabs.length > 0 && (
+                  <span
+                    className="absolute -top-0.5 -right-0.5 min-w-[14px] h-[14px] px-1 rounded-full text-[9.5px] font-semibold leading-[14px] text-center tabular-nums"
+                    style={{
+                      background: effectiveHeaderView === 'file' ? 'var(--accent)' : 'var(--border-strong)',
+                      color: effectiveHeaderView === 'file' ? 'var(--accent-fg)' : 'var(--text-1)'
+                    }}
+                  >
+                    {scopeDock.tabs.length}
+                  </span>
+                )}
               </button>
               <button
                 onClick={() => toggleRightPane('changes')}
                 title="Git 变更（⇧⌘G）"
                 className="w-8 h-8 rounded-[8px] flex items-center justify-center hover:bg-[var(--hover)]"
                 style={{
-                  color: rightPane?.kind === 'changes' ? 'var(--accent)' : 'var(--text-2)',
-                  background: rightPane?.kind === 'changes' ? 'var(--accent-soft)' : undefined
+                  color: effectiveHeaderView === 'changes' ? 'var(--accent)' : 'var(--text-2)',
+                  background: effectiveHeaderView === 'changes' ? 'var(--accent-soft)' : undefined
                 }}
               >
                 <GitBranch size={15} />
@@ -691,8 +749,8 @@ const ConversationWorkspace: React.FC<{ session: Session; mobile?: boolean; onBa
                 title="会话详情（⇧⌘I）"
                 className="w-8 h-8 rounded-[8px] flex items-center justify-center hover:bg-[var(--hover)]"
                 style={{
-                  color: rightPane?.kind === 'inspector' ? 'var(--accent)' : 'var(--text-2)',
-                  background: rightPane?.kind === 'inspector' ? 'var(--accent-soft)' : undefined
+                  color: effectiveHeaderView === 'inspector' ? 'var(--accent)' : 'var(--text-2)',
+                  background: effectiveHeaderView === 'inspector' ? 'var(--accent-soft)' : undefined
                 }}
               >
                 <Info size={15} />
@@ -899,95 +957,205 @@ const ConversationWorkspace: React.FC<{ session: Session; mobile?: boolean; onBa
             </>
           )}
 
-          {/* Main Area: Single Transcript OR Left-Lead + Right-Multi-Worker Split View */}
+          {/* Main Area: Single Transcript OR Left-Lead + Right Unified Dock / Worker Split View */}
           <div ref={splitContainerRef} className="flex-1 min-h-0 flex overflow-hidden">
-            <div
-              className="flex-1 min-w-0 flex flex-col min-h-0 transition-shadow duration-300"
-              style={{
-                boxShadow: leadHighlight ? 'inset 0 0 0 2px var(--accent)' : undefined
-              }}
-            >
-              {/* Transcript */}
-              <TranscriptPanel
-                session={session}
-                history={cachedHistory}
-                loading={loading}
-                loadingOlder={loadingOlder}
-                isRunning={Boolean(owner?.running)}
-                liveDelta={liveDelta}
-                pendingMessages={pendingMsgs}
-                scrollToBottomToken={scrollToBottomToken}
-                findOpen={findOpen}
-                findQuery={findQuery}
-                onFindOpenChange={setFindOpen}
-                onFindQueryChange={setFindQuery}
-                onLoadOlder={() => void loadOlderHistory()}
-                mobile={mobile}
-              />
-
-              {/* Isolated zero-lag Markdown Composer */}
-              <ComposerPanel
-                session={session}
-                owner={owner}
-                ownerError={ownerError}
-                info={info}
-                todos={cachedHistory?.todos || []}
-                pendingQuestions={
-                  owner?.pendingQuestions?.length
-                    ? owner.pendingQuestions
-                    : cachedHistory?.pendingQuestions || []
-                }
-                metrics={cachedHistory?.metrics}
-                beforePaging={false}
-                mobile={mobile}
-                onSentOptimistic={(sent, queuedToNextTurn) => {
-                  setScrollToBottomToken((n) => n + 1)
-                  if (!queuedToNextTurn && (sent.text.trim() || (sent.images && sent.images.length > 0))) {
-                    setPendingMsgs((prev) => [...prev, createOptimisticMessage(sent, cachedHistory, prev)])
-                  }
-                }}
-                onScrollToBottom={() => setScrollToBottomToken((n) => n + 1)}
-                onRefreshStatus={refreshStatus}
-                onRefreshHistory={() => loadHistory()}
-                onRefreshInfo={loadInfo}
-              />
-            </div>
-
-            {showTeamSplit && activeTeam && (
+            {!(isTeamMergedMode && rightPaneExpanded) && (
               <div
-                className="h-full border-l flex flex-col min-h-0 shrink-0 relative"
-                style={{ width: workerPaneWidth, borderColor: 'var(--border)' }}
+                className="flex-1 min-w-0 flex flex-col min-h-0 transition-shadow duration-300"
+                style={{
+                  boxShadow: leadHighlight ? 'inset 0 0 0 2px var(--accent)' : undefined
+                }}
               >
-                <div
-                  onMouseDown={startWorkerSplitResize}
-                  onDoubleClick={() => {
-                    setWorkerSplitRatio(DEFAULT_TEAM_WORKER_SPLIT_RATIO)
-                    writeSavedWorkerSplitRatio(DEFAULT_TEAM_WORKER_SPLIT_RATIO)
-                  }}
-                  title="拖动调整宽度，双击重置"
-                  className="absolute left-0 top-0 bottom-0 w-[6px] -ml-[3px] z-30 cursor-col-resize group flex justify-center select-none"
-                >
-                  <div
-                    className="w-[2px] h-full transition-colors group-hover:bg-[var(--accent)]/50"
-                    style={{
-                      background: resizingWorkerSplit ? 'var(--accent)' : undefined
-                    }}
-                  />
-                </div>
-                <WorkerSessionPane
-                  team={activeTeam}
-                  selectedWorkerKey={activeWorkerKey}
-                  onSelectWorker={(wk) => setActiveWorkerKey(wk)}
-                  onSelectLead={handleSelectLead}
+                {/* Transcript */}
+                <TranscriptPanel
+                  session={session}
+                  history={cachedHistory}
+                  loading={loading}
+                  loadingOlder={loadingOlder}
+                  isRunning={Boolean(owner?.running)}
+                  liveDelta={liveDelta}
+                  pendingMessages={pendingMsgs}
+                  scrollToBottomToken={scrollToBottomToken}
+                  findOpen={findOpen}
+                  findQuery={findQuery}
+                  onFindOpenChange={setFindOpen}
+                  onFindQueryChange={setFindQuery}
+                  onLoadOlder={() => void loadOlderHistory()}
+                  mobile={mobile}
                 />
+
+                {/* Isolated zero-lag Markdown Composer */}
+                <ComposerPanel
+                  session={session}
+                  owner={owner}
+                  ownerError={ownerError}
+                  info={info}
+                  todos={cachedHistory?.todos || []}
+                  pendingQuestions={
+                    owner?.pendingQuestions?.length
+                      ? owner.pendingQuestions
+                      : cachedHistory?.pendingQuestions || []
+                  }
+                  metrics={cachedHistory?.metrics}
+                  beforePaging={false}
+                  mobile={mobile}
+                  onSentOptimistic={(sent, queuedToNextTurn) => {
+                    setScrollToBottomToken((n) => n + 1)
+                    if (!queuedToNextTurn && (sent.text.trim() || (sent.images && sent.images.length > 0))) {
+                      setPendingMsgs((prev) => [...prev, createOptimisticMessage(sent, cachedHistory, prev)])
+                    }
+                  }}
+                  onScrollToBottom={() => setScrollToBottomToken((n) => n + 1)}
+                  onRefreshStatus={refreshStatus}
+                  onRefreshHistory={() => loadHistory()}
+                  onRefreshInfo={loadInfo}
+                />
+              </div>
+            )}
+
+            {isDesktopTeamSplit && activeTeam && (
+              <div
+                className={`h-full ${isTeamMergedMode && rightPaneExpanded ? '' : 'border-l'} flex flex-col min-h-0 shrink-0 relative`}
+                style={{
+                  width: isTeamMergedMode && rightPaneExpanded ? '100%' : workerPaneWidth,
+                  borderColor: 'var(--border)'
+                }}
+              >
+                {!(isTeamMergedMode && rightPaneExpanded) && (
+                  <div
+                    onMouseDown={startWorkerSplitResize}
+                    onDoubleClick={() => {
+                      setWorkerSplitRatio(DEFAULT_TEAM_WORKER_SPLIT_RATIO)
+                      writeSavedWorkerSplitRatio(DEFAULT_TEAM_WORKER_SPLIT_RATIO)
+                    }}
+                    title="拖动调整宽度，双击重置"
+                    className="absolute left-0 top-0 bottom-0 w-[6px] -ml-[3px] z-30 cursor-col-resize group flex justify-center select-none"
+                  >
+                    <div
+                      className="w-[2px] h-full transition-colors group-hover:bg-[var(--accent)]/50"
+                      style={{
+                        background: resizingWorkerSplit ? 'var(--accent)' : undefined
+                      }}
+                    />
+                  </div>
+                )}
+
+                {isTeamMergedMode ? (
+                  <>
+                    <RightWorkspaceTabBar
+                      tabs={scopeDock.tabs}
+                      activeView={mergedDockView}
+                      activeTabId={activeFileTab?.id ?? null}
+                      showWorkersTab
+                      workerCount={teamWorkers.length}
+                      activeWorkerRunningCount={activeWorkerRunningCount}
+                      showSideBySideToggle
+                      sideBySide={false}
+                      expanded={rightPaneExpanded}
+                      showExpandToggle={mergedDockView !== 'workers' && mergedDockView !== 'inspector'}
+                      showCloseButton={mergedDockView !== 'workers'}
+                      onSelectWorkers={() => setScopeDockView('workers')}
+                      onSelectTab={selectFileTab}
+                      onCloseTab={closeFileTab}
+                      onCloseOtherTabs={closeOtherFileTabs}
+                      onCloseRightTabs={closeRightFileTabs}
+                      onCloseAllTabs={closeAllFileTabs}
+                      onAddDirectoryTab={() => openFilePreview(projectDirTarget, { isDirectory: true })}
+                      onToggleSideBySide={() => toggleTeamSideBySide(projectDirTarget)}
+                      onToggleExpand={() => setRightPaneExpanded(!rightPaneExpanded)}
+                      onClosePanel={() => setRightPane(null)}
+                    />
+                    <div className="flex-1 min-h-0 min-w-0 flex flex-col">
+                      {mergedDockView === 'workers' ? (
+                        <WorkerSessionPane
+                          team={activeTeam}
+                          selectedWorkerKey={activeWorkerKey}
+                          onSelectWorker={(wk) => setActiveWorkerKey(wk)}
+                          onSelectLead={handleSelectLead}
+                        />
+                      ) : mergedDockView === 'changes' ? (
+                        <ChangesPane
+                          session={session}
+                          expanded={rightPaneExpanded}
+                          onToggleExpand={() => setRightPaneExpanded(!rightPaneExpanded)}
+                          onSendCodeComment={sendCodeComment}
+                          onClose={() => setRightPane(null)}
+                        />
+                      ) : mergedDockView === 'inspector' ? (
+                        <InspectorPane
+                          session={session}
+                          owner={owner}
+                          info={info}
+                          metrics={cachedHistory?.metrics}
+                          onClose={() => setRightPane(null)}
+                        />
+                      ) : activeFileTab ? (
+                        <FilePreviewPane
+                          target={activeFileTab.target}
+                          tabId={activeFileTab.id}
+                          jumpSeq={activeFileTab.jumpSeq}
+                          savedViewState={fileTabViewStates[activeFileTab.id]}
+                          onSaveViewState={updateFileTabViewState}
+                          onDetectDirectory={setFileTabDirectoryFlag}
+                          onOpenFileInNewTab={(nextTarget) => openFilePreview(nextTarget)}
+                          embeddedInDock
+                          expanded={rightPaneExpanded}
+                          onToggleExpand={() => setRightPaneExpanded(!rightPaneExpanded)}
+                          onSwitchChanges={() => setRightPane({ kind: 'changes' })}
+                          onNavigatePath={(nextPath, opts) =>
+                            openFilePreview(
+                              {
+                                host: activeFileTab.target.host,
+                                path: nextPath,
+                                root: activeFileTab.target.root
+                              },
+                              { inPlace: true, isDirectory: opts?.isDirectory }
+                            )
+                          }
+                          onSelectComment={(nextIdx) => {
+                            const comments = activeFileTab.target.comments
+                            if (!comments || !comments[nextIdx]) return
+                            const c = comments[nextIdx]
+                            openFilePreview({
+                              ...activeFileTab.target,
+                              path: c.file,
+                              line: c.start,
+                              endLine: c.end,
+                              activeCommentIndex: nextIdx
+                            })
+                          }}
+                          onSendCodeComment={sendCodeComment}
+                          onClose={() => setRightPane(null)}
+                        />
+                      ) : (
+                        <WorkerSessionPane
+                          team={activeTeam}
+                          selectedWorkerKey={activeWorkerKey}
+                          onSelectWorker={(wk) => setActiveWorkerKey(wk)}
+                          onSelectLead={handleSelectLead}
+                        />
+                      )}
+                    </div>
+                  </>
+                ) : (
+                  <WorkerSessionPane
+                    team={activeTeam}
+                    selectedWorkerKey={activeWorkerKey}
+                    onSelectWorker={(wk) => setActiveWorkerKey(wk)}
+                    onSelectLead={handleSelectLead}
+                  />
+                )}
               </div>
             )}
           </div>
         </div>
       )}
 
-      {/* Docked Right Pane: Changes / File Preview / Inspector (interactive swipe-back sheet on mobile, drag-resizable on desktop) */}
+      {/* Docked Right Pane: Standalone / Mobile / 4-Column Side-by-Side File, Changes, Inspector */}
       {showRight && (() => {
+        const showRightTabBar = mobile
+          ? splitOrStandaloneRightView === 'file'
+          : splitOrStandaloneRightView === 'file' || isTeamSideBySideMode || scopeDock.tabs.length > 0
         const inner = (
           <>
             {!rightPaneExpanded && !mobile && (
@@ -1008,52 +1176,90 @@ const ConversationWorkspace: React.FC<{ session: Session; mobile?: boolean; onBa
                 />
               </div>
             )}
-            <div className="flex-1 min-w-0 h-full">
-              {rightPane.kind === 'changes' ? (
-                <ChangesPane
-                  session={session}
+            <div
+              className={`flex-1 min-w-0 h-full flex flex-col ${!mobile && showRightTabBar ? 'border-l' : ''}`}
+              style={{ borderColor: 'var(--border)' }}
+            >
+              {showRightTabBar && (
+                <RightWorkspaceTabBar
+                  tabs={scopeDock.tabs}
+                  activeView={splitOrStandaloneRightView}
+                  activeTabId={activeFileTab?.id ?? null}
+                  showWorkersTab={false}
+                  showSideBySideToggle={isTeamSideBySideMode}
+                  sideBySide={isTeamSideBySideMode}
                   expanded={rightPaneExpanded}
+                  showExpandToggle={!mobile && splitOrStandaloneRightView !== 'inspector'}
+                  showCloseButton
+                  mobile={mobile}
+                  onSelectTab={selectFileTab}
+                  onCloseTab={closeFileTab}
+                  onCloseOtherTabs={closeOtherFileTabs}
+                  onCloseRightTabs={closeRightFileTabs}
+                  onCloseAllTabs={closeAllFileTabs}
+                  onAddDirectoryTab={() => openFilePreview(projectDirTarget, { isDirectory: true })}
+                  onToggleSideBySide={() => toggleTeamSideBySide(projectDirTarget)}
                   onToggleExpand={() => setRightPaneExpanded(!rightPaneExpanded)}
-                  onSendCodeComment={sendCodeComment}
-                  onClose={() => setRightPane(null)}
-                />
-              ) : rightPane.kind === 'file' ? (
-                <FilePreviewPane
-                  target={rightPane.target}
-                  expanded={rightPaneExpanded}
-                  onToggleExpand={() => setRightPaneExpanded(!rightPaneExpanded)}
-                  onSwitchChanges={() => setRightPane({ kind: 'changes' })}
-                  onNavigatePath={(nextPath) =>
-                    openFilePreview({
-                      host: rightPane.target.host,
-                      path: nextPath,
-                      root: rightPane.target.root
-                    })
-                  }
-                  onSelectComment={(nextIdx) => {
-                    const comments = rightPane.target.comments
-                    if (!comments || !comments[nextIdx]) return
-                    const c = comments[nextIdx]
-                    openFilePreview({
-                      ...rightPane.target,
-                      path: c.file,
-                      line: c.start,
-                      endLine: c.end,
-                      activeCommentIndex: nextIdx
-                    })
-                  }}
-                  onSendCodeComment={sendCodeComment}
-                  onClose={() => setRightPane(null)}
-                />
-              ) : (
-                <InspectorPane
-                  session={session}
-                  owner={owner}
-                  info={info}
-                  metrics={cachedHistory?.metrics}
-                  onClose={() => setRightPane(null)}
+                  onClosePanel={() => setRightPane(null)}
                 />
               )}
+              <div className="flex-1 min-h-0 min-w-0">
+                {splitOrStandaloneRightView === 'changes' ? (
+                  <ChangesPane
+                    session={session}
+                    expanded={rightPaneExpanded}
+                    onToggleExpand={() => setRightPaneExpanded(!rightPaneExpanded)}
+                    onSendCodeComment={sendCodeComment}
+                    onClose={() => setRightPane(null)}
+                  />
+                ) : splitOrStandaloneRightView === 'file' && activeFileTab ? (
+                  <FilePreviewPane
+                    target={activeFileTab.target}
+                    tabId={activeFileTab.id}
+                    jumpSeq={activeFileTab.jumpSeq}
+                    savedViewState={fileTabViewStates[activeFileTab.id]}
+                    onSaveViewState={updateFileTabViewState}
+                    onDetectDirectory={setFileTabDirectoryFlag}
+                    onOpenFileInNewTab={(nextTarget) => openFilePreview(nextTarget)}
+                    embeddedInDock={showRightTabBar}
+                    expanded={rightPaneExpanded}
+                    onToggleExpand={() => setRightPaneExpanded(!rightPaneExpanded)}
+                    onSwitchChanges={() => setRightPane({ kind: 'changes' })}
+                    onNavigatePath={(nextPath, opts) =>
+                      openFilePreview(
+                        {
+                          host: activeFileTab.target.host,
+                          path: nextPath,
+                          root: activeFileTab.target.root
+                        },
+                        { inPlace: true, isDirectory: opts?.isDirectory }
+                      )
+                    }
+                    onSelectComment={(nextIdx) => {
+                      const comments = activeFileTab.target.comments
+                      if (!comments || !comments[nextIdx]) return
+                      const c = comments[nextIdx]
+                      openFilePreview({
+                        ...activeFileTab.target,
+                        path: c.file,
+                        line: c.start,
+                        endLine: c.end,
+                        activeCommentIndex: nextIdx
+                      })
+                    }}
+                    onSendCodeComment={sendCodeComment}
+                    onClose={() => setRightPane(null)}
+                  />
+                ) : (
+                  <InspectorPane
+                    session={session}
+                    owner={owner}
+                    info={info}
+                    metrics={cachedHistory?.metrics}
+                    onClose={() => setRightPane(null)}
+                  />
+                )}
+              </div>
             </div>
           </>
         )

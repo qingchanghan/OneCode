@@ -31,6 +31,7 @@ import type {
   RemoteFilePayload
 } from '@shared/types'
 import { formatReviewCommentsPrompt } from '@shared/diff'
+import type { FileTabViewState } from '../../lib/fileTabsLogic'
 import { isMobileShell, triggerHaptic } from '../../mobile-bridge'
 import { useWorkspaceStore } from '../../stores/workspace'
 import { AccentSpinner } from '../AgentMark'
@@ -68,17 +69,43 @@ function parentPath(p: string): string {
 
 interface FilePreviewPaneProps {
   target: FilePreviewTarget
+  tabId?: string
+  jumpSeq?: number
+  savedViewState?: FileTabViewState
+  onSaveViewState?: (tabId: string, patch: Partial<FileTabViewState>) => void
+  onDetectDirectory?: (tabId: string, isDirectory: boolean) => void
+  onOpenFileInNewTab?: (target: FilePreviewTarget) => void
+  embeddedInDock?: boolean
   expanded: boolean
   onToggleExpand: () => void
   onSwitchChanges: () => void
-  onNavigatePath: (nextPath: string) => void
+  onNavigatePath: (nextPath: string, opts?: { isDirectory?: boolean }) => void
   onSelectComment: (idx: number) => void
   onSendCodeComment: (prompt: string) => Promise<void>
   onClose: () => void
 }
 
+function resolveInitialRenderMd(line: number | null | undefined, saved?: FileTabViewState): boolean {
+  if (line != null) return false
+  if (typeof saved?.renderMd === 'boolean') return saved.renderMd
+  return true
+}
+
+function resolveInitialHtmlMode(line: number | null | undefined, saved?: FileTabViewState): HtmlViewMode {
+  if (line != null) return 'source'
+  if (saved?.htmlViewMode === 'preview' || saved?.htmlViewMode === 'source') return saved.htmlViewMode
+  return getInitialHtmlViewMode(line)
+}
+
 export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
   target,
+  tabId,
+  jumpSeq = 0,
+  savedViewState,
+  onSaveViewState,
+  onDetectDirectory,
+  onOpenFileInNewTab,
+  embeddedInDock = false,
   expanded,
   onToggleExpand,
   onSwitchChanges,
@@ -100,8 +127,10 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
   const [tokenLines, setTokenLines] = useState<Array<Array<{ content: string; color?: string }>> | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
-  const [renderMd, setRenderMd] = useState(target.line == null)
-  const [htmlViewMode, setHtmlViewMode] = useState<HtmlViewMode>(() => getInitialHtmlViewMode(target.line))
+  const [renderMd, setRenderMd] = useState(() => resolveInitialRenderMd(target.line, savedViewState))
+  const [htmlViewMode, setHtmlViewMode] = useState<HtmlViewMode>(() =>
+    resolveInitialHtmlMode(target.line, savedViewState)
+  )
   const [htmlSession, setHtmlSession] = useState<HtmlPreviewSession | null>(null)
   const [htmlDoc, setHtmlDoc] = useState<string | null>(null)
   const [htmlDocPath, setHtmlDocPath] = useState<string | null>(null)
@@ -113,7 +142,7 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
   const [sourceRefreshTick, setSourceRefreshTick] = useState(0)
   const [iframeLoaded, setIframeLoaded] = useState(false)
   const [pwaCspHintDismissed, setPwaCspHintDismissed] = useState(false)
-  const [wrap, setWrap] = useState(false)
+  const [wrap, setWrap] = useState(() => Boolean(savedViewState?.wrap))
   const [copied, setCopied] = useState(false)
   const [copyContentState, setCopyContentState] = useState<
     | { status: 'idle' }
@@ -133,6 +162,17 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
   const copyContentSeqRef = useRef(0)
   const copyContentTimerRef = useRef<number | null>(null)
   const copyPathTimerRef = useRef<number | null>(null)
+  const scrollSaveTimerRef = useRef<number | null>(null)
+  const latestScrollTopRef = useRef(0)
+  const activeTabIdRef = useRef<string | undefined>(tabId)
+  const onSaveViewStateRef = useRef(onSaveViewState)
+  const onDetectDirectoryRef = useRef(onDetectDirectory)
+  const savedViewStateRef = useRef(savedViewState)
+  const restoredScrollKeyRef = useRef<string | null>(null)
+
+  onSaveViewStateRef.current = onSaveViewState
+  onDetectDirectoryRef.current = onDetectDirectory
+  savedViewStateRef.current = savedViewState
 
   useEffect(() => {
     if (payload?.kind !== 'pdf' || !payload.data) {
@@ -185,10 +225,23 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
     }
   }, [payload?.text, payload?.kind, ext, dark, showingRenderedPreview])
 
-  // Reset per-file view mode & cancel pending copy timers when target changes
+  // Flush scrollTop of previous tab when switching tabs, and restore per-tab view state
   useEffect(() => {
-    setRenderMd(target.line == null)
-    setHtmlViewMode(getInitialHtmlViewMode(target.line))
+    const prevTabId = activeTabIdRef.current
+    if (prevTabId && prevTabId !== tabId) {
+      if (scrollSaveTimerRef.current !== null) {
+        window.clearTimeout(scrollSaveTimerRef.current)
+        scrollSaveTimerRef.current = null
+      }
+      onSaveViewStateRef.current?.(prevTabId, { scrollTop: latestScrollTopRef.current })
+    }
+    activeTabIdRef.current = tabId
+    latestScrollTopRef.current = savedViewStateRef.current?.scrollTop ?? 0
+    restoredScrollKeyRef.current = null
+
+    setRenderMd(resolveInitialRenderMd(target.line, savedViewStateRef.current))
+    setHtmlViewMode(resolveInitialHtmlMode(target.line, savedViewStateRef.current))
+    setWrap(Boolean(savedViewStateRef.current?.wrap))
     setCommentRange(null)
     setPwaCspHintDismissed(false)
     copyContentSeqRef.current += 1
@@ -197,10 +250,17 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
       copyContentTimerRef.current = null
     }
     setCopyContentState({ status: 'idle' })
-  }, [target.host, target.path, target.root, target.line])
+  }, [tabId, target.host, target.path, target.root, target.line, jumpSeq])
 
   useEffect(() => {
     return () => {
+      if (scrollSaveTimerRef.current !== null) {
+        window.clearTimeout(scrollSaveTimerRef.current)
+        scrollSaveTimerRef.current = null
+      }
+      if (activeTabIdRef.current) {
+        onSaveViewStateRef.current?.(activeTabIdRef.current, { scrollTop: latestScrollTopRef.current })
+      }
       copyContentSeqRef.current += 1
       if (copyContentTimerRef.current !== null) {
         window.clearTimeout(copyContentTimerRef.current)
@@ -216,6 +276,7 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
   // Load source/metadata via readFile (with request sequence guard against rapid file switching)
   useEffect(() => {
     const seq = ++fileReqSeqRef.current
+    const currentTabId = tabId
     let alive = true
     setLoading(true)
     setError('')
@@ -223,7 +284,12 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
     void window.onecode
       .readFile({ host: target.host, path: target.path, root: target.root })
       .then((res) => {
-        if (alive && fileReqSeqRef.current === seq) setPayload(res)
+        if (alive && fileReqSeqRef.current === seq) {
+          setPayload(res)
+          if (currentTabId && onDetectDirectoryRef.current) {
+            onDetectDirectoryRef.current(currentTabId, res.kind === 'dir' || res.kind === 'directory')
+          }
+        }
       })
       .catch((err) => {
         if (alive && fileReqSeqRef.current === seq) {
@@ -236,7 +302,7 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
     return () => {
       alive = false
     }
-  }, [target.host, target.path, target.root, sourceRefreshTick])
+  }, [tabId, target.host, target.path, target.root, sourceRefreshTick])
 
   // Load HTML preview independently of readFile (avoids 512 KB truncation blocking large 5~20 MB reports)
   useEffect(() => {
@@ -317,11 +383,28 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
     }
   }, [target.host, target.path, target.root, targetIsHtml, htmlFetchTick, runtime])
 
+  // Jump to requested line when opening with target.line or re-clicking link (jumpSeq)
   useEffect(() => {
     if (!target.line || loading || showingRenderedPreview) return
     const el = codeBoxRef.current?.querySelector(`[data-line="${target.line}"]`)
     if (el) el.scrollIntoView({ block: 'center' })
-  }, [target.line, loading, showingRenderedPreview, payload?.path])
+  }, [target.line, jumpSeq, loading, showingRenderedPreview, payload?.path])
+
+  // Restore saved scrollTop when returning to a tab without target.line
+  useEffect(() => {
+    if (target.line != null || loading || !payload) return
+    const restoreKey = `${tabId || ''}:${target.host}:${target.path}:${target.root || ''}`
+    if (restoredScrollKeyRef.current === restoreKey) return
+    restoredScrollKeyRef.current = restoreKey
+    const savedTop = savedViewStateRef.current?.scrollTop ?? 0
+    const raf = requestAnimationFrame(() => {
+      if (codeBoxRef.current) {
+        codeBoxRef.current.scrollTop = savedTop > 0 ? savedTop : 0
+        latestScrollTopRef.current = codeBoxRef.current.scrollTop
+      }
+    })
+    return () => cancelAnimationFrame(raf)
+  }, [tabId, target.host, target.path, target.root, target.line, loading, payload])
 
   const activeComment =
     target.comments && target.activeCommentIndex != null ? target.comments[target.activeCommentIndex] : null
@@ -473,9 +556,15 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
         }))
 
   return (
-    <div className="h-full flex flex-col border-l" style={{ background: 'var(--canvas)', borderColor: 'var(--border)' }}>
+    <div
+      className={`h-full flex flex-col ${embeddedInDock ? '' : 'border-l'}`}
+      style={{ background: 'var(--canvas)', borderColor: 'var(--border)' }}
+    >
       {/* Top bar */}
-      <div className="h-[46px] px-3 border-b flex items-center gap-1.5 shrink-0" style={{ background: 'var(--shelf)', borderColor: 'var(--border)' }}>
+      <div
+        className={`${embeddedInDock ? 'h-[38px]' : 'h-[46px]'} px-3 border-b flex items-center gap-1.5 shrink-0`}
+        style={{ background: 'var(--shelf)', borderColor: 'var(--border)' }}
+      >
         <button
           onClick={onSwitchChanges}
           className="px-2 h-6 rounded-[6px] inline-flex items-center gap-1 text-[11.5px] whitespace-nowrap hover:bg-[var(--hover)] shrink-0"
@@ -485,10 +574,16 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
           <GitBranch size={11.5} className="shrink-0" />
           <span>变更</span>
         </button>
-        <span className="text-[13px] font-semibold truncate flex-1 min-w-0 pl-1">{displayName}</span>
+        <span className="text-[12.5px] font-semibold truncate flex-1 min-w-0 pl-1">{displayName}</span>
         {payload?.kind === 'text' && isMd && (
           <button
-            onClick={() => setRenderMd((v) => !v)}
+            onClick={() => {
+              setRenderMd((v) => {
+                const next = !v
+                if (tabId) onSaveViewState?.(tabId, { renderMd: next })
+                return next
+              })
+            }}
             className="px-2 h-6 rounded-[6px] inline-flex items-center gap-1 text-[11px] font-medium whitespace-nowrap shrink-0"
             style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
           >
@@ -500,7 +595,11 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
           <button
             onClick={() => {
               triggerHaptic('light')
-              setHtmlViewMode((m) => (m === 'preview' ? 'source' : 'preview'))
+              setHtmlViewMode((m) => {
+                const next: HtmlViewMode = m === 'preview' ? 'source' : 'preview'
+                if (tabId) onSaveViewState?.(tabId, { htmlViewMode: next })
+                return next
+              })
             }}
             title={htmlViewMode === 'preview' ? '查看 HTML 源码' : '切换到 HTML 渲染预览'}
             className="px-2 h-6 rounded-[6px] inline-flex items-center gap-1 text-[11px] font-medium whitespace-nowrap shrink-0"
@@ -522,23 +621,30 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
             <span>浏览器打开</span>
           </button>
         )}
-        {isHtml && (
-          <button
-            onClick={handleRefresh}
-            title={htmlViewMode === 'preview' ? '刷新 HTML 预览（跳过远端缓存）' : '重新读取 HTML 源码'}
-            className="w-7 h-7 rounded-[6px] flex items-center justify-center hover:bg-[var(--hover)] shrink-0"
-            style={{ color: 'var(--text-2)' }}
-          >
-            <RefreshCw
-              size={13}
-              className={
-                (htmlViewMode === 'preview' ? htmlLoading || (Boolean(proxyPreviewUrl) && !iframeLoaded) : loading)
-                  ? 'animate-spin'
-                  : undefined
-              }
-            />
-          </button>
-        )}
+        <button
+          onClick={handleRefresh}
+          title={
+            isHtml && htmlViewMode === 'preview'
+              ? '刷新 HTML 预览（跳过远端缓存）'
+              : isDir
+                ? '刷新目录列表'
+                : '重新读取文件内容'
+          }
+          aria-label="刷新"
+          className="w-7 h-7 rounded-[6px] flex items-center justify-center hover:bg-[var(--hover)] shrink-0"
+          style={{ color: 'var(--text-2)' }}
+        >
+          <RefreshCw
+            size={13}
+            className={
+              (isHtml && htmlViewMode === 'preview'
+                ? htmlLoading || (Boolean(proxyPreviewUrl) && !iframeLoaded)
+                : loading)
+                ? 'animate-spin'
+                : undefined
+            }
+          />
+        </button>
         {copyContentCapability && (
           <button
             type="button"
@@ -593,7 +699,13 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
         )}
         {payload?.kind === 'text' && !showingRenderedPreview && (
           <button
-            onClick={() => setWrap((v) => !v)}
+            onClick={() => {
+              setWrap((v) => {
+                const next = !v
+                if (tabId) onSaveViewState?.(tabId, { wrap: next })
+                return next
+              })
+            }}
             title={wrap ? '取消换行' : '自动换行'}
             className="w-7 h-7 rounded-[6px] flex items-center justify-center hover:bg-[var(--hover)] shrink-0"
             style={{ color: wrap ? 'var(--accent)' : 'var(--text-2)' }}
@@ -609,18 +721,22 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
             <FolderOpen size={13} />
           </button>
         )}
-        <button onClick={onToggleExpand} className="w-7 h-7 rounded-[6px] flex items-center justify-center hover:bg-[var(--hover)] shrink-0" style={{ color: 'var(--text-2)' }}>
-          {expanded ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
-        </button>
-        <button onClick={onClose} className="w-7 h-7 rounded-[6px] flex items-center justify-center hover:bg-[var(--hover)] shrink-0" style={{ color: 'var(--text-2)' }}>
-          <X size={14} />
-        </button>
+        {!embeddedInDock && (
+          <>
+            <button onClick={onToggleExpand} className="w-7 h-7 rounded-[6px] flex items-center justify-center hover:bg-[var(--hover)] shrink-0" style={{ color: 'var(--text-2)' }}>
+              {expanded ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
+            </button>
+            <button onClick={onClose} className="w-7 h-7 rounded-[6px] flex items-center justify-center hover:bg-[var(--hover)] shrink-0" style={{ color: 'var(--text-2)' }}>
+              <X size={14} />
+            </button>
+          </>
+        )}
       </div>
 
       {/* Interactive Path subtitle (click to jump to any remote path, or go up parent folder) */}
       <div className="px-2.5 py-1.5 border-b flex items-center gap-1.5 text-[11px] font-mono shrink-0" style={{ borderColor: 'var(--border)', color: 'var(--text-3)' }}>
         <button
-          onClick={() => onNavigatePath(parentPath(resolvedPath))}
+          onClick={() => onNavigatePath(parentPath(resolvedPath), { isDirectory: true })}
           title="打开上一级目录"
           className="w-5 h-5 rounded flex items-center justify-center hover:bg-[var(--hover)] shrink-0"
           style={{ color: 'var(--text-2)' }}
@@ -753,7 +869,22 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
       )}
 
       {/* Body */}
-      <div ref={codeBoxRef} className="flex-1 min-h-0 overflow-auto">
+      <div
+        ref={codeBoxRef}
+        onScroll={(e) => {
+          const top = e.currentTarget.scrollTop
+          latestScrollTopRef.current = top
+          if (tabId && onSaveViewState) {
+            if (scrollSaveTimerRef.current !== null) window.clearTimeout(scrollSaveTimerRef.current)
+            const curId = tabId
+            scrollSaveTimerRef.current = window.setTimeout(() => {
+              scrollSaveTimerRef.current = null
+              onSaveViewStateRef.current?.(curId, { scrollTop: latestScrollTopRef.current })
+            }, 120)
+          }
+        }}
+        className="flex-1 min-h-0 overflow-auto"
+      >
         {isHtml && htmlViewMode === 'preview' ? (
           htmlLoading && !proxyPreviewUrl && effectiveHtmlDoc === null ? (
             <div className="py-16 flex items-center justify-center gap-2 text-[12.5px]" style={{ color: 'var(--text-3)' }}>
@@ -1032,7 +1163,19 @@ export const FilePreviewPane: React.FC<FilePreviewPaneProps> = ({
                   >
                     <button
                       type="button"
-                      onClick={() => onNavigatePath(full)}
+                      onClick={() => {
+                        if (entry.isDir) {
+                          onNavigatePath(full, { isDirectory: true })
+                        } else if (onOpenFileInNewTab) {
+                          onOpenFileInNewTab({
+                            host: target.host,
+                            path: full,
+                            root: target.root
+                          })
+                        } else {
+                          onNavigatePath(full, { isDirectory: false })
+                        }
+                      }}
                       className="flex-1 min-w-0 flex items-center gap-2 text-left text-[12.5px]"
                     >
                       {entry.isDir ? (
